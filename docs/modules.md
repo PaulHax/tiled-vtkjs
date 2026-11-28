@@ -1,7 +1,7 @@
 # Module and worker contracts
 
-One repository and one npm package contain `src/core`, `src/points` and
-`src/tiles3d`. Each format imports core. Core has no format or renderer imports,
+One npm package contains `src/core`, `src/points`, `src/tiles3d`, and
+`src/webgpu`. Each format and the WebGPU host use core. Core has no format or renderer imports,
 including type-only imports; the formats do not import each other. Source and
 packed-bundle checks enforce these boundaries.
 
@@ -27,6 +27,33 @@ the glTF/Draco dependencies, though a points bundle excludes them. Independently
 published workspaces would be justified by an actual install-size or reuse
 requirement; any such split should initially synchronize versions and keep
 examples/fixtures/tooling unpublished.
+
+## WebGPU scene
+
+Import the host and surface APIs from `tiled-vtkjs/webgpu`. A scene uses a
+WGS84-derived `SceneFrame` and a camera from `lookAt`. Pass image intrinsics
+and an active image rectangle to use a calibrated camera. The host owns the
+vtk.js WebGPU view, scene camera, shared memory pool, and submission scheduler.
+
+Create a surface member with `createSurfaceMember`. Register it with
+`host.addMember` and publish its finished patches and imagery to
+`createSurfaceLayer`. The layer provides `pick(x, y)` for the presented canvas
+and `heightAt(frame, point)` for clearance against the drawn surface. Use
+`createTerrainSurfaceSource` for Terrarium or Terrain-RGB and give
+orthometric sources an explicit geoid offset function.
+
+For streamed assets, register `createPointCloudMember` from `points/vtk`
+and `createWebGpuTiles3dMember` from `tiles3d/vtk` with
+`host.addActorMember`. Pass the host's member context to both factories so
+they share admission, renderer residency, and submission. Configure
+`translucency: "source-over"` on the host for ordered Gaussian blending.
+The WebGPU example uses the packaged subpaths and shows the surface, mesh,
+point, and Gaussian registrations.
+
+A host's `scheduleRender` callback can coalesce requests into one animation
+frame. Set the camera and await `renderFrame` before starting another frame.
+Resize the canvas container through the app layout. Call `dispose` when the
+scene closes and dispose separately owned decoder and COPC workers.
 
 ## Format services and lifetime
 
