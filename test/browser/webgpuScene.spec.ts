@@ -230,6 +230,23 @@ describe("WebGPU surface coverage", () => {
     }
   });
 
+  it("admits a second layer after the first releases its GPU page", async () => {
+    const page = await open("scenario=shared-memory");
+    try {
+      const frame = await settled(page);
+      const [r, , b] = rgb(await pixels(page), 320, 240);
+      expect(r).toBeGreaterThan(128);
+      expect(b).toBeLessThan(100);
+      await page.evaluate(() => {
+        window.location.hash = "secondary=1";
+      });
+      await settled(page, frame);
+      expect(isBlue(rgb(await pixels(page), 320, 240))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("draws revised geometry for a patch that keeps the same ID", async () => {
     const page = await open("scenario=replacement");
     try {

@@ -1,5 +1,7 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
+import type { MemoryPool } from "../core/memoryPool";
+import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
 import type { RenderLayer } from "../core/renderLayer";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
 import type {
@@ -35,6 +37,7 @@ export type SurfaceLayerOptions = {
   };
   readonly device: () => GPUDevice | null;
   readonly submissions: SubmissionScheduler;
+  readonly memory: MemoryPool;
   readonly segments: number;
   /** Patch slots in the vertex pool. */
   readonly capacity: number;
@@ -44,8 +47,8 @@ export type SurfaceLayerOptions = {
 
 export type SurfaceLayer = RenderLayer & {
   setEntries(entries: readonly SurfaceEntry[]): void;
-  /** Entries whose geometry is on the GPU and drawn. */
-  drawnCount(): number;
+  /** Exact entries and geometry revisions submitted in the last frame. */
+  presentedEntries(): readonly SurfaceEntry[];
 };
 
 type Resident = {
@@ -65,12 +68,14 @@ export const createSurfaceLayer = (
   actor.setMapper(mapper as never);
   options.renderer.addActor(actor);
   const vertices = patchVertexCount(options.segments);
+  const memory = options.memory.createOwner();
   let buffers:
     | {
         device: GPUDevice;
         positions: GPUBuffer;
         uvs: GPUBuffer;
         patches: GPUBuffer;
+        lease: MemoryLease;
       }
     | undefined;
   const residents = new Map<string, Resident>();
@@ -79,17 +84,20 @@ export const createSurfaceLayer = (
     (_, i) => options.capacity - 1 - i,
   );
   let wanted: readonly SurfaceEntry[] = [];
-  let drawn = 0;
+  let presented: readonly SurfaceEntry[] = [];
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
   const floats = new Float32Array(records);
   const words = new Uint32Array(records);
+  const positionsBytes = options.capacity * vertices * POSITION_BYTES;
+  const uvBytes = options.capacity * vertices * UV_BYTES;
 
   const release = () => {
     mapper.setDrawState(null);
-    drawn = 0;
+    presented = [];
     buffers?.positions.destroy();
     buffers?.uvs.destroy();
     buffers?.patches.destroy();
+    buffers?.lease.release();
     buffers = undefined;
     for (const resident of residents.values()) {
       resident.pending?.submission.cancel();
@@ -101,26 +109,49 @@ export const createSurfaceLayer = (
   const ensureBuffers = (device: GPUDevice) => {
     if (buffers?.device === device) return buffers;
     release();
-    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    buffers = {
-      device,
-      positions: device.createBuffer({
-        label: "surface positions",
-        size: options.capacity * vertices * POSITION_BYTES,
-        usage,
-      }),
-      uvs: device.createBuffer({
-        label: "surface uvs",
-        size: options.capacity * vertices * UV_BYTES,
-        usage,
-      }),
-      patches: device.createBuffer({
-        label: "surface patches",
-        size: records.byteLength,
-        usage,
-      }),
+    const largestBuffer = Math.max(positionsBytes, uvBytes, records.byteLength);
+    if (
+      largestBuffer >
+      Math.min(
+        device.limits.maxStorageBufferBindingSize,
+        device.limits.maxBufferSize,
+      )
+    ) {
+      throw new RangeError("Surface buffer size exceeds the device limit");
+    }
+    let lease: MemoryLease;
+    try {
+      lease = memory.reserveRenderer(
+        positionsBytes + uvBytes + records.byteLength,
+      );
+    } catch (error) {
+      if (resourcePolicyError(error)) return undefined;
+      throw error;
+    }
+    const created: GPUBuffer[] = [];
+    const allocate = (label: string, size: number) => {
+      const buffer = device.createBuffer({
+        label,
+        size,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      created.push(buffer);
+      return buffer;
     };
-    return buffers;
+    try {
+      buffers = {
+        device,
+        lease,
+        positions: allocate("surface positions", positionsBytes),
+        uvs: allocate("surface uvs", uvBytes),
+        patches: allocate("surface patches", records.byteLength),
+      };
+      return buffers;
+    } catch (error) {
+      for (const buffer of created) buffer.destroy();
+      lease.release();
+      throw error;
+    }
   };
 
   const updateGeometry = (resident: Resident, patch: SurfacePatch) => {
@@ -152,11 +183,9 @@ export const createSurfaceLayer = (
     setEntries(entries) {
       wanted = entries;
     },
-    drawnCount: () => drawn,
+    presentedEntries: () => presented,
     prepare() {
       const device = options.device();
-      if (!device) return;
-      ensureBuffers(device);
       const ids = new Set(wanted.map((entry) => entry.id));
       for (const [id, resident] of residents) {
         if (ids.has(id)) continue;
@@ -164,6 +193,11 @@ export const createSurfaceLayer = (
         residents.delete(id);
         free.push(resident.slot);
       }
+      if (!wanted.length) {
+        release();
+        return;
+      }
+      if (!device || !ensureBuffers(device)) return;
       for (const entry of wanted) {
         let resident = residents.get(entry.id);
         if (!resident) {
@@ -177,11 +211,11 @@ export const createSurfaceLayer = (
     },
     commit({ camera }) {
       if (!buffers) return;
-      let count = 0;
+      const drawn: SurfaceEntry[] = [];
       for (const entry of wanted) {
         const resident = residents.get(entry.id);
         if (!resident?.uploaded) continue;
-        const base = (count * PATCH_RECORD_BYTES) / 4;
+        const base = (drawn.length * PATCH_RECORD_BYTES) / 4;
         floats.set(
           cameraRelativeOffset(resident.uploaded.origin, camera.eye),
           base,
@@ -191,21 +225,21 @@ export const createSurfaceLayer = (
         floats[base + 12] = entry.split;
         floats[base + 13] = entry.checks;
         words[base + 16] = resident.slot * vertices;
-        count += 1;
+        drawn.push({ ...entry, patch: resident.uploaded });
       }
       buffers.device.queue.writeBuffer(
         buffers.patches,
         0,
         records,
         0,
-        count * PATCH_RECORD_BYTES,
+        drawn.length * PATCH_RECORD_BYTES,
       );
-      drawn = count;
+      presented = drawn;
       const state: SurfaceDrawState = {
         patches: buffers.patches,
         positions: buffers.positions,
         uvs: buffers.uvs,
-        instanceCount: count,
+        instanceCount: drawn.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
         capMode: options.capMode ?? "stretch",
@@ -223,6 +257,7 @@ export const createSurfaceLayer = (
       options.renderer.removeActor(actor);
       actor.delete();
       mapper.delete();
+      memory.close();
     },
   };
 };
