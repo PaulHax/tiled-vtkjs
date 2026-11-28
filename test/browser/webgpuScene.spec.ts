@@ -522,51 +522,55 @@ describe("WebGPU streamed meshes", () => {
   });
 });
 
+const routePct1 = async (page: Page) => {
+  const pointCount = 25;
+  const origin = [6378137, -2000000, 1000000];
+  const points = Buffer.alloc(40 + pointCount * 15);
+  points.write("PCT1", 0, "ascii");
+  points.writeUInt32LE(pointCount, 4);
+  points.writeUInt32LE(1, 8);
+  origin.forEach((value, i) => points.writeDoubleLE(value, 16 + i * 8));
+  for (let i = 0; i < pointCount; i += 1) {
+    points.writeFloatLE(((i % 5) - 2) * 10, 40 + i * 12);
+    points.writeFloatLE((Math.floor(i / 5) - 2) * 10, 44 + i * 12);
+    const colors = 40 + pointCount * 12 + 3 * i;
+    points[colors] = 235;
+    points[colors + 1] = 0;
+    points[colors + 2] = 145;
+  }
+  await page.route("**/point-fixture/hierarchy/0-0-0-0.json", (route) =>
+    route.fulfill({
+      json: {
+        nodes: {
+          "0-0-0-0": {
+            pointCount,
+            spacing: 10,
+            page: null,
+            children: [],
+            bounds: {
+              min: [origin[0]! - 20, origin[1]! - 20, origin[2]],
+              max: [origin[0]! + 20, origin[1]! + 20, origin[2]],
+            },
+          },
+        },
+      },
+    }),
+  );
+  await page.route("**/point-fixture/tile/0-0-0-0.bin", (route) =>
+    route.fulfill({
+      body: points,
+      contentType: "application/octet-stream",
+    }),
+  );
+};
+
 describe("WebGPU streamed points", () => {
   it("draws and picks a reflected PCT1 cloud in a calibrated image viewport", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
-    const pointCount = 25;
-    const origin = [6378137, -2000000, 1000000];
-    const points = Buffer.alloc(40 + pointCount * 15);
-    points.write("PCT1", 0, "ascii");
-    points.writeUInt32LE(pointCount, 4);
-    points.writeUInt32LE(1, 8);
-    origin.forEach((value, i) => points.writeDoubleLE(value, 16 + i * 8));
-    for (let i = 0; i < pointCount; i += 1) {
-      points.writeFloatLE(((i % 5) - 2) * 10, 40 + i * 12);
-      points.writeFloatLE((Math.floor(i / 5) - 2) * 10, 44 + i * 12);
-      const colors = 40 + pointCount * 12 + 3 * i;
-      points[colors] = 235;
-      points[colors + 1] = 0;
-      points[colors + 2] = 145;
-    }
     try {
-      await page.route("**/point-fixture/hierarchy/0-0-0-0.json", (route) =>
-        route.fulfill({
-          json: {
-            nodes: {
-              "0-0-0-0": {
-                pointCount,
-                spacing: 10,
-                page: null,
-                children: [],
-                bounds: {
-                  min: [origin[0]! - 20, origin[1]! - 20, origin[2]],
-                  max: [origin[0]! + 20, origin[1]! + 20, origin[2]],
-                },
-              },
-            },
-          },
-        }),
-      );
-      await page.route("**/point-fixture/tile/0-0-0-0.bin", (route) =>
-        route.fulfill({
-          body: points,
-          contentType: "application/octet-stream",
-        }),
-      );
+      await routePct1(page);
       await page.goto(
         `${server.origin}/webgpu/index.html?scenario=points&format=pct1`,
       );
@@ -628,6 +632,146 @@ describe("WebGPU streamed points", () => {
       const height = Number(label?.match(/^Point ([0-9.]+) m$/)?.[1]);
       expect(height).toBeGreaterThan(17);
       expect(height).toBeLessThan(21);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+describe("WebGPU mixed site", () => {
+  it("flies from the globe to layered terrain and picks the visible mesh, points, and ground", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const { east, north, up, originEcef } = sceneFrame();
+    const positions = Float32Array.from([
+      6, 15, 2, 10, 15, 2, 10, 15, -2, 6, 15, 2, 10, 15, -2, 6, 15, -2,
+    ]);
+    const mesh = {
+      asset: { version: "2.0" },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ mesh: 0 }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+      materials: [
+        {
+          doubleSided: true,
+          extensions: { KHR_materials_unlit: {} },
+          pbrMetallicRoughness: { baseColorFactor: [0.18, 0.85, 0.12, 1] },
+        },
+      ],
+      extensionsUsed: ["KHR_materials_unlit"],
+      buffers: [
+        {
+          uri: `data:application/octet-stream;base64,${Buffer.from(positions.buffer).toString("base64")}`,
+          byteLength: positions.byteLength,
+        },
+      ],
+      bufferViews: [{ buffer: 0, byteLength: positions.byteLength }],
+      accessors: [
+        {
+          bufferView: 0,
+          componentType: 5126,
+          count: 6,
+          type: "VEC3",
+          min: [6, 15, -2],
+          max: [10, 15, 2],
+        },
+      ],
+    };
+    const raster = (r: number, g: number, b: number, alpha: number) =>
+      sharp({
+        create: {
+          width: 128,
+          height: 128,
+          channels: 4,
+          background: { r, g, b, alpha },
+        },
+      })
+        .png()
+        .toBuffer();
+    try {
+      const [base, overlay] = await Promise.all([
+        raster(30, 90, 150, 1),
+        raster(230, 180, 20, 0.5),
+      ]);
+      await page.route("**/webgpu-fixtures/imagery/*.png*", (route) =>
+        route.fulfill({
+          contentType: "image/png",
+          body: new URL(route.request().url()).pathname.endsWith("/overlay.png")
+            ? overlay
+            : base,
+        }),
+      );
+      await routePct1(page);
+      await page.route("**/mesh-fixture/tileset.json", (route) =>
+        route.fulfill({
+          json: {
+            asset: { version: "1.1" },
+            geometricError: 0,
+            root: {
+              geometricError: 0,
+              refine: "REPLACE",
+              content: { uri: "model.gltf" },
+              boundingVolume: { box: [8, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0, 0.1] },
+              transform: [...east, 0, ...north, 0, ...up, 0, ...originEcef, 1],
+            },
+          },
+        }),
+      );
+      await page.route("**/mesh-fixture/model.gltf", (route) =>
+        route.fulfill({ json: mesh }),
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=site&dem=flat&rasterZoom=3`,
+      );
+      const ready = page.getByText("Site ready", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error((await error.textContent()) ?? "Mixed scene failed");
+      const overview = await pixels(page);
+      expect(isBackground(rgb(overview, 20, 20))).toBe(true);
+      expect(isBackground(rgb(overview, 320, 240))).toBe(false);
+
+      await page.getByRole("button", { name: "Fly to site" }).click();
+      await expect
+        .poll(async () => {
+          const text = await page.locator("#navigation-status").textContent();
+          return Number(text?.match(/^Altitude ([0-9.]+) m/)?.[1]);
+        })
+        .toBeLessThan(150);
+      await page.getByRole("button", { name: "Use calibrated camera" }).click();
+      await page.getByText("Calibrated camera", { exact: true }).waitFor();
+      await ready.waitFor();
+      const atSite = await pixels(page);
+      expect(isBackground(rgb(atSite, 230, 70))).toBe(true);
+      const [mr, mg, mb] = rgb(atSite, 480, 190);
+      expect(mg).toBeGreaterThan(175);
+      expect(mg).toBeGreaterThan(mr + mb);
+      const [pr, pg, pb] = rgb(atSite, 230, 190);
+      expect(pr).toBeGreaterThan(150);
+      expect(pg).toBeLessThan(70);
+      expect(pb).toBeGreaterThan(100);
+      const [gr, gg, gb] = rgb(atSite, 345, 330);
+      expect(gr).toBeGreaterThan(75);
+      expect(gg).toBeGreaterThan(100);
+      expect(gb).toBeGreaterThan(55);
+
+      const canvas = page.locator("#viewer canvas");
+      for (const [x, y, label] of [
+        [480, 190, "Mesh 15.00 m"],
+        [230, 190, "Point 15.00 m"],
+        [345, 330, "Ground 0.00 m"],
+      ] as const) {
+        await canvas.click({ position: { x, y } });
+        expect(await page.locator("#hit").textContent()).toBe(label);
+      }
+      await page
+        .getByRole("button", { name: "Resume free navigation" })
+        .click();
+      await page.getByText("Free navigation", { exact: true }).waitFor();
+      expect(isBackground(rgb(await pixels(page), 230, 70))).toBe(false);
     } finally {
       await page.close();
     }
