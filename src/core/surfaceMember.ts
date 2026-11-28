@@ -93,7 +93,8 @@ export const createSurfaceMember = (
       patch.offsets.byteLength +
         patch.uvs.byteLength +
         patch.scenePositions.byteLength +
-        (patch.validHeights?.byteLength ?? 0),
+        (patch.validHeights?.byteLength ?? 0) +
+        (patch.renderedPositions?.byteLength ?? 0),
     );
   const patchFor = (tile: TileId): SurfacePatch => {
     const key = tileKey(tile);

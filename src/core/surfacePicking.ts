@@ -8,6 +8,7 @@ import type { SurfacePatch } from "./surfacePatch";
 export type SurfaceHit = {
   readonly patch: SurfacePatch;
   readonly scenePoint: ScenePoint;
+  readonly drawnPoint: ScenePoint;
   readonly rayDepth: number;
 };
 
@@ -42,11 +43,37 @@ export const pickSurface = (
   let nearest = Number.POSITIVE_INFINITY;
   let selected: SurfacePatch | undefined;
   let nearestHasData = false;
-  const test = (a: Vec3, b: Vec3, c: Vec3, hasData: boolean) => {
-    const hit = triangleHit(ray.origin, ray.direction, a, b, c);
+  let canonicalPoint: Vec3 | undefined;
+  const test = (
+    patch: SurfacePatch,
+    i: number,
+    j: number,
+    k: number,
+    hasData: boolean,
+  ) => {
+    const drawn = patch.renderedPositions ?? patch.scenePositions;
+    const hit = triangleHit(
+      ray.origin,
+      ray.direction,
+      pointAt(drawn, i),
+      pointAt(drawn, j),
+      pointAt(drawn, k),
+    );
     if (!hit || hit.depth < minimumDepth || hit.depth >= nearest) return;
     nearest = hit.depth;
     nearestHasData = hasData;
+    canonicalPoint = undefined;
+    if (hasData && patch.renderedPositions) {
+      const a = pointAt(patch.scenePositions, i);
+      const b = pointAt(patch.scenePositions, j);
+      const c = pointAt(patch.scenePositions, k);
+      const { u, v } = hit;
+      canonicalPoint = [
+        a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0]),
+        a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1]),
+        a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]),
+      ];
+    }
   };
   for (const patch of patches) {
     if (!boxIntersectsRay(patch.surfaceBounds, ray, nearest)) continue;
@@ -57,16 +84,24 @@ export const pickSurface = (
     for (let row = 1; row <= patch.segments; row += 1) {
       for (let col = 1; col <= patch.segments; col += 1) {
         const i = row * stride + col;
-        const a = pointAt(patch.scenePositions, i);
-        const b = pointAt(patch.scenePositions, i + 1);
-        const c = pointAt(patch.scenePositions, i + stride + 1);
-        const d = pointAt(patch.scenePositions, i + stride);
         const mask = patch.validHeights;
         const cell = (row - 1) * (patch.segments + 1) + col - 1;
         const following = cell + patch.segments + 1;
         const diagonal = !mask || Boolean(mask[cell] && mask[following + 1]);
-        test(a, b, c, diagonal && (!mask || Boolean(mask[cell + 1])));
-        test(a, c, d, diagonal && (!mask || Boolean(mask[following])));
+        test(
+          patch,
+          i,
+          i + 1,
+          i + stride + 1,
+          diagonal && (!mask || Boolean(mask[cell + 1])),
+        );
+        test(
+          patch,
+          i,
+          i + stride + 1,
+          i + stride,
+          diagonal && (!mask || Boolean(mask[following])),
+        );
       }
     }
     if (nearest < previous) selected = patch;
@@ -76,13 +111,15 @@ export const pickSurface = (
   if (!selected || !nearestHasData) return undefined;
   const [x, y, z] = ray.origin;
   const [dx, dy, dz] = ray.direction;
+  const drawnPoint = scenePoint(
+    x + dx * nearest,
+    y + dy * nearest,
+    z + dz * nearest,
+  );
   return {
     patch: selected,
     rayDepth: nearest,
-    scenePoint: scenePoint(
-      x + dx * nearest,
-      y + dy * nearest,
-      z + dz * nearest,
-    ),
+    scenePoint: canonicalPoint ? scenePoint(...canonicalPoint) : drawnPoint,
+    drawnPoint,
   };
 };

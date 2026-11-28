@@ -43,6 +43,8 @@ export type SurfacePatch = {
   readonly uvs: Float32Array;
   /** Packed xyz scene positions in doubles, ring included. */
   readonly scenePositions: Float64Array;
+  /** Drawn coordinates when exaggeration displaces the canonical grid. */
+  readonly renderedPositions?: Float64Array;
   /** Present when the interior height grid contains gaps. */
   readonly validHeights?: Uint8Array;
   /** Bounds of everything drawn, skirts and caps included. */
@@ -54,10 +56,25 @@ export type SurfacePatch = {
   readonly geometricError: number;
 };
 
+export type HeightExaggeration = {
+  readonly scale: number;
+  readonly relativeHeight: number;
+};
+
+export const exaggerateHeight = (
+  height: number,
+  exaggeration?: HeightExaggeration,
+) =>
+  exaggeration
+    ? (height - exaggeration.relativeHeight) * exaggeration.scale +
+      exaggeration.relativeHeight
+    : height;
+
 export type PatchOptions = {
   readonly segments?: number;
   readonly height?: HeightSampler;
   readonly dataError?: number;
+  readonly exaggeration?: HeightExaggeration;
 };
 
 export const DEFAULT_SEGMENTS = 32;
@@ -83,6 +100,15 @@ export const tessellatePatch = (
   }
   const height = options.height ?? (() => 0);
   const dataError = options.dataError ?? 0;
+  const exaggeration = options.exaggeration;
+  if (
+    exaggeration &&
+    (!Number.isFinite(exaggeration.scale) ||
+      exaggeration.scale < 0 ||
+      !Number.isFinite(exaggeration.relativeHeight))
+  ) {
+    throw new RangeError("Invalid height exaggeration");
+  }
   const rect = tileRectangle(tile);
   const n = segments;
   const side = n + 3;
@@ -113,13 +139,17 @@ export const tessellatePatch = (
       }
     }
   }
-  const surfaceHeightAt = (i: number, j: number) =>
-    surfaceHeights[(clampIndex(j, n) - 1) * (n + 1) + clampIndex(i, n) - 1]!;
+  const heightIndex = (i: number, j: number) =>
+    (clampIndex(j, n) - 1) * (n + 1) + clampIndex(i, n) - 1;
 
   // The skirt only has to hide gaps between neighbors whose errors differ, so
   // it scales with this level's error, as in CesiumJS.
   const skirtDepth = Math.min(1000, 4 * Math.max(dataError, sag, 0.01));
   const ecef = new Float64Array(side * side * 3);
+  const canonical =
+    exaggeration && exaggeration.scale !== 1
+      ? new Float64Array(ecef.length)
+      : undefined;
   const uvs = new Float32Array(side * side * 2);
   const capNorth = tile.y === 0;
   const capSouth = tile.y === worldRows - 1;
@@ -131,7 +161,13 @@ export const tessellatePatch = (
       const ring = ci !== i || cj !== j;
       const longitude = longitudeAt(ci);
       let latitude = latitudes[cj - 1]!;
-      let h = surfaceHeightAt(i, j);
+      const sample = heightIndex(i, j);
+      const original = surfaceHeights[sample]!;
+      const surfaceHeight =
+        validHeights?.[sample] === 0
+          ? 0
+          : exaggerateHeight(original, exaggeration);
+      let skirt = 0;
       let v = (cj - 1) / n;
       if (ring && j === 0 && capNorth) {
         latitude = Math.PI / 2;
@@ -140,12 +176,19 @@ export const tessellatePatch = (
         latitude = -Math.PI / 2;
         v = 1 - CAP_V;
       } else if (ring) {
-        h -= skirtDepth;
+        skirt = skirtDepth;
       }
+      const h = surfaceHeight - skirt;
       minimumHeight = Math.min(minimumHeight, h);
-      const p = geodeticToEcef({ longitude, latitude, height: h });
       const k = j * side + i;
-      ecef.set(p, k * 3);
+      ecef.set(geodeticToEcef({ longitude, latitude, height: h }), k * 3);
+      canonical?.set(
+        ecefToScene(
+          frame,
+          geodeticToEcef({ longitude, latitude, height: original - skirt }),
+        ),
+        k * 3,
+      );
       uvs[k * 2] = (ci - 1) / n;
       uvs[k * 2 + 1] = v;
     }
@@ -218,7 +261,8 @@ export const tessellatePatch = (
     origin,
     offsets,
     uvs,
-    scenePositions,
+    scenePositions: canonical ?? scenePositions,
+    renderedPositions: canonical ? scenePositions : undefined,
     validHeights,
     bounds: orientedBoxOfPoints(scenePositions, axes),
     surfaceBounds: orientedBoxOfPoints(surfacePoints, axes),

@@ -8,7 +8,9 @@ import type { SceneFrame } from "./sceneFrame";
 import type { SurfaceGeometrySource } from "./surfaceMember";
 import {
   DEFAULT_SEGMENTS,
+  exaggerateHeight,
   tessellatePatch,
+  type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
 import type { SurfaceNode } from "./surfaceSelection";
@@ -42,6 +44,7 @@ export type TerrainSource = Pick<
   /** Source error at its finest zoom, in meters. */
   readonly finestError: number;
   readonly segments?: number;
+  readonly exaggeration?: HeightExaggeration;
 };
 
 export const decodeElevationTile = async (
@@ -143,8 +146,8 @@ export const createTerrainSurfaceSource = (
   const finestError = finiteAtLeast("finestError", source.finestError, 0);
   const segments = source.segments ?? DEFAULT_SEGMENTS;
   const boundsPadding = Math.max(
-    Math.abs(source.minimumHeight),
-    Math.abs(source.maximumHeight),
+    Math.abs(exaggerateHeight(source.minimumHeight, source.exaggeration)),
+    Math.abs(exaggerateHeight(source.maximumHeight, source.exaggeration)),
   );
   const metadata = createLruCache<string, SurfaceNode>({
     maxBytes: 512 * 1024,
@@ -153,7 +156,9 @@ export const createTerrainSurfaceSource = (
     maxBytes: 16 * 1024 * 1024,
   });
   const dataError = (tile: TileId) =>
-    finestError * 2 ** Math.max(0, maxZoom - tile.z);
+    finestError *
+    2 ** Math.max(0, maxZoom - tile.z) *
+    Math.max(1, source.exaggeration?.scale ?? 1);
   const patchFor = (
     tile: TileId,
     dem: ElevationTile | undefined,
@@ -162,6 +167,7 @@ export const createTerrainSurfaceSource = (
     tessellatePatch(frame, tile, {
       segments,
       dataError: dataError(tile),
+      exaggeration: source.exaggeration,
       height(longitude, latitude) {
         if (!dem) return undefined;
         const height = sampleElevation(dem, longitude, latitude, (id) =>

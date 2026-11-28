@@ -62,6 +62,7 @@ const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
 const showTerrain = scenario === "terrain";
+const terrainNavigation = showTerrain && params.get("navigation") === "1";
 const showOverlay = showRaster && params.get("overlay") === "1";
 const rasterZoom = Number(params.get("rasterZoom") ?? 1);
 const rasterTileSize = 128;
@@ -289,7 +290,7 @@ const terrainCamera = showTerrain
           longitude:
             center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
           latitude: center.latitude + n / WGS84_A,
-          height: 10,
+          height: Number(params.get("markerHeight") ?? 10),
         });
       addStockQuad(
         [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
@@ -306,12 +307,12 @@ const globe = () =>
     Number(params.get("alt") ?? 2e7),
   );
 const navigation =
-  showNavigation || scenario === "globe"
+  showNavigation || terrainNavigation || scenario === "globe"
     ? installGlobeNavigation({
         container,
         frame,
         layer,
-        camera: globe(),
+        camera: terrainCamera ?? globe(),
         schedulePaint,
         beginInteraction: host.beginInteraction,
         endInteraction: host.endInteraction,
@@ -425,6 +426,10 @@ const surface = manualSurface
               minimumHeight: 0,
               maximumHeight: 50,
               finestError: 2,
+              exaggeration: {
+                scale: Number(params.get("exaggeration") ?? 1),
+                relativeHeight: 0,
+              },
               segments: SEGMENTS,
               reference: { kind: "ellipsoidal" },
             }),
@@ -495,7 +500,10 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
-  const fixtureCamera = streamedCamera ?? rasterCamera ?? terrainCamera;
+  const fixtureCamera =
+    streamedCamera ??
+    rasterCamera ??
+    (terrainNavigation ? navigation?.camera() : terrainCamera);
   if (fixtureCamera) return { camera: fixtureCamera, entries: [], report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
@@ -613,7 +621,7 @@ const paint = () => {
         uploadsPending: result.uploadsPending,
         adapter: await host.adapterInfo(),
       });
-      if (showNavigation) {
+      if (showNavigation || terrainNavigation) {
         const status =
           document.querySelector<HTMLOutputElement>("#navigation-status")!;
         const view = layer.presentedFrame()?.camera ?? camera;
@@ -630,6 +638,7 @@ const paint = () => {
             ),
           ),
         );
+        if (terrainNavigation) status.style.top = "1.75rem";
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
         status.hidden = false;
       }
