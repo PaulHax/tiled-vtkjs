@@ -211,9 +211,9 @@ const profiles =
       }
     : undefined;
 
-const assetCorpusSha256 = values.checkpoints
-  ? await hashAssetCorpus(assetRoot)
-  : undefined;
+const assetCorpusSha256 = preparingAssets
+  ? undefined
+  : await hashAssetCorpus(assetRoot);
 
 let fileServer;
 let server;
@@ -265,6 +265,16 @@ const summary = (samples) => {
     const values = samples.map((sample) => sample[key]).filter(Number.isFinite);
     return values.length ? Math.max(...values) : null;
   };
+  const uniquePaints = samples.filter(
+    ({ paints }, index) =>
+      Number.isFinite(paints) && paints !== samples[index - 1]?.paints,
+  );
+  const paintP95 = (key) => {
+    const values = uniquePaints
+      .map((sample) => sample[key])
+      .filter(Number.isFinite);
+    return values.length ? percentile(values, 0.95) : null;
+  };
   return {
     frameCount: frame.length,
     rafP95Ms: percentile(frame, 0.95),
@@ -283,6 +293,11 @@ const summary = (samples) => {
       samples.map(({ mainThreadMs }) => mainThreadMs),
       0.95,
     ),
+    cpuPrepareP95Ms: paintP95("cpuPrepareMs"),
+    cpuSubmitP95Ms: paintP95("cpuSubmitMs"),
+    queueWaitP95Ms: paintP95("queueWaitMs"),
+    peakManagedUploadBytesPerFrame: peak("managedUploadBytes"),
+    peakManagedUploadBytes: peak("cumulativeManagedUploadBytes"),
     viewerReadyAtEnd: samples.at(-1)?.ready ?? null,
     viewerReportedUnreadyFrames: samples.filter(({ ready }) => !ready).length,
     selectionChanges: visible?.changes ?? null,
@@ -517,6 +532,7 @@ try {
         (run + 1) +
         (settledReference ? "-settled-reference" : "");
       const record = {
+        assetCorpusSha256,
         id: test.id,
         format: test.format,
         viewer: test.viewer,
@@ -548,7 +564,6 @@ try {
         const background = test.background ?? (vtk ? [20, 23, 28] : [0, 0, 0]);
         if (values.checkpoints) {
           record.clearColor = background;
-          record.assetCorpusSha256 = assetCorpusSha256;
         }
         const entry = new URL(
           vtk ? "combined/index.html" : "index.html",

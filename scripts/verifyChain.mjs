@@ -123,12 +123,15 @@ const checkExampleBundle = () => {
     );
   }
 
-  const entryBundle = (entry) => {
+  const entryBundle = (entry, includeDynamic = false) => {
     const files = new Set();
     const visit = (chunk) => {
       if (files.has(chunk.file)) return;
       files.add(chunk.file);
       for (const imported of chunk.imports ?? []) visit(manifest[imported]);
+      if (includeDynamic)
+        for (const imported of chunk.dynamicImports ?? [])
+          visit(manifest[imported]);
     };
     visit(entry);
     return Buffer.concat(
@@ -173,11 +176,23 @@ const checkExampleBundle = () => {
     "vtkWebGPURenderWindow",
     "vtkWebGPUCamera",
     "vtkWebGPUCellArrayMapper",
+    "vtkWebGPUPointSpriteMapper",
     "vtkWebGPUSourceOverTranslucentPass",
   ]) {
     if (!registers(webgpuBundle, className)) {
       fail(`WebGPU example is missing ${className} from its static bundle`);
     }
+  }
+
+  if (
+    !registers(
+      entryBundle(webgpuEntry, true).toString("utf8"),
+      "vtkWebGPUGaussianPageStorage",
+    )
+  ) {
+    fail(
+      "WebGPU example is missing vtkWebGPUGaussianPageStorage from its asset chunks",
+    );
   }
 
   // The harness — telemetry, gesture capture, the automation surface — must

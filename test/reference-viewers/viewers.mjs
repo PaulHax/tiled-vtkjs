@@ -511,6 +511,7 @@ export async function webGpuRasterViewer(config) {
   let rendering = false;
   let error;
   let report;
+  let cumulativeManagedUploadBytes = 0;
   let targetCamera;
   const scheduleRender = () => {
     dirty = true;
@@ -653,6 +654,7 @@ export async function webGpuRasterViewer(config) {
         .then(async (result) => {
           if (copy) copy.putImageData(await host.readColorPixels(), 0, 0);
           report = result;
+          cumulativeManagedUploadBytes += result.managedUploadBytes;
         })
         .catch((reason) => {
           error = reason;
@@ -680,6 +682,7 @@ export async function webGpuRasterViewer(config) {
         residentBytes: report?.residentBytes,
         paints: report?.frame,
         managedUploadBytes: report?.managedUploadBytes,
+        cumulativeManagedUploadBytes,
         cpuPrepareMs: report?.cpuPrepareMs,
         cpuSubmitMs: report?.cpuSubmitMs,
         queueWaitMs: report?.queueWaitMs,
