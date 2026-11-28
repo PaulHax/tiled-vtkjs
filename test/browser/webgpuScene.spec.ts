@@ -1,0 +1,307 @@
+import { chromium, type Browser, type Page } from "playwright";
+import sharp from "sharp";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  globeCamera,
+  precisionEdge,
+  precisionScene,
+  sceneFrame,
+  VIEWPORT,
+} from "../../examples/vtk/webgpu/scenarios";
+import { WGS84_A, WGS84_B } from "../../src/core/ellipsoid";
+import {
+  projectToCssPx,
+  rayThroughCssPixel,
+  type SceneCamera,
+} from "../../src/core/sceneCamera";
+import { sceneDirectionToEcef, sceneToEcef } from "../../src/core/sceneFrame";
+import { EXAMPLE_DIST } from "./browserSession";
+import { startStaticServer, type StaticServer } from "./server";
+
+/**
+ * SwiftShader WebGPU. Canvas presentation needs the Vulkan backend; without it
+ * the device is lost on the first submit.
+ */
+const WEBGPU_ARGS = [
+  "--enable-unsafe-webgpu",
+  "--enable-features=Vulkan",
+  "--use-vulkan=swiftshader",
+  "--use-webgpu-adapter=swiftshader",
+  "--enable-unsafe-swiftshader",
+  "--use-angle=swiftshader",
+];
+
+let browser: Browser;
+let server: StaticServer;
+
+beforeAll(async () => {
+  server = await startStaticServer({ "/": EXAMPLE_DIST });
+  browser = await chromium.launch({ args: WEBGPU_ARGS });
+});
+
+afterAll(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+type Pixels = { data: Buffer; width: number; height: number };
+
+const settled = async (page: Page, previous?: string) => {
+  await page.waitForFunction(
+    (prev) =>
+      document.body.dataset.error ||
+      (document.body.dataset.frame &&
+        document.body.dataset.frame !== prev &&
+        document.body.dataset.hash === window.location.hash),
+    previous,
+    // Bounds a hang; SwiftShader's first pipeline compile is slow.
+    { timeout: 300_000 },
+  );
+  const error = await page.evaluate(() => document.body.dataset.error);
+  if (error) throw new Error(error);
+  return (await page.evaluate(() => document.body.dataset.frame))!;
+};
+
+const pixels = async (page: Page): Promise<Pixels> => {
+  const png = await page.locator("#viewer canvas").screenshot();
+  const { data, info } = await sharp(png)
+    .removeAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  return { data, width: info.width, height: info.height };
+};
+
+const rgb = ({ data, width }: Pixels, x: number, y: number) => {
+  const o = (Math.round(y) * width + Math.round(x)) * 3;
+  return [data[o]!, data[o + 1]!, data[o + 2]!] as const;
+};
+
+type Rgb = readonly [number, number, number];
+const isBlue = ([r, , b]: Rgb) => b > 128 && r < 100;
+const isBackground = ([r, g, b]: Rgb) => r + g + b < 30;
+
+const open = async (query: string) => {
+  const page = await browser.newPage({
+    viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+  });
+  await page.goto(`${server.origin}/webgpu/index.html?${query}`);
+  return page;
+};
+
+/** Column where the left color gives way to blue on the middle row. */
+const measuredEdge = (image: Pixels) => {
+  const row = Math.floor(image.height / 2);
+  for (let x = 0; x < image.width; x += 1) {
+    if (isBlue(rgb(image, x, row))) return x;
+  }
+  return -1;
+};
+
+/** The first pixel column whose center lies east of the f64 edge. */
+const expectedEdge = (zoom: number, offset: number) => {
+  const { patch, camera } = precisionScene(zoom, offset);
+  const [a, b] = precisionEdge(patch).map((p) => projectToCssPx(camera, p)!);
+  const t = (VIEWPORT[1] / 2 + 0.5 - a![1]) / (b![1] - a![1]);
+  return Math.ceil(a![0] + t * (b![0] - a![0]) - 0.5);
+};
+
+const OFFSETS = [-0.003, -0.0021, -0.0012, -0.0003, 0.0006, 0.0015, 0.0024];
+
+describe("WebGPU scene precision 1 cm above ground, 2,000 km from the origin", () => {
+  it.each([
+    ["a z19 surface patch", "z=19", 19],
+    ["a z17 surface patch", "z=17", 17],
+    ["stock vtk.js geometry", "z=19&stock=1", 19],
+  ] as const)(
+    "puts the edge of %s where f64 math does",
+    async (_, query, zoom) => {
+      const page = await open(`scenario=precision&${query}#offset=0`);
+      try {
+        let frame = await settled(page);
+        for (const offset of OFFSETS) {
+          await page.evaluate((o) => {
+            window.location.hash = `offset=${o}`;
+          }, offset);
+          frame = await settled(page, frame);
+          const measured = measuredEdge(await pixels(page));
+          expect(
+            Math.abs(measured - expectedEdge(zoom, offset)),
+          ).toBeLessThanOrEqual(1);
+        }
+      } finally {
+        await page.close();
+      }
+    },
+  );
+});
+
+describe("WebGPU startup", () => {
+  it.each(["missing API", "missing adapter"] as const)(
+    "shows a visible error for a %s",
+    async (failure) => {
+      const page = await browser.newPage();
+      try {
+        await page.addInitScript((mode) => {
+          Object.defineProperty(navigator, "gpu", {
+            value:
+              mode === "missing API"
+                ? undefined
+                : {
+                    requestAdapter: async () => null,
+                  },
+          });
+        }, failure);
+        await page.goto(`${server.origin}/webgpu/index.html`);
+        const alert = page.getByRole("alert");
+        await alert.waitFor({ state: "visible" });
+        expect(await alert.textContent()).toMatch(/WebGPU is unavailable/);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+});
+
+describe("WebGPU surface coverage", () => {
+  it("keeps the visible globe covered with a four-patch budget", async () => {
+    const page = await open("scenario=budget&lon=0&lat=0&alt=1000000");
+    try {
+      await settled(page);
+      const image = await pixels(page);
+      for (let y = 30; y < image.height; y += 60) {
+        for (let x = 30; x < image.width; x += 60) {
+          expect(isBackground(rgb(image, x, y)), `pixel ${x}, ${y}`).toBe(
+            false,
+          );
+        }
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("draws revised geometry for a patch that keeps the same ID", async () => {
+    const page = await open("scenario=replacement");
+    try {
+      const frame = await settled(page);
+      expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(false);
+      await page.evaluate(() => {
+        window.location.hash = "height=0.5";
+      });
+      await settled(page, frame);
+      expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+describe("WebGPU scene depth", () => {
+  it("keeps a surface 1 m above another in front of it from 10 km", async () => {
+    const page = await open("scenario=depth");
+    try {
+      await settled(page);
+      const image = await pixels(page);
+      const cx = image.width / 2;
+      const cy = image.height / 2;
+      for (let dy = -6; dy <= 6; dy += 1) {
+        for (let dx = -60; dx <= 60; dx += 4) {
+          expect(isBlue(rgb(image, cx + dx, cy + dy))).toBe(true);
+        }
+      }
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+/** Distance from the image center to the ellipsoid's silhouette along a direction, in f64. */
+const silhouetteRadius = (camera: SceneCamera, angle: number) => {
+  const frame = sceneFrame();
+  const eye = sceneToEcef(frame, camera.eye);
+  const radii = [WGS84_A, WGS84_A, WGS84_B];
+  const hits = (r: number) => {
+    const { direction } = rayThroughCssPixel(
+      camera,
+      VIEWPORT[0] / 2 + r * Math.cos(angle),
+      VIEWPORT[1] / 2 + r * Math.sin(angle),
+    );
+    const d = sceneDirectionToEcef(frame, direction);
+    const o = [0, 1, 2].map((c) => eye[c]! / radii[c]!);
+    const v = [0, 1, 2].map((c) => d[c]! / radii[c]!);
+    const a = v.reduce((s, x) => s + x * x, 0);
+    const b = 2 * v.reduce((s, x, c) => s + x * o[c]!, 0);
+    const k = o.reduce((s, x) => s + x * x, 0) - 1;
+    return b * b - 4 * a * k >= 0;
+  };
+  let low = 0;
+  let high = VIEWPORT[1];
+  for (let i = 0; i < 40; i += 1) {
+    const mid = (low + high) / 2;
+    if (hits(mid)) low = mid;
+    else high = mid;
+  }
+  return low;
+};
+
+describe("WebGPU scene at globe scale", () => {
+  it("draws the whole earth with the ellipsoid's true silhouette", async () => {
+    const page = await open("scenario=globe&alt=20000000");
+    try {
+      await settled(page);
+      const image = await pixels(page);
+      const camera = globeCamera(sceneFrame(), -122.4194, 37.7749, 2e7);
+      for (let i = 0; i < 12; i += 1) {
+        const angle = (i / 12) * 2 * Math.PI;
+        let measured = 0;
+        while (
+          !isBackground(
+            rgb(
+              image,
+              image.width / 2 + (measured + 1) * Math.cos(angle),
+              image.height / 2 + (measured + 1) * Math.sin(angle),
+            ),
+          )
+        ) {
+          measured += 1;
+        }
+        expect(
+          Math.abs(measured - silhouetteRadius(camera, angle)),
+        ).toBeLessThanOrEqual(2);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it.each(["flat", "stretch"] as const)(
+    "closes the polar cap with %s shading and no holes",
+    async (cap) => {
+      const page = await open(
+        `scenario=globe&lat=90&lon=0&alt=3000000&cap=${cap}`,
+      );
+      try {
+        await settled(page);
+        const image = await pixels(page);
+        for (let r = 0; r <= 200; r += 5) {
+          for (let i = 0; i < 24; i += 1) {
+            const angle = (i / 24) * 2 * Math.PI;
+            const color = rgb(
+              image,
+              image.width / 2 + r * Math.cos(angle),
+              image.height / 2 + r * Math.sin(angle),
+            );
+            expect(isBackground(color)).toBe(false);
+          }
+        }
+        const pole = rgb(image, image.width / 2 + 10, image.height / 2 + 10);
+        const capColor = [217, 224, 235];
+        const isCap = pole.every((v, c) => Math.abs(v - capColor[c]!) <= 3);
+        expect(isCap).toBe(cap === "flat");
+      } finally {
+        await page.close();
+      }
+    },
+  );
+});

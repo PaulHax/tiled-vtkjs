@@ -1,0 +1,235 @@
+import macro from "@kitware/vtk.js/macros";
+import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
+import { newStorageArray } from "@kitware/vtk.js/Rendering/WebGPU/Helpers/StorageArray";
+import vtkWebGPUShaderCache from "@kitware/vtk.js/Rendering/WebGPU/ShaderCache";
+import vtkWebGPUSimpleMapper from "@kitware/vtk.js/Rendering/WebGPU/SimpleMapper";
+import vtkWebGPUUniformBuffer from "@kitware/vtk.js/Rendering/WebGPU/UniformBuffer";
+import { registerOverride } from "@kitware/vtk.js/Rendering/WebGPU/ViewNodeFactory";
+
+/**
+ * What one frame of the surface needs on the GPU. The surface layer owns the
+ * buffers; this mapper only binds them and issues one instanced draw.
+ */
+export type SurfaceDrawState = {
+  readonly patches: GPUBuffer;
+  readonly positions: GPUBuffer;
+  readonly uvs: GPUBuffer;
+  readonly instanceCount: number;
+  /** Interior cells per patch side; the ring adds one cell on each side. */
+  readonly segments: number;
+  readonly viewRotation: Float32Array;
+  readonly capMode: "stretch" | "flat";
+  readonly capColor: readonly [number, number, number, number];
+};
+
+/** Bytes per patch record: offset, two colors, params, and the vertex base. */
+export const PATCH_RECORD_BYTES = 80;
+
+// Each instance is one patch. Its triangles are expanded from the vertex index,
+// so every patch shares one topology and no index or vertex buffers are bound.
+const vertexShader = `
+//VTK::Renderer::Dec
+//VTK::Mapper::Dec
+//VTK::Surface::Dec
+//VTK::IOStructs::Dec
+
+@vertex fn main(
+//VTK::IOStructs::Input
+)
+//VTK::IOStructs::Output
+{
+  var output: vertexOutput;
+  let record = surfacePatches[input.instanceId];
+  let cells = surfaceUBO.Cells;
+  let cell = input.vertexId / 6u;
+  let corner = input.vertexId % 6u;
+  var dx = array<u32, 6>(0u, 1u, 1u, 0u, 1u, 0u);
+  var dy = array<u32, 6>(0u, 0u, 1u, 0u, 1u, 1u);
+  let column = cell % cells + dx[corner];
+  let row = cell / cells + dy[corner];
+  let index = record.base.x + row * (cells + 1u) + column;
+  let local = surfacePositions[index].xyz;
+  // The offset is origin minus eye, computed in doubles on the CPU, so only
+  // small numbers reach f32 arithmetic here.
+  let view = surfaceUBO.ViewRotation * vec4f(record.offset.xyz + local, 1.0);
+  output.Position = rendererUBO.VCPCMatrix * view;
+  output.uv = surfaceUVs[index];
+  output.colorA = record.colorA;
+  output.colorB = record.colorB;
+  output.params = record.params;
+  return output;
+}
+`;
+
+const fragmentShader = `
+//VTK::Renderer::Dec
+//VTK::Mapper::Dec
+//VTK::Surface::Dec
+//VTK::RenderEncoder::Dec
+//VTK::IOStructs::Dec
+
+@fragment fn main(
+//VTK::IOStructs::Input
+)
+//VTK::IOStructs::Output
+{
+  var output: fragmentOutput;
+  let v = input.uv.y;
+  var computedColor: vec4f;
+  if ((v < 0.0 || v > 1.0) && surfaceUBO.CapMode == 1u) {
+    computedColor = surfaceUBO.CapColor;
+  } else {
+    let u = input.uv.x;
+    let cv = clamp(v, 0.0, 1.0);
+    computedColor = select(input.colorB, input.colorA, u < input.params.x);
+    let checks = input.params.y;
+    if (checks > 0.0) {
+      let k = floor(u * checks) + floor(cv * checks);
+      if (k - 2.0 * floor(k / 2.0) > 0.5) {
+        computedColor = vec4f(computedColor.rgb * 0.7, computedColor.a);
+      }
+    }
+  }
+  //VTK::RenderEncoder::Impl
+  return output;
+}
+`;
+
+type Api = Record<string, any>;
+
+function vtkTiledSurfaceMapper(publicAPI: Api, model: Api) {
+  model.classHierarchy.push("vtkTiledSurfaceMapper");
+  // Never used to frame the camera: the scene camera is owned by the library.
+  publicAPI.getBounds = () => [-1, 1, -1, 1, -1, 1];
+  publicAPI.getIsOpaque = () => true;
+}
+
+const extendSurfaceMapper = (
+  publicAPI: Api,
+  model: Api,
+  initialValues: object = {},
+) => {
+  Object.assign(model, { drawState: null }, initialValues);
+  vtkMapper.extend(publicAPI, model, initialValues);
+  macro.setGet(publicAPI, model, ["drawState"]);
+  vtkTiledSurfaceMapper(publicAPI, model);
+};
+
+export type TiledSurfaceMapper = {
+  setDrawState(state: SurfaceDrawState | null): boolean;
+  getDrawState(): SurfaceDrawState | null;
+  modified(): void;
+  delete(): void;
+};
+
+export const newSurfaceMapper = macro.newInstance(
+  extendSurfaceMapper,
+  "vtkTiledSurfaceMapper",
+) as unknown as () => TiledSurfaceMapper;
+
+const wrap = (buffer: GPUBuffer) => ({ getHandle: () => buffer });
+
+function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
+  model.classHierarchy.push("vtkWebGPUTiledSurfaceMapper");
+  const patches = newStorageArray("surfacePatches", "SurfacePatch");
+  const positions = newStorageArray("surfacePositions", "vec4f");
+  const uvs = newStorageArray("surfaceUVs", "vec2f");
+  model.additionalBindables.push(patches, positions, uvs);
+  const wrapped = new WeakMap<GPUBuffer, ReturnType<typeof wrap>>();
+  const bind = (storage: ReturnType<typeof newStorageArray>, b: GPUBuffer) => {
+    let w = wrapped.get(b);
+    if (!w) wrapped.set(b, (w = wrap(b)));
+    storage.setBuffer(w as never);
+  };
+
+  publicAPI.buildPass = (prepass: boolean) => {
+    if (!prepass) return;
+    const parent = publicAPI.getFirstAncestorOfType("vtkWebGPUActor");
+    const renderer = parent?.getFirstAncestorOfType("vtkWebGPURenderer");
+    const device = renderer
+      ?.getFirstAncestorOfType("vtkWebGPURenderWindow")
+      ?.getDevice();
+    if (model.device !== device) publicAPI.releaseGraphicsResources();
+    model.WebGPUActor = parent;
+    model.WebGPURenderer = renderer;
+    model.device = device;
+  };
+
+  model.shaderReplacements.set(
+    "replaceShaderSurface",
+    (_hash: string, pipeline: Api) => {
+      const vertex = pipeline.getShaderDescription("vertex");
+      vertex.addBuiltinInput("u32", "@builtin(vertex_index) vertexId");
+      vertex.addBuiltinInput("u32", "@builtin(instance_index) instanceId");
+      vertex.addBuiltinOutput("vec4<f32>", "@builtin(position) Position");
+      vertex.addOutput("vec2<f32>", "uv");
+      vertex.addOutput("vec4<f32>", "colorA", "flat");
+      vertex.addOutput("vec4<f32>", "colorB", "flat");
+      vertex.addOutput("vec4<f32>", "params", "flat");
+      // The mapper's storage declarations reach both stages, so both need the
+      // record type.
+      for (const stage of [vertex, pipeline.getShaderDescription("fragment")]) {
+        stage.setCode(
+          vtkWebGPUShaderCache.substitute(
+            stage.getCode(),
+            "//VTK::Surface::Dec",
+            "struct SurfacePatch { offset: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u };",
+          ).result,
+        );
+      }
+    },
+  );
+
+  publicAPI.computePipelineHash = () => {
+    model.pipelineHash = "tiled-surface";
+  };
+
+  publicAPI.opaquePass = (prepass: boolean) => {
+    const state: SurfaceDrawState | null = model.renderable.getDrawState();
+    if (!prepass || !model.device || !state || state.instanceCount === 0) {
+      return;
+    }
+    if (model.WebGPURenderer.getSelector()) return;
+    bind(patches, state.patches);
+    bind(positions, state.positions);
+    bind(uvs, state.uvs);
+    const cells = state.segments + 2;
+    model.UBO.setArray("ViewRotation", state.viewRotation);
+    model.UBO.setArray("CapColor", [...state.capColor]);
+    model.UBO.setValue("Cells", cells);
+    model.UBO.setValue("CapMode", state.capMode === "flat" ? 1 : 0);
+    model.UBO.sendIfNeeded(model.device);
+    publicAPI.setNumberOfVertices(cells * cells * 6);
+    publicAPI.setNumberOfInstances(state.instanceCount);
+    const encoder = model.WebGPURenderer.getRenderEncoder();
+    publicAPI.prepareToDraw(encoder);
+    encoder.registerDrawCallback(model.pipeline, publicAPI.draw);
+  };
+}
+
+const extendWebGPUSurfaceMapper = (
+  publicAPI: Api,
+  model: Api,
+  initialValues: object = {},
+) => {
+  vtkWebGPUSimpleMapper.extend(publicAPI as never, model, {
+    vertexShaderTemplate: vertexShader,
+    fragmentShaderTemplate: fragmentShader,
+    topology: "triangle-list",
+    ...initialValues,
+  });
+  model.UBO = vtkWebGPUUniformBuffer.newInstance({ label: "surfaceUBO" });
+  model.UBO.addEntry("ViewRotation", "mat4x4<f32>");
+  model.UBO.addEntry("CapColor", "vec4<f32>");
+  model.UBO.addEntry("Cells", "u32");
+  model.UBO.addEntry("CapMode", "u32");
+  vtkWebGPUTiledSurfaceMapper(publicAPI, model);
+};
+
+registerOverride(
+  "vtkTiledSurfaceMapper",
+  macro.newInstance(
+    extendWebGPUSurfaceMapper,
+    "vtkWebGPUTiledSurfaceMapper",
+  ) as never,
+);

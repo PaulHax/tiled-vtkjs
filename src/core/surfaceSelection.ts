@@ -1,0 +1,91 @@
+import { isBelowHorizon } from "./horizon";
+import { wholeAtLeast } from "./numeric";
+import { boxIntersectsPlanes, distanceToBox } from "./orientedBox";
+import {
+  cullingPlanes,
+  projectedErrorCssPx,
+  type SceneCamera,
+} from "./sceneCamera";
+import { sceneToEcef, type SceneFrame } from "./sceneFrame";
+import type { SurfacePatch } from "./surfacePatch";
+import { tileChildren, type TileId } from "./webMercator";
+
+export type SurfaceSelectionOptions = {
+  /** Largest acceptable projected error in CSS pixels. */
+  readonly maximumErrorCssPx?: number;
+  readonly maximumZoom?: number;
+  readonly maximumPatches?: number;
+  /** Returns the patch for a tile, typically from a cache. */
+  readonly patch: (tile: TileId) => SurfacePatch;
+};
+
+export type SurfaceSelection = {
+  readonly drawn: readonly SurfacePatch[];
+  readonly visited: number;
+  readonly frustumCulled: number;
+  readonly horizonCulled: number;
+};
+
+/**
+ * Picks the patches to draw. A patch refines while the largest of its data,
+ * curvature, and f32 precision errors projects above the target, so coarse
+ * patches stay round from a whole-earth view and patches keep splitting near
+ * the eye until centimeter views are stable.
+ */
+export const selectSurfacePatches = (
+  frame: SceneFrame,
+  camera: SceneCamera,
+  options: SurfaceSelectionOptions,
+): SurfaceSelection => {
+  const maximumError = options.maximumErrorCssPx ?? 1;
+  const maximumZoom = options.maximumZoom ?? 24;
+  const maximumPatches = wholeAtLeast(
+    "maximumPatches",
+    options.maximumPatches ?? 4096,
+    1,
+  );
+  const planes = cullingPlanes(camera);
+  const cameraEcef = sceneToEcef(frame, camera.eye);
+  const drawn: SurfacePatch[] = [];
+  let visited = 0;
+  let frustumCulled = 0;
+  let horizonCulled = 0;
+
+  const visiblePatches = (tiles: readonly TileId[]) => {
+    const patches: SurfacePatch[] = [];
+    for (const tile of tiles) {
+      visited += 1;
+      const patch = options.patch(tile);
+      if (!boxIntersectsPlanes(patch.bounds, planes)) {
+        frustumCulled += 1;
+      } else if (patch.occludee && isBelowHorizon(cameraEcef, patch.occludee)) {
+        horizonCulled += 1;
+      } else {
+        patches.push(patch);
+      }
+    }
+    return patches;
+  };
+
+  const pending = visiblePatches([{ z: 0, x: 0, y: 0 }]);
+  while (pending.length) {
+    const patch = pending.pop()!;
+    const error = projectedErrorCssPx(
+      camera,
+      patch.geometricError,
+      distanceToBox(patch.surfaceBounds, camera.eye),
+    );
+    if (error > maximumError && patch.tile.z < maximumZoom) {
+      const children = visiblePatches(tileChildren(patch.tile));
+      if (
+        children.length > 0 &&
+        drawn.length + pending.length + children.length <= maximumPatches
+      ) {
+        pending.push(...children.reverse());
+        continue;
+      }
+    }
+    drawn.push(patch);
+  }
+  return { drawn, visited, frustumCulled, horizonCulled };
+};

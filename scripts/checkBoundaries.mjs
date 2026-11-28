@@ -4,7 +4,7 @@ import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const modules = ["core", "points", "tiles3d"];
+const modules = ["core", "points", "tiles3d", "webgpu"];
 const sourceFiles = async (directory) =>
   (
     await Promise.all(
@@ -44,10 +44,12 @@ for (const module of modules) {
       } else {
         assert(module !== "core", `${location} imports ${specifier}`);
         if (specifier.startsWith("@kitware/vtk.js")) {
+          // The WebGPU backend is VTK-specific throughout.
           assert(
-            /\/(rendererAdapter|meshAdapter|gaussianAdapter|gaussianPresentation)\.ts$/.test(
-              path,
-            ),
+            module === "webgpu" ||
+              /\/(rendererAdapter|meshAdapter|gaussianAdapter|gaussianPresentation)\.ts$/.test(
+                path,
+              ),
             `${location} imports VTK outside its adapter`,
           );
         }
@@ -61,4 +63,4 @@ for (const module of modules) {
     for (const match of imports) check(match[1] ?? match[2]);
   }
 }
-console.log("core, points and tiles3d source boundaries verified");
+console.log("core, points, tiles3d and webgpu source boundaries verified");
