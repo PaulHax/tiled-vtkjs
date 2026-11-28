@@ -219,9 +219,17 @@ export const createSceneNavigation = ({
     pick?.(camera, x, y) ??
     ellipsoidPivot(frame, rayThroughCssPixel(camera, x, y));
 
-  const aboveGround = (point: Vec3) =>
-    sceneToGeodetic(frame, point).height >=
+  const minimumAltitude = (point: Vec3) =>
     (groundHeight?.(point) ?? 0) + clearance;
+  const aboveGround = (point: Vec3) =>
+    sceneToGeodetic(frame, point).height >= minimumAltitude(point);
+  const clearedEye = (eye: Vec3): Vec3 => {
+    const place = sceneToGeodetic(frame, eye);
+    const height = minimumAltitude(eye);
+    return place.height >= height
+      ? eye
+      : geodeticToScene(frame, { ...place, height });
+  };
 
   const fitPosition = (camera: SceneCamera, target: SceneExtent): Geodetic => {
     if (!Number.isFinite(target.radius) || target.radius < 0) {
@@ -245,7 +253,7 @@ export const createSceneNavigation = ({
     return {
       ...center,
       height: Math.max(
-        (groundHeight?.(target.center) ?? 0) + clearance,
+        minimumAltitude(target.center),
         center.height + Math.max(clearance, distance),
       ),
     };
@@ -317,7 +325,12 @@ export const createSceneNavigation = ({
               ? projectedNorth
               : without(middleBasis[0], forward),
         );
-        return { ...camera, eye: geodeticToScene(frame, place), forward, up };
+        return {
+          ...camera,
+          eye: clearedEye(geodeticToScene(frame, place)),
+          forward,
+          up,
+        };
       };
     },
     beginPan(camera, x, y) {
@@ -328,7 +341,13 @@ export const createSceneNavigation = ({
       const target = sceneToEcef(frame, pivot);
       const radius = length(target);
       const eyeRadius = length(eye);
-      const inPlane = panOnPlane(camera, pivot, normal);
+      const planeGesture = panOnPlane(camera, pivot, normal);
+      const inPlane = (nextX: number, nextY: number) => {
+        const next = planeGesture(nextX, nextY);
+        return next === camera
+          ? camera
+          : { ...next, eye: clearedEye(next.eye) };
+      };
       if (
         eyeRadius <= radius ||
         Math.abs(dot(initial.direction, normal)) < 0.05
@@ -366,7 +385,7 @@ export const createSceneNavigation = ({
             scale(axis, 1 / sine),
             Math.atan2(sine, dot(point, destination)),
           );
-        const nextEye = ecefToScene(frame, swing(eye));
+        const nextEye = clearedEye(ecefToScene(frame, swing(eye)));
         const forward = ecefDirectionToScene(
           frame,
           swing(sceneDirectionToEcef(frame, camera.forward)),
@@ -435,17 +454,18 @@ export const createSceneNavigation = ({
           Math.PI / 2 - 0.01,
         );
         const tangent = rotate(start, normal, azimuth);
-        const eye = add(
-          pivot,
-          scale(
-            add(
-              scale(tangent, Math.cos(elevation)),
-              scale(normal, Math.sin(elevation)),
+        const eye = clearedEye(
+          add(
+            pivot,
+            scale(
+              add(
+                scale(tangent, Math.cos(elevation)),
+                scale(normal, Math.sin(elevation)),
+              ),
+              distance,
             ),
-            distance,
           ),
         );
-        if (!aboveGround(eye)) return camera;
         const forward = unit(sub(pivot, eye));
         const right = cross(forward, sceneUp(frame, eye));
         const up =

@@ -60,6 +60,7 @@ const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showMesh = scenario === "mesh";
 const showPoints = scenario === "points";
 const showTerrain = scenario === "terrain";
+const showClearance = showTerrain && params.get("dem") === "clearance";
 const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
 const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
 const showTerrainClip = showTerrain && params.get("clip") === "1";
@@ -595,6 +596,7 @@ const navigation =
         frame,
         layer,
         camera: terrainCamera ?? rasterCamera ?? globe(),
+        terrainClearance: showTerrain,
         schedulePaint,
         beginInteraction: host.beginInteraction,
         endInteraction: host.endInteraction,
@@ -698,7 +700,8 @@ const surface = manualSurface
               maxZoom: terrainZoom,
               minimumHeight:
                 (showBathymetry ? -300 : 0) + (geoid?.minimumOffset ?? 0),
-              maximumHeight: 50 + (geoid?.maximumOffset ?? 0),
+              maximumHeight:
+                (showClearance ? 80 : 50) + (geoid?.maximumOffset ?? 0),
               finestError: 2,
               exaggeration: {
                 scale: Number(params.get("exaggeration") ?? 1),

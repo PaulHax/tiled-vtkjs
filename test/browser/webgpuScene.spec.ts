@@ -677,6 +677,45 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it("keeps the eye above a ridge while orbiting around a lower ground pivot", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const size = 64;
+    const texels = Buffer.alloc(size * size * 3);
+    for (let row = 0; row < size; row += 1) {
+      for (let column = 0; column < size; column += 1) {
+        const offset = (row * size + column) * 3;
+        texels[offset] = 128;
+        texels[offset + 1] = row < 28 ? 80 : 0;
+      }
+    }
+    const dem = await sharp(texels, {
+      raw: { width: size, height: size, channels: 3 },
+    })
+      .png()
+      .toBuffer();
+    try {
+      await page.route("**/webgpu-fixtures/terrain/clearance.png?**", (route) =>
+        route.fulfill({ body: dem, contentType: "image/png" }),
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=terrain&dem=clearance&navigation=1&markerHeight=-5`,
+      );
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const initial = await pixels(page);
+      await page.mouse.move(320, 240);
+      await page.mouse.down({ button: "right" });
+      await page.mouse.move(320, 100);
+      await page.mouse.up({ button: "right" });
+      await page.getByText(/Altitude 80\.0[01][0-9] m/).waitFor();
+      const orbited = await pixels(page);
+      expect(orbited.data.equals(initial.data)).toBe(false);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("stops wheel zoom above the visible exaggerated terrain", async () => {
     const page = await open(
       "scenario=terrain&dem=ridge&exaggeration=1.5&navigation=1",

@@ -11,6 +11,7 @@ type Options = {
   readonly frame: SceneFrame;
   readonly layer: SurfaceLayer;
   readonly camera: SceneCamera;
+  readonly terrainClearance?: boolean;
   readonly schedulePaint: () => void;
   readonly beginInteraction: () => void;
   readonly endInteraction: () => void;
@@ -23,6 +24,9 @@ export const installGlobeNavigation = (options: Options) => {
   let enabled = true;
   const controller = createSceneNavigation({
     frame,
+    groundHeight: options.terrainClearance
+      ? (point) => layer.heightAt(frame, point)
+      : undefined,
     pick: (view, x, y) =>
       layer.presentedFrame()?.camera === view
         ? layer.pick(x, y)?.drawnPoint
