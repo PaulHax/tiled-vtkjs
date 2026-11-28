@@ -928,6 +928,9 @@ describe("WebGPU mixed site", () => {
         .click();
       await page.getByText("Free navigation", { exact: true }).waitFor();
       expect(isBackground(rgb(await pixels(page), 230, 70))).toBe(false);
+      await page.mouse.move(320, 240);
+      await page.mouse.wheel(0, -10_000);
+      await page.getByText(/Altitude 15\.010 m/).waitFor();
     } finally {
       await page.close();
     }

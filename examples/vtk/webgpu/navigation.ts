@@ -4,6 +4,7 @@ import {
   type SceneExtent,
   type SceneFrame,
   type SurfaceLayer,
+  type Vec3,
 } from "tiled-vtkjs/webgpu";
 
 type Options = {
@@ -12,6 +13,11 @@ type Options = {
   readonly layer: SurfaceLayer;
   readonly camera: SceneCamera;
   readonly terrainClearance?: boolean;
+  readonly pickAsset?: (
+    camera: SceneCamera,
+    cssX: number,
+    cssY: number,
+  ) => Vec3 | undefined;
   readonly schedulePaint: () => void;
   readonly beginInteraction: () => void;
   readonly endInteraction: () => void;
@@ -29,7 +35,7 @@ export const installGlobeNavigation = (options: Options) => {
       : undefined,
     pick: (view, x, y) =>
       layer.presentedFrame()?.camera === view
-        ? layer.pick(x, y)?.drawnPoint
+        ? (options.pickAsset?.(view, x, y) ?? layer.pick(x, y)?.drawnPoint)
         : undefined,
   });
   const pointer = (event: MouseEvent): readonly [number, number] => {
