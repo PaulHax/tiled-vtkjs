@@ -1257,6 +1257,105 @@ describe("WebGPU decoded terrain", () => {
 });
 
 describe("WebGPU XYZ imagery", () => {
+  it.each(["tms", "wms", "wmts"] as const)(
+    "places the requested %s tile over its geographic quadrant",
+    async (protocol) => {
+      const page = await browser.newPage({
+        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      });
+      const makeTile = (r: number, g: number, b: number) =>
+        sharp({
+          create: {
+            width: 128,
+            height: 128,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer();
+      const [detail, fallback] = await Promise.all([
+        makeTile(40, 180, 75),
+        makeTile(210, 30, 30),
+      ]);
+      const half = Math.PI * WGS84_A;
+      const extentMatches = (value: string | null, expected: number[]) => {
+        const parsed = value?.split(",").map(Number);
+        return (
+          parsed?.length === 4 &&
+          parsed.every((point, i) => Math.abs(point - expected[i]!) < 1e-7)
+        );
+      };
+      try {
+        await page.route("**/webgpu-fixtures/imagery/**", (route) => {
+          const url = new URL(route.request().url());
+          const q = url.searchParams;
+          let root = false;
+          let column: number | undefined;
+          let row: number | undefined;
+          if (
+            protocol === "wms" &&
+            q.get("CRS") === "EPSG:3857" &&
+            q.get("REQUEST") === "GetMap"
+          ) {
+            const extent = q.get("BBOX");
+            root = Boolean(extentMatches(extent, [-half, -half, half, half]));
+            for (const x of [0, 1]) {
+              for (const y of [0, 1]) {
+                if (
+                  extentMatches(extent, [
+                    (x - 1) * half,
+                    -y * half,
+                    x * half,
+                    (1 - y) * half,
+                  ])
+                ) {
+                  column = x;
+                  row = y;
+                }
+              }
+            }
+          } else if (protocol === "wmts" && q.get("REQUEST") === "GetTile") {
+            root =
+              q.get("TileMatrix") === "WebMercatorQuad:0" &&
+              q.get("TileCol") === "0" &&
+              q.get("TileRow") === "0";
+            if (q.get("TileMatrix") === "WebMercatorQuad:1") {
+              column = Number(q.get("TileCol") ?? NaN);
+              row = Number(q.get("TileRow") ?? NaN);
+            }
+          } else if (protocol === "tms") {
+            root =
+              url.pathname.endsWith("/0.png") &&
+              q.get("x") === "0" &&
+              q.get("y") === "0";
+            if (url.pathname.endsWith("/1.png")) {
+              column = Number(q.get("x") ?? NaN);
+              row = 1 - Number(q.get("y") ?? NaN);
+            }
+          }
+          const valid =
+            root ||
+            ((column === 0 || column === 1) && (row === 0 || row === 1));
+          return valid
+            ? route.fulfill({
+                body: column === 1 && row === 0 ? detail : fallback,
+                contentType: "image/png",
+              })
+            : route.fulfill({ status: 400 });
+        });
+        await page.goto(
+          `${server.origin}/webgpu/index.html?scenario=raster&rasterProtocol=${protocol}&lon=45&lat=45&alt=400&geometryZoom=8&dataError=10`,
+        );
+        await expect
+          .poll(async () => rgb(await pixels(page), 320, 240))
+          .toEqual([40, 180, 75]);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it("draws fine imagery when the page cannot hold its ancestor chain", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

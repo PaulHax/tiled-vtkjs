@@ -88,7 +88,18 @@ const rasterSource = (path: string): RasterSource => ({
   levelRule: params.get("levelRule") === "nearest" ? "nearest" : "at-most",
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
-const baseImagery = rasterSource("{z}.png?x={x}&y={y}");
+const rasterProtocol = params.get("rasterProtocol");
+const baseImagery: RasterSource = {
+  ...rasterSource(
+    rasterProtocol === "wms"
+      ? "wms?SERVICE=WMS&REQUEST=GetMap&CRS=EPSG:3857&LAYERS=base&WIDTH=128&HEIGHT=128&FORMAT=image/png&BBOX={bbox-epsg-3857}"
+      : rasterProtocol === "wmts"
+        ? "wmts?SERVICE=WMTS&REQUEST=GetTile&TileMatrix={TileMatrix}&TileCol={TileCol}&TileRow={TileRow}"
+        : "{z}.png?x={x}&y={y}",
+  ),
+  ...(rasterProtocol === "wmts" ? { matrixPrefix: "WebMercatorQuad:" } : {}),
+  ...(rasterProtocol === "tms" ? { scheme: "tms" } : {}),
+};
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
