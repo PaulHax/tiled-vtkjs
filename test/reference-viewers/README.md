@@ -10,7 +10,7 @@ The benchmark gives each viewer an explicit camera path and serves local assets 
 | Point clouds           | `tiled-vtkjs-points`, `three-tiles-point-tiles`, `cesium-point-tiles`, `deck-tiles-point-tiles`  | Same points, colors and additive octree. tiled-vtkjs reads native COPC ranges. The other viewers read uncompressed PNTS tiles.            |
 | Potree                 | `potree-points`                                                                                  | Separate generated Potree 2 fixture.                                                                                                      |
 | Native splat LOD       | `spark-splats`, `playcanvas-splats`                                                              | Shared source splats. Spark generates LOD from PLY in the smoke case and accepts paged RAD in custom cases. PlayCanvas uses Streamed SOG. |
-| Raster zoom            | `tiled-vtkjs-webgpu-raster`, `maplibre-raster`, `openlayers-cog`                                 | XYZ raster tiles and an internally tiled COG with overviews. OpenLayers reads the COG by byte range.                                      |
+| Raster zoom            | `tiled-vtkjs-webgpu-raster`, `maplibre-raster`, `three-tiles-raster`, `openlayers-cog`           | XYZ raster tiles and an internally tiled COG with overviews. OpenLayers reads the COG by byte range.                                      |
 
 The [Svirnas roof comparison](./svirnas/README.md) includes matched crops, repeated close-up scores and the recorded camera path used to measure time to detail.
 
@@ -46,6 +46,32 @@ The trace first approaches from the coarse view, then reverses zoom on the same 
 
 Compare the screenshots and settled detail alongside frame intervals and request volume. Animation intervals are browser callback cadence. The host timer covers work performed synchronously by the benchmark adapter. Selected tile IDs are available for some viewers. An empty selection, a blank canvas, and a localized coverage hole each measure different behavior. The coverage pass flags globally blank frames and records foreground area, so use image inspection or a dataset-specific mask to assess smaller holes. Use `summary.json` for case summaries and the per-case JSON for samples. The settled-reference pass writes
 `summary-settled-reference.json`. Frame timings from software smoke runs and coverage readback runs are diagnostic.
+
+## Compare XYZ imagery over terrain
+
+Use a local `assetRoot` with the same XYZ imagery and DEM bytes for the
+`tiled-vtkjs-webgpu`, `maplibre`, and `three-tiles-raster` viewers. Give each
+case the same `camera.center`, zoom range, pitch, and route. The ground target
+uses `camera.targetHeight` in each viewer's height reference. Three uses its
+ellipsoidal terrain plugin and MapLibre uses its native `raster-dem` layer.
+For a local comparison of orthometric inputs, find the raw target height for
+those viewers and add the local geoid correction to the WebGPU target height.
+
+Set the case's `terrain.asset` to a template such as
+`terrain/{z}/{x}/{y}.png`, and supply its `tileSize`, `maxZoom`, `encoding`
+(`terrarium` or `terrain-rgb`), and conservative `minimumHeight` and
+`maximumHeight` in the source height reference. `terrain.reference` is `ellipsoidal`
+or `orthometric`. For orthometric inputs, `terrain.geoid` is the path of the
+GeographicLib PGM grid under the same asset root. WebGPU applies the grid
+while building patches. Choose `terrain.finestError` and the comparator
+settings to match visible detail. Use `terrain.exaggeration` consistently.
+
+Run with `--coverage` first to complete and inspect the tile corpus, terrain
+silhouette, and imagery at each checkpoint. Missing dataset tiles fail the
+capture. Preserve the same corpus for the separate `--gpu` timing run.
+The WebGPU trace records managed upload bytes, CPU preparation and submission
+time, and the wait for submitted GPU work. Queue wait includes time already
+in flight when the frame was submitted.
 
 ## Compare a recorded point cloud
 
