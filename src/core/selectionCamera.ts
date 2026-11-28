@@ -1,4 +1,11 @@
-import { prepareView, type CameraView } from "./camera";
+import {
+  copyCameraView,
+  prepareView,
+  sameCameraView,
+  usableView,
+  type CameraView,
+} from "./camera";
+import { finitePositive } from "./numeric";
 import type { Vec3 } from "./geometry";
 import {
   cameraRight,
@@ -16,6 +23,64 @@ export const isSceneCamera = (camera: SelectionCamera): camera is SceneCamera =>
 
 export const cameraEye = (camera: SelectionCamera): Vec3 =>
   isSceneCamera(camera) ? camera.eye : camera.position;
+
+export const usableSelectionCamera = (camera: SelectionCamera): boolean => {
+  if (!isSceneCamera(camera)) return usableView(camera);
+  const {
+    fx,
+    fy,
+    cx,
+    cy,
+    viewport: [x, y, width, height],
+  } = camera.projection;
+  return (
+    [fx, fy, width, height, camera.near].every(finitePositive) &&
+    [x, y, cx, cy, ...camera.eye, ...camera.forward, ...camera.up].every(
+      Number.isFinite,
+    )
+  );
+};
+
+export const copySelectionCamera = (
+  camera: SelectionCamera,
+): SelectionCamera =>
+  !isSceneCamera(camera)
+    ? copyCameraView(camera)
+    : {
+        ...camera,
+        eye: [...camera.eye],
+        forward: [...camera.forward],
+        up: [...camera.up],
+        viewportCssPx: [...camera.viewportCssPx],
+        projection: {
+          ...camera.projection,
+          viewport: [...camera.projection.viewport],
+        },
+      };
+
+const equalCoordinates = (a: readonly number[], b: readonly number[]) =>
+  a.every((value, i) => value === b[i]);
+
+export const sameSelectionCamera = (
+  a: SelectionCamera,
+  b: SelectionCamera,
+): boolean => {
+  if (!isSceneCamera(a)) return !isSceneCamera(b) && sameCameraView(a, b);
+  if (!isSceneCamera(b)) return false;
+  const ap = a.projection;
+  const bp = b.projection;
+  return (
+    a.near === b.near &&
+    equalCoordinates(a.eye, b.eye) &&
+    equalCoordinates(a.forward, b.forward) &&
+    equalCoordinates(a.up, b.up) &&
+    ap.fx === bp.fx &&
+    ap.fy === bp.fy &&
+    ap.cx === bp.cx &&
+    ap.cy === bp.cy &&
+    equalCoordinates(ap.viewport, bp.viewport)
+  );
+};
 
 export type PreparedSelectionCamera = {
   readonly position: Vec3;

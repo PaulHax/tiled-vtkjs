@@ -12,9 +12,19 @@
 import { selectNodes } from "./budget";
 import {
   boundsIntersectsFrustum,
-  type CameraView,
+  distanceToBounds,
+  prepareView,
+  viewInModelFrame,
+  type ModelFrame,
   type PreparedView,
 } from "../core/camera";
+import {
+  isSceneCamera,
+  prepareSelectionCamera,
+  type SelectionCamera,
+} from "../core/selectionCamera";
+import { transformPoint, transformVector } from "../core/mat4";
+import type { Vec3 } from "../core/geometry";
 import {
   ROOT_KEY,
   childKeys,
@@ -58,7 +68,7 @@ export const childrenOf = (
 /** An unknown key has no error. */
 const nodeSse = (
   nodes: ReadonlyMap<string, HierarchyEntry>,
-  view: PreparedView,
+  view: PreparedPointView,
   keyString: string,
 ): number => {
   const entry = nodes.get(keyString);
@@ -68,7 +78,7 @@ const nodeSse = (
 /** An unknown key sorts after every known one of its level. */
 const centerOffset = (
   nodes: ReadonlyMap<string, HierarchyEntry>,
-  view: PreparedView,
+  view: PreparedPointView,
   keyString: string,
 ): number => {
   const entry = nodes.get(keyString);
@@ -84,7 +94,62 @@ const centerOffset = (
 /** Screen-centre improvement required to replace a selected boundary tile. */
 const SELECTION_CENTER_HYSTERESIS_CSS_PX = 8;
 
-const centerOffsetHysteresis = (view: CameraView): number => {
+export type PreparedPointView = Pick<
+  PreparedView,
+  "planes" | "nodeScreenSpaceError" | "centerRayOffset"
+> & { readonly view: SelectionCamera };
+
+export const preparePointView = (
+  view: SelectionCamera,
+  model: ModelFrame | null,
+): PreparedPointView => {
+  if (!isSceneCamera(view))
+    return prepareView(model ? viewInModelFrame(view, model) : view);
+
+  const prepared = prepareSelectionCamera(view);
+  const scale = model?.scale ?? 1;
+  const eye = model ? transformPoint(model.inverse, view.eye) : view.eye;
+  const modelPlanes = () => {
+    if (!model) return prepared.planes;
+    const a = transformVector(model.matrix, [1, 0, 0]);
+    const b = transformVector(model.matrix, [0, 1, 0]);
+    const c = transformVector(model.matrix, [0, 0, 1]);
+    return prepared.planes.map(({ normal: [x, y, z] }, index) => {
+      const dot = (v: Vec3) => x * v[0] + y * v[1] + z * v[2];
+      const normal: Vec3 = [dot(a) / scale, dot(b) / scale, dot(c) / scale];
+      const distance =
+        index === prepared.planes.length - 1 ? view.near / scale : 0;
+      return {
+        normal,
+        d:
+          -normal[0] * eye[0] -
+          normal[1] * eye[1] -
+          normal[2] * eye[2] -
+          distance,
+      };
+    });
+  };
+  return {
+    view,
+    planes: modelPlanes(),
+    centerRayOffset: model
+      ? (point) => prepared.centerRayOffset(transformPoint(model.matrix, point))
+      : prepared.centerRayOffset,
+    nodeScreenSpaceError: ({ spacing, bounds }) =>
+      prepared.screenSpaceError(
+        spacing * scale,
+        distanceToBounds(eye, bounds) * scale,
+      ),
+  };
+};
+
+const centerOffsetHysteresis = (view: SelectionCamera): number => {
+  if (isSceneCamera(view)) {
+    return Math.atan(
+      SELECTION_CENTER_HYSTERESIS_CSS_PX /
+        Math.max(view.projection.fx, view.projection.fy),
+    );
+  }
   const normalized =
     (2 * SELECTION_CENTER_HYSTERESIS_CSS_PX) / view.viewportHeightCssPx;
   return view.projection === "perspective"
@@ -135,7 +200,7 @@ export const EMPTY_SELECTION: PointSelection = {
  */
 export const selectPoints = (input: {
   readonly hierarchy: Hierarchy;
-  readonly view: PreparedView;
+  readonly view: PreparedPointView;
   readonly pointBudget: number;
   readonly memoryBudgetBytes?: number;
   readonly refinementCutoffPx: number;
@@ -225,7 +290,7 @@ export const selectPoints = (input: {
 export const frontierOrder = (
   keys: Iterable<string>,
   nodes: ReadonlyMap<string, HierarchyEntry>,
-  view: PreparedView,
+  view: PreparedPointView,
 ): string[] =>
   Array.from(keys, (keyString) => ({
     keyString,
