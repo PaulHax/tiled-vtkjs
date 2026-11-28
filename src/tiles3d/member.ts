@@ -1353,6 +1353,7 @@ export const createTiles3dMember = (
     },
     prepareFrame() {
       if (!disposed && active) {
+        adapter.prepareFrame?.();
         const revision = context.memory.policyRevision();
         const availability = context.memory.availability();
         if (revision !== lastPolicyRevision) {

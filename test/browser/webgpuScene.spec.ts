@@ -258,6 +258,44 @@ describe("WebGPU calibrated camera", () => {
 });
 
 describe("WebGPU source-over composition", () => {
+  it("composites a translucent mesh crossing splats in actor order and preserves opaque depth", async () => {
+    const page = await open("scenario=source-over&crossing=1");
+    try {
+      const samples = [
+        [168, 211],
+        [293, 211],
+        [293, 169],
+      ] as const;
+      const expectComposition = async (splatOverMesh: boolean) => {
+        const image = await pixels(page);
+        for (const [[x, y], index] of samples.map(
+          (point, i) => [point, i] as const,
+        )) {
+          const expected =
+            index === 2
+              ? [128, 128, 0]
+              : splatOverMesh
+                ? [64, 0, 128]
+                : [128, 0, 64];
+          const actual = rgb(image, x, y);
+          for (const [channel, value] of expected.entries())
+            expect(
+              Math.abs(actual[channel]! - value),
+              `pixel ${x},${y}: ${actual}`,
+            ).toBeLessThanOrEqual(8);
+        }
+      };
+      await expectComposition(true);
+      await page.evaluate(() => {
+        window.location.hash = "meshLast=1";
+      });
+      await settled(page);
+      await expectComposition(false);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("blends translucent splats while keeping the opaque depth test", async () => {
     const page = await open("scenario=source-over");
     try {
@@ -620,10 +658,12 @@ describe("WebGPU streamed points", () => {
       if (await error.isVisible())
         throw new Error((await error.textContent()) ?? "Point load failed");
       const image = await pixels(page);
-      const [r, g, b] = rgb(image, 230, 190);
-      expect(r).toBeGreaterThan(160);
-      expect(g).toBeLessThan(50);
-      expect(b).toBeGreaterThan(100);
+      for (const x of [227, 230, 233]) {
+        const [r, g, b] = rgb(image, x, 190);
+        expect(r).toBeGreaterThan(160);
+        expect(g).toBeLessThan(50);
+        expect(b).toBeGreaterThan(100);
+      }
       const canvas = page.locator("#viewer canvas");
       await canvas.click({ position: { x: 230, y: 190 } });
       expect(await page.locator("#hit").textContent()).toBe("Point 15.00 m");
@@ -687,21 +727,25 @@ const routeSplats = async (
   const color = [230, 16, 110].map(
     (channel) => (channel / 255 - 0.5) / 0.2820947918,
   );
-  const colors = Float32Array.from([...color, ...color, ...color]);
+  const count = positions.length / 3;
+  const colors = Float32Array.from(positions, (_, i) => color[i % 3]!);
+  const rotations = Float32Array.from({ length: count * 4 }, (_, i) =>
+    i % 4 === 3 ? 1 : 0,
+  );
   const sigma = 0.24;
   let content: ArrayBuffer;
   if (format === "SPZ") {
     const spz = await createSpzModule();
     const compressedBytes = spz.saveSpzToBuffer(
       {
-        numPoints: 3,
+        numPoints: count,
         shDegree: 0,
         antialiased: false,
         extensions: [],
         positions,
-        scales: new Float32Array(9).fill(Math.log(sigma)),
-        rotations: Float32Array.of(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1),
-        alphas: new Float32Array(3).fill(Math.log(0.85 / 0.15)),
+        scales: new Float32Array(count * 3).fill(Math.log(sigma)),
+        rotations,
+        alphas: new Float32Array(count).fill(Math.log(0.85 / 0.15)),
         colors,
         sh: new Float32Array(0),
       },
@@ -715,22 +759,32 @@ const routeSplats = async (
     content = await spzGlb({
       compressedBytes,
       mutate(document) {
-        document.accessors[0].count = 3;
+        document.accessors[0].count = count;
       },
     });
   } else {
     content = gaussianGlb({
-      mutate(_json, arrays) {
+      mutate(json, arrays) {
+        for (const accessor of json.accessors) accessor.count = count;
         arrays.set("POSITION", positions);
+        arrays.set("KHR_gaussian_splatting:ROTATION", rotations);
         arrays.set(
           "KHR_gaussian_splatting:SCALE",
-          new Float32Array(9).fill(sigma),
+          new Float32Array(count * 3).fill(sigma),
         );
         arrays.set(
           "KHR_gaussian_splatting:OPACITY",
-          Float32Array.of(0.85, 0.85, 0.85),
+          new Float32Array(count).fill(0.85),
         );
         arrays.set("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0", colors);
+        let byteOffset = 0;
+        for (const [index, array] of [...arrays.values()].entries()) {
+          const view = json.bufferViews[index]!;
+          view.byteOffset = byteOffset;
+          view.byteLength = array.byteLength;
+          byteOffset += array.byteLength;
+        }
+        json.buffers[0]!.byteLength = byteOffset;
       },
     });
   }
@@ -758,6 +812,40 @@ const routeSplats = async (
 };
 
 describe("WebGPU streamed splats", () => {
+  it("draws and picks the last streamed page with a small upload slice", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const positions = new Float32Array(4_500 * 3);
+      for (let i = 0; i < positions.length; i += 3) positions[i + 1] = -2;
+      positions.set([3, 15, 0], positions.length - 3);
+      await routeSplats(page, "GLB", positions);
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=splats&uploadSlice=32000`,
+      );
+      const ready = page.getByText("Splats ready", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error(
+          (await error.textContent()) ?? "Splat streaming failed",
+        );
+      const image = await pixels(page);
+      const [r, g, b] = rgb(image, 330, 190);
+      expect(r).toBeGreaterThan(155);
+      expect(g).toBeLessThan(70);
+      expect(b).toBeGreaterThan(75);
+      expect(rgb(image, 230, 190)[0]).toBeLessThan(135);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 330, y: 190 } });
+      expect(await page.locator("#hit").textContent()).toBe("Splat 15.00 m");
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(["GLB", "SPZ"] as const)(
     "loads %s Gaussian tiles and depth-tests them against terrain",
     async (format) => {

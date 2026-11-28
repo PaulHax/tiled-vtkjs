@@ -9,7 +9,7 @@ const interpolate = (from, to, fraction) =>
 
 const poseAt = (config, state) => {
   const camera = config.camera;
-  if (config.route) {
+  if (config.route && camera.type !== "map") {
     const [radius, heading, elevation, ...target] = state;
     const horizontal = radius * Math.cos(elevation);
     return {
