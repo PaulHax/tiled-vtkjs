@@ -49,6 +49,7 @@ export type SurfaceLayerOptions = {
 
 export type SurfaceLayer = RenderLayer & {
   setEntries(entries: readonly SurfaceEntry[]): void;
+  capacityBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
 };
@@ -62,6 +63,16 @@ type Resident = {
   slot: number;
   uploaded?: SurfacePatch;
   pending?: { patch: SurfacePatch; submission: Submission };
+};
+
+type SurfacePage = {
+  device: GPUDevice;
+  positions: GPUBuffer;
+  uvs: GPUBuffer;
+  patches: GPUBuffer;
+  lease: MemoryLease;
+  residents: Map<string, Resident>;
+  free: number[];
 };
 
 type Refinement = {
@@ -111,20 +122,8 @@ export const createSurfaceLayer = (
   options.renderer.addActor(actor);
   const vertices = patchVertexCount(options.segments);
   const memory = options.memory.createOwner();
-  let buffers:
-    | {
-        device: GPUDevice;
-        positions: GPUBuffer;
-        uvs: GPUBuffer;
-        patches: GPUBuffer;
-        lease: MemoryLease;
-      }
-    | undefined;
-  const residents = new Map<string, Resident>();
-  const free = Array.from(
-    { length: options.capacity },
-    (_, i) => options.capacity - 1 - i,
-  );
+  let activePage: SurfacePage | undefined;
+  let replacementPage: SurfacePage | undefined;
   let wanted: readonly SurfaceEntry[] = [];
   let presented: SurfacePresentation | null = null;
   let refinements: ReadonlyMap<string, Refinement> = new Map();
@@ -133,25 +132,31 @@ export const createSurfaceLayer = (
   const words = new Uint32Array(records);
   const positionsBytes = options.capacity * vertices * POSITION_BYTES;
   const uvBytes = options.capacity * vertices * UV_BYTES;
+  const capacityBytes = positionsBytes + uvBytes + records.byteLength;
+
+  const releasePage = (page: SurfacePage | undefined) => {
+    if (!page) return;
+    for (const resident of page.residents.values())
+      resident.pending?.submission.cancel();
+    page.positions.destroy();
+    page.uvs.destroy();
+    page.patches.destroy();
+    page.lease.release();
+  };
 
   const release = () => {
     mapper.setDrawState(null);
     presented = null;
-    buffers?.positions.destroy();
-    buffers?.uvs.destroy();
-    buffers?.patches.destroy();
-    buffers?.lease.release();
-    buffers = undefined;
-    for (const resident of residents.values()) {
-      resident.pending?.submission.cancel();
-      resident.pending = undefined;
-      resident.uploaded = undefined;
-    }
+    refinements = new Map();
+    releasePage(replacementPage);
+    releasePage(activePage);
+    replacementPage = activePage = undefined;
   };
 
-  const ensureBuffers = (device: GPUDevice) => {
-    if (buffers?.device === device) return buffers;
-    release();
+  const allocatePage = (
+    device: GPUDevice,
+    replacing?: MemoryLease,
+  ): SurfacePage | undefined => {
     const largestBuffer = Math.max(positionsBytes, uvBytes, records.byteLength);
     if (
       largestBuffer >
@@ -165,7 +170,8 @@ export const createSurfaceLayer = (
     let lease: MemoryLease;
     try {
       lease = memory.reserveRenderer(
-        positionsBytes + uvBytes + records.byteLength,
+        capacityBytes,
+        replacing ? { replacing: [replacing] } : undefined,
       );
     } catch (error) {
       if (resourcePolicyError(error)) return undefined;
@@ -182,14 +188,18 @@ export const createSurfaceLayer = (
       return buffer;
     };
     try {
-      buffers = {
+      return {
         device,
         lease,
         positions: allocate("surface positions", positionsBytes),
         uvs: allocate("surface uvs", uvBytes),
         patches: allocate("surface patches", records.byteLength),
+        residents: new Map(),
+        free: Array.from(
+          { length: options.capacity },
+          (_, i) => options.capacity - 1 - i,
+        ),
       };
-      return buffers;
     } catch (error) {
       for (const buffer of created) buffer.destroy();
       lease.release();
@@ -197,7 +207,11 @@ export const createSurfaceLayer = (
     }
   };
 
-  const updateGeometry = (resident: Resident, patch: SurfacePatch) => {
+  const updateGeometry = (
+    page: SurfacePage,
+    resident: Resident,
+    patch: SurfacePatch,
+  ) => {
     if (resident.pending?.patch === patch) return;
     resident.pending?.submission.cancel();
     resident.pending = undefined;
@@ -206,8 +220,7 @@ export const createSurfaceLayer = (
       bytes: vertices * (POSITION_BYTES + UV_BYTES),
       run: () => {
         resident.pending = undefined;
-        if (!buffers) return;
-        const { device, positions, uvs } = buffers;
+        const { device, positions, uvs } = page;
         const { offsets, uvs: uv } = patch;
         device.queue.writeBuffer(
           positions,
@@ -221,11 +234,38 @@ export const createSurfaceLayer = (
     resident.pending = { patch, submission };
   };
 
+  const evictUnwanted = (
+    page: SurfacePage,
+    retain: (id: string) => boolean,
+  ) => {
+    for (const [id, resident] of page.residents) {
+      if (retain(id)) continue;
+      resident.pending?.submission.cancel();
+      page.residents.delete(id);
+      page.free.push(resident.slot);
+    }
+  };
+
+  const stage = (page: SurfacePage, entry: SurfaceEntry) => {
+    let resident = page.residents.get(entry.id);
+    if (!resident) {
+      const slot = page.free.pop();
+      if (slot === undefined) return;
+      resident = { slot };
+      page.residents.set(entry.id, resident);
+    }
+    updateGeometry(page, resident, entry.patch);
+  };
+
+  const geometryReady = (page: SurfacePage, entry: SurfaceEntry) =>
+    page.residents.get(entry.id)?.uploaded === entry.patch;
+
   return {
     pass: "ground",
     setEntries(entries) {
       wanted = entries;
     },
+    capacityBytes: () => capacityBytes,
     presentedFrame: () => presented,
     pick(cssX, cssY) {
       if (!presented) return undefined;
@@ -238,55 +278,78 @@ export const createSurfaceLayer = (
     },
     prepare() {
       const device = options.device();
-      const ids = new Set(wanted.map((entry) => entry.id));
-      refinements = refinementsOf(presented?.entries ?? [], wanted, ids);
-      for (const [id, resident] of residents) {
-        if (ids.has(id) || refinements.has(id)) continue;
-        resident.pending?.submission.cancel();
-        residents.delete(id);
-        free.push(resident.slot);
-      }
       if (!wanted.length) {
         release();
         return;
       }
-      if (!device || !ensureBuffers(device)) return;
-      const stage = (entry: SurfaceEntry) => {
-        let resident = residents.get(entry.id);
-        if (!resident) {
-          const slot = free.pop();
-          if (slot === undefined) return;
-          resident = { slot };
-          residents.set(entry.id, resident);
+      if (!device) return;
+      if (activePage && activePage.device !== device) release();
+      activePage ??= allocatePage(device);
+      if (!activePage) return;
+
+      const ids = new Set(wanted.map((entry) => entry.id));
+      refinements = refinementsOf(presented?.entries ?? [], wanted, ids);
+      const needsReplacementPage =
+        refinements.size > 0 &&
+        ids.size <= options.capacity &&
+        ids.size + refinements.size > options.capacity;
+      if (needsReplacementPage) {
+        replacementPage ??= allocatePage(device, activePage.lease);
+        if (replacementPage) {
+          evictUnwanted(replacementPage, (id) => ids.has(id));
+          for (const entry of wanted) stage(replacementPage, entry);
+          return;
         }
-        updateGeometry(resident, entry.patch);
-      };
+      } else if (replacementPage) {
+        releasePage(replacementPage);
+        replacementPage = undefined;
+      }
+
+      const page = activePage;
+      evictUnwanted(page, (id) => ids.has(id) || refinements.has(id));
       const groups = [...refinements.values()];
       const children = new Set(
         groups.flatMap(({ children }) => children.map(({ id }) => id)),
       );
       for (const entry of wanted) {
-        if (!children.has(entry.id)) stage(entry);
+        if (!children.has(entry.id)) stage(page, entry);
       }
       for (const group of groups) {
-        // A partial replacement cannot be shown. Only stage groups that can
-        // fit all of their children while the parent still holds its slot.
-        const missing = group.children.filter(({ id }) => !residents.has(id));
-        if (missing.length <= free.length) group.children.forEach(stage);
+        // In-page replacements keep the parent slot live until all children fit.
+        const missing = group.children.filter(
+          ({ id }) => !page.residents.has(id),
+        );
+        if (missing.length <= page.free.length) {
+          for (const child of group.children) stage(page, child);
+        }
       }
     },
     commit(context) {
-      if (!buffers) return;
+      if (!activePage) return;
       const { camera } = context;
+      let drawEntries = wanted;
+      if (replacementPage) {
+        const next = replacementPage;
+        if (wanted.every((entry) => geometryReady(next, entry))) {
+          const previous = activePage;
+          activePage = next;
+          replacementPage = undefined;
+          refinements = new Map();
+          releasePage(previous);
+        } else {
+          drawEntries = presented?.entries ?? [];
+        }
+      }
+      const page = activePage;
       const drawn: SurfaceEntry[] = [];
       const pendingChildren = new Set<string>();
       const parents: SurfaceEntry[] = [];
-      for (const { parent, children } of refinements.values()) {
+      for (const { parent, children } of replacementPage
+        ? []
+        : refinements.values()) {
         if (
-          !residents.get(parent.id)?.uploaded ||
-          children.every(
-            (child) => residents.get(child.id)?.uploaded === child.patch,
-          )
+          !page.residents.get(parent.id)?.uploaded ||
+          children.every((child) => geometryReady(page, child))
         ) {
           continue;
         }
@@ -294,10 +357,10 @@ export const createSurfaceLayer = (
         for (const child of children) pendingChildren.add(child.id);
       }
       for (const entry of [
-        ...wanted.filter((entry) => !pendingChildren.has(entry.id)),
+        ...drawEntries.filter((entry) => !pendingChildren.has(entry.id)),
         ...parents,
       ]) {
-        const resident = residents.get(entry.id);
+        const resident = page.residents.get(entry.id);
         if (!resident?.uploaded) continue;
         const base = (drawn.length * PATCH_RECORD_BYTES) / 4;
         floats.set(
@@ -311,8 +374,8 @@ export const createSurfaceLayer = (
         words[base + 16] = resident.slot * vertices;
         drawn.push({ ...entry, patch: resident.uploaded });
       }
-      buffers.device.queue.writeBuffer(
-        buffers.patches,
+      page.device.queue.writeBuffer(
+        page.patches,
         0,
         records,
         0,
@@ -320,9 +383,9 @@ export const createSurfaceLayer = (
       );
       presented = { ...context, entries: drawn };
       const state: SurfaceDrawState = {
-        patches: buffers.patches,
-        positions: buffers.positions,
-        uvs: buffers.uvs,
+        patches: page.patches,
+        positions: page.positions,
+        uvs: page.uvs,
         instanceCount: drawn.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
@@ -332,9 +395,12 @@ export const createSurfaceLayer = (
       mapper.setDrawState(state);
     },
     residentBytes: () =>
-      buffers
-        ? buffers.positions.size + buffers.uvs.size + buffers.patches.size
-        : 0,
+      [activePage, replacementPage].reduce(
+        (bytes, page) =>
+          bytes +
+          (page ? page.positions.size + page.uvs.size + page.patches.size : 0),
+        0,
+      ),
     releaseGraphicsResources: release,
     dispose() {
       release();

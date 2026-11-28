@@ -230,10 +230,16 @@ describe("WebGPU surface coverage", () => {
     }
   });
 
-  it.each([4, 5])(
-    "shows the parent until every visible child can be drawn with %i slots",
-    async (slots) => {
-      const page = await open(`scenario=coverage-transition&slots=${slots}`);
+  it.each([
+    { slots: 4, transition: 0, refines: false },
+    { slots: 5, transition: 0, refines: true },
+    { slots: 4, transition: 1, refines: true },
+  ])(
+    "shows the parent until children can replace it with $slots slots and transition allowance $transition",
+    async ({ slots, transition, refines }) => {
+      const page = await open(
+        `scenario=coverage-transition&slots=${slots}&transition=${transition}`,
+      );
       try {
         let frame = await settled(page);
         for (let step = 0; step <= 4; step += 1) {
@@ -255,14 +261,14 @@ describe("WebGPU surface coverage", () => {
               false,
             );
             expect(isBlue(color), `frame ${step} at ${x}, ${y}`).toBe(
-              step === 4 && slots === 5,
+              step === 4 && refines,
             );
           }
           await page
             .locator("#viewer canvas")
             .click({ position: { x: 420, y: 360 } });
           expect(await page.locator("#hit").textContent()).toBe(
-            step === 4 && slots === 5 ? "Ground zoom 1" : "Ground zoom 0",
+            step === 4 && refines ? "Ground zoom 1" : "Ground zoom 0",
           );
         }
         await page
@@ -274,6 +280,47 @@ describe("WebGPU surface coverage", () => {
       }
     },
   );
+
+  it("keeps a calibrated overview while a surface response is held", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let releaseHeld!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseHeld = resolve;
+    });
+    const isHeldTile = (url: string) =>
+      new URL(url).searchParams.get("tile") === "1/1/1";
+    try {
+      await page.route("**/webgpu-fixtures/height.json?**", async (route) => {
+        if (isHeldTile(route.request().url())) await held;
+        await route.continue();
+      });
+      const requested = page.waitForRequest((request) =>
+        isHeldTile(request.url()),
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=streamed-surface`,
+      );
+      await requested;
+      await page.getByText("Surface overview", { exact: true }).waitFor();
+      expect(isBlue(rgb(await pixels(page), 420, 360))).toBe(false);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 420, y: 360 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground zoom 0");
+      releaseHeld();
+      await page.getByText("Detailed surface", { exact: true }).waitFor();
+      expect(isBlue(rgb(await pixels(page), 420, 360))).toBe(true);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 420, y: 360 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground zoom 1");
+    } finally {
+      releaseHeld();
+      await page.close();
+    }
+  });
 
   it("admits a second layer after the first releases its GPU page", async () => {
     const page = await open("scenario=shared-memory");
