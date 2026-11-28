@@ -936,6 +936,55 @@ describe("WebGPU decoded terrain", () => {
 });
 
 describe("WebGPU XYZ imagery", () => {
+  it("draws fine imagery when the page cannot hold its ancestor chain", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const tile = (r: number, g: number, b: number) =>
+      sharp({
+        create: {
+          width: 128,
+          height: 128,
+          channels: 3,
+          background: { r, g, b },
+        },
+      })
+        .png()
+        .toBuffer();
+    const [coarse, fine] = await Promise.all([
+      tile(220, 30, 30),
+      tile(30, 40, 220),
+    ]);
+    let releaseDetail!: () => void;
+    const detail = new Promise<void>((resolve) => {
+      releaseDetail = resolve;
+    });
+    try {
+      await page.route("**/webgpu-fixtures/imagery/*.png?**", async (route) => {
+        const source = new URL(route.request().url());
+        const z = Number(source.pathname.split("/").at(-1)?.split(".")[0]);
+        if (z === 14) await detail;
+        await route.fulfill({
+          body: z === 14 ? fine : coarse,
+          contentType: "image/png",
+        });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=4&lat=2&alt=400&rasterZoom=14&geometryZoom=14&rasterCapacity=2&dataError=10`,
+      );
+      await page.getByText("Imagery z0 loading", { exact: true }).waitFor();
+      const overview = await pixels(page);
+      expect(rgb(overview, 320, 240)).toEqual([220, 30, 30]);
+      releaseDetail();
+      await expect
+        .poll(async () => rgb(await pixels(page), 320, 240))
+        .toEqual([30, 40, 220]);
+    } finally {
+      releaseDetail();
+      await page.close();
+    }
+  });
+
   it("orients an asymmetric image on an ellipsoid", async () => {
     const page = await open(
       "scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0",

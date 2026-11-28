@@ -69,7 +69,7 @@ const terrainNavigation = showTerrain && params.get("navigation") === "1";
 const showOverlay = showRaster && params.get("overlay") === "1";
 const rasterZoom = Number(params.get("rasterZoom") ?? 1);
 const rasterTileSize = 128;
-const rasterCapacity = 16;
+const rasterCapacity = Number(params.get("rasterCapacity") ?? 16);
 const rasterFixture = "../webgpu-fixtures/imagery";
 const rasterSource = (path: string): RasterSource => ({
   template: `${rasterFixture}/${path}`,

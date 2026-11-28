@@ -83,17 +83,14 @@ const MAX_RASTER_ZOOM = 30;
 const imageZoom = (
   patch: SurfacePatch,
   camera: SceneCamera,
+  distance: number,
   size: number,
   target: number,
   rule: RasterSource["levelRule"],
 ) => {
   const bounds = patch.surfaceBounds;
   const width = 2 * Math.max(bounds.halfExtents[0], bounds.halfExtents[1]);
-  const projectedWidth = projectedErrorCssPx(
-    camera,
-    width,
-    distanceToBox(bounds, camera.eye),
-  );
+  const projectedWidth = projectedErrorCssPx(camera, width, distance);
   const zoom = patch.tile.z + Math.log2(projectedWidth / (size * target));
   return rule === "nearest" ? Math.round(zoom) : Math.ceil(zoom);
 };
@@ -167,7 +164,7 @@ export const createRasterImagery = (
 
   return {
     update(patches: readonly SurfacePatch[], camera?: SceneCamera) {
-      const visible = new Map<string, TileId>();
+      const visible = new Map<string, { tile: TileId; distance: number }>();
       if (camera) {
         const cssTexelSize =
           source.texelUnits === "device"
@@ -175,27 +172,33 @@ export const createRasterImagery = (
             : texelSize;
         for (const patch of patches) {
           const tile = patch.tile;
+          const distance = distanceToBox(patch.surfaceBounds, camera.eye);
           const upper = Math.min(maxZoom, tile.z + RASTER_GRID_DEPTH);
           if (minZoom > upper) continue;
           const zoom = Math.max(
             minZoom,
             Math.min(
               upper,
-              imageZoom(patch, camera, size, cssTexelSize, source.levelRule),
+              imageZoom(
+                patch,
+                camera,
+                distance,
+                size,
+                cssTexelSize,
+                source.levelRule,
+              ),
             ),
           );
-          const append = (target: TileId) => {
-            let current: TileId | undefined = target;
-            while (current && current.z >= minZoom) {
-              const key = tileKey(current);
-              if (visible.has(key)) break;
-              visible.set(key, current);
-              current = tileParent(current);
+          const addTarget = (target: TileId) => {
+            const key = tileKey(target);
+            const previous = visible.get(key);
+            if (!previous || distance < previous.distance) {
+              visible.set(key, { tile: target, distance });
             }
           };
           if (zoom <= tile.z) {
             const divisor = 2 ** (tile.z - zoom);
-            append({
+            addTarget({
               z: zoom,
               x: Math.floor(tile.x / divisor),
               y: Math.floor(tile.y / divisor),
@@ -204,16 +207,47 @@ export const createRasterImagery = (
             const side = 2 ** (zoom - tile.z);
             for (let y = 0; y < side; y += 1) {
               for (let x = 0; x < side; x += 1) {
-                append({ z: zoom, x: tile.x * side + x, y: tile.y * side + y });
+                addTarget({
+                  z: zoom,
+                  x: tile.x * side + x,
+                  y: tile.y * side + y,
+                });
               }
             }
           }
         }
       }
-      // Fund coverage first. Preserve traversal priority among a level's tiles.
-      demanded = new Map(
-        [...visible].sort((a, b) => a[1].z - b[1].z).slice(0, capacity),
+      const targets = [...visible.values()].sort(
+        (a, b) => a.distance - b.distance,
       );
+      demanded = new Map();
+      const add = (tile: TileId) => {
+        if (demanded.size < capacity) demanded.set(tileKey(tile), tile);
+      };
+
+      // The lowest available tile is enough for covering each target. An
+      // intermediate tile only earns a slot as a ready fallback or a target.
+      for (const { tile } of targets) {
+        const divisor = 2 ** (tile.z - minZoom);
+        add({
+          z: minZoom,
+          x: Math.floor(tile.x / divisor),
+          y: Math.floor(tile.y / divisor),
+        });
+      }
+      for (const { tile } of targets) add(tile);
+      for (const { tile } of targets) {
+        if (demanded.size >= capacity) break;
+        let parent = tileParent(tile);
+        while (parent && parent.z > minZoom) {
+          const key = tileKey(parent);
+          if (active.has(key)) {
+            add(parent);
+            break;
+          }
+          parent = tileParent(parent);
+        }
+      }
       for (const [key, image] of active) {
         if (demanded.has(key)) continue;
         active.delete(key);
