@@ -10,6 +10,7 @@ import {
   createSurfaceLayer,
   createSurfaceMember,
   createTerrainSurfaceSource,
+  decodeGeoidGrid,
   geodeticToScene,
   lookAt,
   mercatorYToLatitude,
@@ -69,6 +70,27 @@ const schedulePaint = () => {
     paint();
   });
 };
+const reportError = (error: unknown) => {
+  document.body.dataset.error = String(
+    error instanceof Error ? error.stack : error,
+  );
+  const alert = document.querySelector<HTMLElement>("#error")!;
+  alert.textContent = error instanceof Error ? error.message : String(error);
+  alert.hidden = false;
+};
+const fetchGeoid = async (url: string) => {
+  const response = await fetch(url);
+  if (!response.ok)
+    throw new Error(`Geoid grid returned HTTP ${response.status}`);
+  return decodeGeoidGrid(await response.arrayBuffer());
+};
+const geoidUrl = showTerrain ? params.get("geoid") : null;
+const geoid = geoidUrl
+  ? await fetchGeoid(geoidUrl).catch((error: unknown) => {
+      reportError(error);
+      throw error;
+    })
+  : undefined;
 const memory = createMemoryPool(
   sharedMemory || coverageTransition
     ? {
@@ -431,15 +453,17 @@ const surface = manualSurface
               encoding:
                 params.get("dem") === "rgb" ? "terrain-rgb" : "terrarium",
               maxZoom: terrainZoom,
-              minimumHeight: 0,
-              maximumHeight: 50,
+              minimumHeight: geoid?.minimumOffset ?? 0,
+              maximumHeight: 50 + (geoid?.maximumOffset ?? 0),
               finestError: 2,
               exaggeration: {
                 scale: Number(params.get("exaggeration") ?? 1),
                 relativeHeight: 0,
               },
               segments: SEGMENTS,
-              reference: { kind: "ellipsoidal" },
+              reference: geoid
+                ? { kind: "orthometric", geoidOffset: geoid.offsetAt }
+                : { kind: "ellipsoidal" },
             }),
           }
         : {}),
@@ -703,13 +727,7 @@ const paint = () => {
       document.body.dataset.frame = String(result.frame);
       document.body.dataset.hash = hash;
     } catch (error) {
-      document.body.dataset.error = String(
-        error instanceof Error ? error.stack : error,
-      );
-      const alert = document.querySelector<HTMLElement>("#error")!;
-      alert.textContent =
-        error instanceof Error ? error.message : String(error);
-      alert.hidden = false;
+      reportError(error);
     }
   });
 };
