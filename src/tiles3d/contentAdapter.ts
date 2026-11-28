@@ -3,7 +3,7 @@
 import type { MemoryPool } from "../core/memoryPool";
 import type { ResourcePolicyError } from "../core/memoryResources";
 import type { Mat16 } from "../core/mat4";
-import type { CameraView } from "../core/camera";
+import type { SelectionCamera } from "../core/selectionCamera";
 import type { DecodedTileContent, GaussianAppearanceProfile } from "./decode";
 import type {
   MeshAdapter,
@@ -63,7 +63,7 @@ export type TileContentAdapter = Omit<
   ): { content: DecodedTileContent; release(): void } | undefined;
   presentationMatrix(): Mat16;
   estimateTileBytes(content: DecodedTileContent): number;
-  setCamera(view: CameraView): void;
+  setCamera(view: SelectionCamera): void;
   retireTile(id: string, reuse?: "revisit" | "refining"): boolean;
   submitTile(
     id: string,

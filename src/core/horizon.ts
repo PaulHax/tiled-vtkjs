@@ -40,8 +40,10 @@ export const occludeeFromPositions = (
   minimumHeight: number,
 ): Occludee | undefined => {
   const r = radii(minimumHeight);
+  if (!(r[2] > 0)) return undefined;
   const scaledDirection = toScaled(direction, r);
   const length = Math.hypot(...scaledDirection);
+  if (!(length > 0)) return undefined;
   const d: Vec3 = [
     scaledDirection[0] / length,
     scaledDirection[1] / length,

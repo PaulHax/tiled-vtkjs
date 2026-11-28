@@ -32,6 +32,8 @@ export type SurfaceGeometrySource = {
   describe(tile: TileId): SurfaceNode;
   /** Return the first stage for this tile, such as network followed by compute. */
   request(tile: TileId): RequestStage<SurfacePatch>;
+  /** Retry a transient source failure once while the tile is needed. */
+  shouldRetry?(error: unknown): boolean;
 };
 
 export type SurfaceMemberOptions = Omit<SurfaceSelectionOptions, "patch"> & {
@@ -178,6 +180,8 @@ export const createSurfaceMember = (
     source &&
     context.memory.admission.createOwner({
       concurrency: context.memory.admission.capacity(),
+      retryLimit: source.shouldRetry ? 2 : 1,
+      shouldRetry: source.shouldRetry,
       operation: (key) => source.request(demanded.get(key)!),
       onLoaded(key, patch) {
         if (tileKey(patch.tile) === key) resident.set(key, patch);

@@ -1,10 +1,12 @@
 /** StreamedMember implementation for the constrained 3D Tiles profile. */
 
+import { copyCameraView, sameCameraView } from "../core/camera";
 import {
-  copyCameraView,
-  sameCameraView,
-  type CameraView,
-} from "../core/camera";
+  cameraEye,
+  isSceneCamera,
+  type SelectionCamera,
+} from "../core/selectionCamera";
+import type { SceneWorkMember } from "../core/streamedMember";
 import {
   multiply,
   sameMatrix,
@@ -155,11 +157,29 @@ const contentRequests = (
     return url === undefined ? [] : [{ id, url }];
   });
 
+export type Tiles3dMember = Omit<
+  StreamedMember,
+  "stats" | "pick" | "occlusionDepth"
+> &
+  SceneWorkMember & {
+    stats(): Tiles3dMemberStats;
+    pick(
+      view: SelectionCamera,
+      cssX: number,
+      cssY: number,
+    ): ReturnType<StreamedMember["pick"]>;
+    occlusionDepth(
+      view: SelectionCamera,
+      cssX: number,
+      cssY: number,
+    ): ReturnType<StreamedMember["occlusionDepth"]>;
+  };
+
 export const createTiles3dMember = (
   context: StreamedMemberContext,
   initialConfig: Tiles3dMemberConfig,
   services: Tiles3dMemberServices,
-): StreamedMember => {
+): Tiles3dMember => {
   const observer = services.trace;
   const trace =
     observer &&
@@ -171,7 +191,7 @@ export const createTiles3dMember = (
   let disposed = false;
   let sourceState: Tiles3dMemberStats["sourceState"] = "idle";
   let source: TilesetSource | null = null;
-  let camera: CameraView | null = null;
+  let camera: SelectionCamera | null = null;
   let modelMatrix: readonly number[] | null = null;
   let devicePixelRatio = context.devicePixelRatio;
   let allocation: Allocation = {
@@ -824,7 +844,7 @@ export const createTiles3dMember = (
         requested: next.requestedTileIds,
         presented: prioritizedPresentation,
         sse: next.effectiveScreenSpaceErrorPx,
-        camera: camera.position,
+        camera: cameraEye(camera),
       });
       traversal = next;
       subtreeQueue?.setSelection(next.neededSubtreeRequests);
@@ -1207,19 +1227,24 @@ export const createTiles3dMember = (
   applyPlacement();
   beginLoad();
 
-  return {
-    setCamera(view) {
-      if (disposed) return;
-      // Hosts restate the camera unconditionally — every pre-paint pass and
-      // twice per pick — so acting on an unchanged view costs a full tileset
-      // traversal for nothing, and does it inside the span the host times.
-      if (camera !== null && sameCameraView(camera, view)) return;
+  const setCamera = (view: SelectionCamera) => {
+    if (disposed || camera === view) return;
+    if (isSceneCamera(view)) {
+      camera = view;
+      devicePixelRatio = view.devicePixelRatio;
+    } else {
+      if (camera && !isSceneCamera(camera) && sameCameraView(camera, view))
+        return;
       camera = copyCameraView(view);
-      adapter.setCamera(camera);
-      retryIfDesiredSelectionChanged();
-      refreshSelection();
-    },
+    }
+    adapter.setCamera(camera);
+    retryIfDesiredSelectionChanged();
+    refreshSelection();
+  };
 
+  return {
+    setCamera,
+    setSceneCamera: setCamera,
     setModelMatrix(matrix: Mat16 | null) {
       if (disposed) return;
       if (sameMatrix(modelMatrix, matrix ?? null)) return;

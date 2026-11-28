@@ -1,6 +1,9 @@
 import { IDENTITY, multiply, transformPoint } from "../../../src/core/mat4";
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
-import type { TilesetTile } from "../../../src/tiles3d/tilesetSource";
+import {
+  encloseTilesetVolume,
+  type TilesetTile,
+} from "../../../src/tiles3d/tilesetSource";
 
 type Point = [number, number, number];
 
@@ -30,22 +33,24 @@ const geodeticAnchor = ([x, y, z]: readonly [
 };
 
 export const tilesetPlacement = (root: TilesetTile, georeferenced = false) => {
-  const ecefCenter = transformPoint(root.worldTransform, [
-    ...root.boundingVolume.center,
-  ]);
+  const volume = root.boundingVolume;
+  const bounds = encloseTilesetVolume(volume);
+  const globalRegion = "region" in volume;
+  const placement = globalRegion ? IDENTITY : root.worldTransform;
+  const ecefCenter = transformPoint(placement, bounds.center);
   const location = georeferenced ? geodeticAnchor(ecefCenter) : null;
   const tilesetToScene = location
     ? createEcefToEnuTransform(...location)
     : [...IDENTITY];
-  const matrix = multiply(tilesetToScene, root.worldTransform);
-  const center = transformPoint(matrix, [...root.boundingVolume.center]);
+  const matrix = multiply(tilesetToScene, placement);
+  const center = transformPoint(matrix, bounds.center);
   const low: Point = [Infinity, Infinity, Infinity];
   const high: Point = [-Infinity, -Infinity, -Infinity];
   for (const x of [-1, 1])
     for (const y of [-1, 1])
       for (const z of [-1, 1]) {
-        const local: Point = [...root.boundingVolume.center];
-        const axes = root.boundingVolume.halfAxes;
+        const local: Point = [...bounds.center];
+        const axes = bounds.halfAxes;
         for (let axis = 0; axis < 3; axis += 1) {
           local[axis] =
             local[axis]! +
