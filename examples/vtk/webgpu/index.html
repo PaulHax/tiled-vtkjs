@@ -31,6 +31,10 @@
           1rem system-ui,
           sans-serif;
       }
+      #reset-device {
+        position: absolute;
+        inset: auto 1rem 1rem auto;
+      }
       #viewer {
         width: 640px;
         height: 480px;
@@ -43,6 +47,7 @@
     <output id="hit" hidden></output>
     <output id="surface-status" hidden></output>
     <output id="navigation-status" hidden></output>
+    <button id="reset-device" hidden type="button">Recreate renderer</button>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

@@ -10,7 +10,10 @@ import {
 import { mercatorYToLatitude, tileRectangle, type TileId } from "./webMercator";
 
 /** Ellipsoidal height in meters at a longitude and latitude in radians. */
-export type HeightSampler = (longitude: number, latitude: number) => number;
+export type HeightSampler = (
+  longitude: number,
+  latitude: number,
+) => number | undefined;
 
 export type PatchErrors = {
   /** The source's own error at this level. */
@@ -40,6 +43,8 @@ export type SurfacePatch = {
   readonly uvs: Float32Array;
   /** Packed xyz scene positions in doubles, ring included. */
   readonly scenePositions: Float64Array;
+  /** Present when the interior height grid contains gaps. */
+  readonly validHeights?: Uint8Array;
   /** Bounds of everything drawn, skirts and caps included. */
   readonly bounds: OrientedBox;
   /** Bounds of the surface alone, used for distance. */
@@ -95,12 +100,17 @@ export const tessellatePatch = (
     rect.west + ((i - 1) / n) * (rect.east - rect.west);
 
   const surfaceHeights = new Float64Array((n + 1) * (n + 1));
+  let validHeights: Uint8Array | undefined;
   for (let j = 0; j <= n; j += 1) {
     for (let i = 0; i <= n; i += 1) {
-      surfaceHeights[j * (n + 1) + i] = height(
-        longitudeAt(i + 1),
-        latitudes[j]!,
-      );
+      const index = j * (n + 1) + i;
+      const sample = height(longitudeAt(i + 1), latitudes[j]!);
+      if (sample !== undefined && Number.isFinite(sample)) {
+        surfaceHeights[index] = sample;
+      } else {
+        validHeights ??= new Uint8Array(surfaceHeights.length).fill(1);
+        validHeights[index] = 0;
+      }
     }
   }
   const surfaceHeightAt = (i: number, j: number) =>
@@ -209,6 +219,7 @@ export const tessellatePatch = (
     offsets,
     uvs,
     scenePositions,
+    validHeights,
     bounds: orientedBoxOfPoints(scenePositions, axes),
     surfaceBounds: orientedBoxOfPoints(surfacePoints, axes),
     occludee: occludeeFromPositions(

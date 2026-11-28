@@ -1,4 +1,5 @@
 import { WGS84_A } from "./ellipsoid";
+import { readRgbaTile } from "./imagePixels";
 import { createLruCache } from "./lru";
 import { finiteAbove, integerAtLeast } from "./numeric";
 import { distanceToBox } from "./orientedBox";
@@ -31,7 +32,10 @@ export type RasterImage = {
 
 const WEB_MERCATOR_HALF = Math.PI * WGS84_A;
 
-export const rasterTileUrl = (source: RasterSource, tile: TileId): string => {
+export const rasterTileUrl = (
+  source: Pick<RasterSource, "template" | "scheme" | "matrixPrefix">,
+  tile: TileId,
+): string => {
   const { x, y, z } = tile;
   const count = 2 ** z;
   const span = (2 * WEB_MERCATOR_HALF) / count;
@@ -58,33 +62,16 @@ export const decodeRasterImage = async (
   tile: TileId,
   size: number,
 ): Promise<RasterImage> => {
-  const bitmap = await createImageBitmap(blob, {
-    colorSpaceConversion: "none",
-    premultiplyAlpha: "none",
-  });
-  try {
-    if (bitmap.width !== size || bitmap.height !== size) {
-      throw new Error(
-        `Raster tile ${tileKey(tile)} is ${bitmap.width} x ${bitmap.height}, expected ${size} x ${size}`,
-      );
+  const data = await readRgbaTile(blob, size);
+  const pixels = new Uint8Array(data.length);
+  for (let i = 0; i < data.length; i += 4) {
+    const alpha = data[i + 3]!;
+    for (let channel = 0; channel < 3; channel += 1) {
+      pixels[i + channel] = Math.round((data[i + channel]! * alpha) / 255);
     }
-    const canvas = new OffscreenCanvas(size, size);
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) throw new Error("Raster decode requires a 2D canvas");
-    ctx.drawImage(bitmap, 0, 0);
-    const data = ctx.getImageData(0, 0, size, size).data;
-    const pixels = new Uint8Array(data.length);
-    for (let i = 0; i < data.length; i += 4) {
-      const alpha = data[i + 3]!;
-      for (let channel = 0; channel < 3; channel += 1) {
-        pixels[i + channel] = Math.round((data[i + channel]! * alpha) / 255);
-      }
-      pixels[i + 3] = alpha;
-    }
-    return { tile, size, pixels };
-  } finally {
-    bitmap.close();
+    pixels[i + 3] = alpha;
   }
+  return { tile, size, pixels };
 };
 
 export const RASTER_GRID_SIDE = 4;
