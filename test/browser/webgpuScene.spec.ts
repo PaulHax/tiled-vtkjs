@@ -162,6 +162,74 @@ describe("WebGPU calibrated camera", () => {
   });
 });
 
+describe("WebGPU globe navigation", () => {
+  it("keeps the grabbed point under the cursor during a pan", async () => {
+    const page = await open("scenario=navigation&lon=5&lat=35&alt=160000");
+    try {
+      const frame = await settled(page);
+      const hit = page.locator("#hit");
+      const canvas = page.locator("#viewer canvas");
+      const readGround = async (x: number, y: number) => {
+        await canvas.click({ position: { x, y } });
+        const text = await hit.textContent();
+        const match = text?.match(/^Ground (-?[0-9.]+), (-?[0-9.]+)/);
+        expect(match).toBeTruthy();
+        return [Number(match![1]), Number(match![2])] as const;
+      };
+      const origin = await readGround(408, 255);
+      await page.mouse.move(408, 255);
+      await page.mouse.down();
+      await page.mouse.move(463, 291, { steps: 4 });
+      await page.mouse.up();
+      await settled(page, frame);
+      const moved = await readGround(463, 291);
+      expect(Math.abs(moved[0] - origin[0])).toBeLessThan(0.0002);
+      expect(Math.abs(moved[1] - origin[1])).toBeLessThan(0.0002);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("zooms from orbit to a centimeter above ground and back", async () => {
+    const page = await open("scenario=navigation&lon=0&lat=0&alt=20000000");
+    try {
+      await settled(page);
+      const status = page.locator("#navigation-status");
+      expect(await status.textContent()).toContain("Altitude 20000000.000 m");
+      await page.mouse.move(320, 240);
+      await page.mouse.wheel(0, -22500);
+      await page.getByText(/Altitude 0\.010 m/).waitFor();
+      expect(isBackground(rgb(await pixels(page), 340, 230))).toBe(false);
+      await page.mouse.wheel(0, 22500);
+      await page.getByText(/Altitude 20000000\.000 m/).waitFor();
+      const image = await pixels(page);
+      expect(isBackground(rgb(image, 320, 240))).toBe(false);
+      expect(isBackground(rgb(image, 20, 20))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("keeps the horizon level across successive orbits", async () => {
+    const page = await open("scenario=navigation&lon=-30&lat=55&alt=1000000");
+    try {
+      let frame = await settled(page);
+      for (const dx of [95, -130, 61]) {
+        await page.mouse.move(320, 240);
+        await page.mouse.down({ button: "right" });
+        await page.mouse.move(320 + dx, 168, { steps: 3 });
+        await page.mouse.up({ button: "right" });
+        frame = await settled(page, frame);
+        const status = await page.locator("#navigation-status").textContent();
+        expect(status).toMatch(/Roll 0\.000 deg/);
+        expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(false);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("WebGPU startup", () => {
   it.each(["missing API", "missing adapter"] as const)(
     "shows a visible error for a %s",
