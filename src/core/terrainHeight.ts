@@ -13,6 +13,7 @@ import {
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
+import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfaceNode } from "./surfaceSelection";
 import { latitudeToMercatorY, tileKey, type TileId } from "./webMercator";
 
@@ -155,6 +156,7 @@ export const createTerrainSurfaceSource = (
   const decoded = createLruCache<string, ElevationTile | null>({
     maxBytes: 16 * 1024 * 1024,
   });
+  const reading = new Set<string>();
   const dataError = (tile: TileId) =>
     finestError *
     2 ** Math.max(0, maxZoom - tile.z) *
@@ -180,6 +182,7 @@ export const createTerrainSurfaceSource = (
       },
     });
   return {
+    shouldRetry: retryTileResponse,
     describe(tile) {
       const key = tileKey(tile);
       const saved = metadata.get(key);
@@ -230,58 +233,76 @@ export const createTerrainSurfaceSource = (
         const entry = todo[index];
         if (!entry) return mesh;
         const [key, id] = entry;
-        const cached = decoded.get(key);
-        if (cached !== undefined) {
+        const nextFromCache = (cached: ElevationTile | null) => {
           if (cached) samples.set(key, cached);
           return cached || index !== 0 ? read(index + 1) : mesh;
-        }
+        };
+        const cached = decoded.get(key);
+        if (cached !== undefined) return nextFromCache(cached);
         return {
           lane: "network",
+          // Neighbors can be requested by several geometry patches. Wait for
+          // an in-flight decode without reserving a network or worker slot.
+          ready: () => !reading.has(key),
           async start(signal) {
-            let response: Response;
+            const finished = decoded.get(key);
+            if (finished !== undefined)
+              return { next: nextFromCache(finished) };
+            reading.add(key);
+            let decoding = false;
             try {
-              response = await fetch(rasterTileUrl(source, id), { signal });
-            } catch (error) {
-              signal.throwIfAborted();
-              if (index === 0) throw error;
-              return { next: read(index + 1) };
-            }
-            if (response.status === 404) {
-              decoded.set(key, null, 1);
-              return { next: index === 0 ? mesh : read(index + 1) };
-            }
-            if (!response.ok) {
-              if (index === 0)
-                throw new Error(
-                  `Elevation ${key} returned HTTP ${response.status}`,
-                );
-              return { next: read(index + 1) };
-            }
-            const body = await response.blob();
-            return {
-              next: {
-                lane: "compute",
-                async start(signal) {
-                  let elevation: ElevationTile;
-                  try {
-                    elevation = await decodeElevationTile(
-                      body,
-                      id,
-                      size,
-                      source.encoding,
-                      source.noDataAlpha,
-                    );
-                  } catch (error) {
-                    if (index === 0) throw error;
+              let response: Response;
+              try {
+                response = await fetch(rasterTileUrl(source, id), { signal });
+              } catch (error) {
+                signal.throwIfAborted();
+                if (index === 0) throw error;
+                return { next: read(index + 1) };
+              }
+              if (response.status === 404) {
+                decoded.set(key, null, 1);
+                return { next: index === 0 ? mesh : read(index + 1) };
+              }
+              if (!response.ok) {
+                if (index === 0)
+                  throw new TileResponseError(
+                    `Elevation ${key}`,
+                    response.status,
+                  );
+                return { next: read(index + 1) };
+              }
+              const body = await response.blob();
+              decoding = true;
+              return {
+                next: {
+                  lane: "compute",
+                  release: () => {
+                    reading.delete(key);
+                  },
+                  async start(signal) {
+                    let elevation: ElevationTile;
+                    try {
+                      elevation = await decodeElevationTile(
+                        body,
+                        id,
+                        size,
+                        source.encoding,
+                        source.noDataAlpha,
+                      );
+                    } catch (error) {
+                      if (index === 0) throw error;
+                      return { next: read(index + 1) };
+                    }
+                    signal.throwIfAborted();
+                    decoded.set(key, elevation, elevation.heights.byteLength);
+                    samples.set(key, elevation);
                     return { next: read(index + 1) };
-                  }
-                  signal.throwIfAborted();
-                  decoded.set(key, elevation, elevation.heights.byteLength);
-                  samples.set(key, elevation);
-                  return { next: read(index + 1) };
+                  },
                 },
-              },
-            };
+              };
+            } finally {
+              if (!decoding) reading.delete(key);
+            }
           },
         };
       };

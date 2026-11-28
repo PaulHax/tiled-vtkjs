@@ -576,24 +576,47 @@ describe("WebGPU decoded terrain", () => {
     });
     const origin = sceneFrame().origin;
     const boundary = tileContaining(origin.longitude, origin.latitude, 16).x;
+    const active = new Set<string>();
+    const overlaps = new Set<string>();
+    let rootAttempts = 0;
+    let rootRetried!: () => void;
+    const retry = new Promise<void>((resolve) => {
+      rootRetried = resolve;
+    });
     try {
       await page.route(
         "**/webgpu-fixtures/terrain/seam.png?**",
         async (route) => {
           const tile = new URL(route.request().url()).searchParams;
-          const split = Math.floor(
-            boundary / 2 ** (16 - Number(tile.get("z"))),
-          );
-          const side = Number(tile.get("x")) < split ? "left" : "right";
-          const response = await route.fetch({
-            url: `${server.origin}/webgpu-fixtures/terrain/${side}.png`,
-          });
-          await route.fulfill({ response });
+          const key = tile.toString();
+          if (active.has(key)) overlaps.add(key);
+          active.add(key);
+          try {
+            if (tile.get("z") === "0") {
+              rootAttempts += 1;
+              if (rootAttempts === 1) {
+                await route.fulfill({ status: 503 });
+                return;
+              }
+              rootRetried();
+            }
+            const split = Math.floor(
+              boundary / 2 ** (16 - Number(tile.get("z"))),
+            );
+            const side = Number(tile.get("x")) < split ? "left" : "right";
+            const response = await route.fetch({
+              url: `${server.origin}/webgpu-fixtures/terrain/${side}.png`,
+            });
+            await route.fulfill({ response });
+          } finally {
+            active.delete(key);
+          }
         },
       );
       await page.goto(
         `${server.origin}/webgpu/index.html?scenario=terrain&dem=seam`,
       );
+      await retry;
       await page.getByText("Terrain z16", { exact: true }).waitFor();
       const image = await pixels(page);
       for (const x of [319, 320, 321]) {
@@ -604,6 +627,8 @@ describe("WebGPU decoded terrain", () => {
         const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
         expect(Math.abs(height - 20)).toBeLessThan(0.75);
       }
+      expect(rootAttempts).toBe(2);
+      expect([...overlaps]).toEqual([]);
     } finally {
       await page.close();
     }
