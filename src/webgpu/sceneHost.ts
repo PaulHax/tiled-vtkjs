@@ -6,7 +6,7 @@ import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configurati
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
 import type { RenderLayer } from "../core/renderLayer";
-import type { SceneCamera } from "../core/sceneCamera";
+import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
 import {
   createSubmissionScheduler,
   type SubmissionScheduler,
@@ -38,8 +38,6 @@ export type SceneHost = {
 };
 
 type Api = Record<string, any>;
-
-const RAD_TO_DEG = 180 / Math.PI;
 
 export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const renderWindow = vtkRenderWindow.newInstance();
@@ -102,7 +100,21 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       z + c.forward[2],
     );
     vtkCamera.setViewUp(c.up[0], c.up[1], c.up[2]);
-    vtkCamera.setViewAngle(c.verticalFov * RAD_TO_DEG);
+    const [width, height] = c.viewportCssPx;
+    const [left, top, imageWidth, imageHeight] = c.projection.viewport;
+    renderer.setViewport(
+      left / width,
+      1 - (top + imageHeight) / height,
+      (left + imageWidth) / width,
+      1 - top / height,
+    );
+
+    // vtk.js accepts an explicit matrix in GL clip space and remaps its depth
+    // to reversed Z. Convert the infinite projection's depth row back for it.
+    const projection = projectionMatrix(c);
+    projection[10] = -1;
+    projection[14] = -2 * c.near;
+    vtkCamera.setExplicitProjectionMatrix(projection);
     // WebGPU's perspective has no far plane, so far only feeds vtk.js's
     // stabilized center, placed halfway between near and far and moved once
     // it drifts 20 clipping ranges away. A far of twice the near plane keeps

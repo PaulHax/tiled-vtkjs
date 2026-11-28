@@ -136,6 +136,32 @@ describe("WebGPU scene precision 1 cm above ground, 2,000 km from the origin", (
   );
 });
 
+describe("WebGPU calibrated camera", () => {
+  it("renders and picks an off-center marker inside the image viewport", async () => {
+    const page = await open("scenario=calibrated");
+    try {
+      await settled(page);
+      const image = await pixels(page);
+      // Native pixel (500, 88) scaled to the 480 x 320 viewport at (80, 80).
+      expect(isBlue(rgb(image, 330, 124))).toBe(true);
+      expect(isBlue(rgb(image, 350, 124))).toBe(false);
+      expect(isBlue(rgb(image, 330, 136))).toBe(false);
+      expect(isBackground(rgb(image, 330, 90))).toBe(false);
+      expect(isBackground(rgb(image, 330, 70))).toBe(true);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 330, y: 124 } });
+      expect(await page.locator("#hit").textContent()).toBe("Picked marker");
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 350, y: 124 } });
+      expect(await page.locator("#hit").textContent()).toBe("No marker");
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("WebGPU startup", () => {
   it.each(["missing API", "missing adapter"] as const)(
     "shows a visible error for a %s",

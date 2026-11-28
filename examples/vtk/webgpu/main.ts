@@ -2,7 +2,12 @@ import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
-import type { SceneCamera } from "../../../src/core/sceneCamera";
+import type { Vec3 } from "../../../src/core/geometry";
+import {
+  lookAt,
+  rayThroughCssPixel,
+  type SceneCamera,
+} from "../../../src/core/sceneCamera";
 import { geodeticToScene } from "../../../src/core/sceneFrame";
 import {
   tessellatePatch,
@@ -24,6 +29,7 @@ import {
   globeCamera,
   precisionScene,
   SEGMENTS,
+  VIEWPORT,
   sceneFrame,
   tileColor,
   tileKey,
@@ -64,6 +70,22 @@ const split = (id: string, patch: SurfacePatch): SurfaceEntry => ({
   checks: 0,
 });
 
+const addStockQuad = (
+  corners: readonly Vec3[],
+  color: readonly [number, number, number, number],
+) => {
+  const poly = vtkPolyData.newInstance();
+  poly.getPoints().setData(Float64Array.from(corners.flat()), 3);
+  poly.getPolys().setData(Uint32Array.of(4, 0, 1, 2, 3));
+  const mapper = vtkMapper.newInstance();
+  mapper.setInputData(poly);
+  const actor = vtkActor.newInstance();
+  actor.setMapper(mapper);
+  actor.getProperty().setColor(color[0], color[1], color[2]);
+  actor.getProperty().setLighting(false);
+  host.renderer.addActor(actor);
+};
+
 let stockAdded = false;
 const addStockQuads = (tile: TileId) => {
   if (stockAdded) return;
@@ -90,17 +112,62 @@ const addStockQuads = (tile: TileId) => {
       g(east, span),
       g(west, span),
     ];
-    const poly = vtkPolyData.newInstance();
-    poly.getPoints().setData(Float64Array.from(corners.flat()), 3);
-    poly.getPolys().setData(Uint32Array.of(4, 0, 1, 2, 3));
-    const mapper = vtkMapper.newInstance();
-    mapper.setInputData(poly);
-    const actor = vtkActor.newInstance();
-    actor.setMapper(mapper);
-    actor.getProperty().setColor(color[0], color[1], color[2]);
-    actor.getProperty().setLighting(false);
-    host.renderer.addActor(actor);
+    addStockQuad(corners, color);
   }
+};
+
+const calibratedScene = (): SceneCamera => {
+  const cameraOptions = {
+    viewportCssPx: VIEWPORT,
+    calibration: {
+      viewportCssPx: [80, 80, 480, 320] as const,
+      imageSizePx: [960, 640] as const,
+      fx: 1000,
+      fy: 660,
+      cx: 300,
+      cy: 220,
+    },
+  };
+  const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], cameraOptions);
+  if (!stockAdded) {
+    stockAdded = true;
+    addStockQuad(
+      [
+        [-3, -3, -0.1],
+        [3, -3, -0.1],
+        [3, 3, -0.1],
+        [-3, 3, -0.1],
+      ],
+      RED,
+    );
+    addStockQuad(
+      [
+        [0.34, 0.34, 0],
+        [0.46, 0.34, 0],
+        [0.46, 0.46, 0],
+        [0.34, 0.46, 0],
+      ],
+      BLUE,
+    );
+    container.addEventListener("click", (event) => {
+      const rect = container.getBoundingClientRect();
+      const ray = rayThroughCssPixel(
+        camera,
+        event.clientX - rect.left,
+        event.clientY - rect.top,
+      );
+      const t = -ray.origin[2] / ray.direction[2];
+      const x = ray.origin[0] + ray.direction[0] * t;
+      const y = ray.origin[1] + ray.direction[1] * t;
+      const hit = document.querySelector<HTMLOutputElement>("#hit")!;
+      hit.value =
+        x >= 0.34 && x <= 0.46 && y >= 0.34 && y <= 0.46
+          ? "Picked marker"
+          : "No marker";
+      hit.hidden = false;
+    });
+  }
+  return camera;
 };
 
 const frame = sceneFrame();
@@ -123,6 +190,9 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
+  if (scenario === "calibrated") {
+    return { camera: calibratedScene(), entries: [], report: {} };
+  }
   if (scenario === "replacement") {
     const { patch, camera } = precisionScene(19, 0);
     const height = hashNumber("height", 0);
