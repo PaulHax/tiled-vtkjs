@@ -366,6 +366,159 @@ export async function playcanvasViewer(config) {
   };
 }
 
+export async function webGpuRasterViewer(config) {
+  const {
+    WGS84_A,
+    createSceneFrame,
+    createSceneHost,
+    createSurfaceLayer,
+    createSurfaceMember,
+    geodeticFromDegrees,
+    geodeticToScene,
+    lookAt,
+  } = await import("tiled-vtkjs/webgpu");
+  const element = container();
+  const frame = createSceneFrame(
+    geodeticFromDegrees(...config.camera.center, 0),
+  );
+  const segments = 32;
+  const capacity = 256;
+  const rasterCapacity = 64;
+  const tileSize = 256;
+  let dirty = true;
+  let rendering = false;
+  let error;
+  let report;
+  let targetCamera;
+  const scheduleRender = () => {
+    dirty = true;
+  };
+  const host = createSceneHost({
+    container: element,
+    background: config.background.map((channel) => channel / 255),
+    scheduleRender,
+  });
+  const layer = createSurfaceLayer({
+    memory: host.memory,
+    renderer: host.renderer,
+    device: host.device,
+    submissions: host.submissions,
+    segments,
+    capacity,
+    rasterLayers: [{ tileSize, capacity: rasterCapacity }],
+  });
+  const maxZoom = config.maxZoom ?? 4;
+  const surface = createSurfaceMember(host.memberContext(), {
+    frame,
+    geometry: { segments },
+    maximumPatches: capacity,
+    maximumZoom: maxZoom + 2,
+    rendererBytes: layer.capacityBytes(),
+    rasterLayers: [
+      {
+        template: decodeURI(config.url),
+        tileSize,
+        maxZoom,
+        maximumTiles: rasterCapacity,
+        levelRule: "nearest",
+        texelUnits: "css",
+      },
+    ],
+  });
+  const color = [...config.background.map((channel) => channel / 255), 1];
+  host.addMember(surface, layer, ({ drawn, rasterLayers }) => {
+    layer.setEntries(
+      drawn.map((patch) => ({
+        id: `${patch.tile.z}/${patch.tile.x}/${patch.tile.y}`,
+        patch,
+        colorA: color,
+        colorB: color,
+        split: 0,
+        checks: 0,
+      })),
+      rasterLayers,
+    );
+  });
+  const canvas = () => element.querySelector("canvas");
+  const captured = config.coverage
+    ? new OffscreenCanvas(
+        innerWidth * devicePixelRatio,
+        innerHeight * devicePixelRatio,
+      )
+    : undefined;
+  const copy = captured?.getContext("2d");
+  return {
+    canvas,
+    captureSource: captured ? () => captured : undefined,
+    graphicsInfo: () => host.adapterInfo(),
+    pose({ center, zoom }) {
+      const ground = geodeticFromDegrees(...center, 0);
+      // Match MapLibre's Mercator center scale and perspective focal length.
+      const focal = innerHeight * 1.5;
+      const metersPerPixel =
+        (2 * Math.PI * WGS84_A * Math.cos(ground.latitude)) / (512 * 2 ** zoom);
+      const eye = geodeticToScene(frame, {
+        ...ground,
+        height: focal * metersPerPixel,
+      });
+      const target = geodeticToScene(frame, ground);
+      const north = geodeticToScene(frame, {
+        ...ground,
+        latitude: ground.latitude + 1e-7,
+      });
+      targetCamera = lookAt(
+        eye,
+        target,
+        north.map((value, i) => value - target[i]),
+        {
+          viewportCssPx: [innerWidth, innerHeight],
+          devicePixelRatio,
+          verticalFov: 2 * Math.atan(1 / 3),
+        },
+      );
+      host.setCamera(targetCamera);
+    },
+    draw() {
+      if (rendering || !dirty) return;
+      dirty = false;
+      rendering = true;
+      void host
+        .renderFrame()
+        .then(async (result) => {
+          if (copy) copy.putImageData(await host.readColorPixels(), 0, 0);
+          report = result;
+        })
+        .catch((reason) => {
+          error = reason;
+        })
+        .finally(() => {
+          rendering = false;
+        });
+    },
+    stats() {
+      if (error) throw error;
+      const presented = layer.presentedFrame();
+      const drawn = presented?.entries ?? [];
+      const zooms = drawn.flatMap(({ rasterTile }) =>
+        rasterTile ? [rasterTile.z] : [],
+      );
+      return {
+        ready: Boolean(report && zooms.length),
+        settled:
+          !rendering &&
+          presented?.camera === targetCamera &&
+          !report?.uploadsPending &&
+          !surface.drawSet().rasterPending &&
+          zooms.length > 0,
+        drawnTiles: drawn.length,
+        residentBytes: report?.residentBytes,
+        paints: report?.frame,
+        rasterZoom: zooms.length ? Math.min(...zooms) : undefined,
+      };
+    },
+  };
+}
+
 export async function mapLibreViewer(config) {
   const { Map, setWorkerUrl } = await import("maplibre-gl");
   setWorkerUrl("/maplibre/maplibre-gl-worker.mjs");
@@ -574,6 +727,7 @@ export const viewers = {
   spark: threeViewer,
   potree: threeViewer,
   playcanvas: playcanvasViewer,
+  "tiled-vtkjs-webgpu": webGpuRasterViewer,
   maplibre: mapLibreViewer,
   openlayers: cogViewer,
 };

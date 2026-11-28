@@ -10,7 +10,7 @@ The benchmark gives each viewer an explicit camera path and serves local assets 
 | Point clouds           | `tiled-vtkjs-points`, `three-tiles-point-tiles`, `cesium-point-tiles`, `deck-tiles-point-tiles`  | Same points, colors and additive octree. tiled-vtkjs reads native COPC ranges. The other viewers read uncompressed PNTS tiles.            |
 | Potree                 | `potree-points`                                                                                  | Separate generated Potree 2 fixture.                                                                                                      |
 | Native splat LOD       | `spark-splats`, `playcanvas-splats`                                                              | Shared source splats. Spark generates LOD from PLY in the smoke case and accepts paged RAD in custom cases. PlayCanvas uses Streamed SOG. |
-| Raster zoom            | `maplibre-raster`, `openlayers-cog`                                                              | XYZ raster tiles and an internally tiled COG with overviews. OpenLayers reads the COG by byte range.                                      |
+| Raster zoom            | `tiled-vtkjs-webgpu-raster`, `maplibre-raster`, `openlayers-cog`                                 | XYZ raster tiles and an internally tiled COG with overviews. OpenLayers reads the COG by byte range.                                      |
 
 The [Svirnas roof comparison](./svirnas/README.md) includes matched crops, repeated close-up scores and the recorded camera path used to measure time to detail.
 
@@ -33,6 +33,14 @@ npm --prefix test/reference-viewers run bench -- \
 npm --prefix test/reference-viewers run bench -- \
   --coverage --latency 40 --case tiled-vtkjs-gaussian-tiles --out artifacts/reference-coverage
 ```
+
+The WebGPU and MapLibre XYZ cases use the same asset paths, source zoom range,
+and camera route. The WebGPU camera matches the Mercator center scale while
+drawing an ellipsoid. For an imagery comparison away from the globe outline,
+use a local zoom range and compare settled screenshots at the same source
+zoom. The WebGPU coverage pass reads the resolved color attachment, and the
+hardware run records and checks the WebGPU adapter as well as the WebGL
+renderer for their respective cases.
 
 The trace first approaches from the coarse view, then reverses zoom on the same page with the viewer's caches warm. It also oscillates near an LOD boundary and orbits at fixed distance. Thresholds vary by asset and renderer. Adjust a capture's camera keyframes to cross the intended boundary. Browser HTTP caching is disabled by the asset server so the warm test measures the viewer's own reuse. The server applies delay and transfer pacing per request.
 
