@@ -18,6 +18,7 @@ export {
   geodeticFromDegrees,
   type Geodetic,
 } from "../core/ellipsoid";
+export { decodeGeoidGrid, type GeoidGrid } from "../core/geoidGrid";
 export type { Vec3 } from "../core/geometry";
 export type {
   FrameContext,

@@ -227,6 +227,38 @@ describe("WebGPU decoded terrain", () => {
       }
     },
   );
+  it("converts orthometric DEM samples before drawing and picking terrain", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await page.route("**/fixture-geoid.pgm", (route) => {
+        const header = Buffer.from(
+          "P5\n# Offset -100\n# Scale 0.5\n4 3\n65535\n",
+        );
+        const samples = [
+          280, 280, 280, 280, 240, 240, 240, 240, 200, 200, 200, 200,
+        ];
+        const raster = Buffer.alloc(samples.length * 2);
+        samples.forEach((value, i) => raster.writeUInt16BE(value, i * 2));
+        return route.fulfill({ body: Buffer.concat([header, raster]) });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=terrain&dem=ridge&markerHeight=60&geoid=fixture-geoid.pgm`,
+      );
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const center = rgb(await pixels(page), 320, 240);
+      expect(isBackground(center)).toBe(false);
+      expect(isBlue(center)).toBe(false);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 320, y: 240 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground 78.39 m");
+    } finally {
+      await page.close();
+    }
+  });
+
   it("exaggerates the drawn ridge and reports its canonical height", async () => {
     const fixture = "scenario=terrain&dem=ridge&markerHeight=60";
     const flat = await open(fixture);
