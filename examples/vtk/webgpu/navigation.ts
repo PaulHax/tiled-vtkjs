@@ -24,7 +24,7 @@ export const installGlobeNavigation = (options: Options) => {
     frame,
     pick: (view, x, y) =>
       layer.presentedFrame()?.camera === view
-        ? layer.pick(x, y)?.scenePoint
+        ? layer.pick(x, y)?.drawnPoint
         : undefined,
   });
   const pointer = (event: MouseEvent): readonly [number, number] => {
