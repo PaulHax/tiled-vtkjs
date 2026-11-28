@@ -12,11 +12,38 @@ export type SceneCamera = {
   readonly forward: Vec3;
   /** Unit, orthogonal to `forward`. */
   readonly up: Vec3;
-  readonly verticalFov: number;
+  /** Full canvas size, including any letterbox or pillarbox. */
   readonly viewportCssPx: readonly [number, number];
+  readonly projection: CameraProjection;
   readonly devicePixelRatio: number;
   /** Near plane in meters. With reversed Z and no far plane it can stay tiny. */
   readonly near: number;
+};
+
+/** An image rect in canvas CSS pixels. Its origin is at the upper left. */
+export type ImageViewport = readonly [
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+];
+
+type Intrinsics = {
+  readonly fx: number;
+  readonly fy: number;
+  readonly cx: number;
+  readonly cy: number;
+};
+
+type CameraProjection = Intrinsics & {
+  /** Focal lengths and principal point are in CSS pixels within this rect. */
+  readonly viewport: ImageViewport;
+};
+
+export type CameraCalibration = Intrinsics & {
+  /** Native image size for the supplied calibration, in image pixels. */
+  readonly imageSizePx: readonly [number, number];
+  readonly viewportCssPx: ImageViewport;
 };
 
 export const DEFAULT_NEAR = 0.001;
@@ -41,6 +68,47 @@ export type LookAtOptions = {
   readonly viewportCssPx: readonly [number, number];
   readonly devicePixelRatio?: number;
   readonly near?: number;
+  readonly calibration?: CameraCalibration;
+};
+
+const cameraProjection = (options: LookAtOptions): CameraProjection => {
+  const [canvasWidth, canvasHeight] = options.viewportCssPx;
+  const calibration = options.calibration;
+  if (!calibration) {
+    const focal =
+      canvasHeight / (2 * Math.tan((options.verticalFov ?? Math.PI / 3) / 2));
+    return {
+      viewport: [0, 0, canvasWidth, canvasHeight],
+      fx: focal,
+      fy: focal,
+      cx: canvasWidth / 2,
+      cy: canvasHeight / 2,
+    };
+  }
+  const {
+    viewportCssPx: viewport,
+    imageSizePx: [imageWidth, imageHeight],
+    fx,
+    fy,
+    cx,
+    cy,
+  } = calibration;
+  const [x, y, width, height] = viewport;
+  if (
+    ![x, y, width, height, imageWidth, imageHeight, fx, fy, cx, cy].every(
+      Number.isFinite,
+    ) ||
+    Math.min(width, height, imageWidth, imageHeight, fx, fy) <= 0 ||
+    x < 0 ||
+    y < 0 ||
+    x + width > canvasWidth ||
+    y + height > canvasHeight
+  ) {
+    throw new RangeError("invalid camera calibration or image viewport");
+  }
+  const sx = width / imageWidth;
+  const sy = height / imageHeight;
+  return { viewport, fx: fx * sx, fy: fy * sy, cx: cx * sx, cy: cy * sy };
 };
 
 export const lookAt = (
@@ -58,8 +126,8 @@ export const lookAt = (
     eye,
     forward,
     up: normalize(cross(normalize(right), forward)),
-    verticalFov: options.verticalFov ?? Math.PI / 3,
     viewportCssPx: options.viewportCssPx,
+    projection: cameraProjection(options),
     devicePixelRatio: options.devicePixelRatio ?? 1,
     near: options.near ?? DEFAULT_NEAR,
   };
@@ -68,15 +136,15 @@ export const lookAt = (
 export const cameraRight = (camera: SceneCamera): Vec3 =>
   cross(camera.forward, camera.up);
 
-const tangents = (camera: SceneCamera) => {
-  const tanV = Math.tan(camera.verticalFov / 2);
-  const [w, h] = camera.viewportCssPx;
-  return { tanV, tanH: (tanV * w) / h };
-};
-
 /** Four side planes and the near plane. There is no far plane. */
 export const cullingPlanes = (camera: SceneCamera): Plane[] => {
-  const { tanV, tanH } = tangents(camera);
+  const {
+    viewport: [, , width, height],
+    fx,
+    fy,
+    cx,
+    cy,
+  } = camera.projection;
   const right = cameraRight(camera);
   const plane = (normal: Vec3): Plane => {
     const n = normalize(normal);
@@ -87,10 +155,10 @@ export const cullingPlanes = (camera: SceneCamera): Plane[] => {
     d: -dot(camera.forward, camera.eye) - camera.near,
   };
   return [
-    plane(add(right, scale(camera.forward, tanH))),
-    plane(add(scale(right, -1), scale(camera.forward, tanH))),
-    plane(add(camera.up, scale(camera.forward, tanV))),
-    plane(add(scale(camera.up, -1), scale(camera.forward, tanV))),
+    plane(add(right, scale(camera.forward, cx / fx))),
+    plane(add(scale(right, -1), scale(camera.forward, (width - cx) / fx))),
+    plane(add(camera.up, scale(camera.forward, (height - cy) / fy))),
+    plane(add(scale(camera.up, -1), scale(camera.forward, cy / fy))),
     nearPlane,
   ];
 };
@@ -102,16 +170,21 @@ export const rayThroughCssPixel = (
   cssX: number,
   cssY: number,
 ): Ray => {
-  const { tanV, tanH } = tangents(camera);
-  const [w, h] = camera.viewportCssPx;
-  const x = (2 * cssX) / w - 1;
-  const y = 1 - (2 * cssY) / h;
+  const {
+    viewport: [left, top],
+    fx,
+    fy,
+    cx,
+    cy,
+  } = camera.projection;
+  const x = (cssX - left - cx) / fx;
+  const y = (top + cy - cssY) / fy;
   return {
     origin: camera.eye,
     direction: normalize(
       add(
         camera.forward,
-        add(scale(cameraRight(camera), x * tanH), scale(camera.up, y * tanV)),
+        add(scale(cameraRight(camera), x), scale(camera.up, y)),
       ),
     ),
   };
@@ -125,11 +198,17 @@ export const projectToCssPx = (
   const v = sub(p, camera.eye);
   const depth = dot(v, camera.forward);
   if (!(depth > 0)) return null;
-  const { tanV, tanH } = tangents(camera);
-  const [w, h] = camera.viewportCssPx;
-  const ndcX = dot(v, cameraRight(camera)) / (depth * tanH);
-  const ndcY = dot(v, camera.up) / (depth * tanV);
-  return [((ndcX + 1) / 2) * w, ((1 - ndcY) / 2) * h];
+  const {
+    viewport: [left, top],
+    fx,
+    fy,
+    cx,
+    cy,
+  } = camera.projection;
+  return [
+    left + cx + (fx * dot(v, cameraRight(camera))) / depth,
+    top + cy - (fy * dot(v, camera.up)) / depth,
+  ];
 };
 
 /** Screen-space size in CSS pixels of a world-space error at a distance. */
@@ -138,8 +217,8 @@ export const projectedErrorCssPx = (
   error: number,
   distance: number,
 ): number =>
-  (error * camera.viewportCssPx[1]) /
-  (2 * Math.tan(camera.verticalFov / 2) * Math.max(distance, camera.near));
+  (error * Math.max(camera.projection.fx, camera.projection.fy)) /
+  Math.max(distance, camera.near);
 
 /**
  * Column-major world-to-view rotation with no translation. Drawables add their
@@ -171,20 +250,24 @@ export const viewRotationMatrix = (camera: SceneCamera): Float32Array => {
 
 /** Column-major reversed-Z projection with an infinite far plane. */
 export const projectionMatrix = (camera: SceneCamera): Float32Array => {
-  const { tanV } = tangents(camera);
-  const [w, h] = camera.viewportCssPx;
-  const f = 1 / tanV;
+  const {
+    viewport: [, , width, height],
+    fx,
+    fy,
+    cx,
+    cy,
+  } = camera.projection;
   return Float32Array.of(
-    f / (w / h),
+    (2 * fx) / width,
     0,
     0,
     0,
     0,
-    f,
+    (2 * fy) / height,
     0,
     0,
-    0,
-    0,
+    1 - (2 * cx) / width,
+    (2 * cy) / height - 1,
     0,
     -1,
     0,
