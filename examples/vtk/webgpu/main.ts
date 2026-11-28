@@ -145,7 +145,9 @@ const host = createSceneHost({
   memory,
   translucency: showSourceOver || showSplats ? "source-over" : undefined,
   // One geometry upload per frame leaves intermediate frames to inspect.
-  maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
+  maxUploadBytesPerFrame:
+    Number(params.get("uploadSlice")) ||
+    (coverageTransition ? 30_000 : undefined),
   scheduleRender:
     streamedSurface ||
     showRaster ||
@@ -218,18 +220,51 @@ const addStockQuad = (
   const actor = vtkActor.newInstance();
   actor.setMapper(mapper);
   actor.getProperty().setColor(color[0], color[1], color[2]);
+  actor.getProperty().setOpacity(color[3]);
   actor.getProperty().setLighting(false);
   host.renderer.addActor(actor);
+  return actor;
 };
 
-const setupSourceOver = (): SceneCamera => {
+const setupSourceOver = () => {
+  const crossing = params.get("crossing") === "1";
+  const mesh = crossing
+    ? addStockQuad(
+        [
+          [-1, -0.5, -0.4],
+          [1, -0.5, 0.4],
+          [1, 0.5, 0.4],
+          [-1, 0.5, -0.4],
+        ],
+        [1, 0, 0, 0.5],
+      )
+    : undefined;
+  const points = crossing
+    ? [-0.5, -0.25, 0, 0.5, -0.25, 0, 0.5, 0.25, 0]
+    : [-0.5, 0, 0, 0.5, 0, 0];
+  const ridge: Vec3[] = crossing
+    ? [
+        [0.2, 0.08, 0.1],
+        [0.8, 0.08, 0.1],
+        [0.8, 0.5, 0.1],
+        [0.2, 0.5, 0.1],
+      ]
+    : [
+        [0.25, -0.25, 0.5],
+        [0.75, -0.25, 0.5],
+        [0.75, 0.25, 0.5],
+        [0.25, 0.25, 0.5],
+      ];
+  addStockQuad(ridge, [0, 1, 0, 1]);
   const source = vtkPolyData.newInstance();
-  source.getPoints().setData(Float32Array.of(-0.5, 0, 0, 0.5, 0, 0), 3);
+  source.getPoints().setData(Float32Array.from(points), 3);
   source.getPointData().addArray(
     vtkDataArray.newInstance({
       name: "rgba",
       numberOfComponents: 4,
-      values: Float32Array.of(0, 0, 1, 0.5, 0, 0, 1, 0.5),
+      values: Float32Array.from(
+        Array.from({ length: points.length / 3 }, () => [0, 0, 1, 0.5]).flat(),
+      ),
     }),
   );
   const mapper = vtkPointGaussianMapper.newInstance({
@@ -238,22 +273,23 @@ const setupSourceOver = (): SceneCamera => {
     scaleFactor: 0.08,
   });
   mapper.setInputData(source);
-  const actor = vtkActor.newInstance();
-  actor.setMapper(mapper);
-  actor.setForceTranslucent(true);
-  host.renderer.addActor(actor);
-  addStockQuad(
-    [
-      [0.25, -0.25, 0.5],
-      [0.75, -0.25, 0.5],
-      [0.75, 0.25, 0.5],
-      [0.25, 0.25, 0.5],
-    ],
-    [0, 1, 0, 1],
-  );
-  return withCalibration(
-    lookAt([0, 0, 4], [0, 0, 0], [0, 1, 0], cameraOptions),
-  );
+  const splats = vtkActor.newInstance();
+  splats.setMapper(mapper);
+  splats.setForceTranslucent(true);
+  host.renderer.addActor(splats);
+  let meshLast = false;
+  return {
+    camera: withCalibration(
+      lookAt([0, 0, 4], [0, 0, 0], [0, 1, 0], cameraOptions),
+    ),
+    setMeshLast(last: boolean) {
+      if (!mesh || meshLast === last) return;
+      meshLast = last;
+      const actor = last ? mesh : splats;
+      host.renderer.removeActor(actor);
+      host.renderer.addActor(actor);
+    },
+  };
 };
 
 let stockAdded = false;
@@ -377,7 +413,7 @@ if (
 }
 
 const frame = sceneFrame();
-const sourceOverCamera = showSourceOver ? setupSourceOver() : undefined;
+const sourceOver = showSourceOver ? setupSourceOver() : undefined;
 const assetSite =
   showMesh && params.has("meshLon") && params.has("meshLat")
     ? geodeticFromDegrees(
@@ -477,6 +513,7 @@ const { mesh, splats } =
               "/splat-fixture",
               createGaussianContentAdapterFactory({
                 backend: "webgpu",
+                getWebGpuDevice: host.webGpuDevice,
                 createSortBackend: (onIdleFailure) =>
                   createGaussianSortWorkerBackend(
                     new Worker(
@@ -976,8 +1013,9 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
+  sourceOver?.setMeshLast(hashNumber("meshLast", 0) === 1);
   const fixtureCamera =
-    sourceOverCamera ??
+    sourceOver?.camera ??
     (showSite
       ? useTerrainSensor
         ? terrainSensorCamera

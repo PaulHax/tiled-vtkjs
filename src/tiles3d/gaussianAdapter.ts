@@ -3,6 +3,8 @@
 import vtkDataArray from "@kitware/vtk.js/Common/Core/DataArray";
 import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
+import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
+import { TUPLE_BYTES } from "@kitware/vtk.js/Rendering/WebGPU/GaussianPageStorage";
 import vtkPointGaussianMapper, {
   type PreparedPointTextures,
 } from "@kitware/vtk.js/Rendering/Core/PointGaussianMapper";
@@ -45,6 +47,7 @@ import {
   type MeshAdapterStats,
 } from "./meshAdapter";
 import { pickGaussian } from "./gaussianPicking";
+import { createWebGpuGaussianPages } from "./webgpuGaussianPages";
 import { collectContentBuffers } from "./decode/transfer";
 import {
   createGaussianSortController,
@@ -110,6 +113,8 @@ export type GaussianContentAdapterFactoryOptions = {
   maximumVisibleSplats?: number;
   resourceBudgetBytes?: number;
   getOpenGLRenderWindow?: TileContentAdapterOptions["getOpenGLRenderWindow"];
+  /** The vtk.js device wrapper for the view that draws this renderer. */
+  getWebGpuDevice?: () => { isA(className: string): boolean } | null;
 };
 
 /** Host render-pass hook without requiring the optional VTK peer declarations. */
@@ -552,8 +557,33 @@ const createManager = (
   // 40 bytes of geometry plus two 16-byte color and 4-byte order textures.
   // Allocator and driver overhead are outside these logical byte estimates.
   const { backend: renderBackend, getOpenGLRenderWindow } = configuration;
-  const gpuBytesPerTuple =
-    renderBackend === "webgpu" ? 68 : getOpenGLRenderWindow ? 80 : 60;
+  const deviceSource = configuration.getWebGpuDevice;
+  const getWebGpuDevice =
+    deviceSource &&
+    (() => {
+      const device = deviceSource();
+      if (!device) return null;
+      if (!device.isA("vtkWebGPUDevice"))
+        throw new TypeError("The Gaussian adapter requires a vtkWebGPUDevice");
+      return device as vtkWebGPUDevice;
+    });
+  const webgpu = renderBackend === "webgpu";
+  if (webgpu && !getWebGpuDevice)
+    throw new TypeError("The WebGPU Gaussian adapter requires getWebGpuDevice");
+  const gpuBytesPerTuple = webgpu
+    ? TUPLE_BYTES + Uint32Array.BYTES_PER_ELEMENT
+    : getOpenGLRenderWindow
+      ? 80
+      : 60;
+  type WebGpuPages = ReturnType<typeof createWebGpuGaussianPages>;
+  let pages: WebGpuPages | null = null;
+  let stagedPages: WebGpuPages | null = null;
+  let stagingDevice: vtkWebGPUDevice | null = null;
+  const releaseStagedPages = () => {
+    if (stagedPages !== pages) stagedPages?.dispose();
+    stagedPages = null;
+    stagingDevice = null;
+  };
   let arena = createGaussianStorage();
   let attached = true;
   let nextOwner = 0,
@@ -562,8 +592,19 @@ const createManager = (
   const memoryPool =
     firstOptions.memoryPool ?? createMemoryPool({ totalBytes: budget });
   const memory = memoryPool.createOwner();
+  const gpuTupleLimit = (): number => {
+    if (!webgpu) return Infinity;
+    const limits = getWebGpuDevice?.()?.getHandle()?.limits;
+    const bytes = limits
+      ? Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
+      : 128 * 1024 * 1024;
+    return Math.floor(bytes / TUPLE_BYTES);
+  };
   const arenaTupleLimit = (): number =>
-    Math.floor(memoryPool.stats().totalBytes / gpuBytesPerTuple);
+    Math.min(
+      gpuTupleLimit(),
+      Math.floor(memoryPool.stats().totalBytes / gpuBytesPerTuple),
+    );
   // Reserved capacity, allocated arrays and published storage can differ.
   let arenaMemory: MemoryLease | undefined;
   let realizedMemory: MemoryLease | undefined;
@@ -607,7 +648,7 @@ const createManager = (
     presentationRevision = 0,
     acceptedSortRevision = 0,
     sortTargetRevision = 0;
-  let latestColorCamera: readonly number[] | null = null;
+  let latestColorCamera: CameraView["position"] | null = null;
   let mapperColorsDirty = false;
   let context: GaussianGpuContext | null = null;
   let watchedCanvas: WebGL2RenderingContext["canvas"] | null = null;
@@ -720,8 +761,10 @@ const createManager = (
         "diffuseColor *= opacity;",
       ].join("\n"),
     );
-  mapper.setPointOrder(orderArray);
-  mapper.setInputData(polyData);
+  if (!webgpu) {
+    mapper.setPointOrder(orderArray);
+    mapper.setInputData(polyData);
+  }
   const actor = vtkActor.newInstance();
   premultipliedGaussianActors.add(actor);
   actor.setMapper(mapper);
@@ -1041,6 +1084,15 @@ const createManager = (
     newerPublication = false;
     if (stagingGpu !== displayedGpu) stagingGpu?.release();
     stagingGpu = null;
+    releaseStagedPages();
+  };
+
+  const orderChanges = (order: Uint32Array): boolean => {
+    const previous = orderArray.getData();
+    return (
+      previous.length !== order.length ||
+      order.some((slot, index) => previous[index] !== slot)
+    );
   };
 
   const commitPresentation = (
@@ -1055,6 +1107,9 @@ const createManager = (
   ): void => {
     const next = target.storage;
     const nextMemory = target.memory;
+    const changedOrder = !webgpu || orderChanges(order);
+    const uploadOrder = changedOrder || (webgpu && stagedPages !== pages);
+    if (!changedOrder) order = orderArray.getData() as Uint32Array;
     nextMemory?.setCpu(
       [
         next.positions.buffer,
@@ -1067,76 +1122,88 @@ const createManager = (
     );
     const changedStorage = storage !== next;
     const updates = next.arena.takePackedUpdates();
-    const histories: Parameters<
-      typeof mapper.setPointAttributeUpdateRanges
-    >[0] = {};
-    const sources = [
-      {
-        name: "positions" as const,
-        source: polyData.getPoints(),
-        values: next.positions,
-        components: 3,
-        ranges: updates,
-      },
-      {
-        name: "radius" as const,
-        source: scaleArray,
-        values: next.scales,
-        components: 3,
-        ranges: updates,
-      },
-      {
-        name: "rotation" as const,
-        source: rotationArray,
-        values: next.rotations,
-        components: 4,
-        ranges: updates,
-      },
-      {
-        name: "colors" as const,
-        source: colorArray,
-        values: next.colors,
-        components: 4,
-        ranges: [...updates, ...colorRanges],
-      },
-    ];
-    for (const { name, source, values, components, ranges } of sources) {
-      if (source.getData() !== values) {
-        source.setData(values, components);
-        if (!getOpenGLRenderWindow) attributeUploadBytes += values.byteLength;
-      } else if (ranges.length) {
-        const fromMTime = source.getMTime();
-        source.modified();
-        histories[name] = {
-          source,
-          fromMTime,
-          toMTime: source.getMTime(),
-          ranges,
-        };
-        if (!getOpenGLRenderWindow)
-          attributeUploadBytes += ranges.reduce(
-            (sum, range) => sum + range[1] * components * 4,
-            0,
-          );
-      }
-    }
-    // Prime the point ranges using the work already done in packing. A
-    // bounds request during paint otherwise scans the entire backing atlas.
-    const points = polyData.getPoints();
-    for (let axis = 0; axis < 3; axis++) {
-      let min = 0;
-      let max = 0;
-      for (const packed of next.primitives) {
-        const bounds = next.arena.packedBounds(packed.allocationRevision);
-        if (bounds) {
-          min = Math.min(min, bounds[axis * 2]!);
-          max = Math.max(max, bounds[axis * 2 + 1]!);
+    if (!webgpu) {
+      const histories: Parameters<
+        typeof mapper.setPointAttributeUpdateRanges
+      >[0] = {};
+      const sources = [
+        {
+          name: "positions" as const,
+          source: polyData.getPoints(),
+          values: next.positions,
+          components: 3,
+          ranges: updates,
+        },
+        {
+          name: "radius" as const,
+          source: scaleArray,
+          values: next.scales,
+          components: 3,
+          ranges: updates,
+        },
+        {
+          name: "rotation" as const,
+          source: rotationArray,
+          values: next.rotations,
+          components: 4,
+          ranges: updates,
+        },
+        {
+          name: "colors" as const,
+          source: colorArray,
+          values: next.colors,
+          components: 4,
+          ranges: [...updates, ...colorRanges],
+        },
+      ];
+      for (const { name, source, values, components, ranges } of sources) {
+        if (source.getData() !== values) {
+          source.setData(values, components);
+          if (!getOpenGLRenderWindow) attributeUploadBytes += values.byteLength;
+        } else if (ranges.length) {
+          const fromMTime = source.getMTime();
+          source.modified();
+          histories[name] = {
+            source,
+            fromMTime,
+            toMTime: source.getMTime(),
+            ranges,
+          };
+          if (!getOpenGLRenderWindow)
+            attributeUploadBytes += ranges.reduce(
+              (sum, range) => sum + range[1] * components * 4,
+              0,
+            );
         }
       }
-      points.setRange({ min, max }, axis);
+      // Prime the point ranges using the work already done in packing. A
+      // bounds request during paint otherwise scans the entire backing atlas.
+      const points = polyData.getPoints();
+      for (let axis = 0; axis < 3; axis++) {
+        let min = 0;
+        let max = 0;
+        for (const packed of next.primitives) {
+          const bounds = next.arena.packedBounds(packed.allocationRevision);
+          if (bounds) {
+            min = Math.min(min, bounds[axis * 2]!);
+            max = Math.max(max, bounds[axis * 2 + 1]!);
+          }
+        }
+        points.setRange({ min, max }, axis);
+      }
+      if (Object.keys(histories).length)
+        mapper.setPointAttributeUpdateRanges(histories);
     }
-    if (Object.keys(histories).length)
-      mapper.setPointAttributeUpdateRanges(histories);
+    if (webgpu && stagedPages !== pages) {
+      mapper.setPreparedPointPages(
+        stagedPages
+          ? { storage: stagedPages.storage, order: orderArray }
+          : null,
+      );
+      pages?.dispose();
+      pages = stagedPages;
+    }
+    releaseStagedPages();
     if (changedStorage) {
       actor.setUserMatrix([
         1,
@@ -1164,7 +1231,9 @@ const createManager = (
       firstOptions.renderer.removeActor(actor);
       attached = false;
     }
-    orderArray.setData(order, 1);
+    if (changedOrder) orderArray.setData(order, 1);
+    if (uploadOrder && !getOpenGLRenderWindow)
+      orderUploadBytes += order.byteLength;
     if (textures && gpu) {
       gpu.activate();
       mapper.setPreparedPointTextures(textures);
@@ -1176,7 +1245,6 @@ const createManager = (
       displayedGpu = null;
       mapper.setPreparedPointTextures(null);
     }
-    if (!getOpenGLRenderWindow) orderUploadBytes += order.byteLength;
     actor.setVisibility(order.length > 0);
     if (packing && storage?.arena !== next.arena) {
       packing.job.cancel();
@@ -1214,6 +1282,9 @@ const createManager = (
         reusableTiles.delete(tile);
     const live = retainRanges(next.arena, resident);
     next.arena.retireExcept(live);
+    if (pages)
+      for (const key of pages.allocations.keys())
+        if (!live.has(key)) pages.allocations.delete(key);
     if (gpu) {
       const packed =
         candidate?.arena === next.arena
@@ -1398,6 +1469,7 @@ const createManager = (
       newerPublication = false;
       if (stagingGpu !== displayedGpu) stagingGpu?.release();
       stagingGpu = null;
+      releaseStagedPages();
       clearCachedOrder();
       sortFailure(error);
       wakeIdle();
@@ -1455,8 +1527,60 @@ const createManager = (
           orderUploadBytes += bytes;
         },
       });
+      let immediateUploads: Iterable<{ run(): void }> = [];
+      let uploadBytes = 0;
+      if (webgpu && order.length) {
+        const device = getWebGpuDevice?.();
+        if (!device)
+          throw new Error("The WebGPU Gaussian device is unavailable");
+        stagingDevice = device;
+        const gpuPages =
+          pages?.positions === next.positions
+            ? pages
+            : createWebGpuGaussianPages(next.positions);
+        stagedPages = gpuPages;
+        const allocationWrites = snapshot.primitives.filter(
+          ({ allocationKey, allocationRevision }) =>
+            gpuPages.needsUpload(device) ||
+            gpuPages.allocations.get(allocationKey) !== allocationRevision,
+        );
+        const offsets = new Set(allocationWrites.map(({ offset }) => offset));
+        const remainingColors = colorRanges.filter(
+          ([offset]) => !offsets.has(offset),
+        );
+        const countBytes = (bytes: number) => {
+          attributeUploadBytes += bytes;
+        };
+        const tuplesPerUpload = uploadTuplesPerStep(TUPLE_BYTES);
+        // New allocations do not overlap slots in the published draw order.
+        yield* gpuPages.uploads(
+          device,
+          next,
+          allocationWrites.map(({ offset, count }) => [offset, count]),
+          tuplesPerUpload,
+          countBytes,
+        );
+        for (const { allocationKey, allocationRevision } of allocationWrites)
+          gpuPages.allocations.set(allocationKey, allocationRevision);
+        // Color updates to published slots travel with the draw-order swap.
+        immediateUploads = gpuPages.uploads(
+          device,
+          next,
+          remainingColors,
+          tuplesPerUpload,
+          countBytes,
+        );
+        uploadBytes =
+          remainingColors.reduce(
+            (sum, [, count]) => sum + count * TUPLE_BYTES,
+            0,
+          ) +
+          (gpuPages !== pages || orderChanges(order) ? order.byteLength : 0);
+      } else if (webgpu && pages?.positions === next.positions) {
+        stagedPages = pages;
+      }
       yield {
-        bytes: 0,
+        bytes: uploadBytes,
         requiresPaint: true,
         run() {
           if (
@@ -1482,6 +1606,7 @@ const createManager = (
           }
           publication = null;
           try {
+            for (const upload of immediateUploads) upload.run();
             const textures = gpu?.prepared(maximumId) ?? null;
             commitPresentation(
               presentation,
@@ -2361,6 +2486,8 @@ const createManager = (
     if (attached) firstOptions.renderer.removeActor(actor);
     actor.delete();
     mapper.delete();
+    pages?.dispose();
+    pages = null;
     polyData.delete();
     scaleArray.delete();
     rotationArray.delete();
@@ -2442,7 +2569,12 @@ const createManager = (
                 ? stagingGpu.positions.length / 3
                 : 0)) *
             gpuBytesPerTuple
-          : (storage?.bytes ?? 0),
+          : webgpu
+            ? (pages?.storage.getBuffer() ? pages.storage.getByteLength() : 0) +
+              (stagedPages !== pages && stagedPages?.storage.getBuffer()
+                ? stagedPages.storage.getByteLength()
+                : 0)
+            : (storage?.bytes ?? 0),
         workerAttributeBytes:
           visible * 12 + (sortTarget?.snapshot.primitives.length ?? 0) * 128,
         sortWorkspaceBytes: sortWorkspaceBytes(visible),
@@ -2700,9 +2832,11 @@ const createManager = (
             projectedCapacity > arenaCapacity &&
             pool.rendererBytes + projectedCapacity * gpuBytesPerTuple >
               pool.totalBytes + pool.transitionBytes;
+          const bufferLimit = gpuTupleLimit();
           const compactReplacement =
             replacementIds.length > 0 &&
-            (fullGaussianBytes + fullMeshBytes > owner.ceiling ||
+            (projectedCapacity > bufferLimit ||
+              fullGaussianBytes + fullMeshBytes > owner.ceiling ||
               projectedCapacity * gpuBytesPerTuple + fullMeshBytes >
                 pool.totalBytes ||
               growthCannotOverlap);
@@ -2712,6 +2846,18 @@ const createManager = (
                 arenaTupleLimit(),
               )
             : projectedCapacity;
+          if (finalCapacity > bufferLimit)
+            return {
+              status: "blocked",
+              refusal: {
+                domain: "count",
+                finalCount: finalCapacity,
+                peakCount: projectedCapacity,
+                limitCount: bufferLimit,
+                reason: "count-limit",
+                wake: "selection",
+              },
+            };
           const gaussianBytes = gaussianShare(
             owner,
             compactReplacement ? finalTiles : combined,
@@ -2984,6 +3130,49 @@ const createManager = (
           owner.placementRevision++;
           cancelPublication();
           scheduleRefresh();
+        },
+        prepareFrame() {
+          const device = getWebGpuDevice?.();
+          if (!device) return;
+          const rebuild =
+            pages?.needsUpload(device) && orderArray.getNumberOfTuples() > 0;
+          if (rebuild || (stagingDevice && stagingDevice !== device)) {
+            cancelPublication();
+            scheduleRefresh();
+          }
+          if (!rebuild || !pages || !storage) return;
+          const visible = storage.primitives.filter(({ tile }) =>
+            displayed.has(tile),
+          );
+          if (latestColorCamera) {
+            // Recreate the published colors even if a sort was staging a new view.
+            for (const step of stageGaussianAttributes({
+              attributes: storage,
+              ranges: visible,
+              gpu: null,
+              camera: latestColorCamera,
+              recolor: () => false,
+              order: orderArray.getData() as Uint32Array,
+              colorTuplesPerStep: tuplesPerStep(16),
+              uploadTuplesPerStep,
+              onAttributeUpload: () => {},
+              onOrderUpload: () => {},
+            }))
+              step.run();
+          }
+          for (const step of pages.uploads(
+            device,
+            storage,
+            visible.map(({ offset, count }) => [offset, count]),
+            uploadTuplesPerStep(TUPLE_BYTES),
+            (bytes) => {
+              attributeUploadBytes += bytes;
+            },
+          ))
+            step.run();
+          for (const { allocationKey, allocationRevision } of visible)
+            pages.allocations.set(allocationKey, allocationRevision);
+          orderUploadBytes += orderArray.getData().byteLength;
         },
         setCamera(view) {
           if (disposed || owner.disposed) return;

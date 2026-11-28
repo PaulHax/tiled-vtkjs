@@ -5,6 +5,7 @@ import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
 import vtkWebGPUForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
 import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
+import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
 import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
@@ -49,6 +50,7 @@ export type SceneHost = {
   readonly submissions: SubmissionScheduler;
   readonly memory: MemoryPool;
   device(): GPUDevice | null;
+  webGpuDevice(): vtkWebGPUDevice | null;
   memberContext(): StreamedMemberContext;
   /** Register source work whose actors are drawn by the underlying renderer. */
   addActorMember(
@@ -133,8 +135,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     view.setSize(Math.round(width * dpr), Math.round(height * dpr));
   };
 
-  const device = (): GPUDevice | null =>
-    view.getInitialized() ? (view.getDevice()?.getHandle() ?? null) : null;
+  const webGpuDevice = (): vtkWebGPUDevice | null =>
+    view.getInitialized() ? (view.getDevice() ?? null) : null;
+  const device = (): GPUDevice | null => webGpuDevice()?.getHandle() ?? null;
 
   const initialize = async () => {
     if (view.getInitialized()) return;
@@ -230,6 +233,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     submissions,
     memory,
     device,
+    webGpuDevice,
     memberContext: () => ({
       ...coordinator.workContext(),
       renderer,
