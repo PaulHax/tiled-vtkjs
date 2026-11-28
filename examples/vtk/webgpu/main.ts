@@ -3,6 +3,7 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
 import type { Vec3 } from "../../../src/core/geometry";
+import { createMemoryPool } from "../../../src/core/memoryPool";
 import {
   lookAt,
   rayThroughCssPixel,
@@ -16,6 +17,7 @@ import {
 import { selectSurfacePatches } from "../../../src/core/surfaceSelection";
 import {
   mercatorYToLatitude,
+  tileChildren,
   tileRectangle,
   type TileId,
 } from "../../../src/core/webMercator";
@@ -42,16 +44,34 @@ const params = new URLSearchParams(window.location.search);
 const fixtureDataError = Number(params.get("dataError") ?? 0);
 const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
-const host = createSceneHost({ container });
-const layer = createSurfaceLayer({
+const sharedMemory = scenario === "shared-memory";
+const coverageTransition = scenario === "coverage-transition";
+const memory = createMemoryPool(sharedMemory ? { totalBytes: 150_000 } : {});
+const host = createSceneHost({
+  container,
+  memory,
+  // One geometry upload per frame leaves intermediate frames to inspect.
+  maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
+});
+const surfaceLayerOptions = {
+  memory: host.memory,
   renderer: host.renderer,
   device: host.device,
   submissions: host.submissions,
   segments: SEGMENTS,
-  capacity: scenario === "budget" ? 4 : 1024,
+  capacity: coverageTransition
+    ? Number(params.get("slots") ?? 5)
+    : scenario === "budget" || sharedMemory
+      ? 4
+      : 1024,
   capMode: params.get("cap") === "flat" ? "flat" : "stretch",
-});
+} as const;
+const layer = createSurfaceLayer(surfaceLayerOptions);
 host.addLayer(layer);
+const secondLayer = sharedMemory
+  ? createSurfaceLayer(surfaceLayerOptions)
+  : undefined;
+if (secondLayer) host.addLayer(secondLayer);
 
 const hashNumber = (name: string, fallback: number) => {
   const value = Number(
@@ -194,6 +214,33 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
+  if (coverageTransition) {
+    const root = { z: 0, x: 0, y: 0 };
+    const refined = hashNumber("refined", 0) === 1;
+    return {
+      camera: globeCamera(frame, 0, 0, 1e6),
+      entries: (refined ? tileChildren(root) : [root]).map((tile) => ({
+        ...split(tileKey(tile), patchFor(tile)),
+        colorA: refined ? BLUE : RED,
+        colorB: refined ? BLUE : RED,
+      })),
+      report: {},
+    };
+  }
+  if (secondLayer) {
+    const { frame, tile, patch, camera } = precisionScene(19, 0);
+    const higher = tessellatePatch(frame, tile, {
+      segments: SEGMENTS,
+      height: () => 0.005,
+    });
+    secondLayer.setEntries([{ ...split("higher", higher), colorA: BLUE }]);
+    const handOver = hashNumber("secondary", 0) === 1;
+    return {
+      camera,
+      entries: handOver ? [] : [{ ...split("lower", patch), colorB: RED }],
+      report: {},
+    };
+  }
   if (scenario === "calibrated") {
     return { camera: calibratedScene(), entries: [], report: {} };
   }
@@ -240,8 +287,9 @@ const prepare = (): Prepared => {
   );
   const selection = selectSurfacePatches(frame, camera, {
     patch: patchFor,
+    maximumPatches: surfaceLayerOptions.capacity,
     ...(scenario === "budget"
-      ? { maximumPatches: 4, maximumZoom: 10, maximumErrorCssPx: 0.000001 }
+      ? { maximumZoom: 10, maximumErrorCssPx: 0.000001 }
       : {}),
     ...(scenario === "source-limit"
       ? { maximumDataZoom: 0, maximumZoom: 14 }
@@ -277,13 +325,15 @@ const paint = () => {
       let result = await host.renderFrame();
       // Draw until every queued upload has landed, bounded so a stuck queue
       // shows up as a failure instead of a hang.
-      for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
+      if (!coverageTransition) {
+        for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
+          result = await host.renderFrame();
+        }
         result = await host.renderFrame();
       }
-      result = await host.renderFrame();
       document.body.dataset.report = JSON.stringify({
         ...report,
-        drawnPatches: layer.drawnCount(),
+        drawnPatches: layer.presentedEntries().length,
         residentBytes: result.residentBytes,
         uploadsPending: result.uploadsPending,
         adapter: await host.adapterInfo(),

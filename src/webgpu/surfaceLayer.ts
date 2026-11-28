@@ -1,5 +1,7 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
+import type { MemoryPool } from "../core/memoryPool";
+import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
 import type { RenderLayer } from "../core/renderLayer";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
 import type {
@@ -7,6 +9,7 @@ import type {
   SubmissionScheduler,
 } from "../core/submissionScheduler";
 import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
+import { tileKey } from "../core/webMercator";
 import {
   newSurfaceMapper,
   PATCH_RECORD_BYTES,
@@ -35,6 +38,7 @@ export type SurfaceLayerOptions = {
   };
   readonly device: () => GPUDevice | null;
   readonly submissions: SubmissionScheduler;
+  readonly memory: MemoryPool;
   readonly segments: number;
   /** Patch slots in the vertex pool. */
   readonly capacity: number;
@@ -44,14 +48,49 @@ export type SurfaceLayerOptions = {
 
 export type SurfaceLayer = RenderLayer & {
   setEntries(entries: readonly SurfaceEntry[]): void;
-  /** Entries whose geometry is on the GPU and drawn. */
-  drawnCount(): number;
+  /** Exact entries and geometry revisions submitted in the last frame. */
+  presentedEntries(): readonly SurfaceEntry[];
 };
 
 type Resident = {
   slot: number;
   uploaded?: SurfacePatch;
   pending?: { patch: SurfacePatch; submission: Submission };
+};
+
+type Refinement = {
+  parent: SurfaceEntry;
+  children: SurfaceEntry[];
+};
+
+/** Group incoming descendants under the parents they replace on screen. */
+const refinementsOf = (
+  presented: readonly SurfaceEntry[],
+  wanted: readonly SurfaceEntry[],
+  wantedIds: ReadonlySet<string>,
+): Map<string, Refinement> => {
+  const parents = new Map(
+    presented
+      .filter((entry) => !wantedIds.has(entry.id))
+      .map((entry) => [tileKey(entry.patch.tile), entry] as const),
+  );
+  const groups = new Map<string, Refinement>();
+  if (!parents.size) return groups;
+  for (const child of wanted) {
+    let { x, y, z } = child.patch.tile;
+    while (z > 0) {
+      x = Math.floor(x / 2);
+      y = Math.floor(y / 2);
+      z -= 1;
+      const parent = parents.get(tileKey({ x, y, z }));
+      if (!parent) continue;
+      const group = groups.get(parent.id);
+      if (group) group.children.push(child);
+      else groups.set(parent.id, { parent, children: [child] });
+      break;
+    }
+  }
+  return groups;
 };
 
 const POSITION_BYTES = 16;
@@ -65,12 +104,14 @@ export const createSurfaceLayer = (
   actor.setMapper(mapper as never);
   options.renderer.addActor(actor);
   const vertices = patchVertexCount(options.segments);
+  const memory = options.memory.createOwner();
   let buffers:
     | {
         device: GPUDevice;
         positions: GPUBuffer;
         uvs: GPUBuffer;
         patches: GPUBuffer;
+        lease: MemoryLease;
       }
     | undefined;
   const residents = new Map<string, Resident>();
@@ -79,17 +120,21 @@ export const createSurfaceLayer = (
     (_, i) => options.capacity - 1 - i,
   );
   let wanted: readonly SurfaceEntry[] = [];
-  let drawn = 0;
+  let presented: readonly SurfaceEntry[] = [];
+  let refinements: ReadonlyMap<string, Refinement> = new Map();
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
   const floats = new Float32Array(records);
   const words = new Uint32Array(records);
+  const positionsBytes = options.capacity * vertices * POSITION_BYTES;
+  const uvBytes = options.capacity * vertices * UV_BYTES;
 
   const release = () => {
     mapper.setDrawState(null);
-    drawn = 0;
+    presented = [];
     buffers?.positions.destroy();
     buffers?.uvs.destroy();
     buffers?.patches.destroy();
+    buffers?.lease.release();
     buffers = undefined;
     for (const resident of residents.values()) {
       resident.pending?.submission.cancel();
@@ -101,26 +146,49 @@ export const createSurfaceLayer = (
   const ensureBuffers = (device: GPUDevice) => {
     if (buffers?.device === device) return buffers;
     release();
-    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    buffers = {
-      device,
-      positions: device.createBuffer({
-        label: "surface positions",
-        size: options.capacity * vertices * POSITION_BYTES,
-        usage,
-      }),
-      uvs: device.createBuffer({
-        label: "surface uvs",
-        size: options.capacity * vertices * UV_BYTES,
-        usage,
-      }),
-      patches: device.createBuffer({
-        label: "surface patches",
-        size: records.byteLength,
-        usage,
-      }),
+    const largestBuffer = Math.max(positionsBytes, uvBytes, records.byteLength);
+    if (
+      largestBuffer >
+      Math.min(
+        device.limits.maxStorageBufferBindingSize,
+        device.limits.maxBufferSize,
+      )
+    ) {
+      throw new RangeError("Surface buffer size exceeds the device limit");
+    }
+    let lease: MemoryLease;
+    try {
+      lease = memory.reserveRenderer(
+        positionsBytes + uvBytes + records.byteLength,
+      );
+    } catch (error) {
+      if (resourcePolicyError(error)) return undefined;
+      throw error;
+    }
+    const created: GPUBuffer[] = [];
+    const allocate = (label: string, size: number) => {
+      const buffer = device.createBuffer({
+        label,
+        size,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      created.push(buffer);
+      return buffer;
     };
-    return buffers;
+    try {
+      buffers = {
+        device,
+        lease,
+        positions: allocate("surface positions", positionsBytes),
+        uvs: allocate("surface uvs", uvBytes),
+        patches: allocate("surface patches", records.byteLength),
+      };
+      return buffers;
+    } catch (error) {
+      for (const buffer of created) buffer.destroy();
+      lease.release();
+      throw error;
+    }
   };
 
   const updateGeometry = (resident: Resident, patch: SurfacePatch) => {
@@ -152,36 +220,70 @@ export const createSurfaceLayer = (
     setEntries(entries) {
       wanted = entries;
     },
-    drawnCount: () => drawn,
+    presentedEntries: () => presented,
     prepare() {
       const device = options.device();
-      if (!device) return;
-      ensureBuffers(device);
       const ids = new Set(wanted.map((entry) => entry.id));
+      refinements = refinementsOf(presented, wanted, ids);
       for (const [id, resident] of residents) {
-        if (ids.has(id)) continue;
+        if (ids.has(id) || refinements.has(id)) continue;
         resident.pending?.submission.cancel();
         residents.delete(id);
         free.push(resident.slot);
       }
-      for (const entry of wanted) {
+      if (!wanted.length) {
+        release();
+        return;
+      }
+      if (!device || !ensureBuffers(device)) return;
+      const stage = (entry: SurfaceEntry) => {
         let resident = residents.get(entry.id);
         if (!resident) {
           const slot = free.pop();
-          if (slot === undefined) continue;
+          if (slot === undefined) return;
           resident = { slot };
           residents.set(entry.id, resident);
         }
         updateGeometry(resident, entry.patch);
+      };
+      const groups = [...refinements.values()];
+      const children = new Set(
+        groups.flatMap(({ children }) => children.map(({ id }) => id)),
+      );
+      for (const entry of wanted) {
+        if (!children.has(entry.id)) stage(entry);
+      }
+      for (const group of groups) {
+        // A partial replacement cannot be shown. Only stage groups that can
+        // fit all of their children while the parent still holds its slot.
+        const missing = group.children.filter(({ id }) => !residents.has(id));
+        if (missing.length <= free.length) group.children.forEach(stage);
       }
     },
     commit({ camera }) {
       if (!buffers) return;
-      let count = 0;
-      for (const entry of wanted) {
+      const drawn: SurfaceEntry[] = [];
+      const pendingChildren = new Set<string>();
+      const parents: SurfaceEntry[] = [];
+      for (const { parent, children } of refinements.values()) {
+        if (
+          !residents.get(parent.id)?.uploaded ||
+          children.every(
+            (child) => residents.get(child.id)?.uploaded === child.patch,
+          )
+        ) {
+          continue;
+        }
+        parents.push(parent);
+        for (const child of children) pendingChildren.add(child.id);
+      }
+      for (const entry of [
+        ...wanted.filter((entry) => !pendingChildren.has(entry.id)),
+        ...parents,
+      ]) {
         const resident = residents.get(entry.id);
         if (!resident?.uploaded) continue;
-        const base = (count * PATCH_RECORD_BYTES) / 4;
+        const base = (drawn.length * PATCH_RECORD_BYTES) / 4;
         floats.set(
           cameraRelativeOffset(resident.uploaded.origin, camera.eye),
           base,
@@ -191,21 +293,21 @@ export const createSurfaceLayer = (
         floats[base + 12] = entry.split;
         floats[base + 13] = entry.checks;
         words[base + 16] = resident.slot * vertices;
-        count += 1;
+        drawn.push({ ...entry, patch: resident.uploaded });
       }
       buffers.device.queue.writeBuffer(
         buffers.patches,
         0,
         records,
         0,
-        count * PATCH_RECORD_BYTES,
+        drawn.length * PATCH_RECORD_BYTES,
       );
-      drawn = count;
+      presented = drawn;
       const state: SurfaceDrawState = {
         patches: buffers.patches,
         positions: buffers.positions,
         uvs: buffers.uvs,
-        instanceCount: count,
+        instanceCount: drawn.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
         capMode: options.capMode ?? "stretch",
@@ -223,6 +325,7 @@ export const createSurfaceLayer = (
       options.renderer.removeActor(actor);
       actor.delete();
       mapper.delete();
+      memory.close();
     },
   };
 };
