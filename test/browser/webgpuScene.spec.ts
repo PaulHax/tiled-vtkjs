@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import createSpzModule from "@adobe/spz";
 import { chromium, type Browser, type Page } from "playwright";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -29,6 +30,8 @@ import {
   sceneToEcef,
 } from "../../src/core/sceneFrame";
 import { tileContaining } from "../../src/core/webMercator";
+import { gaussianGlb } from "../fixtures/gaussianGlb";
+import { spzGlb } from "../fixtures/spzGlb";
 import { EXAMPLE_DIST, FIXTURES } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
@@ -638,10 +641,137 @@ describe("WebGPU streamed points", () => {
   });
 });
 
+const routeSplats = async (
+  page: Page,
+  format: "GLB" | "SPZ",
+  positions: Float32Array,
+) => {
+  const { east, north, up, originEcef } = sceneFrame();
+  const color = [230, 16, 110].map(
+    (channel) => (channel / 255 - 0.5) / 0.2820947918,
+  );
+  const colors = Float32Array.from([...color, ...color, ...color]);
+  const sigma = 0.24;
+  let content: ArrayBuffer;
+  if (format === "SPZ") {
+    const spz = await createSpzModule();
+    const compressedBytes = spz.saveSpzToBuffer(
+      {
+        numPoints: 3,
+        shDegree: 0,
+        antialiased: false,
+        extensions: [],
+        positions,
+        scales: new Float32Array(9).fill(Math.log(sigma)),
+        rotations: Float32Array.of(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1),
+        alphas: new Float32Array(3).fill(Math.log(0.85 / 0.15)),
+        colors,
+        sh: new Float32Array(0),
+      },
+      {
+        version: 3,
+        from: spz.CoordinateSystem.UNSPECIFIED,
+        sh1Bits: 8,
+        shRestBits: 8,
+      },
+    );
+    content = await spzGlb({
+      compressedBytes,
+      mutate(document) {
+        document.accessors[0].count = 3;
+      },
+    });
+  } else {
+    content = gaussianGlb({
+      mutate(_json, arrays) {
+        arrays.set("POSITION", positions);
+        arrays.set(
+          "KHR_gaussian_splatting:SCALE",
+          new Float32Array(9).fill(sigma),
+        );
+        arrays.set(
+          "KHR_gaussian_splatting:OPACITY",
+          Float32Array.of(0.85, 0.85, 0.85),
+        );
+        arrays.set("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0", colors);
+      },
+    });
+  }
+  await page.route("**/splat-fixture/tileset.json", (route) =>
+    route.fulfill({
+      json: {
+        asset: { version: "1.1" },
+        geometricError: 0,
+        root: {
+          geometricError: 0,
+          refine: "REPLACE",
+          boundingVolume: { sphere: [0, 0, 7, 15] },
+          content: { uri: "model.glb" },
+          transform: [...east, 0, ...north, 0, ...up, 0, ...originEcef, 1],
+        },
+      },
+    }),
+  );
+  await page.route("**/splat-fixture/model.glb", (route) =>
+    route.fulfill({
+      body: Buffer.from(content),
+      contentType: "model/gltf-binary",
+    }),
+  );
+};
+
+describe("WebGPU streamed splats", () => {
+  it.each(["GLB", "SPZ"] as const)(
+    "loads %s Gaussian tiles and depth-tests them against terrain",
+    async (format) => {
+      const page = await browser.newPage({
+        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      });
+      try {
+        await routeSplats(
+          page,
+          format,
+          Float32Array.of(-3, 15, 0, 3, 15, 0, 0, -2, 0),
+        );
+        await page.goto(`${server.origin}/webgpu/index.html?scenario=splats`);
+        const ready = page.getByText("Splats ready", { exact: true });
+        const error = page.getByRole("alert");
+        await ready.or(error).first().waitFor();
+        if (await error.isVisible())
+          throw new Error(
+            (await error.textContent()) ?? "Splat streaming failed",
+          );
+        const image = await pixels(page);
+        for (const x of [130, 330]) {
+          const [r, g, b] = rgb(image, x, 190);
+          expect(r).toBeGreaterThan(155);
+          expect(g).toBeLessThan(70);
+          expect(b).toBeGreaterThan(75);
+        }
+        expect(rgb(image, 230, 190)[0]).toBeLessThan(135);
+        expect(isBackground(rgb(image, 230, 70))).toBe(true);
+        const canvas = page.locator("#viewer canvas");
+        await canvas.click({ position: { x: 130, y: 190 } });
+        expect(await page.locator("#hit").textContent()).toBe("Splat 15.00 m");
+        await canvas.click({ position: { x: 230, y: 190 } });
+        expect(await page.locator("#hit").textContent()).toBe("Ground");
+      } finally {
+        await page.close();
+      }
+    },
+  );
+});
+
 describe("WebGPU mixed site", () => {
   it("flies from the globe to layered terrain and picks the visible mesh, points, and ground", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const contentRequests: string[] = [];
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (/^\/(mesh-fixture|splat-fixture|point-fixture)\//.test(pathname))
+        contentRequests.push(pathname);
     });
     const { east, north, up, originEcef } = sceneFrame();
     const positions = Float32Array.from([
@@ -704,6 +834,11 @@ describe("WebGPU mixed site", () => {
         }),
       );
       await routePct1(page);
+      await routeSplats(
+        page,
+        "SPZ",
+        Float32Array.of(-2, 18, -2, 2, 18, -2, 0, -2, 0),
+      );
       await page.route("**/mesh-fixture/tileset.json", (route) =>
         route.fulfill({
           json: {
@@ -723,7 +858,7 @@ describe("WebGPU mixed site", () => {
         route.fulfill({ json: mesh }),
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=site&dem=flat&rasterZoom=3`,
+        `${server.origin}/webgpu/index.html?scenario=site&dem=flat&rasterZoom=3&splats=1&resetDevice=1`,
       );
       const ready = page.getByText("Site ready", { exact: true });
       const error = page.getByRole("alert");
@@ -753,6 +888,10 @@ describe("WebGPU mixed site", () => {
       expect(pr).toBeGreaterThan(150);
       expect(pg).toBeLessThan(70);
       expect(pb).toBeGreaterThan(100);
+      const [sr, sg, sb] = rgb(atSite, 147, 135);
+      expect(sr).toBeGreaterThan(155);
+      expect(sg).toBeLessThan(75);
+      expect(sb).toBeGreaterThan(75);
       const [gr, gg, gb] = rgb(atSite, 345, 330);
       expect(gr).toBeGreaterThan(75);
       expect(gg).toBeGreaterThan(100);
@@ -762,11 +901,28 @@ describe("WebGPU mixed site", () => {
       for (const [x, y, label] of [
         [480, 190, "Mesh 15.00 m"],
         [230, 190, "Point 15.00 m"],
+        [147, 135, "Splat 18.00 m"],
         [345, 330, "Ground 0.00 m"],
       ] as const) {
         await canvas.click({ position: { x, y } });
         expect(await page.locator("#hit").textContent()).toBe(label);
       }
+      const beforeReset = contentRequests.length;
+      await page.getByRole("button", { name: "Recreate renderer" }).click();
+      await page.getByRole("button", { name: "Renderer recreated" }).waitFor();
+      const landmarks = [
+        [480, 190],
+        [230, 190],
+        [147, 135],
+        [345, 330],
+      ] as const;
+      await expect
+        .poll(async () => {
+          const restored = await pixels(page);
+          return landmarks.map(([x, y]) => rgb(restored, x, y));
+        })
+        .toEqual(landmarks.map(([x, y]) => rgb(atSite, x, y)));
+      expect(contentRequests).toHaveLength(beforeReset);
       await page
         .getByRole("button", { name: "Resume free navigation" })
         .click();

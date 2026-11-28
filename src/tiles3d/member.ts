@@ -1,6 +1,7 @@
 /** StreamedMember implementation for the constrained 3D Tiles profile. */
 
 import { copyCameraView, sameCameraView } from "../core/camera";
+import { scenePoint } from "../core/frames";
 import {
   cameraEye,
   isSceneCamera,
@@ -8,8 +9,10 @@ import {
 } from "../core/selectionCamera";
 import type { SceneWorkMember } from "../core/streamedMember";
 import {
+  invert,
   multiply,
   sameMatrix,
+  transformPoint,
   validateAffineMatrix,
   type Mat16,
 } from "../core/mat4";
@@ -1457,8 +1460,23 @@ export const createTiles3dMember = (
       refreshSelection();
     },
 
-    pick: (view, cssX, cssY) =>
-      active ? pickSet.pick(view, cssX, cssY) : null,
+    pick(view, cssX, cssY) {
+      if (!active) return null;
+      const mesh = pickSet.pick(view, cssX, cssY);
+      const splat = adapter.pickSplats?.(view, cssX, cssY);
+      if (
+        splat?.status !== "hit" ||
+        (mesh?.status === "hit" && mesh.rayDepth <= splat.rayDepth)
+      )
+        return mesh;
+      const drawnInverse = invert(adapter.presentationMatrix());
+      if (!drawnInverse) return null;
+      const canonical = transformPoint(
+        presentedScene ? multiply(presentedScene, drawnInverse) : drawnInverse,
+        splat.scenePoint,
+      );
+      return { ...splat, scenePoint: scenePoint(...canonical) };
+    },
     occlusionDepth: (view, cssX, cssY) =>
       active ? pickSet.occlusionDepth(view, cssX, cssY) : null,
 

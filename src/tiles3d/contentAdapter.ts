@@ -1,3 +1,4 @@
+import type { MemberPickResult } from "../core/streamedMember";
 /** Content realization contract beneath tile selection and residency. */
 
 import type { MemoryPool } from "../core/memoryPool";
@@ -82,6 +83,11 @@ export type TileContentAdapter = Omit<
   /** Published coverage when preparation and presentation are asynchronous. */
   presentedTileIds?(): readonly string[];
   pickableMeshTiles(): readonly SubmittedMeshTile[];
+  pickSplats?(
+    view: SelectionCamera,
+    cssX: number,
+    cssY: number,
+  ): MemberPickResult | null;
 };
 
 export type TileContentAdapterFactory = (
