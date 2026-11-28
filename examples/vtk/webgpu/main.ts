@@ -56,6 +56,12 @@ const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
+const showRaster = scenario === "raster";
+const showOverlay = showRaster && params.get("overlay") === "1";
+const rasterZoom = Number(params.get("rasterZoom") ?? 1);
+const rasterTileSize = 128;
+const rasterCapacity = 16;
+const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
 const schedulePaint = () => {
@@ -69,8 +75,8 @@ const schedulePaint = () => {
 const memory = createMemoryPool(
   sharedMemory || coverageTransition
     ? {
-        totalBytes: 150_000,
-        transitionBytes: params.get("transition") === "1" ? 150_000 : 0,
+        totalBytes: 160_000,
+        transitionBytes: params.get("transition") === "1" ? 160_000 : 0,
       }
     : {},
 );
@@ -79,7 +85,7 @@ const host = createSceneHost({
   memory,
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
-  scheduleRender: streamedSurface ? schedulePaint : undefined,
+  scheduleRender: streamedSurface || showRaster ? schedulePaint : undefined,
 });
 const surfaceLayerOptions = {
   memory: host.memory,
@@ -91,10 +97,16 @@ const surfaceLayerOptions = {
     ? Number(params.get("slots") ?? 5)
     : scenario === "budget" || sharedMemory
       ? 4
-      : streamedSurface
+      : streamedSurface || showRaster
         ? 5
         : 1024,
-  capMode: params.get("cap") === "flat" ? "flat" : "stretch",
+  capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
+  rasterLayers: showRaster
+    ? Array.from({ length: showOverlay ? 2 : 1 }, () => ({
+        tileSize: rasterTileSize,
+        capacity: rasterCapacity,
+      }))
+    : undefined,
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
 const secondLayer = sharedMemory
@@ -219,7 +231,7 @@ const calibratedScene = (): SceneCamera => {
   return camera;
 };
 
-if (coverageTransition || streamedSurface || showNavigation) {
+if (coverageTransition || streamedSurface || showNavigation || showRaster) {
   container.addEventListener("click", (event) => {
     const hit = document.querySelector<HTMLOutputElement>("#hit")!;
     const bounds = container.getBoundingClientRect();
@@ -297,6 +309,9 @@ const fixtureSource: SurfaceGeometrySource = {
   }),
 };
 const streamedCamera = streamedSurface ? calibratedGlobe() : undefined;
+const rasterCamera = showRaster
+  ? { ...globe(), devicePixelRatio: window.devicePixelRatio }
+  : undefined;
 const manualSurface = new Set([
   "calibrated",
   "coverage-transition",
@@ -312,6 +327,27 @@ const surface = manualSurface
       geometry: { segments: SEGMENTS, dataError: fixtureDataError },
       maximumPatches: surfaceLayerOptions.capacity,
       rendererBytes: layer.capacityBytes(),
+      ...(showRaster
+        ? {
+            maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
+            maximumErrorCssPx: 0.01,
+            rasterLayers: (showOverlay
+              ? [
+                  "../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}",
+                  "../webgpu-fixtures/imagery/overlay.png",
+                ]
+              : ["../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}"]
+            ).map((template) => ({
+              template,
+              tileSize: rasterTileSize,
+              maxZoom: rasterZoom,
+              maximumTiles: rasterCapacity,
+              levelRule:
+                params.get("levelRule") === "nearest" ? "nearest" : "at-most",
+              texelUnits: params.get("texels") === "device" ? "device" : "css",
+            })),
+          }
+        : {}),
       ...(streamedSurface
         ? { source: fixtureSource, maximumZoom: 1, maximumErrorCssPx: 0.01 }
         : {}),
@@ -327,23 +363,26 @@ if (surface) {
   host.addMember(
     surface,
     layer,
-    ({ drawn }) => {
+    ({ drawn, rasterLayers }) => {
       layer.setEntries(
         drawn.map((patch) => {
-          const color = streamedSurface
-            ? patch.tile.z === 0
-              ? RED
-              : BLUE
-            : tileColor(patch.tile);
+          const color = showRaster
+            ? RASTER_BACKGROUND
+            : streamedSurface
+              ? patch.tile.z === 0
+                ? RED
+                : BLUE
+              : tileColor(patch.tile);
           return {
             id: tileKey(patch.tile),
             patch,
             colorA: color,
             colorB: color,
             split: 1,
-            checks: streamedSurface ? 0 : 4,
+            checks: streamedSurface || showRaster ? 0 : 4,
           };
         }),
+        rasterLayers,
       );
     },
     { id: "surface", qualityManaged: true },
@@ -375,8 +414,8 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
-  if (streamedCamera)
-    return { camera: streamedCamera, entries: [], report: {} };
+  const fixtureCamera = streamedCamera ?? rasterCamera;
+  if (fixtureCamera) return { camera: fixtureCamera, entries: [], report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
     const refined = hashNumber("refined", 0) === 1;
@@ -501,6 +540,21 @@ const paint = () => {
         );
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
         status.hidden = false;
+      }
+      if (showRaster) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        const entries = layer.presentedFrame()?.entries ?? [];
+        const zooms = entries.flatMap(({ rasterTile }) =>
+          rasterTile ? [rasterTile.z] : [],
+        );
+        if (zooms.length) {
+          status.value =
+            selection?.rasterPending || result.uploadsPending
+              ? "Imagery loading"
+              : `Imagery z${Math.min(...zooms)}`;
+          status.hidden = false;
+        }
       }
       if (streamedSurface) {
         const status =
