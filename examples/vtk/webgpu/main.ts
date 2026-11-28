@@ -88,7 +88,18 @@ const rasterSource = (path: string): RasterSource => ({
   levelRule: params.get("levelRule") === "nearest" ? "nearest" : "at-most",
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
-const baseImagery = rasterSource("{z}.png?x={x}&y={y}");
+const rasterProtocol = params.get("rasterProtocol");
+const baseImagery: RasterSource = {
+  ...rasterSource(
+    rasterProtocol === "wms"
+      ? "wms?SERVICE=WMS&REQUEST=GetMap&CRS=EPSG:3857&LAYERS=base&WIDTH=128&HEIGHT=128&FORMAT=image/png&BBOX={bbox-epsg-3857}"
+      : rasterProtocol === "wmts"
+        ? "wmts?SERVICE=WMTS&REQUEST=GetTile&TileMatrix={TileMatrix}&TileCol={TileCol}&TileRow={TileRow}"
+        : "{z}.png?x={x}&y={y}",
+  ),
+  ...(rasterProtocol === "wmts" ? { matrixPrefix: "WebMercatorQuad:" } : {}),
+  ...(rasterProtocol === "tms" ? { scheme: "tms" } : {}),
+};
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
@@ -570,6 +581,30 @@ const pointCloud = showPoints
     })
   : undefined;
 
+const pickAsset = (camera: SceneCamera, x: number, y: number) => {
+  const actors = [
+    ["Mesh", mesh],
+    ["Point", pointCloud],
+    ["Splat", splats],
+  ] as const;
+  let nearest:
+    | { name: string; hit: Extract<MemberPickResult, { status: "hit" }> }
+    | undefined;
+  for (const [name, member] of actors) {
+    const hit = member?.pick(camera, x, y);
+    if (hit?.status !== "hit") continue;
+    if (
+      showSite &&
+      name === "Point" &&
+      hit.distancePx > PCT1_DIAMETER_CSS_PX / 2
+    )
+      continue;
+    if (!nearest || hit.rayDepth < nearest.hit.rayDepth)
+      nearest = { name, hit };
+  }
+  return nearest;
+};
+
 if (assetCamera) {
   container.addEventListener("click", (event) => {
     const bounds = container.getBoundingClientRect();
@@ -577,26 +612,7 @@ if (assetCamera) {
     const y = event.clientY - bounds.top;
     const camera = layer.presentedFrame()?.camera ?? assetCamera;
     const groundHit = layer.pick(x, y);
-    const actors = [
-      ["Mesh", mesh],
-      ["Point", pointCloud],
-      ["Splat", splats],
-    ] as const;
-    let nearest:
-      | { name: string; hit: Extract<MemberPickResult, { status: "hit" }> }
-      | undefined;
-    for (const [name, member] of actors) {
-      const hit = member?.pick(camera, x, y);
-      if (hit?.status !== "hit") continue;
-      if (
-        showSite &&
-        name === "Point" &&
-        hit.distancePx > PCT1_DIAMETER_CSS_PX / 2
-      )
-        continue;
-      if (!nearest || hit.rayDepth < nearest.hit.rayDepth)
-        nearest = { name, hit };
-    }
+    const nearest = pickAsset(camera, x, y);
     const output = document.querySelector<HTMLOutputElement>("#hit")!;
     if (nearest && (!groundHit || nearest.hit.rayDepth < groundHit.rayDepth)) {
       const height = sceneToGeodetic(frame, nearest.hit.scenePoint).height;
@@ -747,6 +763,20 @@ const navigation =
           ? nadirCamera(frame, frame.origin, 2e7)
           : (terrainCamera ?? rasterCamera ?? globe()),
         terrainClearance: showTerrain,
+        pickAsset: showSite
+          ? (camera, x, y) => {
+              const asset = pickAsset(camera, x, y);
+              const ground = layer.pick(x, y);
+              if (!asset || (ground && ground.rayDepth <= asset.hit.rayDepth))
+                return undefined;
+              const ray = rayThroughCssPixel(camera, x, y);
+              return [
+                ray.origin[0] + ray.direction[0] * asset.hit.rayDepth,
+                ray.origin[1] + ray.direction[1] * asset.hit.rayDepth,
+                ray.origin[2] + ray.direction[2] * asset.hit.rayDepth,
+              ];
+            }
+          : undefined,
         schedulePaint,
         beginInteraction: host.beginInteraction,
         endInteraction: host.endInteraction,
