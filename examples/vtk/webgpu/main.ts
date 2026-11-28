@@ -41,7 +41,7 @@ const layer = createSurfaceLayer({
   device: host.device,
   submissions: host.submissions,
   segments: SEGMENTS,
-  capacity: 1024,
+  capacity: scenario === "budget" ? 4 : 1024,
   capMode: params.get("cap") === "flat" ? "flat" : "stretch",
 });
 host.addLayer(layer);
@@ -123,6 +123,18 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
+  if (scenario === "replacement") {
+    const { patch, camera } = precisionScene(19, 0);
+    const height = hashNumber("height", 0);
+    const offsets = patch.offsets.map((value, i) =>
+      i % 4 === 3 ? value : value - height * camera.forward[i % 4]!,
+    );
+    return {
+      camera,
+      entries: [split("probe", { ...patch, offsets })],
+      report: {},
+    };
+  }
   if (scenario === "precision") {
     const zoom = Number(params.get("z") ?? 19);
     const { patch, camera, tile } = precisionScene(
@@ -152,7 +164,12 @@ const prepare = (): Prepared => {
     Number(params.get("lat") ?? 37.7749),
     Number(params.get("alt") ?? 2e7),
   );
-  const selection = selectSurfacePatches(frame, camera, { patch: patchFor });
+  const selection = selectSurfacePatches(frame, camera, {
+    patch: patchFor,
+    ...(scenario === "budget"
+      ? { maximumPatches: 4, maximumZoom: 10, maximumErrorCssPx: 0.000001 }
+      : {}),
+  });
   return {
     camera,
     entries: selection.drawn.map((patch) => ({
@@ -200,6 +217,10 @@ const paint = () => {
       document.body.dataset.error = String(
         error instanceof Error ? error.stack : error,
       );
+      const alert = document.querySelector<HTMLElement>("#error")!;
+      alert.textContent =
+        error instanceof Error ? error.message : String(error);
+      alert.hidden = false;
     }
   });
 };

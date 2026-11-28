@@ -136,6 +136,67 @@ describe("WebGPU scene precision 1 cm above ground, 2,000 km from the origin", (
   );
 });
 
+describe("WebGPU startup", () => {
+  it.each(["missing API", "missing adapter"] as const)(
+    "shows a visible error for a %s",
+    async (failure) => {
+      const page = await browser.newPage();
+      try {
+        await page.addInitScript((mode) => {
+          Object.defineProperty(navigator, "gpu", {
+            value:
+              mode === "missing API"
+                ? undefined
+                : {
+                    requestAdapter: async () => null,
+                  },
+          });
+        }, failure);
+        await page.goto(`${server.origin}/webgpu/index.html`);
+        const alert = page.getByRole("alert");
+        await alert.waitFor({ state: "visible" });
+        expect(await alert.textContent()).toMatch(/WebGPU is unavailable/);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+});
+
+describe("WebGPU surface coverage", () => {
+  it("keeps the visible globe covered with a four-patch budget", async () => {
+    const page = await open("scenario=budget&lon=0&lat=0&alt=1000000");
+    try {
+      await settled(page);
+      const image = await pixels(page);
+      for (let y = 30; y < image.height; y += 60) {
+        for (let x = 30; x < image.width; x += 60) {
+          expect(isBackground(rgb(image, x, y)), `pixel ${x}, ${y}`).toBe(
+            false,
+          );
+        }
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("draws revised geometry for a patch that keeps the same ID", async () => {
+    const page = await open("scenario=replacement");
+    try {
+      const frame = await settled(page);
+      expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(false);
+      await page.evaluate(() => {
+        window.location.hash = "height=0.5";
+      });
+      await settled(page, frame);
+      expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("WebGPU scene depth", () => {
   it("keeps a surface 1 m above another in front of it from 10 km", async () => {
     const page = await open("scenario=depth");

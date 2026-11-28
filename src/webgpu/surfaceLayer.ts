@@ -2,7 +2,10 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
 import type { RenderLayer } from "../core/renderLayer";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
-import type { SubmissionScheduler } from "../core/submissionScheduler";
+import type {
+  Submission,
+  SubmissionScheduler,
+} from "../core/submissionScheduler";
 import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
 import {
   newSurfaceMapper,
@@ -15,6 +18,7 @@ type Rgba = readonly [number, number, number, number];
 export type SurfaceEntry = {
   /** Stable identity for residency; usually the tile key. */
   readonly id: string;
+  /** Replace this immutable patch object to publish a new geometry revision. */
   readonly patch: SurfacePatch;
   readonly colorA: Rgba;
   readonly colorB: Rgba;
@@ -44,7 +48,11 @@ export type SurfaceLayer = RenderLayer & {
   drawnCount(): number;
 };
 
-type Resident = { slot: number; ready: boolean; entry: SurfaceEntry };
+type Resident = {
+  slot: number;
+  uploaded?: SurfacePatch;
+  pending?: { patch: SurfacePatch; submission: Submission };
+};
 
 const POSITION_BYTES = 16;
 const UV_BYTES = 8;
@@ -77,11 +85,17 @@ export const createSurfaceLayer = (
   const words = new Uint32Array(records);
 
   const release = () => {
+    mapper.setDrawState(null);
+    drawn = 0;
     buffers?.positions.destroy();
     buffers?.uvs.destroy();
     buffers?.patches.destroy();
     buffers = undefined;
-    for (const resident of residents.values()) resident.ready = false;
+    for (const resident of residents.values()) {
+      resident.pending?.submission.cancel();
+      resident.pending = undefined;
+      resident.uploaded = undefined;
+    }
   };
 
   const ensureBuffers = (device: GPUDevice) => {
@@ -106,27 +120,31 @@ export const createSurfaceLayer = (
         usage,
       }),
     };
-    // A new device has none of the old geometry; upload it again.
-    for (const resident of residents.values()) resident.ready = false;
     return buffers;
   };
 
-  const upload = (resident: Resident) => {
-    options.submissions.enqueue({
+  const updateGeometry = (resident: Resident, patch: SurfacePatch) => {
+    if (resident.pending?.patch === patch) return;
+    resident.pending?.submission.cancel();
+    resident.pending = undefined;
+    if (resident.uploaded === patch) return;
+    const submission = options.submissions.enqueue({
       bytes: vertices * (POSITION_BYTES + UV_BYTES),
       run: () => {
-        if (!buffers || residents.get(resident.entry.id) !== resident) return;
+        resident.pending = undefined;
+        if (!buffers) return;
         const { device, positions, uvs } = buffers;
-        const { offsets, uvs: uv } = resident.entry.patch;
+        const { offsets, uvs: uv } = patch;
         device.queue.writeBuffer(
           positions,
           resident.slot * vertices * POSITION_BYTES,
           offsets,
         );
         device.queue.writeBuffer(uvs, resident.slot * vertices * UV_BYTES, uv);
-        resident.ready = true;
+        resident.uploaded = patch;
       },
     });
+    resident.pending = { patch, submission };
   };
 
   return {
@@ -138,26 +156,23 @@ export const createSurfaceLayer = (
     prepare() {
       const device = options.device();
       if (!device) return;
-      const hadBuffers = buffers?.device === device;
       ensureBuffers(device);
       const ids = new Set(wanted.map((entry) => entry.id));
       for (const [id, resident] of residents) {
         if (ids.has(id)) continue;
+        resident.pending?.submission.cancel();
         residents.delete(id);
         free.push(resident.slot);
       }
       for (const entry of wanted) {
-        const resident = residents.get(entry.id);
-        if (resident) {
-          resident.entry = entry;
-          if (!resident.ready && !hadBuffers) upload(resident);
-          continue;
+        let resident = residents.get(entry.id);
+        if (!resident) {
+          const slot = free.pop();
+          if (slot === undefined) continue;
+          resident = { slot };
+          residents.set(entry.id, resident);
         }
-        const slot = free.pop();
-        if (slot === undefined) continue;
-        const created: Resident = { slot, ready: false, entry };
-        residents.set(entry.id, created);
-        upload(created);
+        updateGeometry(resident, entry.patch);
       }
     },
     commit({ camera }) {
@@ -165,9 +180,12 @@ export const createSurfaceLayer = (
       let count = 0;
       for (const entry of wanted) {
         const resident = residents.get(entry.id);
-        if (!resident?.ready) continue;
+        if (!resident?.uploaded) continue;
         const base = (count * PATCH_RECORD_BYTES) / 4;
-        floats.set(cameraRelativeOffset(entry.patch.origin, camera.eye), base);
+        floats.set(
+          cameraRelativeOffset(resident.uploaded.origin, camera.eye),
+          base,
+        );
         floats.set(entry.colorA, base + 4);
         floats.set(entry.colorB, base + 8);
         floats[base + 12] = entry.split;

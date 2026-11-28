@@ -1,4 +1,5 @@
 import { isBelowHorizon } from "./horizon";
+import { wholeAtLeast } from "./numeric";
 import { boxIntersectsPlanes, distanceToBox } from "./orientedBox";
 import {
   cullingPlanes,
@@ -38,7 +39,11 @@ export const selectSurfacePatches = (
 ): SurfaceSelection => {
   const maximumError = options.maximumErrorCssPx ?? 1;
   const maximumZoom = options.maximumZoom ?? 24;
-  const maximumPatches = options.maximumPatches ?? 4096;
+  const maximumPatches = wholeAtLeast(
+    "maximumPatches",
+    options.maximumPatches ?? 4096,
+    1,
+  );
   const planes = cullingPlanes(camera);
   const cameraEcef = sceneToEcef(frame, camera.eye);
   const drawn: SurfacePatch[] = [];
@@ -46,32 +51,41 @@ export const selectSurfacePatches = (
   let frustumCulled = 0;
   let horizonCulled = 0;
 
-  const visit = (tile: TileId) => {
-    visited += 1;
-    const patch = options.patch(tile);
-    if (!boxIntersectsPlanes(patch.bounds, planes)) {
-      frustumCulled += 1;
-      return;
+  const visiblePatches = (tiles: readonly TileId[]) => {
+    const patches: SurfacePatch[] = [];
+    for (const tile of tiles) {
+      visited += 1;
+      const patch = options.patch(tile);
+      if (!boxIntersectsPlanes(patch.bounds, planes)) {
+        frustumCulled += 1;
+      } else if (patch.occludee && isBelowHorizon(cameraEcef, patch.occludee)) {
+        horizonCulled += 1;
+      } else {
+        patches.push(patch);
+      }
     }
-    if (patch.occludee && isBelowHorizon(cameraEcef, patch.occludee)) {
-      horizonCulled += 1;
-      return;
-    }
+    return patches;
+  };
+
+  const pending = visiblePatches([{ z: 0, x: 0, y: 0 }]);
+  while (pending.length) {
+    const patch = pending.pop()!;
     const error = projectedErrorCssPx(
       camera,
       patch.geometricError,
       distanceToBox(patch.surfaceBounds, camera.eye),
     );
-    if (
-      error > maximumError &&
-      tile.z < maximumZoom &&
-      drawn.length + 4 <= maximumPatches
-    ) {
-      for (const child of tileChildren(tile)) visit(child);
-    } else {
-      drawn.push(patch);
+    if (error > maximumError && patch.tile.z < maximumZoom) {
+      const children = visiblePatches(tileChildren(patch.tile));
+      if (
+        children.length > 0 &&
+        drawn.length + pending.length + children.length <= maximumPatches
+      ) {
+        pending.push(...children.reverse());
+        continue;
+      }
     }
-  };
-  visit({ z: 0, x: 0, y: 0 });
+    drawn.push(patch);
+  }
   return { drawn, visited, frustumCulled, horizonCulled };
 };

@@ -2,6 +2,7 @@ import "@kitware/vtk.js/Rendering/WebGPU/Profiles/Geometry";
 // Registers the "WebGPU" view constructor; the profile only registers nodes.
 import "@kitware/vtk.js/Rendering/WebGPU/RenderWindow";
 import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
+import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
 import type { RenderLayer } from "../core/renderLayer";
@@ -47,6 +48,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   });
   renderWindow.addRenderer(renderer);
   const view = renderWindow.newAPISpecificView("WebGPU") as unknown as Api;
+  const configuration = vtkWebGPUConfiguration.newInstance();
+  view.setWebGPUConfiguration(configuration);
   view.setContainer(options.container);
   renderWindow.addView(view as never);
   const layers: RenderLayer[] = [];
@@ -68,19 +71,26 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const device = (): GPUDevice | null =>
     view.getInitialized() ? (view.getDevice()?.getHandle() ?? null) : null;
 
-  const initialize = () =>
-    new Promise<void>((resolve) => {
-      if (view.getInitialized()) {
-        resolve();
-        return;
-      }
+  const initialize = async () => {
+    if (view.getInitialized()) return;
+    if (!(await configuration.initialize())) {
+      throw new Error("WebGPU is unavailable. A WebGPU device is required.");
+    }
+    if (view.getInitialized()) return;
+    resize();
+    await new Promise<void>((resolve) => {
       const subscription = view.onInitialized(() => {
         subscription.unsubscribe();
         resolve();
       });
-      resize();
-      renderWindow.render();
+      view.initialize();
     });
+  };
+
+  const deviceLoss = view.onDeviceLost(() => {
+    for (const layer of layers) layer.releaseGraphicsResources();
+    deviceSeen = null;
+  });
 
   const applyCamera = (c: SceneCamera) => {
     const vtkCamera = renderer.getActiveCamera();
@@ -160,11 +170,14 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       };
     },
     dispose() {
+      deviceLoss.unsubscribe();
       for (const layer of layers) layer.dispose();
       layers.length = 0;
       submissions.dispose();
       renderWindow.delete();
       view.delete();
+      configuration.finalize();
+      configuration.delete();
     },
   };
 };

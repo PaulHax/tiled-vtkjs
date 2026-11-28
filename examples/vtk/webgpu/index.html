@@ -11,6 +11,15 @@
         background: #000;
         overflow: hidden;
       }
+      #error {
+        position: absolute;
+        inset: 0 auto auto 0;
+        margin: 1rem;
+        color: white;
+        font:
+          1rem system-ui,
+          sans-serif;
+      }
       #viewer {
         width: 640px;
         height: 480px;
@@ -19,6 +28,7 @@
   </head>
   <body>
     <div id="viewer"></div>
+    <p id="error" role="alert" hidden></p>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>
