@@ -390,13 +390,15 @@ export const createSceneNavigation = ({
       const distance = length(offset);
       if (!(distance > 0)) return () => camera;
       const axis = scale(offset, 1 / distance);
+      const approach = Math.max(0.001, dot(axis, sceneUp(frame, pivot)));
+      const minimumDistance = Math.min(distance, clearance / approach);
       const at = (d: number) => add(pivot, scale(axis, d));
       return (logDistanceRatio) => {
         if (!Number.isFinite(logDistanceRatio) || logDistanceRatio === 0)
           return camera;
         const intended = clamp(
           distance * Math.exp(logDistanceRatio),
-          clearance,
+          minimumDistance,
           maximumZoomDistance,
         );
         if (aboveGround(at(intended))) return { ...camera, eye: at(intended) };

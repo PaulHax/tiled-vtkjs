@@ -8,6 +8,7 @@ import type { SurfacePatch } from "./surfacePatch";
 export type SurfaceHit = {
   readonly patch: SurfacePatch;
   readonly scenePoint: ScenePoint;
+  readonly drawnPoint: ScenePoint;
   readonly rayDepth: number;
 };
 
@@ -110,11 +111,15 @@ export const pickSurface = (
   if (!selected || !nearestHasData) return undefined;
   const [x, y, z] = ray.origin;
   const [dx, dy, dz] = ray.direction;
+  const drawnPoint = scenePoint(
+    x + dx * nearest,
+    y + dy * nearest,
+    z + dz * nearest,
+  );
   return {
     patch: selected,
     rayDepth: nearest,
-    scenePoint: canonicalPoint
-      ? scenePoint(...canonicalPoint)
-      : scenePoint(x + dx * nearest, y + dy * nearest, z + dz * nearest),
+    scenePoint: canonicalPoint ? scenePoint(...canonicalPoint) : drawnPoint,
+    drawnPoint,
   };
 };

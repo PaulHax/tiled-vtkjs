@@ -209,6 +209,25 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it("stops wheel zoom above the visible exaggerated terrain", async () => {
+    const page = await open(
+      "scenario=terrain&dem=ridge&exaggeration=1.5&navigation=1",
+    );
+    try {
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      await page.mouse.move(320, 240);
+      await page.mouse.wheel(0, -22500);
+      await page.getByText(/Altitude 75\.010 m/).waitFor();
+      expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(false);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 320, y: 240 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground 50.00 m");
+    } finally {
+      await page.close();
+    }
+  });
+
   it("stitches pixel-center heights from both sides of a tile edge", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
