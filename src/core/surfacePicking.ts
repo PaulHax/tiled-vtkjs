@@ -41,10 +41,12 @@ export const pickSurface = (
       ray.direction[2] * camera.forward[2]);
   let nearest = Number.POSITIVE_INFINITY;
   let selected: SurfacePatch | undefined;
-  const test = (a: Vec3, b: Vec3, c: Vec3) => {
+  let nearestHasData = false;
+  const test = (a: Vec3, b: Vec3, c: Vec3, hasData: boolean) => {
     const hit = triangleHit(ray.origin, ray.direction, a, b, c);
-    if (hit && hit.depth >= minimumDepth)
-      nearest = Math.min(nearest, hit.depth);
+    if (!hit || hit.depth < minimumDepth || hit.depth >= nearest) return;
+    nearest = hit.depth;
+    nearestHasData = hasData;
   };
   for (const patch of patches) {
     if (!boxIntersectsRay(patch.surfaceBounds, ray, nearest)) continue;
@@ -59,13 +61,19 @@ export const pickSurface = (
         const b = pointAt(patch.scenePositions, i + 1);
         const c = pointAt(patch.scenePositions, i + stride + 1);
         const d = pointAt(patch.scenePositions, i + stride);
-        test(a, b, c);
-        test(a, c, d);
+        const mask = patch.validHeights;
+        const cell = (row - 1) * (patch.segments + 1) + col - 1;
+        const following = cell + patch.segments + 1;
+        const diagonal = !mask || Boolean(mask[cell] && mask[following + 1]);
+        test(a, b, c, diagonal && (!mask || Boolean(mask[cell + 1])));
+        test(a, c, d, diagonal && (!mask || Boolean(mask[following])));
       }
     }
     if (nearest < previous) selected = patch;
   }
-  if (!selected) return undefined;
+  // The rendered ellipsoid fills a no-data hole, but that fallback is not a
+  // height sample. It still occludes any valid terrain farther along the ray.
+  if (!selected || !nearestHasData) return undefined;
   const [x, y, z] = ray.origin;
   const [dx, dy, dz] = ray.direction;
   return {

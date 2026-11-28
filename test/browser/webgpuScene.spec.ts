@@ -16,6 +16,7 @@ import {
   type SceneCamera,
 } from "../../src/core/sceneCamera";
 import { sceneDirectionToEcef, sceneToEcef } from "../../src/core/sceneFrame";
+import { tileContaining } from "../../src/core/webMercator";
 import { EXAMPLE_DIST } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
@@ -162,6 +163,71 @@ describe("WebGPU calibrated camera", () => {
   });
 });
 
+describe("WebGPU decoded terrain", () => {
+  it.each([
+    { tile: "flat", blue: true, height: "Ground 0.00 m" },
+    { tile: "ridge", blue: false, height: "Ground 50.00 m" },
+    { tile: "rgb", blue: false, height: "Ground 50.00 m" },
+    { tile: "gap", blue: true, height: "No ground" },
+  ])(
+    "renders and picks the $tile height fixture",
+    async ({ tile, blue, height }) => {
+      const page = await open(`scenario=terrain&dem=${tile}`);
+      try {
+        await page.getByText("Terrain z16", { exact: true }).waitFor();
+        const image = await pixels(page);
+        const center = rgb(image, 320, 240);
+        expect(isBackground(center)).toBe(false);
+        expect(isBlue(center)).toBe(blue);
+        await page
+          .locator("#viewer canvas")
+          .click({ position: { x: 320, y: 240 } });
+        expect(await page.locator("#hit").textContent()).toBe(height);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+  it("stitches pixel-center heights from both sides of a tile edge", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const origin = sceneFrame().origin;
+    const boundary = tileContaining(origin.longitude, origin.latitude, 16).x;
+    try {
+      await page.route(
+        "**/webgpu-fixtures/terrain/seam.png?**",
+        async (route) => {
+          const tile = new URL(route.request().url()).searchParams;
+          const split = Math.floor(
+            boundary / 2 ** (16 - Number(tile.get("z"))),
+          );
+          const side = Number(tile.get("x")) < split ? "left" : "right";
+          const response = await route.fetch({
+            url: `${server.origin}/webgpu-fixtures/terrain/${side}.png`,
+          });
+          await route.fulfill({ response });
+        },
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=terrain&dem=seam`,
+      );
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const image = await pixels(page);
+      for (const x of [319, 320, 321]) {
+        expect(isBackground(rgb(image, x, 240))).toBe(false);
+        expect(isBlue(rgb(image, x, 240))).toBe(false);
+        await page.locator("#viewer canvas").click({ position: { x, y: 240 } });
+        const label = await page.locator("#hit").textContent();
+        const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+        expect(Math.abs(height - 20)).toBeLessThan(0.75);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("WebGPU XYZ imagery", () => {
   it("orients an asymmetric image on an ellipsoid", async () => {
     const page = await open(
@@ -198,6 +264,40 @@ describe("WebGPU XYZ imagery", () => {
         expect(Math.abs(channel - [122, 122, 129][i]!)).toBeLessThanOrEqual(2);
       });
       expect(rgb(image, 350, 210)).toEqual([36, 184, 94]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("restores draped imagery after recreating the device without refetching tiles", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const textures: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/webgpu-fixtures/imagery/"))
+        textures.push(request.url());
+    });
+    try {
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&overlay=1&resetDevice=1`,
+      );
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const before = await pixels(page);
+      const confirmed = textures.slice();
+      expect(confirmed).toHaveLength(2);
+      await page.getByRole("button", { name: "Recreate renderer" }).click();
+      await page.getByRole("button", { name: "Renderer recreated" }).waitFor();
+      const after = await pixels(page);
+      for (const [x, y] of [
+        [290, 210],
+        [350, 210],
+        [290, 270],
+        [350, 270],
+      ] as const) {
+        expect(rgb(after, x, y)).toEqual(rgb(before, x, y));
+      }
+      expect(textures).toEqual(confirmed);
     } finally {
       await page.close();
     }

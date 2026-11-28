@@ -2,6 +2,7 @@ import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
+import { WGS84_A } from "../../../src/core/ellipsoid";
 import type { Vec3 } from "../../../src/core/geometry";
 import { createMemoryPool } from "../../../src/core/memoryPool";
 import {
@@ -23,9 +24,11 @@ import {
   createSurfaceMember,
   type SurfaceGeometrySource,
 } from "../../../src/core/surfaceMember";
+import { createTerrainSurfaceSource } from "../../../src/core/terrainHeight";
 import {
   mercatorYToLatitude,
   tileChildren,
+  tileContaining,
   tileRectangle,
   type TileId,
 } from "../../../src/core/webMercator";
@@ -38,6 +41,7 @@ import { installGlobeNavigation } from "./navigation";
 import {
   depthScene,
   globeCamera,
+  nadirCamera,
   precisionScene,
   SEGMENTS,
   VIEWPORT,
@@ -57,6 +61,7 @@ const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
+const showTerrain = scenario === "terrain";
 const showOverlay = showRaster && params.get("overlay") === "1";
 const rasterZoom = Number(params.get("rasterZoom") ?? 1);
 const rasterTileSize = 128;
@@ -85,7 +90,8 @@ const host = createSceneHost({
   memory,
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
-  scheduleRender: streamedSurface || showRaster ? schedulePaint : undefined,
+  scheduleRender:
+    streamedSurface || showRaster || showTerrain ? schedulePaint : undefined,
 });
 const surfaceLayerOptions = {
   memory: host.memory,
@@ -99,7 +105,9 @@ const surfaceLayerOptions = {
       ? 4
       : streamedSurface || showRaster
         ? 5
-        : 1024,
+        : showTerrain
+          ? 16
+          : 1024,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
   rasterLayers: showRaster
     ? Array.from({ length: showOverlay ? 2 : 1 }, () => ({
@@ -231,7 +239,13 @@ const calibratedScene = (): SceneCamera => {
   return camera;
 };
 
-if (coverageTransition || streamedSurface || showNavigation || showRaster) {
+if (
+  coverageTransition ||
+  streamedSurface ||
+  showNavigation ||
+  showRaster ||
+  showTerrain
+) {
   container.addEventListener("click", (event) => {
     const hit = document.querySelector<HTMLOutputElement>("#hit")!;
     const bounds = container.getBoundingClientRect();
@@ -239,7 +253,10 @@ if (coverageTransition || streamedSurface || showNavigation || showRaster) {
       event.clientX - bounds.left,
       event.clientY - bounds.top,
     );
-    if (showNavigation && picked) {
+    if (showTerrain && picked) {
+      const { height } = sceneToGeodetic(frame, picked.scenePoint);
+      hit.value = `Ground ${Math.abs(height) < 0.005 ? "0.00" : height.toFixed(2)} m`;
+    } else if (showNavigation && picked) {
       const { longitude, latitude } = sceneToGeodetic(frame, picked.scenePoint);
       hit.value = `Ground ${((latitude * 180) / Math.PI).toFixed(6)}, ${((longitude * 180) / Math.PI).toFixed(6)}`;
     } else {
@@ -250,6 +267,37 @@ if (coverageTransition || streamedSurface || showNavigation || showRaster) {
 }
 
 const frame = sceneFrame();
+const terrainZoom = 16;
+const terrainCamera = showTerrain
+  ? (() => {
+      const tile = tileContaining(
+        frame.origin.longitude,
+        frame.origin.latitude,
+        terrainZoom,
+      );
+      const bounds = tileRectangle(tile);
+      const center = {
+        longitude:
+          params.get("dem") === "seam"
+            ? bounds.west
+            : (bounds.west + bounds.east) / 2,
+        latitude: mercatorYToLatitude((tile.y + 0.5) / 2 ** tile.z),
+        height: 0,
+      };
+      const corner = (e: number, n: number) =>
+        geodeticToScene(frame, {
+          longitude:
+            center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
+          latitude: center.latitude + n / WGS84_A,
+          height: 10,
+        });
+      addStockQuad(
+        [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
+        BLUE,
+      );
+      return nadirCamera(frame, center, 100);
+    })()
+  : undefined;
 const globe = () =>
   globeCamera(
     frame,
@@ -351,6 +399,24 @@ const surface = manualSurface
       ...(streamedSurface
         ? { source: fixtureSource, maximumZoom: 1, maximumErrorCssPx: 0.01 }
         : {}),
+      ...(showTerrain
+        ? {
+            maximumZoom: terrainZoom,
+            maximumDataZoom: terrainZoom,
+            source: createTerrainSurfaceSource(frame, {
+              template: `../webgpu-fixtures/terrain/${params.get("dem") ?? "ridge"}.png?z={z}&x={x}&y={y}`,
+              tileSize: 64,
+              encoding:
+                params.get("dem") === "rgb" ? "terrain-rgb" : "terrarium",
+              maxZoom: terrainZoom,
+              minimumHeight: 0,
+              maximumHeight: 50,
+              finestError: 2,
+              segments: SEGMENTS,
+              reference: { kind: "ellipsoidal" },
+            }),
+          }
+        : {}),
       ...(scenario === "budget"
         ? { maximumZoom: 10, maximumErrorCssPx: 0.000001 }
         : {}),
@@ -368,18 +434,20 @@ if (surface) {
         drawn.map((patch) => {
           const color = showRaster
             ? RASTER_BACKGROUND
-            : streamedSurface
-              ? patch.tile.z === 0
-                ? RED
-                : BLUE
-              : tileColor(patch.tile);
+            : showTerrain
+              ? ([0.15, 0.65, 0.2, 1] as const)
+              : streamedSurface
+                ? patch.tile.z === 0
+                  ? RED
+                  : BLUE
+                : tileColor(patch.tile);
           return {
             id: tileKey(patch.tile),
             patch,
             colorA: color,
             colorB: color,
             split: 1,
-            checks: streamedSurface || showRaster ? 0 : 4,
+            checks: streamedSurface || showRaster || showTerrain ? 0 : 4,
           };
         }),
         rasterLayers,
@@ -414,7 +482,7 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
-  const fixtureCamera = streamedCamera ?? rasterCamera;
+  const fixtureCamera = streamedCamera ?? rasterCamera ?? terrainCamera;
   if (fixtureCamera) return { camera: fixtureCamera, entries: [], report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
@@ -484,6 +552,17 @@ const prepare = (): Prepared => {
   return { camera: navigationCamera(), entries: [], report: {} };
 };
 
+const resetDeviceButton =
+  document.querySelector<HTMLButtonElement>("#reset-device")!;
+if (showRaster && params.get("resetDevice") === "1") {
+  resetDeviceButton.hidden = false;
+  resetDeviceButton.addEventListener("click", () => {
+    resetDeviceButton.textContent = "Recreating renderer";
+    resetDeviceButton.disabled = true;
+    host.requestDeviceReset();
+  });
+}
+
 let painting = Promise.resolve();
 const paint = () => {
   painting = painting.then(async () => {
@@ -541,6 +620,15 @@ const paint = () => {
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
         status.hidden = false;
       }
+      if (showTerrain) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        const drawn = layer.presentedFrame()?.entries ?? [];
+        status.value = drawn.length
+          ? `Terrain z${Math.max(...drawn.map(({ patch }) => patch.tile.z))}`
+          : "Loading terrain";
+        status.hidden = false;
+      }
       if (showRaster) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
@@ -566,6 +654,10 @@ const paint = () => {
             ? "Surface overview"
             : "Loading surface";
         status.hidden = false;
+      }
+      if (resetDeviceButton.disabled && !result.uploadsPending) {
+        resetDeviceButton.disabled = false;
+        resetDeviceButton.textContent = "Renderer recreated";
       }
       document.body.dataset.frame = String(result.frame);
       document.body.dataset.hash = hash;

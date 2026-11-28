@@ -50,6 +50,8 @@ export type SceneHost = {
   setCamera(camera: SceneCamera): void;
   beginInteraction(): void;
   endInteraction(): void;
+  /** Replace this view's device at the next frame without resetting its members. */
+  requestDeviceReset(): void;
   /** Prepares layers, drains one upload slice, renders, and waits for the GPU. */
   renderFrame(): Promise<FrameReport>;
   adapterInfo(): Promise<Record<string, unknown> | null>;
@@ -64,11 +66,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     background: [...(options.background ?? [0, 0, 0])],
   });
   renderWindow.addRenderer(renderer);
-  const view = renderWindow.newAPISpecificView("WebGPU") as unknown as Api;
   const configuration = vtkWebGPUConfiguration.newInstance();
-  view.setWebGPUConfiguration(configuration);
-  view.setContainer(options.container);
-  renderWindow.addView(view as never);
+  let view: Api;
+  let deviceLoss: { unsubscribe(): void };
   const layers: RenderLayer[] = [];
   const members = new Map<
     RenderLayer,
@@ -81,6 +81,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let camera: SceneCamera | undefined;
   let frame = 0;
   let deviceSeen: GPUDevice | null = null;
+  let resetRequested = false;
 
   const memory = options.memory ?? createMemoryPool();
   const scheduleRender = options.scheduleRender ?? (() => {});
@@ -131,10 +132,34 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     });
   };
 
-  const deviceLoss = view.onDeviceLost(() => {
+  const releaseLayers = () => {
     for (const layer of layers) layer.releaseGraphicsResources();
     deviceSeen = null;
-  });
+  };
+  const attachView = () => {
+    view = renderWindow.newAPISpecificView("WebGPU") as unknown as Api;
+    view.setWebGPUConfiguration(configuration);
+    view.setContainer(options.container);
+    renderWindow.addView(view as never);
+    deviceLoss = view.onDeviceLost(
+      ({ recoverable }: { recoverable: boolean }) => {
+        releaseLayers();
+        if (recoverable) {
+          resetRequested = true;
+          scheduleRender();
+        }
+      },
+    );
+  };
+
+  const detachView = () => {
+    deviceLoss.unsubscribe();
+    renderWindow.removeView(view as never);
+    view.releaseGraphicsResources();
+    view.setContainer(null);
+    view.delete();
+  };
+  attachView();
 
   const applyCamera = (c: SceneCamera) => {
     const vtkCamera = renderer.getActiveCamera();
@@ -205,8 +230,19 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     },
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
+    requestDeviceReset() {
+      resetRequested = true;
+      scheduleRender();
+    },
     async renderFrame() {
       if (!camera) throw new Error("set a camera before rendering");
+      if (resetRequested) {
+        resetRequested = false;
+        releaseLayers();
+        detachView();
+        configuration.finalize();
+        attachView();
+      }
       await initialize();
       resize();
       const current = device();
@@ -254,13 +290,12 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       };
     },
     dispose() {
-      deviceLoss.unsubscribe();
+      detachView();
       for (const layer of layers) layer.dispose();
       layers.length = 0;
       members.clear();
       coordinator.dispose();
       renderWindow.delete();
-      view.delete();
       configuration.finalize();
       configuration.delete();
     },
