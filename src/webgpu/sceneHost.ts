@@ -8,16 +8,23 @@ import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
 import type { RenderLayer } from "../core/renderLayer";
 import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
+import type {
+  SceneStreamedMember,
+  SceneStreamedMemberContext,
+} from "../core/streamedMember";
 import {
-  createSubmissionScheduler,
-  type SubmissionScheduler,
-} from "../core/submissionScheduler";
+  createStreamedSceneCoordinator,
+  type StreamedMemberRegistrationOptions,
+  type StreamedWorkRegistration,
+} from "../core/streamedSceneCoordinator";
+import type { SubmissionScheduler } from "../core/submissionScheduler";
 
 export type SceneHostOptions = {
   readonly container: HTMLElement;
   readonly background?: readonly [number, number, number];
   readonly maxUploadBytesPerFrame?: number;
   readonly memory?: MemoryPool;
+  readonly scheduleRender?: () => void;
 };
 
 export type FrameReport = {
@@ -31,6 +38,13 @@ export type SceneHost = {
   readonly submissions: SubmissionScheduler;
   readonly memory: MemoryPool;
   device(): GPUDevice | null;
+  memberContext(): SceneStreamedMemberContext;
+  addMember<DrawSet>(
+    member: SceneStreamedMember<DrawSet>,
+    layer: RenderLayer,
+    publish: (drawSet: DrawSet) => void,
+    options?: StreamedMemberRegistrationOptions,
+  ): StreamedWorkRegistration;
   addLayer(layer: RenderLayer): void;
   removeLayer(layer: RenderLayer): void;
   setCamera(camera: SceneCamera): void;
@@ -54,14 +68,41 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   view.setContainer(options.container);
   renderWindow.addView(view as never);
   const layers: RenderLayer[] = [];
+  const members = new Map<
+    RenderLayer,
+    {
+      readonly setCamera: (camera: SceneCamera) => void;
+      readonly publish: () => void;
+      readonly registration: StreamedWorkRegistration;
+    }
+  >();
   let camera: SceneCamera | undefined;
   let frame = 0;
   let deviceSeen: GPUDevice | null = null;
 
-  const submissions = createSubmissionScheduler({
-    scheduleRender: () => {},
-    maxBytesPerFrame: options.maxUploadBytesPerFrame,
+  const memory = options.memory ?? createMemoryPool();
+  const scheduleRender = options.scheduleRender ?? (() => {});
+  const coordinator = createStreamedSceneCoordinator({
+    memory,
+    scheduleRender,
+    maxUploadBytesPerFrame: options.maxUploadBytesPerFrame,
   });
+  const { submissions } = coordinator;
+  const addLayer = (layer: RenderLayer) => {
+    if (layers.includes(layer)) return;
+    layers.push(layer);
+    layers.sort((a, b) => passOrder(a.pass) - passOrder(b.pass));
+  };
+  const removeLayer = (layer: RenderLayer) => {
+    const index = layers.indexOf(layer);
+    if (index >= 0) layers.splice(index, 1);
+    const member = members.get(layer);
+    if (!member) return;
+    members.delete(layer);
+    member.registration.release();
+    layer.dispose();
+    scheduleRender();
+  };
 
   const resize = () => {
     const { width, height } = options.container.getBoundingClientRect();
@@ -129,15 +170,33 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   return {
     renderer,
     submissions,
-    memory: options.memory ?? createMemoryPool(),
+    memory,
     device,
-    addLayer(layer) {
-      layers.push(layer);
-      layers.sort((a, b) => passOrder(a.pass) - passOrder(b.pass));
-    },
-    removeLayer(layer) {
-      const index = layers.indexOf(layer);
-      if (index >= 0) layers.splice(index, 1);
+    memberContext: coordinator.workContext,
+    addLayer,
+    removeLayer,
+    addMember(member, layer, publish, registrationOptions) {
+      if (members.has(layer))
+        throw new Error("render layer already has a member");
+      const registration = coordinator.registerWork(
+        member,
+        registrationOptions,
+      );
+      members.set(layer, {
+        setCamera: (camera) => member.setSceneCamera(camera),
+        publish: () => publish(member.drawSet()),
+        registration,
+      });
+      addLayer(layer);
+      scheduleRender();
+      return {
+        ...registration,
+        setActive(active) {
+          registration.setActive(active);
+          scheduleRender();
+        },
+        release: () => removeLayer(layer),
+      };
     },
     setCamera(next) {
       camera = next;
@@ -154,10 +213,15 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
       frame += 1;
       const context = { camera, frame };
-      for (const layer of layers) layer.prepare(context);
-      submissions.prepareFrame(frame, true);
+      for (const member of members.values()) member.setCamera(context.camera);
+      coordinator.prepareFrame(frame, undefined, () => {
+        for (const layer of layers) {
+          members.get(layer)?.publish();
+          layer.prepare(context);
+        }
+      });
       for (const layer of layers) layer.commit(context);
-      applyCamera(camera);
+      applyCamera(context.camera);
       renderWindow.render();
       await current?.queue.onSubmittedWorkDone();
       return {
@@ -189,7 +253,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       deviceLoss.unsubscribe();
       for (const layer of layers) layer.dispose();
       layers.length = 0;
-      submissions.dispose();
+      members.clear();
+      coordinator.dispose();
       renderWindow.delete();
       view.delete();
       configuration.finalize();
