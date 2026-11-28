@@ -49,19 +49,56 @@ const WEBGPU_ARGS = [
 ];
 
 let browser: Browser;
+let closeBrowser: (() => Promise<void>) | undefined;
 let server: StaticServer;
+const requireHardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
 
 beforeAll(async () => {
   server = await startStaticServer({
     "/fixtures": FIXTURES,
     "/": EXAMPLE_DIST,
   });
-  browser = await chromium.launch({ args: WEBGPU_ARGS });
+  if (requireHardware) {
+    const { launchHeadlessGpu } =
+      await import("../reference-viewers/headless-gpu.mjs");
+    const launched = await launchHeadlessGpu(chromium);
+    browser = launched.browser;
+    closeBrowser = launched.close;
+    const probe = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await probe.goto(
+        `${server.origin}/webgpu/index.html?scenario=source-over`,
+      );
+      await settled(probe);
+      const adapter = await probe.evaluate(
+        () => JSON.parse(document.body.dataset.report ?? "{}").adapter,
+      );
+      if (
+        !adapter?.vendor ||
+        !adapter?.architecture ||
+        /swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter))
+      ) {
+        throw new Error(
+          `Hardware WebGPU adapter required, got ${JSON.stringify(adapter)}`,
+        );
+      }
+    } finally {
+      await probe.close();
+    }
+  } else {
+    browser = await chromium.launch({ args: WEBGPU_ARGS });
+    closeBrowser = () => browser.close();
+  }
 });
 
 afterAll(async () => {
-  await browser?.close();
-  await server?.close();
+  try {
+    await closeBrowser?.();
+  } finally {
+    await server?.close();
+  }
 });
 
 type Pixels = { data: Buffer; width: number; height: number };
