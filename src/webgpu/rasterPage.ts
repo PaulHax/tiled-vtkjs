@@ -17,10 +17,9 @@ export type RasterPageOptions = {
 };
 
 type Loaded = {
-  readonly image: RasterImage;
   readonly slot: number;
-  pending?: Submission;
-  ready: boolean;
+  image?: RasterImage;
+  pending?: { readonly image: RasterImage; readonly upload: Submission };
 };
 
 // An address packs the page and one-based slot into an exactly represented f32.
@@ -47,7 +46,8 @@ const createRasterPage = (
 
   const release = () => {
     if (!page) return;
-    for (const resident of page.slots.values()) resident.pending?.cancel();
+    for (const resident of page.slots.values())
+      resident.pending?.upload.cancel();
     page.texture.destroy();
     page.lease.release();
     page = undefined;
@@ -101,37 +101,50 @@ const createRasterPage = (
         images.map((image) => [tileKey(image.tile), image]),
       );
       for (const [key, resident] of current.slots) {
-        if (wanted.get(key) === resident.image) continue;
-        resident.pending?.cancel();
+        if (wanted.has(key)) continue;
+        resident.pending?.upload.cancel();
         current.slots.delete(key);
         current.free.push(resident.slot);
       }
       for (const [key, image] of wanted) {
-        if (current.slots.has(key)) continue;
         if (image.size !== size)
           throw new RangeError("Raster tile does not match the page size");
-        const slot = current.free.pop();
-        if (slot === undefined) break;
-        const resident: Loaded = { image, slot, ready: false };
-        current.slots.set(key, resident);
-        resident.pending = submissions.enqueue({
+        let resident = current.slots.get(key);
+        if (!resident) {
+          const slot = current.free.pop();
+          if (slot === undefined) break;
+          resident = { slot };
+          current.slots.set(key, resident);
+        }
+        if (resident.pending?.image === image) continue;
+        resident.pending?.upload.cancel();
+        resident.pending = undefined;
+        if (resident.image === image) continue;
+        const target = resident;
+        const upload = submissions.enqueue({
           bytes: image.pixels.byteLength,
           run() {
             device.queue.writeTexture(
-              { texture: current.texture, origin: { x: 0, y: 0, z: slot } },
+              {
+                texture: current.texture,
+                origin: { x: 0, y: 0, z: target.slot },
+              },
               image.pixels,
               { bytesPerRow: size * 4, rowsPerImage: size },
               { width: size, height: size, depthOrArrayLayers: 1 },
             );
-            resident.ready = true;
-            resident.pending = undefined;
+            target.image = image;
+            target.pending = undefined;
           },
         });
+        resident.pending = { image, upload };
       }
     },
     lookup(key: string) {
       const resident = page?.slots.get(key);
-      return resident?.ready ? resident : undefined;
+      return resident?.image
+        ? { image: resident.image, slot: resident.slot }
+        : undefined;
     },
     texture: () => page?.texture,
     residentBytes: () => page?.bytes ?? 0,

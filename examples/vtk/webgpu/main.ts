@@ -21,6 +21,7 @@ import {
   tileChildren,
   tileContaining,
   tileRectangle,
+  type RasterSource,
   type SceneCamera,
   type SurfaceEntry,
   type SurfaceFootprint,
@@ -63,6 +64,16 @@ const showOverlay = showRaster && params.get("overlay") === "1";
 const rasterZoom = Number(params.get("rasterZoom") ?? 1);
 const rasterTileSize = 128;
 const rasterCapacity = 16;
+const rasterFixture = "../webgpu-fixtures/imagery";
+const rasterSource = (path: string): RasterSource => ({
+  template: `${rasterFixture}/${path}`,
+  tileSize: rasterTileSize,
+  maxZoom: rasterZoom,
+  maximumTiles: rasterCapacity,
+  levelRule: params.get("levelRule") === "nearest" ? "nearest" : "at-most",
+  texelUnits: params.get("texels") === "device" ? "device" : "css",
+});
+const baseImagery = rasterSource("{z}.png?x={x}&y={y}");
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
@@ -492,21 +503,9 @@ const surface = manualSurface
         ? {
             maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
             maximumErrorCssPx: 0.01,
-            rasterLayers: (showOverlay
-              ? [
-                  "../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}",
-                  "../webgpu-fixtures/imagery/overlay.png",
-                ]
-              : ["../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}"]
-            ).map((template) => ({
-              template,
-              tileSize: rasterTileSize,
-              maxZoom: rasterZoom,
-              maximumTiles: rasterCapacity,
-              levelRule:
-                params.get("levelRule") === "nearest" ? "nearest" : "at-most",
-              texelUnits: params.get("texels") === "device" ? "device" : "css",
-            })),
+            rasterLayers: showOverlay
+              ? [baseImagery, rasterSource("overlay.png")]
+              : [baseImagery],
           }
         : {}),
       ...(streamedSurface
@@ -576,6 +575,22 @@ if (surface) {
   );
 } else {
   host.addLayer(layer);
+}
+if (surface && showRaster && params.get("sources") === "1") {
+  const controls = document.querySelector<HTMLLabelElement>(
+    "#raster-source-controls",
+  )!;
+  const select = controls.querySelector("select")!;
+  const sources = new Map([
+    ["original", baseImagery],
+    ["alternate", rasterSource("overlay.png?source=alternate")],
+    ["survey", rasterSource("1.png?source=survey")],
+  ]);
+  controls.hidden = false;
+  select.addEventListener("change", () => {
+    const source = sources.get(select.value);
+    if (source) surface.setRasterSource(0, source);
+  });
 }
 if (secondLayer) host.addLayer(secondLayer);
 
