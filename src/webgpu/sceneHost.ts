@@ -3,6 +3,8 @@ import "@kitware/vtk.js/Rendering/WebGPU/Profiles/Geometry";
 import "@kitware/vtk.js/Rendering/WebGPU/RenderWindow";
 import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
+import vtkWebGPUForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
+import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
 import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
@@ -23,6 +25,8 @@ import type { SubmissionScheduler } from "../core/submissionScheduler";
 export type SceneHostOptions = {
   readonly container: HTMLElement;
   readonly background?: readonly [number, number, number];
+  /** Use traversal order across translucent actors and depth-test against opaque geometry. */
+  readonly translucency?: "source-over";
   readonly maxUploadBytesPerFrame?: number;
   readonly memory?: MemoryPool;
   readonly scheduleRender?: () => void;
@@ -83,6 +87,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const configuration = vtkWebGPUConfiguration.newInstance();
   let view: Api;
   let deviceLoss: { unsubscribe(): void };
+  let deleteTranslucentPass: (() => void) | undefined;
   const layers: RenderLayer[] = [];
   const members = new Map<
     RenderLayer,
@@ -154,6 +159,15 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const attachView = () => {
     view = renderWindow.newAPISpecificView("WebGPU") as unknown as Api;
     view.setWebGPUConfiguration(configuration);
+    if (options.translucency === "source-over") {
+      const translucentPass = vtkWebGPUSourceOverTranslucentPass.newInstance();
+      const forward = vtkWebGPUForwardPass.newInstance({ translucentPass });
+      view.setRenderPasses([forward]);
+      deleteTranslucentPass = () => {
+        forward.delete();
+        translucentPass.delete();
+      };
+    }
     view.setContainer(options.container);
     renderWindow.addView(view as never);
     deviceLoss = view.onDeviceLost(
@@ -173,6 +187,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     view.releaseGraphicsResources();
     view.setContainer(null);
     view.delete();
+    deleteTranslucentPass?.();
+    deleteTranslucentPass = undefined;
   };
   attachView();
 

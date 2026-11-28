@@ -30,6 +30,7 @@ const poseAt = (config, state) => {
         camera.center[1],
       ],
       zoom,
+      pitch: camera.pitch ?? 0,
       resolution:
         camera.farResolution === undefined
           ? undefined

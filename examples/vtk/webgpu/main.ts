@@ -1,3 +1,5 @@
+import vtkDataArray from "@kitware/vtk.js/Common/Core/DataArray";
+import vtkPointGaussianMapper from "@kitware/vtk.js/Rendering/Core/PointGaussianMapper";
 import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
@@ -46,6 +48,7 @@ import {
   tileKey,
 } from "./scenarios";
 
+const PCT1_DIAMETER_CSS_PX = 9;
 const RED = [0.9, 0.1, 0.1, 1] as const;
 const BLUE = [0.1, 0.2, 0.9, 1] as const;
 
@@ -56,17 +59,20 @@ const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
-const showRaster = scenario === "raster";
+const showSite = scenario === "site";
+const showRaster = scenario === "raster" || showSite;
 const rasterNavigation = showRaster && params.get("navigation") === "1";
-const showMesh = scenario === "mesh";
-const showPoints = scenario === "points";
-const showTerrain = scenario === "terrain";
+const showMesh = scenario === "mesh" || showSite;
+const showPoints = scenario === "points" || showSite;
+const showSourceOver = scenario === "source-over";
+const showTerrain = scenario === "terrain" || showSite;
 const showClearance = showTerrain && params.get("dem") === "clearance";
 const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
 const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
 const showTerrainClip = showTerrain && params.get("clip") === "1";
-const terrainNavigation = showTerrain && params.get("navigation") === "1";
-const showOverlay = showRaster && params.get("overlay") === "1";
+const terrainNavigation =
+  showSite || (showTerrain && params.get("navigation") === "1");
+const showOverlay = showSite || (showRaster && params.get("overlay") === "1");
 const rasterZoom = Number(params.get("rasterZoom") ?? 1);
 const rasterTileSize = 128;
 const rasterCapacity = Number(params.get("rasterCapacity") ?? 16);
@@ -123,6 +129,7 @@ const memory = createMemoryPool(
 const host = createSceneHost({
   container,
   memory,
+  translucency: showSourceOver ? "source-over" : undefined,
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
   scheduleRender:
@@ -194,6 +201,40 @@ const addStockQuad = (
   actor.getProperty().setColor(color[0], color[1], color[2]);
   actor.getProperty().setLighting(false);
   host.renderer.addActor(actor);
+};
+
+const setupSourceOver = (): SceneCamera => {
+  const source = vtkPolyData.newInstance();
+  source.getPoints().setData(Float32Array.of(-0.5, 0, 0, 0.5, 0, 0), 3);
+  source.getPointData().addArray(
+    vtkDataArray.newInstance({
+      name: "rgba",
+      numberOfComponents: 4,
+      values: Float32Array.of(0, 0, 1, 0.5, 0, 0, 1, 0.5),
+    }),
+  );
+  const mapper = vtkPointGaussianMapper.newInstance({
+    directColorArray: "rgba",
+    emissive: false,
+    scaleFactor: 0.08,
+  });
+  mapper.setInputData(source);
+  const actor = vtkActor.newInstance();
+  actor.setMapper(mapper);
+  actor.setForceTranslucent(true);
+  host.renderer.addActor(actor);
+  addStockQuad(
+    [
+      [0.25, -0.25, 0.5],
+      [0.75, -0.25, 0.5],
+      [0.75, 0.25, 0.5],
+      [0.25, 0.25, 0.5],
+    ],
+    [0, 1, 0, 1],
+  );
+  return withCalibration(
+    lookAt([0, 0, 4], [0, 0, 0], [0, 1, 0], cameraOptions),
+  );
 };
 
 let stockAdded = false;
@@ -317,6 +358,7 @@ if (
 }
 
 const frame = sceneFrame();
+const sourceOverCamera = showSourceOver ? setupSourceOver() : undefined;
 const assetSite =
   showMesh && params.has("meshLon") && params.has("meshLat")
     ? geodeticFromDegrees(
@@ -405,7 +447,7 @@ const pointCloud = showPoints
         import("tiled-vtkjs/points"),
       ]);
       const origin: Vec3 = [6378137, -2000000, 1000000];
-      const isHttp = params.get("format") === "pct1";
+      const isHttp = showSite || params.get("format") === "pct1";
       const source = isHttp
         ? createHttpTileSource({
             endpoint: "/point-fixture",
@@ -438,7 +480,10 @@ const pointCloud = showPoints
       const scale = 0.25;
       const member = createPointCloudMember(host.memberContext(), {
         source,
-        presentation: { mode: "fixed", diameterCssPx: isHttp ? 9 : 4 },
+        presentation: {
+          mode: "fixed",
+          diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4,
+        },
         adaptive: false,
         refinementCutoffPx: 0,
         selectionDelayMs: 0,
@@ -484,18 +529,36 @@ if (assetCamera) {
     const bounds = container.getBoundingClientRect();
     const x = event.clientX - bounds.left;
     const y = event.clientY - bounds.top;
-    const memberHit =
-      mesh?.pick(assetCamera, x, y) ?? pointCloud?.pick(assetCamera, x, y);
+    const camera = layer.presentedFrame()?.camera ?? assetCamera;
     const groundHit = layer.pick(x, y);
+    const meshHit = mesh?.pick(camera, x, y);
+    const pointHit = pointCloud?.pick(camera, x, y);
     const output = document.querySelector<HTMLOutputElement>("#hit")!;
+    const meshDepth = meshHit?.status === "hit" ? meshHit.rayDepth : Infinity;
+    const pointDepth =
+      pointHit?.status === "hit" &&
+      (!showSite || pointHit.distancePx <= PCT1_DIAMETER_CSS_PX / 2)
+        ? pointHit.rayDepth
+        : Infinity;
+    const nearest =
+      meshDepth < pointDepth
+        ? meshHit
+        : Number.isFinite(pointDepth)
+          ? pointHit
+          : null;
     if (
-      memberHit?.status === "hit" &&
-      (!groundHit || memberHit.rayDepth < groundHit.rayDepth)
+      nearest?.status === "hit" &&
+      (!groundHit || nearest.rayDepth < groundHit.rayDepth)
     ) {
-      const height = sceneToGeodetic(frame, memberHit.scenePoint).height;
-      output.value = `${mesh ? "Mesh" : "Point"} ${height.toFixed(2)} m`;
+      const height = sceneToGeodetic(frame, nearest.scenePoint).height;
+      output.value = `${nearest === meshHit ? "Mesh" : "Point"} ${height.toFixed(2)} m`;
+    } else if (groundHit) {
+      const height = sceneToGeodetic(frame, groundHit.scenePoint).height;
+      output.value = showSite
+        ? `Ground ${Math.abs(height) < 0.005 ? "0.00" : height.toFixed(2)} m`
+        : "Ground";
     } else {
-      output.value = groundHit ? "Ground" : "No surface";
+      output.value = "No surface";
     }
     output.hidden = false;
   });
@@ -505,108 +568,110 @@ let mixedTerrainEntries: SurfaceEntry[] = [];
 const clipTerrainButton =
   document.querySelector<HTMLButtonElement>("#clip-terrain")!;
 let clipTerrain = false;
-const terrainCamera = showTerrain
-  ? (() => {
-      if (showBathymetry) {
-        const { longitude, latitude } = frame.origin;
-        const eye = geodeticToScene(frame, {
-          longitude,
-          latitude,
-          height: -50,
-        });
-        const target = geodeticToScene(frame, {
-          longitude: longitude + 38000 / (WGS84_A * Math.cos(latitude)),
-          latitude,
-          height: -300,
-        });
-        return lookAt(eye, target, [0, 0, 1], {
-          viewportCssPx: VIEWPORT,
-          verticalFov: Math.PI / 90,
-          devicePixelRatio: window.devicePixelRatio,
-        });
-      }
-      const clipsDateLine = showTerrainClip && params.get("dateLine") === "1";
-      const tile = tileContaining(
-        clipsDateLine ? Math.PI : frame.origin.longitude,
-        clipsDateLine ? 0 : frame.origin.latitude,
-        terrainZoom,
-      );
-      const bounds = tileRectangle(tile);
-      const center = {
-        longitude: clipsDateLine
-          ? Math.PI
-          : showMixedTerrain
-            ? bounds.east
-            : params.get("dem") === "seam"
-              ? bounds.west
-              : (bounds.west + bounds.east) / 2,
-        latitude: mercatorYToLatitude(
-          (tile.y + (showMixedTerrain ? 0.22 : 0.5)) / 2 ** tile.z,
-        ),
-        height: 0,
-      };
-      if (showMixedTerrain) {
-        const gap = params.get("lodGap") === "2" ? 2 : 1;
-        const divisions = 2 ** gap;
-        const fine = Array.from({ length: divisions }, (_, offset) => ({
-          z: tile.z + gap,
-          x: (tile.x + 1) * divisions,
-          y: tile.y * divisions + offset,
-        }));
-        mixedTerrainEntries = [tile, ...fine].map((id) => ({
-          ...split(
-            tileKey(id),
-            tessellatePatch(frame, id, {
-              segments: SEGMENTS,
-              height: () => (id === tile ? 20 : 50),
-            }),
+const terrainCamera =
+  showTerrain && !showSite
+    ? (() => {
+        if (showBathymetry) {
+          const { longitude, latitude } = frame.origin;
+          const eye = geodeticToScene(frame, {
+            longitude,
+            latitude,
+            height: -50,
+          });
+          const target = geodeticToScene(frame, {
+            longitude: longitude + 38000 / (WGS84_A * Math.cos(latitude)),
+            latitude,
+            height: -300,
+          });
+          return lookAt(eye, target, [0, 0, 1], {
+            viewportCssPx: VIEWPORT,
+            verticalFov: Math.PI / 90,
+            devicePixelRatio: window.devicePixelRatio,
+          });
+        }
+        const clipsDateLine = showTerrainClip && params.get("dateLine") === "1";
+        const tile = tileContaining(
+          clipsDateLine ? Math.PI : frame.origin.longitude,
+          clipsDateLine ? 0 : frame.origin.latitude,
+          terrainZoom,
+        );
+        const bounds = tileRectangle(tile);
+        const center = {
+          longitude: clipsDateLine
+            ? Math.PI
+            : showMixedTerrain
+              ? bounds.east
+              : params.get("dem") === "seam"
+                ? bounds.west
+                : (bounds.west + bounds.east) / 2,
+          latitude: mercatorYToLatitude(
+            (tile.y + (showMixedTerrain ? 0.22 : 0.5)) / 2 ** tile.z,
           ),
-          colorA: RED,
-          colorB: RED,
-        }));
-      }
-      const corner = (e: number, n: number) =>
-        geodeticToScene(frame, {
-          longitude:
-            center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
-          latitude: center.latitude + n / WGS84_A,
-          height: Number(
-            params.get("markerHeight") ?? (showMixedTerrain ? 30 : 10),
-          ),
-        });
-      if (showTerrainClip) {
-        const ring = (extent: number): SurfaceFootprint["rings"][number] => {
-          const corners = [
-            [-extent, -extent],
-            [extent, -extent],
-            [extent, extent],
-            [-extent, extent],
-            [-extent, -extent],
-          ] as const;
-          return corners.map(([e, n]) => [
-            center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
-            center.latitude + n / WGS84_A,
-          ]);
+          height: 0,
         };
-        const footprint: SurfaceFootprint = {
-          rings: [ring(clipsDateLine ? 6 : 5), ring(1.2)],
-        };
-        clipTerrainButton.hidden = false;
-        clipTerrainButton.addEventListener("click", () => {
-          clipTerrain = !clipTerrain;
-          layer.setClipFootprints(clipTerrain ? [footprint] : []);
-          schedulePaint();
-        });
-      }
-      addStockQuad(
-        [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
-        BLUE,
-      );
-      return nadirCamera(frame, center, showMixedTerrain ? 75 : 100);
-    })()
-  : undefined;
-const terrainSensorCamera =
-  terrainNavigation && terrainCamera
+        if (showMixedTerrain) {
+          const gap = params.get("lodGap") === "2" ? 2 : 1;
+          const divisions = 2 ** gap;
+          const fine = Array.from({ length: divisions }, (_, offset) => ({
+            z: tile.z + gap,
+            x: (tile.x + 1) * divisions,
+            y: tile.y * divisions + offset,
+          }));
+          mixedTerrainEntries = [tile, ...fine].map((id) => ({
+            ...split(
+              tileKey(id),
+              tessellatePatch(frame, id, {
+                segments: SEGMENTS,
+                height: () => (id === tile ? 20 : 50),
+              }),
+            ),
+            colorA: RED,
+            colorB: RED,
+          }));
+        }
+        const corner = (e: number, n: number) =>
+          geodeticToScene(frame, {
+            longitude:
+              center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
+            latitude: center.latitude + n / WGS84_A,
+            height: Number(
+              params.get("markerHeight") ?? (showMixedTerrain ? 30 : 10),
+            ),
+          });
+        if (showTerrainClip) {
+          const ring = (extent: number): SurfaceFootprint["rings"][number] => {
+            const corners = [
+              [-extent, -extent],
+              [extent, -extent],
+              [extent, extent],
+              [-extent, extent],
+              [-extent, -extent],
+            ] as const;
+            return corners.map(([e, n]) => [
+              center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
+              center.latitude + n / WGS84_A,
+            ]);
+          };
+          const footprint: SurfaceFootprint = {
+            rings: [ring(clipsDateLine ? 6 : 5), ring(1.2)],
+          };
+          clipTerrainButton.hidden = false;
+          clipTerrainButton.addEventListener("click", () => {
+            clipTerrain = !clipTerrain;
+            layer.setClipFootprints(clipTerrain ? [footprint] : []);
+            schedulePaint();
+          });
+        }
+        addStockQuad(
+          [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
+          BLUE,
+        );
+        return nadirCamera(frame, center, showMixedTerrain ? 75 : 100);
+      })()
+    : undefined;
+const terrainSensorCamera = showSite
+  ? assetCamera
+  : terrainNavigation && terrainCamera
     ? withCalibration(terrainCamera)
     : undefined;
 let useTerrainSensor = false;
@@ -629,7 +694,9 @@ const navigation =
         container,
         frame,
         layer,
-        camera: terrainCamera ?? rasterCamera ?? globe(),
+        camera: showSite
+          ? nadirCamera(frame, frame.origin, 2e7)
+          : (terrainCamera ?? rasterCamera ?? globe()),
         terrainClearance: showTerrain,
         schedulePaint,
         beginInteraction: host.beginInteraction,
@@ -639,7 +706,7 @@ const navigation =
 const navigationControls = document.querySelector<HTMLElement>(
   "#navigation-controls",
 )!;
-if (showNavigation && navigation) {
+if ((showNavigation || showSite) && navigation) {
   navigationControls.hidden = false;
   const site = { center: geodeticToScene(frame, frame.origin), radius: 50 };
   document
@@ -701,6 +768,7 @@ const manualSurface =
     "precision",
     "replacement",
     "shared-memory",
+    "source-over",
   ]).has(scenario);
 const surface = manualSurface
   ? undefined
@@ -830,7 +898,12 @@ type Prepared = {
 
 const prepare = (): Prepared => {
   const fixtureCamera =
-    assetCamera ??
+    sourceOverCamera ??
+    (showSite
+      ? useTerrainSensor
+        ? terrainSensorCamera
+        : navigation?.camera()
+      : assetCamera) ??
     streamedCamera ??
     (rasterNavigation ? navigation?.camera() : rasterCamera) ??
     (useTerrainSensor ? terrainSensorCamera : undefined) ??
@@ -984,7 +1057,18 @@ const paint = () => {
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
         status.hidden = false;
       }
-      if (mesh) {
+      if (showSite) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        const drawn = layer.presentedFrame()?.entries ?? [];
+        const ready =
+          drawn.some(({ rasterTile }) => rasterTile) &&
+          (mesh?.stats().renderer.drawnTiles ?? 0) > 0 &&
+          (pointCloud?.stats().renderer.drawnPoints ?? 0) > 0;
+        status.value = ready ? "Site ready" : "Loading site";
+        status.hidden = false;
+      }
+      if (mesh && !showSite) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
         const count = mesh.stats().renderer.drawnTiles;
@@ -993,7 +1077,7 @@ const paint = () => {
           : "Loading mesh";
         status.hidden = false;
       }
-      if (pointCloud) {
+      if (pointCloud && !showSite) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
         const count = pointCloud.stats().renderer.drawnPoints;
@@ -1005,7 +1089,7 @@ const paint = () => {
           ? "Restore terrain"
           : "Clip terrain";
       }
-      if (showTerrain) {
+      if (showTerrain && !showSite) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
         const drawn = layer.presentedFrame()?.entries ?? [];
@@ -1019,7 +1103,7 @@ const paint = () => {
             : `Terrain z${maximum}`;
         status.hidden = false;
       }
-      if (showRaster) {
+      if (showRaster && !showSite) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
         const entries = layer.presentedFrame()?.entries ?? [];

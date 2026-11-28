@@ -31,11 +31,18 @@
           1rem system-ui,
           sans-serif;
       }
-      #navigation-controls,
-      #raster-source-controls,
-      #camera-controls {
+      #scene-controls {
         position: absolute;
-        inset: auto auto 1rem 1rem;
+        inset: auto 1rem 1rem 1rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        pointer-events: none;
+      }
+      #scene-controls button,
+      #scene-controls select {
+        pointer-events: auto;
       }
       #raster-source-controls {
         color: white;
@@ -69,23 +76,25 @@
     <output id="navigation-status" hidden></output>
     <button id="clip-terrain" hidden type="button">Clip terrain</button>
     <button id="reset-device" hidden type="button">Recreate renderer</button>
-    <div id="navigation-controls" hidden>
-      <button id="fly-site" type="button">Fly to site</button>
-      <button id="fit-site" type="button">Fit site</button>
-    </div>
-    <label id="raster-source-controls" hidden>
-      Imagery source
-      <select>
-        <option value="original">Original</option>
-        <option value="alternate">Alternate</option>
-        <option value="survey">Survey</option>
-      </select>
-    </label>
-    <div id="camera-controls">
-      <button id="camera-mode-toggle" hidden type="button">
-        Use calibrated camera
-      </button>
-      <output id="camera-mode" hidden></output>
+    <div id="scene-controls">
+      <div id="navigation-controls" hidden>
+        <button id="fly-site" type="button">Fly to site</button>
+        <button id="fit-site" type="button">Fit site</button>
+      </div>
+      <label id="raster-source-controls" hidden>
+        Imagery source
+        <select>
+          <option value="original">Original</option>
+          <option value="alternate">Alternate</option>
+          <option value="survey">Survey</option>
+        </select>
+      </label>
+      <div id="camera-controls">
+        <button id="camera-mode-toggle" hidden type="button">
+          Use calibrated camera
+        </button>
+        <output id="camera-mode" hidden></output>
+      </div>
     </div>
     <script type="module" src="./main.ts"></script>
   </body>
