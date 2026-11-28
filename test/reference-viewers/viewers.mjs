@@ -699,6 +699,9 @@ export async function mapLibreViewer(config) {
     attributionControl: false,
     style: {
       version: 8,
+      ...(config.camera.projection === "globe"
+        ? { projection: { type: "globe" } }
+        : {}),
       sources: {
         data: {
           type: "raster",
