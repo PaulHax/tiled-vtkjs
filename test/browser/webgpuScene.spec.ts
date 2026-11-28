@@ -448,6 +448,29 @@ describe("WebGPU globe navigation", () => {
     }
   });
 
+  it("flies across the antimeridian and fits the target extent", async () => {
+    const page = await open("scenario=navigation&lon=120&lat=20&alt=20000000");
+    try {
+      await settled(page);
+      await page.getByRole("button", { name: "Fly to site" }).click();
+      await page.getByText(/Altitude 105\.000 m/).waitFor();
+      const image = await pixels(page);
+      expect(isBackground(rgb(image, 320, 240))).toBe(false);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 320, y: 240 } });
+      const hit = await page.locator("#hit").textContent();
+      expect(hit).toBe("Ground 37.774900, -122.419400");
+      await page.mouse.move(320, 240);
+      await page.mouse.wheel(0, -500);
+      await page.getByText(/Altitude 38\./).waitFor();
+      await page.getByRole("button", { name: "Fit site" }).click();
+      await page.getByText(/Altitude 105\.000 m/).waitFor();
+    } finally {
+      await page.close();
+    }
+  });
+
   it("keeps the horizon level across successive orbits", async () => {
     const page = await open("scenario=navigation&lon=-30&lat=55&alt=1000000");
     try {
