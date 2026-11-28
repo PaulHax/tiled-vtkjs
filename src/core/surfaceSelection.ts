@@ -13,7 +13,10 @@ import { tileChildren, type TileId } from "./webMercator";
 export type SurfaceSelectionOptions = {
   /** Largest acceptable projected error in CSS pixels. */
   readonly maximumErrorCssPx?: number;
+  /** Maximum geometry zoom, including subdivisions of the finest source tile. */
   readonly maximumZoom?: number;
+  /** Highest zoom that adds source samples. Beyond it, data error is irreducible. */
+  readonly maximumDataZoom?: number;
   readonly maximumPatches?: number;
   /** Returns the patch for a tile, typically from a cache. */
   readonly patch: (tile: TileId) => SurfacePatch;
@@ -27,10 +30,8 @@ export type SurfaceSelection = {
 };
 
 /**
- * Picks the patches to draw. A patch refines while the largest of its data,
- * curvature, and f32 precision errors projects above the target, so coarse
- * patches stay round from a whole-earth view and patches keep splitting near
- * the eye until centimeter views are stable.
+ * Picks patches by projected source, curvature, and precision error. Beyond
+ * the finest source level, subdivision can only improve curvature and precision.
  */
 export const selectSurfacePatches = (
   frame: SceneFrame,
@@ -39,6 +40,7 @@ export const selectSurfacePatches = (
 ): SurfaceSelection => {
   const maximumError = options.maximumErrorCssPx ?? 1;
   const maximumZoom = options.maximumZoom ?? 24;
+  const maximumDataZoom = options.maximumDataZoom ?? maximumZoom;
   const maximumPatches = wholeAtLeast(
     "maximumPatches",
     options.maximumPatches ?? 4096,
@@ -72,7 +74,11 @@ export const selectSurfacePatches = (
     const patch = pending.pop()!;
     const error = projectedErrorCssPx(
       camera,
-      patch.geometricError,
+      Math.max(
+        patch.tile.z < maximumDataZoom ? patch.errors.data : 0,
+        patch.errors.chordSag,
+        patch.errors.precision,
+      ),
       distanceToBox(patch.surfaceBounds, camera.eye),
     );
     if (error > maximumError && patch.tile.z < maximumZoom) {
