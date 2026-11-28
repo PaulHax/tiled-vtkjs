@@ -114,9 +114,12 @@ const checkExampleBundle = () => {
   const simpleEntry = entries.find(
     (chunk) => chunk.src === "simple/index.html",
   );
-  if (!explorerEntry || !simpleEntry) {
+  const webgpuEntry = entries.find(
+    (chunk) => chunk.src === "webgpu/index.html",
+  );
+  if (!explorerEntry || !simpleEntry || !webgpuEntry) {
     fail(
-      `explorer or simple example entry is missing from ${manifestPath} — run 'npm run example:build' first`,
+      `an explorer, simple, or WebGPU example entry is missing from ${manifestPath} — run 'npm run example:build' first`,
     );
   }
 
@@ -165,6 +168,18 @@ const checkExampleBundle = () => {
       );
     }
   }
+  const webgpuBundle = entryBundle(webgpuEntry).toString("utf8");
+  for (const className of [
+    "vtkWebGPURenderWindow",
+    "vtkWebGPUCamera",
+    "vtkWebGPUCellArrayMapper",
+    "vtkWebGPUSourceOverTranslucentPass",
+  ]) {
+    if (!registers(webgpuBundle, className)) {
+      fail(`WebGPU example is missing ${className} from its static bundle`);
+    }
+  }
+
   // The harness — telemetry, gesture capture, the automation surface — must
   // stay out of the bundle an ordinary visitor downloads. It is reached by a
   // dynamic import guarded on a URL parameter, so the isolation is structural
