@@ -162,6 +162,33 @@ describe("WebGPU calibrated camera", () => {
   });
 });
 
+describe("WebGPU decoded terrain", () => {
+  it.each([
+    { tile: "flat", blue: true, height: "Ground 0.00 m" },
+    { tile: "ridge", blue: false, height: "Ground 50.00 m" },
+    { tile: "rgb", blue: false, height: "Ground 50.00 m" },
+    { tile: "gap", blue: true, height: "No ground" },
+  ])(
+    "renders and picks the $tile height fixture",
+    async ({ tile, blue, height }) => {
+      const page = await open(`scenario=terrain&dem=${tile}`);
+      try {
+        await page.getByText("Terrain z16", { exact: true }).waitFor();
+        const image = await pixels(page);
+        const center = rgb(image, 320, 240);
+        expect(isBackground(center)).toBe(false);
+        expect(isBlue(center)).toBe(blue);
+        await page
+          .locator("#viewer canvas")
+          .click({ position: { x: 320, y: 240 } });
+        expect(await page.locator("#hit").textContent()).toBe(height);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+});
+
 describe("WebGPU XYZ imagery", () => {
   it("orients an asymmetric image on an ellipsoid", async () => {
     const page = await open(
