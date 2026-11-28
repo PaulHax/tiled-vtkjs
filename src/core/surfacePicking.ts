@@ -1,4 +1,6 @@
+import { WGS84_B } from "./ellipsoid";
 import { scenePoint, type ScenePoint } from "./frames";
+import { sceneToGeodetic, sceneUp, type SceneFrame } from "./sceneFrame";
 import type { Vec3 } from "./geometry";
 import { boxIntersectsRay } from "./orientedBox";
 import { triangleHit } from "./rayTriangle";
@@ -7,6 +9,7 @@ import {
   rayNearDepth,
   rayThroughCssPixel,
   type SceneCamera,
+  type Ray,
 } from "./sceneCamera";
 import {
   isSurfaceClipped,
@@ -29,18 +32,14 @@ const pointAt = (positions: Float64Array, index: number): Vec3 => [
   positions[index * 3 + 2]!,
 ];
 
-/** Pick the nearest ground triangle of the patches submitted for this camera. */
-export const pickSurface = (
-  camera: SceneCamera,
+const pickSurfaceRay = (
+  ray: Ray,
   patches: Iterable<SurfacePatch>,
-  cssX: number,
-  cssY: number,
+  minimumDepth: number,
+  maximumDepth = Number.POSITIVE_INFINITY,
   clipping?: SurfaceClipLayout,
 ): SurfaceHit | undefined => {
-  if (!containsScenePixel(camera, cssX, cssY)) return undefined;
-  const ray = rayThroughCssPixel(camera, cssX, cssY);
-  const minimumDepth = rayNearDepth(camera, ray);
-  let nearest = Number.POSITIVE_INFINITY;
+  let nearest = maximumDepth;
   let selected: SurfacePatch | undefined;
   let nearestHasData = false;
   let canonicalPoint: Vec3 | undefined;
@@ -135,4 +134,64 @@ export const pickSurface = (
     scenePoint: canonicalPoint ? scenePoint(...canonicalPoint) : drawnPoint,
     drawnPoint,
   };
+};
+
+/** Pick the nearest ground triangle of the patches submitted for this camera. */
+export const pickSurface = (
+  camera: SceneCamera,
+  patches: Iterable<SurfacePatch>,
+  cssX: number,
+  cssY: number,
+  clipping?: SurfaceClipLayout,
+): SurfaceHit | undefined => {
+  if (!containsScenePixel(camera, cssX, cssY)) return undefined;
+  const ray = rayThroughCssPixel(camera, cssX, cssY);
+  return pickSurfaceRay(
+    ray,
+    patches,
+    rayNearDepth(camera, ray),
+    undefined,
+    clipping,
+  );
+};
+
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+/** Vertical clearance uses the visible, exaggerated surface at the query's lon/lat. */
+export const surfaceHeightAt = (
+  frame: SceneFrame,
+  point: Vec3,
+  patches: readonly SurfacePatch[],
+  clipping?: SurfaceClipLayout,
+): number | undefined => {
+  const up = sceneUp(frame, point);
+  const direction: Vec3 = [-up[0], -up[1], -up[2]];
+  const along = dot(point, up);
+  let above = 0;
+  for (const {
+    surfaceBounds: { center, axes, halfExtents },
+  } of patches) {
+    const support =
+      dot(center, up) -
+      along +
+      Math.abs(dot(axes[0], up)) * halfExtents[0] +
+      Math.abs(dot(axes[1], up)) * halfExtents[1] +
+      Math.abs(dot(axes[2], up)) * halfExtents[2];
+    above = Math.max(above, support);
+  }
+  const offset = above + 1;
+  const origin: Vec3 = [
+    point[0] + offset * up[0],
+    point[1] + offset * up[1],
+    point[2] + offset * up[2],
+  ];
+  const limit = WGS84_B + sceneToGeodetic(frame, point).height + offset;
+  const hit = pickSurfaceRay(
+    { origin, direction },
+    patches,
+    0,
+    limit,
+    clipping,
+  );
+  return hit && sceneToGeodetic(frame, hit.drawnPoint).height;
 };

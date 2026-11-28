@@ -1,4 +1,5 @@
 import { ADAPTIVE_QUALITY_DEFAULTS } from "../core/adaptiveBudget";
+import type { SelectionCamera } from "../core/selectionCamera";
 import { safeCall } from "../core/observers";
 import { createLodController, type LodController } from "./controller";
 import type { PointPresentation } from "./pointPresentation";
@@ -15,6 +16,7 @@ import {
   type GovernorInputs,
   type MemberPickResult,
   type OcclusionResult,
+  type SceneWorkMember,
   type StreamedMember,
   type StreamedMemberContext,
 } from "../core/streamedMember";
@@ -105,7 +107,8 @@ export const createPointCloudMember = (
   context: StreamedMemberContext,
   initialConfig: PointCloudMemberConfig,
   services?: PointCloudMemberServices,
-): StreamedMember => {
+): { stats(): PointCloudMemberStats } & StreamedMember<SelectionCamera> &
+  SceneWorkMember => {
   let config = initialConfig;
   let active = true;
   let disposed = false;
@@ -269,6 +272,12 @@ export const createPointCloudMember = (
 
   return {
     setCamera: controller.setCamera,
+
+    setSceneCamera(camera) {
+      if (disposed) return;
+      adapter.setDevicePixelRatio(camera.devicePixelRatio);
+      controller.setCamera(camera);
+    },
 
     setModelMatrix(matrix) {
       if (disposed) return;

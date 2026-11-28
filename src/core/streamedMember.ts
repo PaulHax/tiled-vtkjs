@@ -152,14 +152,14 @@ export type SceneStreamedMember<DrawSet> = SceneWorkMember & {
 };
 
 /** Viewport and placement methods for the existing point and 3D Tiles members. */
-export type StreamedMember = StreamedWorkMember & {
-  setCamera(view: CameraView): void;
+export type StreamedMember<View = CameraView> = StreamedWorkMember & {
+  setCamera(view: View): void;
   setModelMatrix(matrix: Mat16 | null): void;
   setDevicePixelRatio(devicePixelRatio: number): void;
   setConfig(kindConfig: object): void;
-  pick(view: CameraView, cssX: number, cssY: number): MemberPickResult | null;
+  pick(view: View, cssX: number, cssY: number): MemberPickResult | null;
   occlusionDepth(
-    view: CameraView,
+    view: View,
     cssX: number,
     cssY: number,
   ): OcclusionResult | null;

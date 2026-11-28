@@ -11,6 +11,7 @@ import {
   createSurfaceMember,
   createTerrainSurfaceSource,
   decodeGeoidGrid,
+  geodeticFromDegrees,
   geodeticToScene,
   lookAt,
   mercatorYToLatitude,
@@ -58,7 +59,9 @@ const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
 const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showMesh = scenario === "mesh";
+const showPoints = scenario === "points";
 const showTerrain = scenario === "terrain";
+const showClearance = showTerrain && params.get("dem") === "clearance";
 const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
 const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
 const showTerrainClip = showTerrain && params.get("clip") === "1";
@@ -123,7 +126,7 @@ const host = createSceneHost({
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
   scheduleRender:
-    streamedSurface || showRaster || showTerrain || showMesh
+    streamedSurface || showRaster || showTerrain || showMesh || showPoints
       ? schedulePaint
       : undefined,
 });
@@ -314,9 +317,42 @@ if (
 }
 
 const frame = sceneFrame();
-const meshCamera = showMesh
-  ? withCalibration(nadirCamera(frame, frame.origin, 30))
-  : undefined;
+const assetSite =
+  showMesh && params.has("meshLon") && params.has("meshLat")
+    ? geodeticFromDegrees(
+        Number(params.get("meshLon")),
+        Number(params.get("meshLat")),
+        0,
+      )
+    : frame.origin;
+const assetCamera =
+  showMesh || showPoints
+    ? withCalibration(
+        nadirCamera(frame, assetSite, Number(params.get("meshAltitude") ?? 30)),
+      )
+    : undefined;
+const meshFootprint = showMesh ? params.get("meshFootprint") : null;
+if (meshFootprint) {
+  const [west, south, east, north] = meshFootprint.split(",").map(Number);
+  if ([west, south, east, north].every(Number.isFinite)) {
+    const edge = [
+      [west!, south!],
+      [east!, south!],
+      [east!, north!],
+      [west!, north!],
+    ] as const;
+    layer.setClipFootprints([
+      {
+        rings: [
+          edge.map(
+            ([lon, lat]) =>
+              [(lon * Math.PI) / 180, (lat * Math.PI) / 180] as const,
+          ),
+        ],
+      },
+    ]);
+  }
+}
 const mesh = showMesh
   ? await (async () => {
       const [{ createWebGpuMeshMember }, { createEcefToEnuTransform }] =
@@ -333,6 +369,7 @@ const mesh = showMesh
             window.location.href,
           ).href,
           revision: "scene",
+          maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
           tilesetToScene: createEcefToEnuTransform(
             (frame.origin.longitude * 180) / Math.PI,
             (frame.origin.latitude * 180) / Math.PI,
@@ -355,27 +392,114 @@ const mesh = showMesh
         },
         { once: true },
       );
-      container.addEventListener("click", (event) => {
-        if (!meshCamera) return;
-        const bounds = container.getBoundingClientRect();
-        const x = event.clientX - bounds.left;
-        const y = event.clientY - bounds.top;
-        const meshHit = member.pick(meshCamera, x, y);
-        const groundHit = layer.pick(x, y);
-        const output = document.querySelector<HTMLOutputElement>("#hit")!;
-        if (
-          meshHit?.status === "hit" &&
-          (!groundHit || meshHit.rayDepth < groundHit.rayDepth)
-        ) {
-          output.value = `Mesh ${sceneToGeodetic(frame, meshHit.scenePoint).height.toFixed(2)} m`;
-        } else {
-          output.value = groundHit ? "Ground" : "No surface";
-        }
-        output.hidden = false;
-      });
       return member;
     })()
   : undefined;
+const pointCloud = showPoints
+  ? await (async () => {
+      const [
+        { createPointCloudMember },
+        { createCopcWorkerTileSource, createHttpTileSource },
+      ] = await Promise.all([
+        import("tiled-vtkjs/points/vtk"),
+        import("tiled-vtkjs/points"),
+      ]);
+      const origin: Vec3 = [6378137, -2000000, 1000000];
+      const isHttp = params.get("format") === "pct1";
+      const source = isHttp
+        ? createHttpTileSource({
+            endpoint: "/point-fixture",
+            metadata: {
+              pointCount: 25,
+              bounds: {
+                min: [origin[0] - 20, origin[1] - 20, origin[2]],
+                max: [origin[0] + 20, origin[1] + 20, origin[2]],
+              },
+            },
+          })
+        : await createCopcWorkerTileSource({
+            source: new URL(
+              "/fixtures/multipage.copc.laz",
+              window.location.href,
+            ).href,
+            admission: host.memory.admission,
+            createWorker: () =>
+              new Worker(new URL("../copc.worker.ts", import.meta.url), {
+                type: "module",
+              }),
+            lazPerfWasmUrl: new URL("/laz-perf.wasm", window.location.href)
+              .href,
+          });
+      const { bounds } = source.metadata();
+      if (!bounds) throw new Error("Point source has no bounds");
+      const cx = (bounds.min[0] + bounds.max[0]) / 2;
+      const cy = (bounds.min[1] + bounds.max[1]) / 2;
+      const cz = (bounds.min[2] + bounds.max[2]) / 2;
+      const scale = 0.25;
+      const member = createPointCloudMember(host.memberContext(), {
+        source,
+        presentation: { mode: "fixed", diameterCssPx: isHttp ? 9 : 4 },
+        adaptive: false,
+        refinementCutoffPx: 0,
+        selectionDelayMs: 0,
+        onError: reportError,
+      });
+      const placement = [
+        -scale,
+        0,
+        0,
+        0,
+        0,
+        scale,
+        0,
+        0,
+        0,
+        0,
+        scale,
+        0,
+        cx * scale,
+        -cy * scale,
+        15 - cz * scale,
+        1,
+      ];
+      member.setModelMatrix(placement);
+      const registration = host.addActorMember(member, { id: "points" });
+      window.addEventListener(
+        "pagehide",
+        () => {
+          registration.release();
+          source.dispose?.();
+        },
+        { once: true },
+      );
+      return member;
+    })().catch((error) => {
+      reportError(error);
+      throw error;
+    })
+  : undefined;
+
+if (assetCamera) {
+  container.addEventListener("click", (event) => {
+    const bounds = container.getBoundingClientRect();
+    const x = event.clientX - bounds.left;
+    const y = event.clientY - bounds.top;
+    const memberHit =
+      mesh?.pick(assetCamera, x, y) ?? pointCloud?.pick(assetCamera, x, y);
+    const groundHit = layer.pick(x, y);
+    const output = document.querySelector<HTMLOutputElement>("#hit")!;
+    if (
+      memberHit?.status === "hit" &&
+      (!groundHit || memberHit.rayDepth < groundHit.rayDepth)
+    ) {
+      const height = sceneToGeodetic(frame, memberHit.scenePoint).height;
+      output.value = `${mesh ? "Mesh" : "Point"} ${height.toFixed(2)} m`;
+    } else {
+      output.value = groundHit ? "Ground" : "No surface";
+    }
+    output.hidden = false;
+  });
+}
 const terrainZoom = showBathymetry ? 10 : 16;
 let mixedTerrainEntries: SurfaceEntry[] = [];
 const clipTerrainButton =
@@ -506,6 +630,7 @@ const navigation =
         frame,
         layer,
         camera: terrainCamera ?? rasterCamera ?? globe(),
+        terrainClearance: showTerrain,
         schedulePaint,
         beginInteraction: host.beginInteraction,
         endInteraction: host.endInteraction,
@@ -609,7 +734,8 @@ const surface = manualSurface
               maxZoom: terrainZoom,
               minimumHeight:
                 (showBathymetry ? -300 : 0) + (geoid?.minimumOffset ?? 0),
-              maximumHeight: 50 + (geoid?.maximumOffset ?? 0),
+              maximumHeight:
+                (showClearance ? 80 : 50) + (geoid?.maximumOffset ?? 0),
               finestError: 2,
               exaggeration: {
                 scale: Number(params.get("exaggeration") ?? 1),
@@ -704,7 +830,7 @@ type Prepared = {
 
 const prepare = (): Prepared => {
   const fixtureCamera =
-    meshCamera ??
+    assetCamera ??
     streamedCamera ??
     (rasterNavigation ? navigation?.camera() : rasterCamera) ??
     (useTerrainSensor ? terrainSensorCamera : undefined) ??
@@ -861,9 +987,17 @@ const paint = () => {
       if (mesh) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
-        status.value = mesh.stats().renderer.drawnTiles
-          ? "Mesh ready"
+        const count = mesh.stats().renderer.drawnTiles;
+        status.value = count
+          ? `Mesh ready (${count} ${count === 1 ? "tile" : "tiles"})`
           : "Loading mesh";
+        status.hidden = false;
+      }
+      if (pointCloud) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        const count = pointCloud.stats().renderer.drawnPoints;
+        status.value = count ? `${count} points` : "Loading points";
         status.hidden = false;
       }
       if (showTerrainClip) {

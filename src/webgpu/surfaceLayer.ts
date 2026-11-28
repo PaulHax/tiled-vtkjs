@@ -1,5 +1,7 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
+import type { Vec3 } from "../core/geometry";
+import type { SceneFrame } from "../core/sceneFrame";
 import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
 import { RASTER_GRID_SIDE, type RasterImage } from "../core/rasterImagery";
@@ -10,7 +12,11 @@ import {
   type SurfaceClipLayout,
   type SurfaceFootprint,
 } from "../core/surfaceClipping";
-import { pickSurface, type SurfaceHit } from "../core/surfacePicking";
+import {
+  pickSurface,
+  surfaceHeightAt,
+  type SurfaceHit,
+} from "../core/surfacePicking";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
 import type {
   Submission,
@@ -76,6 +82,7 @@ export type SurfaceLayer = RenderLayer & {
   capacityBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
+  heightAt(frame: SceneFrame, point: Vec3): number | undefined;
 };
 
 type PresentedSurfaceEntry = SurfaceEntry & { readonly rasterTile?: TileId };
@@ -391,6 +398,15 @@ export const createSurfaceLayer = (
         presented.entries.map(({ patch }) => patch),
         cssX,
         cssY,
+        uploadedClips,
+      );
+    },
+    heightAt(frame, point) {
+      if (!presented) return undefined;
+      return surfaceHeightAt(
+        frame,
+        point,
+        presented.entries.map(({ patch }) => patch),
         uploadedClips,
       );
     },
