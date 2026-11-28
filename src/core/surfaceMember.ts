@@ -76,12 +76,67 @@ export type SurfaceDrawSet = SurfaceSelection & {
   readonly rasterPending?: boolean;
 };
 
+export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
+  /** Replace a source in an existing layer, preserving its tile size and capacity. */
+  setRasterSource(layer: number, source: RasterSource): void;
+};
+
+const createRasterSlot = (
+  context: SceneStreamedMemberContext,
+  initial: RasterSource,
+) => {
+  let source = initial;
+  let imagery = createRasterImagery(context, source);
+  let fallback: readonly RasterImage[] | undefined;
+  let updated = false;
+  let retiredProgress = 0;
+  return {
+    replace(next: RasterSource) {
+      if (source === next) return false;
+      if (
+        next.tileSize !== initial.tileSize ||
+        next.maximumTiles > initial.maximumTiles
+      ) {
+        throw new RangeError(
+          "Replacement raster source exceeds the existing layer layout",
+        );
+      }
+      const replacement = createRasterImagery(context, next);
+      fallback ??= imagery.images();
+      retiredProgress += imagery.work().progressSerial;
+      imagery.dispose();
+      source = next;
+      imagery = replacement;
+      updated = false;
+      return true;
+    },
+    update(patches: readonly SurfacePatch[], camera?: SceneCamera) {
+      imagery.update(patches, camera);
+      updated = true;
+      if (!camera) fallback = undefined;
+    },
+    images() {
+      if (fallback && updated && imagery.work().operations === 0)
+        fallback = undefined;
+      return fallback ?? imagery.images();
+    },
+    work() {
+      const work = imagery.work();
+      return { ...work, progressSerial: retiredProgress + work.progressSerial };
+    },
+    dispose() {
+      fallback = undefined;
+      imagery.dispose();
+    },
+  };
+};
+
 export const createSurfaceMember = (
   context: SceneStreamedMemberContext,
   options: SurfaceMemberOptions,
-): SceneStreamedMember<SurfaceDrawSet> => {
+): SurfaceMember => {
   const imagery = (options.rasterLayers ?? []).map((source) =>
-    createRasterImagery(context, source),
+    createRasterSlot(context, source),
   );
   const geometry = createLruCache<string, SurfacePatch>({
     maxBytes: options.cacheBytes ?? 32 * 1024 * 1024,
@@ -112,6 +167,7 @@ export const createSurfaceMember = (
   let qualityFraction = 1;
   let selectedFraction = -1;
   let active = true;
+  let disposed = false;
 
   const source = options.source;
   const resident = new Map<string, SurfacePatch>();
@@ -174,6 +230,15 @@ export const createSurfaceMember = (
   return {
     setSceneCamera(next) {
       camera = next;
+    },
+    setRasterSource(index, next) {
+      if (disposed) return;
+      const layer = imagery[index];
+      if (!layer) throw new RangeError(`No raster layer at index ${index}`);
+      if (layer.replace(next)) {
+        selectedFor = undefined;
+        context.scheduleRender();
+      }
     },
     setActive(next) {
       active = next;
@@ -273,6 +338,8 @@ export const createSurfaceMember = (
     beginInteraction() {},
     endInteraction() {},
     dispose() {
+      if (disposed) return;
+      disposed = true;
       active = false;
       camera = selectedFor = undefined;
       selection = EMPTY;

@@ -534,6 +534,79 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("keeps imagery visible while switching and cancels a superseded source", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let releaseAlternate!: () => void;
+    const alternate = new Promise<void>((resolve) => {
+      releaseAlternate = resolve;
+    });
+    let releaseSurvey!: () => void;
+    const survey = new Promise<void>((resolve) => {
+      releaseSurvey = resolve;
+    });
+    const surveyTile = await sharp({
+      create: {
+        width: 128,
+        height: 128,
+        channels: 4,
+        background: { r: 41, g: 210, b: 124 },
+      },
+    })
+      .png()
+      .toBuffer();
+    try {
+      await page.route(
+        "**/webgpu-fixtures/imagery/*?source=alternate",
+        async (route) => {
+          await alternate;
+          await route.continue().catch(() => {});
+        },
+      );
+      await page.route(
+        "**/webgpu-fixtures/imagery/*?source=survey",
+        async (route) => {
+          await survey;
+          await route.fulfill({ contentType: "image/png", body: surveyTile });
+        },
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&sources=1`,
+      );
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const original = rgb(await pixels(page), 350, 270);
+      const source = page.getByRole("combobox", { name: "Imagery source" });
+
+      const pendingAlternate = page.waitForRequest((request) =>
+        request.url().endsWith("?source=alternate"),
+      );
+      await source.selectOption("alternate");
+      await pendingAlternate;
+      await page.getByText("Imagery z0 loading", { exact: true }).waitFor();
+      expect(rgb(await pixels(page), 350, 270)).toEqual(original);
+
+      const cancelled = page.waitForEvent("requestfailed", {
+        predicate: (request) => request.url().endsWith("?source=alternate"),
+      });
+      const pendingSurvey = page.waitForRequest((request) =>
+        request.url().endsWith("?source=survey"),
+      );
+      await source.selectOption("survey");
+      expect((await cancelled).failure()?.errorText).toContain("ABORTED");
+      await pendingSurvey;
+      expect(rgb(await pixels(page), 350, 270)).toEqual(original);
+      releaseAlternate();
+      releaseSurvey();
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      expect(rgb(await pixels(page), 350, 270)).toEqual([41, 210, 124]);
+    } finally {
+      releaseAlternate();
+      releaseSurvey();
+      await page.close();
+    }
+  });
+
   it("restores draped imagery after recreating the device without refetching tiles", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

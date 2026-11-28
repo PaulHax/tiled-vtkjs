@@ -51,6 +51,7 @@ export {
   createSurfaceMember,
   type SurfaceDrawSet,
   type SurfaceGeometrySource,
+  type SurfaceMember,
   type SurfaceMemberOptions,
 } from "../core/surfaceMember";
 export {
