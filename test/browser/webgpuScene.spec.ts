@@ -187,6 +187,22 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("composites an ordered masked overlay above the basemap", async () => {
+    const page = await open(
+      "scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&overlay=1",
+    );
+    try {
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const image = await pixels(page);
+      rgb(image, 290, 210).forEach((channel, i) => {
+        expect(Math.abs(channel - [122, 122, 129][i]!)).toBeLessThanOrEqual(2);
+      });
+      expect(rgb(image, 350, 210)).toEqual([36, 184, 94]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("covers the antimeridian while sampling opposite source edges", async () => {
     const page = await open(
       "scenario=raster&lon=180&lat=0&alt=20000000&rasterZoom=0",

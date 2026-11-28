@@ -57,6 +57,7 @@ const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
+const showOverlay = showRaster && params.get("overlay") === "1";
 const rasterZoom = Number(params.get("rasterZoom") ?? 1);
 const rasterTileSize = 128;
 const rasterCapacity = 16;
@@ -74,8 +75,8 @@ const schedulePaint = () => {
 const memory = createMemoryPool(
   sharedMemory || coverageTransition
     ? {
-        totalBytes: 150_000,
-        transitionBytes: params.get("transition") === "1" ? 150_000 : 0,
+        totalBytes: 160_000,
+        transitionBytes: params.get("transition") === "1" ? 160_000 : 0,
       }
     : {},
 );
@@ -100,8 +101,11 @@ const surfaceLayerOptions = {
         ? 5
         : 1024,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
-  raster: showRaster
-    ? { tileSize: rasterTileSize, capacity: rasterCapacity }
+  rasterLayers: showRaster
+    ? Array.from({ length: showOverlay ? 2 : 1 }, () => ({
+        tileSize: rasterTileSize,
+        capacity: rasterCapacity,
+      }))
     : undefined,
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
@@ -327,15 +331,21 @@ const surface = manualSurface
         ? {
             maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
             maximumErrorCssPx: 0.01,
-            raster: {
-              template: "../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}",
+            rasterLayers: (showOverlay
+              ? [
+                  "../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}",
+                  "../webgpu-fixtures/imagery/overlay.png",
+                ]
+              : ["../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}"]
+            ).map((template) => ({
+              template,
               tileSize: rasterTileSize,
               maxZoom: rasterZoom,
               maximumTiles: rasterCapacity,
               levelRule:
                 params.get("levelRule") === "nearest" ? "nearest" : "at-most",
               texelUnits: params.get("texels") === "device" ? "device" : "css",
-            },
+            })),
           }
         : {}),
       ...(streamedSurface
@@ -353,7 +363,7 @@ if (surface) {
   host.addMember(
     surface,
     layer,
-    ({ drawn, raster }) => {
+    ({ drawn, rasterLayers }) => {
       layer.setEntries(
         drawn.map((patch) => {
           const color = showRaster
@@ -372,7 +382,7 @@ if (surface) {
             checks: streamedSurface || showRaster ? 0 : 4,
           };
         }),
-        raster,
+        rasterLayers,
       );
     },
     { id: "surface", qualityManaged: true },

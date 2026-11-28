@@ -14,6 +14,7 @@ import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
 import { tileKey, type TileId } from "../core/webMercator";
 import { createRasterPage, type RasterPageOptions } from "./rasterPage";
 import {
+  MAX_RASTER_LAYERS,
   newSurfaceMapper,
   PATCH_RECORD_BYTES,
   type SurfaceDrawState,
@@ -46,14 +47,14 @@ export type SurfaceLayerOptions = {
   /** Patch slots in the vertex pool. */
   readonly capacity: number;
   readonly capMode?: "stretch" | "flat";
-  readonly raster?: RasterPageOptions;
+  readonly rasterLayers?: readonly RasterPageOptions[];
   readonly capColor?: Rgba;
 };
 
 export type SurfaceLayer = RenderLayer & {
   setEntries(
     entries: readonly SurfaceEntry[],
-    images?: readonly RasterImage[],
+    images?: readonly (readonly RasterImage[])[],
   ): void;
   capacityBytes(): number;
   presentedFrame(): SurfacePresentation | null;
@@ -124,19 +125,25 @@ const UV_BYTES = 8;
 export const createSurfaceLayer = (
   options: SurfaceLayerOptions,
 ): SurfaceLayer => {
+  const rasterOptions = options.rasterLayers ?? [];
+  if (rasterOptions.length > MAX_RASTER_LAYERS) {
+    throw new RangeError(
+      `A surface supports up to ${MAX_RASTER_LAYERS} raster layers`,
+    );
+  }
   const mapper = newSurfaceMapper();
   const actor = vtkActor.newInstance({ pickable: false, useBounds: false });
   actor.setMapper(mapper as never);
   options.renderer.addActor(actor);
   const vertices = patchVertexCount(options.segments);
   const memory = options.memory.createOwner();
-  const raster =
-    options.raster &&
-    createRasterPage(options.raster, options.memory, options.submissions);
+  const rasterPages = rasterOptions.map((page) =>
+    createRasterPage(page, options.memory, options.submissions),
+  );
   let activePage: SurfacePage | undefined;
   let replacementPage: SurfacePage | undefined;
   let wanted: readonly SurfaceEntry[] = [];
-  let images: readonly RasterImage[] = [];
+  let images: readonly (readonly RasterImage[])[] = [];
   let presented: SurfacePresentation | null = null;
   let refinements: ReadonlyMap<string, Refinement> = new Map();
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
@@ -144,7 +151,11 @@ export const createSurfaceLayer = (
   const words = new Uint32Array(records);
   const positionsBytes = options.capacity * vertices * POSITION_BYTES;
   const uvBytes = options.capacity * vertices * UV_BYTES;
-  const capacityBytes = positionsBytes + uvBytes + records.byteLength;
+  const geometryBytes = positionsBytes + uvBytes + records.byteLength;
+  const capacityBytes = rasterOptions.reduce(
+    (bytes, page) => bytes + page.tileSize ** 2 * page.capacity * 4,
+    geometryBytes,
+  );
 
   const releasePage = (page: SurfacePage | undefined) => {
     if (!page) return;
@@ -160,7 +171,7 @@ export const createSurfaceLayer = (
     mapper.setDrawState(null);
     presented = null;
     refinements = new Map();
-    raster?.release();
+    for (const raster of rasterPages) raster.release();
     releasePage(replacementPage);
     releasePage(activePage);
     replacementPage = activePage = undefined;
@@ -183,7 +194,7 @@ export const createSurfaceLayer = (
     let lease: MemoryLease;
     try {
       lease = memory.reserveRenderer(
-        capacityBytes,
+        geometryBytes,
         replacing ? { replacing: [replacing] } : undefined,
       );
     } catch (error) {
@@ -300,7 +311,9 @@ export const createSurfaceLayer = (
       if (activePage && activePage.device !== device) release();
       activePage ??= allocatePage(device);
       if (!activePage) return;
-      raster?.prepare(device, images);
+      rasterPages.forEach((raster, index) =>
+        raster.prepare(device, images[index] ?? []),
+      );
 
       const ids = new Set(wanted.map((entry) => entry.id));
       refinements = refinementsOf(presented?.entries ?? [], wanted, ids);
@@ -377,22 +390,21 @@ export const createSurfaceLayer = (
       ]) {
         const resident = page.residents.get(entry.id);
         if (!resident?.uploaded) continue;
+        const patch = resident.uploaded;
         const base = (drawn.length * PATCH_RECORD_BYTES) / 4;
-        floats.set(
-          cameraRelativeOffset(resident.uploaded.origin, camera.eye),
-          base,
-        );
+        floats.set(cameraRelativeOffset(patch.origin, camera.eye), base);
         floats.set(entry.colorA, base + 4);
         floats.set(entry.colorB, base + 8);
         floats[base + 12] = entry.split;
         floats[base + 13] = entry.checks;
         words[base + 16] = resident.slot * vertices;
         let coarsest: TileId | undefined;
-        if (raster) {
+        rasterPages.forEach((raster, index) => {
+          const rasterOffset = base + 20 + index * RASTER_GRID_SIDE ** 2 * 4;
           for (let row = 0; row < RASTER_GRID_SIDE; row += 1) {
             for (let column = 0; column < RASTER_GRID_SIDE; column += 1) {
-              const sample = raster.sample(resident.uploaded.tile, column, row);
-              const cell = base + 20 + (row * RASTER_GRID_SIDE + column) * 4;
+              const sample = raster.sample(patch.tile, column, row);
+              const cell = rasterOffset + (row * RASTER_GRID_SIDE + column) * 4;
               if (sample) {
                 floats[cell] = sample.u;
                 floats[cell + 1] = sample.v;
@@ -405,10 +417,10 @@ export const createSurfaceLayer = (
               }
             }
           }
-        }
+        });
         drawn.push({
           ...entry,
-          patch: resident.uploaded,
+          patch,
           rasterTile: coarsest,
         });
       }
@@ -428,7 +440,10 @@ export const createSurfaceLayer = (
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
         capMode: options.capMode ?? "flat",
-        rasterTexture: raster?.texture(),
+        rasterTextures: rasterPages.flatMap((page, layer) => {
+          const texture = page.texture();
+          return texture ? [{ layer, texture }] : [];
+        }),
         capColor: options.capColor ?? [0.85, 0.88, 0.92, 1],
       };
       mapper.setDrawState(state);
@@ -438,7 +453,7 @@ export const createSurfaceLayer = (
         (bytes, page) =>
           bytes +
           (page ? page.positions.size + page.uvs.size + page.patches.size : 0),
-        raster?.residentBytes() ?? 0,
+        rasterPages.reduce((bytes, page) => bytes + page.residentBytes(), 0),
       ),
     releaseGraphicsResources: release,
     dispose() {
@@ -446,7 +461,7 @@ export const createSurfaceLayer = (
       options.renderer.removeActor(actor);
       actor.delete();
       mapper.delete();
-      raster?.dispose();
+      for (const raster of rasterPages) raster.dispose();
       memory.close();
     },
   };

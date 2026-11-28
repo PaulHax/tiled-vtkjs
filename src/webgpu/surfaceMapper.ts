@@ -20,13 +20,15 @@ export type SurfaceDrawState = {
   /** Interior cells per patch side; the ring adds one cell on each side. */
   readonly segments: number;
   readonly viewRotation: Float32Array;
-  readonly rasterTexture?: GPUTexture;
+  readonly rasterTextures: readonly { layer: number; texture: GPUTexture }[];
   readonly capMode: "stretch" | "flat";
   readonly capColor: readonly [number, number, number, number];
 };
 
 /** Offset, fallback colors, parameters, geometry slot, and raster cell transforms. */
-export const PATCH_RECORD_BYTES = 80 + RASTER_GRID_SIDE ** 2 * 16;
+export const MAX_RASTER_LAYERS = 4;
+export const PATCH_RECORD_BYTES =
+  80 + MAX_RASTER_LAYERS * RASTER_GRID_SIDE ** 2 * 16;
 
 // Each instance is one patch. Its triangles are expanded from the vertex index,
 // so every patch shares one topology and no index or vertex buffers are bound.
@@ -141,7 +143,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const uvs = newStorageArray("surfaceUVs", "vec2f");
   const geometryBindings = [patches, positions, uvs];
   const rasterBindings = new WeakMap<GPUTexture, object[]>();
-  const getRasterBindings = (texture: GPUTexture): object[] => {
+  const getRasterBindings = (texture: GPUTexture, layer: number): object[] => {
     let bindings = rasterBindings.get(texture);
     if (bindings) return bindings;
     const view = texture.createView({ dimension: "2d-array" });
@@ -160,7 +162,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         getBindGroupEntry: () => ({ resource: view }),
         getBindGroupTime: () => time,
         getShaderCode: (binding: number, group: number) =>
-          `@binding(${binding}) @group(${group}) var rasterPage: texture_2d_array<f32>;`,
+          `@binding(${binding}) @group(${group}) var rasterPage${layer}: texture_2d_array<f32>;`,
       },
       {
         getBindGroupLayoutEntry: () => ({
@@ -170,7 +172,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         getBindGroupEntry: () => ({ resource: sampler }),
         getBindGroupTime: () => time,
         getShaderCode: (binding: number, group: number) =>
-          `@binding(${binding}) @group(${group}) var rasterSampler: sampler;`,
+          `@binding(${binding}) @group(${group}) var rasterSampler${layer}: sampler;`,
       },
     ];
     rasterBindings.set(texture, bindings);
@@ -215,12 +217,13 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
           vtkWebGPUShaderCache.substitute(
             stage.getCode(),
             "//VTK::Surface::Dec",
-            `struct SurfacePatch { offset: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, images: array<vec4f, ${RASTER_GRID_SIDE ** 2}> };`,
+            `struct SurfacePatch { offset: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, images: array<vec4f, ${MAX_RASTER_LAYERS * RASTER_GRID_SIDE ** 2}> };`,
           ).result,
         );
       }
       const fragment = pipeline.getShaderDescription("fragment");
-      if (model.hasRaster) {
+      const layers: readonly number[] = model.rasterLayers;
+      if (layers.length) {
         fragment.setCode(
           vtkWebGPUShaderCache.substitute(
             fragment.getCode(),
@@ -228,14 +231,22 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
             `
     let uv = clamp(vec2f(u, cv), vec2f(0.0), vec2f(1.0));
     let cell = min(vec2u(uv * ${RASTER_GRID_SIDE}.0), vec2u(${RASTER_GRID_SIDE - 1}u));
-    let image = surfacePatches[input.patchIndex].images[cell.y * ${RASTER_GRID_SIDE}u + cell.x];
-    if (image.w > 0.0) {
-      let sample = textureSampleLevel(
-        rasterPage, rasterSampler, image.xy + uv * image.z,
-        i32(image.w) - 1, 0.0
-      );
-      computedColor = vec4f(sample.rgb + computedColor.rgb * (1.0 - sample.a), 1.0);
+    let index = cell.y * ${RASTER_GRID_SIDE}u + cell.x;
+    ${layers
+      .map(
+        (layer) => `
+    {
+      let image = surfacePatches[input.patchIndex].images[${layer * RASTER_GRID_SIDE ** 2}u + index];
+      if (image.w > 0.0) {
+        let sample = textureSampleLevel(
+          rasterPage${layer}, rasterSampler${layer}, image.xy + uv * image.z,
+          i32(image.w) - 1, 0.0
+        );
+        computedColor = vec4f(sample.rgb + computedColor.rgb * (1.0 - sample.a), 1.0);
+      }
     }`,
+      )
+      .join("\n")}`,
           ).result,
         );
       }
@@ -243,9 +254,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   );
 
   publicAPI.computePipelineHash = () => {
-    model.pipelineHash = model.hasRaster
-      ? "tiled-surface-raster"
-      : "tiled-surface";
+    model.pipelineHash = `tiled-surface:${model.rasterLayers.join(",")}`;
   };
 
   publicAPI.opaquePass = (prepass: boolean) => {
@@ -254,10 +263,13 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
       return;
     }
     if (model.WebGPURenderer.getSelector()) return;
-    model.hasRaster = !!state.rasterTexture;
-    model.additionalBindables = state.rasterTexture
-      ? [...geometryBindings, ...getRasterBindings(state.rasterTexture)]
-      : geometryBindings;
+    model.rasterLayers = state.rasterTextures.map(({ layer }) => layer);
+    model.additionalBindables = [
+      ...geometryBindings,
+      ...state.rasterTextures.flatMap(({ texture, layer }) =>
+        getRasterBindings(texture, layer),
+      ),
+    ];
     bind(patches, state.patches);
     bind(positions, state.positions);
     bind(uvs, state.uvs);
