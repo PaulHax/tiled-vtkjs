@@ -364,6 +364,30 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("loads closer imagery during wheel navigation and restores the globe overview", async () => {
+    const page = await open(
+      "scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&navigation=1&levelRule=nearest",
+    );
+    try {
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const overview = await pixels(page);
+      expect(rgb(overview, 340, 260)).toEqual([233, 168, 20]);
+
+      await page.mouse.move(320, 240);
+      await page.mouse.wheel(0, -1700);
+      await page.getByText("Imagery z1", { exact: true }).waitFor();
+      expect(rgb(await pixels(page), 420, 340)).toEqual([20, 199, 233]);
+
+      await page.mouse.wheel(0, 1700);
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const returned = await pixels(page);
+      expect(rgb(returned, 340, 260)).toEqual(rgb(overview, 340, 260));
+      expect(isBackground(rgb(returned, 20, 20))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("draws neighboring tiles from separate texture arrays in one raster layer", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -550,7 +574,7 @@ describe("WebGPU XYZ imagery", () => {
         `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1`,
       );
       await retried;
-      await page.getByText("Imagery loading", { exact: true }).waitFor();
+      await page.getByText("Imagery z0 loading", { exact: true }).waitFor();
       const overview = await pixels(page);
       const ancestor = rgb(overview, 420, 340);
       expect(ancestor[0]).toBeGreaterThan(180);

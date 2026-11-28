@@ -53,6 +53,7 @@ const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
+const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showTerrain = scenario === "terrain";
 const terrainNavigation = showTerrain && params.get("navigation") === "1";
 const showOverlay = showRaster && params.get("overlay") === "1";
@@ -336,13 +337,19 @@ const globe = () =>
     Number(params.get("lat") ?? 37.7749),
     Number(params.get("alt") ?? 2e7),
   );
+const rasterCamera = showRaster
+  ? { ...globe(), devicePixelRatio: window.devicePixelRatio }
+  : undefined;
 const navigation =
-  showNavigation || terrainNavigation || scenario === "globe"
+  showNavigation ||
+  rasterNavigation ||
+  terrainNavigation ||
+  scenario === "globe"
     ? installGlobeNavigation({
         container,
         frame,
         layer,
-        camera: terrainCamera ?? globe(),
+        camera: terrainCamera ?? rasterCamera ?? globe(),
         schedulePaint,
         beginInteraction: host.beginInteraction,
         endInteraction: host.endInteraction,
@@ -404,9 +411,6 @@ const fixtureSource: SurfaceGeometrySource = {
   }),
 };
 const streamedCamera = streamedSurface ? calibratedGlobe() : undefined;
-const rasterCamera = showRaster
-  ? { ...globe(), devicePixelRatio: window.devicePixelRatio }
-  : undefined;
 const manualSurface = new Set([
   "calibrated",
   "coverage-transition",
@@ -537,7 +541,7 @@ type Prepared = {
 const prepare = (): Prepared => {
   const fixtureCamera =
     streamedCamera ??
-    rasterCamera ??
+    (rasterNavigation ? navigation?.camera() : rasterCamera) ??
     (useTerrainSensor ? terrainSensorCamera : undefined) ??
     (terrainNavigation ? navigation?.camera() : terrainCamera);
   if (fixtureCamera) return { camera: fixtureCamera, entries: [], report: {} };
@@ -667,7 +671,7 @@ const paint = () => {
           ? "Resume free navigation"
           : "Use calibrated camera";
       }
-      if (showNavigation || terrainNavigation) {
+      if (showNavigation || terrainNavigation || rasterNavigation) {
         const status =
           document.querySelector<HTMLOutputElement>("#navigation-status")!;
         const view = layer.presentedFrame()?.camera ?? camera;
@@ -684,7 +688,7 @@ const paint = () => {
             ),
           ),
         );
-        if (terrainNavigation) status.style.top = "1.75rem";
+        if (terrainNavigation || rasterNavigation) status.style.top = "1.75rem";
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
         status.hidden = false;
       }
@@ -705,10 +709,8 @@ const paint = () => {
           rasterTile ? [rasterTile.z] : [],
         );
         if (zooms.length) {
-          status.value =
-            selection?.rasterPending || result.uploadsPending
-              ? "Imagery loading"
-              : `Imagery z${Math.min(...zooms)}`;
+          const loading = selection?.rasterPending || result.uploadsPending;
+          status.value = `Imagery z${Math.min(...zooms)}${loading ? " loading" : ""}`;
           status.hidden = false;
         }
       }
