@@ -5,6 +5,7 @@ import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
+import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
 import type { RenderLayer } from "../core/renderLayer";
 import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
 import {
@@ -16,6 +17,7 @@ export type SceneHostOptions = {
   readonly container: HTMLElement;
   readonly background?: readonly [number, number, number];
   readonly maxUploadBytesPerFrame?: number;
+  readonly memory?: MemoryPool;
 };
 
 export type FrameReport = {
@@ -27,6 +29,7 @@ export type FrameReport = {
 export type SceneHost = {
   readonly renderer: ReturnType<typeof vtkRenderer.newInstance>;
   readonly submissions: SubmissionScheduler;
+  readonly memory: MemoryPool;
   device(): GPUDevice | null;
   addLayer(layer: RenderLayer): void;
   removeLayer(layer: RenderLayer): void;
@@ -126,6 +129,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   return {
     renderer,
     submissions,
+    memory: options.memory ?? createMemoryPool(),
     device,
     addLayer(layer) {
       layers.push(layer);
