@@ -17,6 +17,8 @@ export type SurfaceDrawState = {
   readonly patches: GPUBuffer;
   readonly positions: GPUBuffer;
   readonly uvs: GPUBuffer;
+  readonly clipping?: GPUBuffer;
+  readonly stitched?: GPUBuffer;
   readonly instanceCount: number;
   /** Interior cells per patch side; the ring adds one cell on each side. */
   readonly segments: number;
@@ -54,7 +56,8 @@ const vertexShader = `
   let column = cell % cells + dx[corner];
   let row = cell / cells + dy[corner];
   let index = record.base.x + row * (cells + 1u) + column;
-  let local = surfacePositions[index].xyz;
+  var local = surfacePositions[index].xyz;
+  //VTK::Surface::Seams
   // The offset is origin minus eye, computed in doubles on the CPU, so only
   // small numbers reach f32 arithmetic here.
   let view = surfaceUBO.ViewRotation * vec4f(record.offset.xyz + local, 1.0);
@@ -82,6 +85,7 @@ const fragmentShader = `
 {
   var output: fragmentOutput;
   let v = input.uv.y;
+  //VTK::Surface::Clip
   var computedColor: vec4f;
   if ((v < 0.0 || v > 1.0) && surfaceUBO.CapMode == 1u) {
     computedColor = surfaceUBO.CapColor;
@@ -150,6 +154,8 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const positions = newStorageArray("surfacePositions", "vec4f");
   const uvs = newStorageArray("surfaceUVs", "vec2f");
   const geometryBindings = [patches, positions, uvs];
+  const clipping = newStorageArray("surfaceFootprints", "vec4f");
+  const seamPositions = newStorageArray("surfaceStitchedPositions", "vec4f");
   const rasterBindings = new WeakMap<GPUTexture, object[]>();
   const getRasterBindings = (entry: RasterTextureBinding): object[] => {
     const { texture } = entry;
@@ -231,7 +237,63 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
           ).result,
         );
       }
+      if (model.hasSurfaceSeams) {
+        vertex.setCode(
+          vtkWebGPUShaderCache.substitute(
+            vertex.getCode(),
+            "//VTK::Surface::Seams",
+            `
+  if (record.base.w > 0u) {
+    let stride = cells + 1u;
+    var seamOffset = 0xffffffffu;
+    if (row < 2u) {
+      seamOffset = row * stride + column;
+    } else if (row >= stride - 2u) {
+      seamOffset = (row - (stride - 2u) + 2u) * stride + column;
+    } else if (column < 2u || column >= stride - 2u) {
+      let seamColumn = select(column, column - (stride - 2u) + 2u, column >= stride - 2u);
+      seamOffset = 4u * stride + (row - 2u) * 4u + seamColumn;
+    }
+    if (seamOffset != 0xffffffffu) {
+      local = surfaceStitchedPositions[record.base.w - 1u + seamOffset].xyz;
+    }
+  }
+`,
+          ).result,
+        );
+      }
       const fragment = pipeline.getShaderDescription("fragment");
+      if (model.hasSurfaceClips) {
+        fragment.setCode(
+          vtkWebGPUShaderCache.substitute(
+            fragment.getCode(),
+            "//VTK::Surface::Clip",
+            `
+  let clipRange = surfacePatches[input.patchIndex].base.yz;
+  if (v >= 0.0 && v <= 1.0) {
+    var clipIndex = clipRange.x;
+    while (clipIndex < clipRange.y) {
+      let bounds = surfaceFootprints[clipIndex];
+      let firstEdge = clipIndex + 2u;
+      let end = firstEdge + u32(surfaceFootprints[clipIndex + 1u].x);
+      if (all(input.uv >= bounds.xy) && all(input.uv <= bounds.zw)) {
+        var inside = false;
+        for (var i = firstEdge; i < end; i += 1u) {
+          let edge = surfaceFootprints[i];
+          if ((edge.y > v) != (edge.w > v)) {
+            let crossing = edge.x + (v - edge.y) / (edge.w - edge.y) * (edge.z - edge.x);
+            if (input.uv.x < crossing) { inside = !inside; }
+          }
+        }
+        if (inside) { discard; }
+      }
+      clipIndex = end;
+    }
+  }
+`,
+          ).result,
+        );
+      }
       const textures: SurfaceDrawState["rasterTextures"] = model.rasterTextures;
       const layers = new Map<number, RasterTextureBinding[]>();
       for (const entry of textures) {
@@ -279,7 +341,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   );
 
   publicAPI.computePipelineHash = () => {
-    model.pipelineHash = `tiled-surface:${(model.rasterTextures as SurfaceDrawState["rasterTextures"]).map(rasterBindingName).join(",")}`;
+    model.pipelineHash = `tiled-surface:${model.hasSurfaceClips ? 1 : 0}:${model.hasSurfaceSeams ? 1 : 0}:${(model.rasterTextures as SurfaceDrawState["rasterTextures"]).map(rasterBindingName).join(",")}`;
   };
 
   publicAPI.opaquePass = (prepass: boolean) => {
@@ -289,8 +351,14 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
     }
     if (model.WebGPURenderer.getSelector()) return;
     model.rasterTextures = state.rasterTextures;
+    model.hasSurfaceClips = Boolean(state.clipping);
+    model.hasSurfaceSeams = Boolean(state.stitched);
+    if (state.stitched) bind(seamPositions, state.stitched);
+    if (state.clipping) bind(clipping, state.clipping);
     model.additionalBindables = [
       ...geometryBindings,
+      ...(state.clipping ? [clipping] : []),
+      ...(state.stitched ? [seamPositions] : []),
       ...state.rasterTextures.flatMap(getRasterBindings),
     ];
     bind(patches, state.patches);
