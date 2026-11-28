@@ -258,7 +258,17 @@ describe("WebGPU surface coverage", () => {
               step === 4 && slots === 5,
             );
           }
+          await page
+            .locator("#viewer canvas")
+            .click({ position: { x: 420, y: 360 } });
+          expect(await page.locator("#hit").textContent()).toBe(
+            step === 4 && slots === 5 ? "Ground zoom 1" : "Ground zoom 0",
+          );
         }
+        await page
+          .locator("#viewer canvas")
+          .click({ position: { x: 330, y: 70 } });
+        expect(await page.locator("#hit").textContent()).toBe("No ground");
       } finally {
         await page.close();
       }

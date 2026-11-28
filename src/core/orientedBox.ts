@@ -1,5 +1,5 @@
 import type { Vec3 } from "./geometry";
-import type { Plane } from "./sceneCamera";
+import type { Plane, Ray } from "./sceneCamera";
 
 /** A box with an orthonormal basis and half extents along it. */
 export type OrientedBox = {
@@ -70,4 +70,35 @@ export const distanceToBox = (box: OrientedBox, p: Vec3): number => {
     if (outside > 0) squared += outside * outside;
   }
   return Math.sqrt(squared);
+};
+
+/** Ray/box slab test in the box basis. */
+export const boxIntersectsRay = (
+  box: OrientedBox,
+  ray: Ray,
+  maximumDepth: number,
+): boolean => {
+  const offset: Vec3 = [
+    ray.origin[0] - box.center[0],
+    ray.origin[1] - box.center[1],
+    ray.origin[2] - box.center[2],
+  ];
+  let near = 0;
+  let far = maximumDepth;
+  for (let axis = 0; axis < 3; axis += 1) {
+    const basis = box.axes[axis]!;
+    const origin = dot(offset, basis);
+    const direction = dot(ray.direction, basis);
+    const extent = box.halfExtents[axis]! + 1e-8;
+    if (direction === 0) {
+      if (Math.abs(origin) > extent) return false;
+      continue;
+    }
+    const enter = (-extent - origin) / direction;
+    const exit = (extent - origin) / direction;
+    near = Math.max(near, Math.min(enter, exit));
+    far = Math.min(far, Math.max(enter, exit));
+    if (near > far) return false;
+  }
+  return true;
 };
