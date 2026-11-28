@@ -202,6 +202,196 @@ describe("WebGPU calibrated camera", () => {
   });
 });
 
+describe("WebGPU streamed meshes", () => {
+  it.each([
+    { bound: "sphere", mask: false },
+    { bound: "region", mask: false },
+    { bound: "region", mask: true },
+  ])(
+    "renders and picks an ECEF tileset with $bound bounds and mask=$mask",
+    async ({ bound, mask }) => {
+      const page = await browser.newPage({
+        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      });
+      const { east, north, up, originEcef, origin } = sceneFrame();
+      const transform = [...east, 0, ...north, 0, ...up, 0, ...originEcef, 1];
+      const boundingVolume =
+        bound === "sphere"
+          ? { sphere: [0, 0, 15, 9] }
+          : {
+              region: [
+                origin.longitude - 2e-6,
+                origin.latitude - 2e-6,
+                origin.longitude + 2e-6,
+                origin.latitude + 2e-6,
+                13,
+                17,
+              ],
+            };
+      const vertices = Float32Array.of(
+        -5,
+        15,
+        -5,
+        5,
+        15,
+        -5,
+        5,
+        15,
+        5,
+        -5,
+        15,
+        -5,
+        5,
+        15,
+        5,
+        -5,
+        15,
+        5,
+      );
+      const coordinates = Float32Array.of(0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1);
+      const buffer = Buffer.concat([
+        Buffer.from(vertices.buffer),
+        ...(mask ? [Buffer.from(coordinates.buffer)] : []),
+      ]);
+      const content = {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ mesh: 0 }],
+        meshes: [
+          {
+            primitives: [
+              {
+                attributes: mask
+                  ? { POSITION: 0, TEXCOORD_0: 1 }
+                  : { POSITION: 0 },
+                material: 0,
+              },
+            ],
+          },
+        ],
+        materials: [
+          {
+            doubleSided: true,
+            extensions: { KHR_materials_unlit: {} },
+            pbrMetallicRoughness: {
+              baseColorFactor: [1, 0.02, 0.71, 1],
+              ...(mask ? { baseColorTexture: { index: 0 } } : {}),
+            },
+            ...(mask ? { alphaMode: "MASK", alphaCutoff: 0.5 } : {}),
+          },
+        ],
+        extensionsUsed: ["KHR_materials_unlit"],
+        ...(mask
+          ? {
+              textures: [{ source: 0, sampler: 0 }],
+              samplers: [
+                {
+                  magFilter: 9728,
+                  minFilter: 9728,
+                  wrapS: 33071,
+                  wrapT: 33071,
+                },
+              ],
+              images: [{ uri: "mask.png" }],
+            }
+          : {}),
+        buffers: [
+          {
+            uri: `data:application/octet-stream;base64,${buffer.toString("base64")}`,
+            byteLength: buffer.byteLength,
+          },
+        ],
+        bufferViews: [
+          { buffer: 0, byteLength: vertices.byteLength },
+          ...(mask
+            ? [
+                {
+                  buffer: 0,
+                  byteOffset: vertices.byteLength,
+                  byteLength: coordinates.byteLength,
+                },
+              ]
+            : []),
+        ],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 6,
+            type: "VEC3",
+            min: [-5, 15, -5],
+            max: [5, 15, 5],
+          },
+          ...(mask
+            ? [{ bufferView: 1, componentType: 5126, count: 6, type: "VEC2" }]
+            : []),
+        ],
+      };
+      try {
+        if (mask) {
+          const texels = Buffer.from([
+            255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255,
+            255, 0,
+          ]);
+          const image = await sharp(texels, {
+            raw: { width: 2, height: 2, channels: 4 },
+          })
+            .png()
+            .toBuffer();
+          await page.route("**/mesh-fixture/mask.png", (route) =>
+            route.fulfill({ body: image, contentType: "image/png" }),
+          );
+        }
+
+        await page.route("**/mesh-fixture/tileset.json", (route) =>
+          route.fulfill({
+            json: {
+              asset: { version: "1.1" },
+              geometricError: 0,
+              root: {
+                boundingVolume,
+                transform,
+                refine: "REPLACE",
+                geometricError: 0,
+                content: { uri: "model.gltf" },
+              },
+            },
+          }),
+        );
+        await page.route("**/mesh-fixture/model.gltf", (route) =>
+          route.fulfill({ json: content }),
+        );
+        await page.goto(`${server.origin}/webgpu/index.html?scenario=mesh`);
+        const ready = page.getByText("Mesh ready", { exact: true });
+        const error = page.getByRole("alert");
+        await ready.or(error).first().waitFor();
+        if (await error.isVisible())
+          throw new Error((await error.textContent()) ?? "Mesh failed");
+        const image = await pixels(page);
+        const hitX = mask ? 150 : 230;
+        const [r, g, b] = rgb(image, hitX, 190);
+        expect(r).toBeGreaterThan(200);
+        expect(g).toBeLessThan(60);
+        expect(b).toBeGreaterThan(140);
+        expect(isBackground(rgb(image, 230, 70))).toBe(true);
+        const canvas = page.locator("#viewer canvas");
+        await canvas.click({ position: { x: hitX, y: 190 } });
+        expect(await page.locator("#hit").textContent()).toBe("Mesh 15.00 m");
+        if (mask) {
+          expect(rgb(image, 315, 190)).not.toEqual(rgb(image, hitX, 190));
+          await canvas.click({ position: { x: 315, y: 190 } });
+          expect(await page.locator("#hit").textContent()).toBe("Ground");
+        }
+        await canvas.click({ position: { x: 230, y: 70 } });
+        expect(await page.locator("#hit").textContent()).toBe("No surface");
+      } finally {
+        await page.close();
+      }
+    },
+  );
+});
+
 describe("WebGPU decoded terrain", () => {
   it.each([
     { tile: "flat", blue: true, height: "Ground 0.00 m" },

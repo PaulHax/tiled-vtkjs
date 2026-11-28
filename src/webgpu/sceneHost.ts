@@ -10,7 +10,8 @@ import type { RenderLayer } from "../core/renderLayer";
 import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
 import type {
   SceneStreamedMember,
-  SceneStreamedMemberContext,
+  SceneWorkMember,
+  StreamedMemberContext,
 } from "../core/streamedMember";
 import {
   createStreamedSceneCoordinator,
@@ -31,6 +32,12 @@ export type FrameReport = {
   readonly frame: number;
   readonly uploadsPending: boolean;
   readonly residentBytes: number;
+  /** Managed transfer work submitted in this frame. */
+  readonly managedUploadBytes: number;
+  readonly cpuPrepareMs: number;
+  readonly cpuSubmitMs: number;
+  /** Queue wait including all work submitted before completion. */
+  readonly queueWaitMs: number;
 };
 
 export type SceneHost = {
@@ -38,7 +45,12 @@ export type SceneHost = {
   readonly submissions: SubmissionScheduler;
   readonly memory: MemoryPool;
   device(): GPUDevice | null;
-  memberContext(): SceneStreamedMemberContext;
+  memberContext(): StreamedMemberContext;
+  /** Register source work whose actors are drawn by the underlying renderer. */
+  addActorMember(
+    member: SceneWorkMember,
+    options?: StreamedMemberRegistrationOptions,
+  ): StreamedWorkRegistration;
   addMember<DrawSet>(
     member: SceneStreamedMember<DrawSet>,
     layer: RenderLayer,
@@ -80,6 +92,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       readonly registration: StreamedWorkRegistration;
     }
   >();
+  const actorMembers = new Map<SceneWorkMember, StreamedWorkRegistration>();
   let camera: SceneCamera | undefined;
   let frame = 0;
   let deviceSeen: GPUDevice | null = null;
@@ -201,7 +214,34 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     submissions,
     memory,
     device,
-    memberContext: coordinator.workContext,
+    memberContext: () => ({
+      ...coordinator.workContext(),
+      renderer,
+      submissions,
+      devicePixelRatio: camera?.devicePixelRatio ?? window.devicePixelRatio,
+    }),
+    addActorMember(member, registrationOptions) {
+      if (actorMembers.has(member))
+        throw new Error("actor member is already registered");
+      const registration = coordinator.registerWork(
+        member,
+        registrationOptions,
+      );
+      actorMembers.set(member, registration);
+      scheduleRender();
+      return {
+        ...registration,
+        setActive(active) {
+          registration.setActive(active);
+          scheduleRender();
+        },
+        release() {
+          actorMembers.delete(member);
+          registration.release();
+          scheduleRender();
+        },
+      };
+    },
     addLayer,
     removeLayer,
     addMember(member, layer, publish, registrationOptions) {
@@ -246,6 +286,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         attachView();
       }
       await initialize();
+      const start = performance.now();
       resize();
       const current = device();
       if (current !== deviceSeen) {
@@ -256,6 +297,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       frame += 1;
       const context = { camera, frame };
       for (const member of members.values()) member.setCamera(context.camera);
+      for (const member of actorMembers.keys())
+        member.setSceneCamera(context.camera);
       coordinator.prepareFrame(frame, undefined, () => {
         for (const layer of layers) {
           members.get(layer)?.publish();
@@ -264,10 +307,18 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       });
       for (const layer of layers) layer.commit(context);
       applyCamera(context.camera);
+      const ready = performance.now();
       renderWindow.render();
+      const sent = performance.now();
+      const managedUploadBytes = submissions.stats().lastFrameAdmittedBytes;
       await current?.queue.onSubmittedWorkDone();
+      const complete = performance.now();
       return {
-        frame,
+        frame: context.frame,
+        managedUploadBytes,
+        cpuPrepareMs: ready - start,
+        cpuSubmitMs: sent - ready,
+        queueWaitMs: complete - sent,
         uploadsPending: submissions.hasPending(),
         residentBytes: layers.reduce(
           (sum, layer) => sum + layer.residentBytes(),
@@ -304,6 +355,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       for (const layer of layers) layer.dispose();
       layers.length = 0;
       members.clear();
+      actorMembers.clear();
       coordinator.dispose();
       renderWindow.delete();
       configuration.finalize();

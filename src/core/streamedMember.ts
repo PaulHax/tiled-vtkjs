@@ -142,9 +142,12 @@ export type SceneStreamedMemberContext = Pick<
   "memory" | "scheduleRender" | "onWorkChange"
 >;
 
-/** Owns source data and selection, then publishes a desired draw set. */
-export type SceneStreamedMember<DrawSet> = StreamedWorkMember & {
+export type SceneWorkMember = StreamedWorkMember & {
   setSceneCamera(camera: SceneCamera): void;
+};
+
+/** Owns source data and selection, then publishes a desired draw set. */
+export type SceneStreamedMember<DrawSet> = SceneWorkMember & {
   drawSet(): DrawSet;
 };
 

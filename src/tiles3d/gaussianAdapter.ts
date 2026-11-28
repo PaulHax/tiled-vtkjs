@@ -23,6 +23,7 @@ import {
   type Submission,
 } from "../core/submissionScheduler";
 import type { CameraView } from "../core/camera";
+import { cameraEye } from "../core/selectionCamera";
 import type {
   DecodedGaussianPrimitive,
   DecodedMeshTileContent,
@@ -572,7 +573,7 @@ const createManager = (
   let disposed = false,
     dirty = false,
     pendingSort = false;
-  let camera: CameraView | null = null;
+  let camera: Pick<CameraView, "position"> | null = null;
   let cameraRevision = 0;
   let storage: Storage | null = null,
     candidate: Storage | null = null;
@@ -2982,20 +2983,19 @@ const createManager = (
         },
         setCamera(view) {
           if (disposed || owner.disposed) return;
+          const position = cameraEye(view);
           const moved =
             camera === null ||
-            camera.position.some(
-              (value, index) => value !== view.position[index],
-            );
+            camera.position.some((value, index) => value !== position[index]);
           if (moved && trace)
             trace("camera", {
               cameraRevision: ++cameraRevision,
-              camera: view.position,
+              camera: position,
             });
-          camera = { ...view, position: [...view.position] };
+          camera = { position: [...position] };
           if (!sortTarget) scheduleRefresh();
           else if (moved && sortTarget.snapshot.count && !sortUnavailable) {
-            requestSort(view.position);
+            requestSort(position);
             notify();
           }
         },

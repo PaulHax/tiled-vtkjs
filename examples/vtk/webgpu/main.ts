@@ -31,6 +31,7 @@ import {
   type Vec3,
 } from "tiled-vtkjs/webgpu";
 
+import { createDecodeWorkers, decodeWasmUrls } from "../scene/decodeAssets";
 import { installGlobeNavigation } from "./navigation";
 import {
   depthScene,
@@ -56,6 +57,7 @@ const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
 const rasterNavigation = showRaster && params.get("navigation") === "1";
+const showMesh = scenario === "mesh";
 const showTerrain = scenario === "terrain";
 const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
 const showTerrainClip = showTerrain && params.get("clip") === "1";
@@ -120,7 +122,9 @@ const host = createSceneHost({
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
   scheduleRender:
-    streamedSurface || showRaster || showTerrain ? schedulePaint : undefined,
+    streamedSurface || showRaster || showTerrain || showMesh
+      ? schedulePaint
+      : undefined,
 });
 const surfaceLayerOptions = {
   memory: host.memory,
@@ -309,6 +313,68 @@ if (
 }
 
 const frame = sceneFrame();
+const meshCamera = showMesh
+  ? withCalibration(nadirCamera(frame, frame.origin, 30))
+  : undefined;
+const mesh = showMesh
+  ? await (async () => {
+      const [{ createWebGpuMeshMember }, { createEcefToEnuTransform }] =
+        await Promise.all([
+          import("tiled-vtkjs/tiles3d/vtk"),
+          import("tiled-vtkjs/tiles3d"),
+        ]);
+      const workers = createDecodeWorkers(host.memory.admission);
+      const member = createWebGpuMeshMember(
+        host.memberContext(),
+        {
+          endpoint: new URL(
+            params.get("meshEndpoint") ?? "/mesh-fixture",
+            window.location.href,
+          ).href,
+          revision: "scene",
+          tilesetToScene: createEcefToEnuTransform(
+            (frame.origin.longitude * 180) / Math.PI,
+            (frame.origin.latitude * 180) / Math.PI,
+            frame.origin.height,
+          ),
+          wasm: decodeWasmUrls(),
+          onError: reportError,
+        },
+        workers,
+      );
+      const registration = host.addActorMember(member, {
+        id: "mesh",
+        qualityManaged: true,
+      });
+      window.addEventListener(
+        "pagehide",
+        () => {
+          registration.release();
+          workers.dispose();
+        },
+        { once: true },
+      );
+      container.addEventListener("click", (event) => {
+        if (!meshCamera) return;
+        const bounds = container.getBoundingClientRect();
+        const x = event.clientX - bounds.left;
+        const y = event.clientY - bounds.top;
+        const meshHit = member.pick(meshCamera, x, y);
+        const groundHit = layer.pick(x, y);
+        const output = document.querySelector<HTMLOutputElement>("#hit")!;
+        if (
+          meshHit?.status === "hit" &&
+          (!groundHit || meshHit.rayDepth < groundHit.rayDepth)
+        ) {
+          output.value = `Mesh ${sceneToGeodetic(frame, meshHit.scenePoint).height.toFixed(2)} m`;
+        } else {
+          output.value = groundHit ? "Ground" : "No surface";
+        }
+        output.hidden = false;
+      });
+      return member;
+    })()
+  : undefined;
 const terrainZoom = 16;
 let mixedTerrainEntries: SurfaceEntry[] = [];
 const clipTerrainButton =
@@ -617,6 +683,7 @@ type Prepared = {
 
 const prepare = (): Prepared => {
   const fixtureCamera =
+    meshCamera ??
     streamedCamera ??
     (rasterNavigation ? navigation?.camera() : rasterCamera) ??
     (useTerrainSensor ? terrainSensorCamera : undefined) ??
@@ -768,6 +835,14 @@ const paint = () => {
         );
         if (terrainNavigation || rasterNavigation) status.style.top = "1.75rem";
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
+        status.hidden = false;
+      }
+      if (mesh) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        status.value = mesh.stats().renderer.drawnTiles
+          ? "Mesh ready"
+          : "Loading mesh";
         status.hidden = false;
       }
       if (showTerrainClip) {
