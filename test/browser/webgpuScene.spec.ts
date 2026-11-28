@@ -161,6 +161,45 @@ describe("WebGPU calibrated camera", () => {
       await page.close();
     }
   });
+
+  it("switches a streamed terrain view between free and calibrated cameras", async () => {
+    const page = await open(
+      "scenario=terrain&dem=ridge&markerHeight=60&navigation=1",
+    );
+    try {
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const canvas = page.locator("#viewer canvas");
+      expect(isBlue(rgb(await pixels(page), 320, 240))).toBe(true);
+
+      await page.getByRole("button", { name: "Use calibrated camera" }).click();
+      await page.getByText("Calibrated camera", { exact: true }).waitFor();
+      const calibrated = await pixels(page);
+      expect(isBlue(rgb(calibrated, 230, 190))).toBe(true);
+      expect(isBackground(rgb(calibrated, 230, 70))).toBe(true);
+      expect(isBackground(rgb(calibrated, 230, 90))).toBe(false);
+      await canvas.click({ position: { x: 230, y: 190 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground 50.00 m");
+      await canvas.click({ position: { x: 230, y: 70 } });
+      expect(await page.locator("#hit").textContent()).toBe("No ground");
+
+      await page
+        .getByRole("button", { name: "Resume free navigation" })
+        .click();
+      await page.getByText("Free navigation", { exact: true }).waitFor();
+      expect(isBlue(rgb(await pixels(page), 320, 240))).toBe(true);
+      await canvas.click({ position: { x: 320, y: 240 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground 50.00 m");
+      await page.mouse.wheel(0, -250);
+      await page.waitForFunction(
+        () =>
+          !document
+            .querySelector("#navigation-status")
+            ?.textContent?.includes("Altitude 100.000 m"),
+      );
+    } finally {
+      await page.close();
+    }
+  });
 });
 
 describe("WebGPU decoded terrain", () => {

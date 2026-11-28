@@ -20,6 +20,7 @@ export const installGlobeNavigation = (options: Options) => {
   const { container, frame, layer } = options;
   let camera = options.camera;
   let flight = 0;
+  let enabled = true;
   const controller = createSceneNavigation({
     frame,
     pick: (view, x, y) =>
@@ -54,7 +55,7 @@ export const installGlobeNavigation = (options: Options) => {
   container.style.touchAction = "none";
   container.addEventListener("contextmenu", (event) => event.preventDefault());
   container.addEventListener("pointerdown", (event) => {
-    if (drag || (event.button !== 0 && event.button !== 2)) return;
+    if (!enabled || drag || (event.button !== 0 && event.button !== 2)) return;
     const [x, y] = pointer(event);
     const begin =
       event.button === 0 ? controller.beginPan : controller.beginOrbit;
@@ -83,7 +84,7 @@ export const installGlobeNavigation = (options: Options) => {
     "wheel",
     (event) => {
       event.preventDefault();
-      if (drag) return;
+      if (!enabled || drag) return;
       flight += 1;
       const [x, y] = pointer(event);
       if (!wheel || wheel.x !== x || wheel.y !== y) {
@@ -102,6 +103,17 @@ export const installGlobeNavigation = (options: Options) => {
   );
   return {
     camera: () => camera,
+    setEnabled(next: boolean) {
+      enabled = next;
+      if (next) return;
+      flight += 1;
+      wheel = undefined;
+      if (drag) {
+        container.releasePointerCapture(drag.id);
+        drag = undefined;
+        options.endInteraction();
+      }
+    },
     fit(target: SceneExtent) {
       flight += 1;
       wheel = undefined;

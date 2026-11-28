@@ -197,6 +197,15 @@ const cameraOptions = {
     cy: 220,
   },
 };
+const withCalibration = (camera: SceneCamera) => {
+  const { eye, forward, up } = camera;
+  const target: Vec3 = [
+    eye[0] + forward[0],
+    eye[1] + forward[1],
+    eye[2] + forward[2],
+  ];
+  return lookAt(eye, target, up, cameraOptions);
+};
 const calibratedScene = (): SceneCamera => {
   const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], cameraOptions);
   if (!stockAdded) {
@@ -299,6 +308,11 @@ const terrainCamera = showTerrain
       return nadirCamera(frame, center, 100);
     })()
   : undefined;
+const terrainSensorCamera =
+  terrainNavigation && terrainCamera
+    ? withCalibration(terrainCamera)
+    : undefined;
+let useTerrainSensor = false;
 const globe = () =>
   globeCamera(
     frame,
@@ -331,15 +345,18 @@ if (showNavigation && navigation) {
     .querySelector("#fit-site")
     ?.addEventListener("click", () => navigation.fit(site));
 }
-const calibratedGlobe = () => {
-  const globe = globeCamera(frame, 0, 0, 1e6);
-  const target: Vec3 = [
-    globe.eye[0] + globe.forward[0],
-    globe.eye[1] + globe.forward[1],
-    globe.eye[2] + globe.forward[2],
-  ];
-  return lookAt(globe.eye, target, globe.up, cameraOptions);
-};
+const cameraModeToggle = document.querySelector<HTMLButtonElement>(
+  "#camera-mode-toggle",
+)!;
+if (terrainSensorCamera && navigation) {
+  cameraModeToggle.hidden = false;
+  cameraModeToggle.addEventListener("click", () => {
+    useTerrainSensor = !useTerrainSensor;
+    navigation.setEnabled(!useTerrainSensor);
+    schedulePaint();
+  });
+}
+const calibratedGlobe = () => withCalibration(globeCamera(frame, 0, 0, 1e6));
 const fixtureSource: SurfaceGeometrySource = {
   describe: (tile) => tessellatePatch(frame, tile, { segments: SEGMENTS }),
   request: (tile) => ({
@@ -503,6 +520,7 @@ const prepare = (): Prepared => {
   const fixtureCamera =
     streamedCamera ??
     rasterCamera ??
+    (useTerrainSensor ? terrainSensorCamera : undefined) ??
     (terrainNavigation ? navigation?.camera() : terrainCamera);
   if (fixtureCamera) return { camera: fixtureCamera, entries: [], report: {} };
   if (coverageTransition) {
@@ -621,6 +639,16 @@ const paint = () => {
         uploadsPending: result.uploadsPending,
         adapter: await host.adapterInfo(),
       });
+      if (terrainSensorCamera) {
+        const calibrated = camera === terrainSensorCamera;
+        const status =
+          document.querySelector<HTMLOutputElement>("#camera-mode")!;
+        status.value = calibrated ? "Calibrated camera" : "Free navigation";
+        status.hidden = false;
+        cameraModeToggle.textContent = calibrated
+          ? "Resume free navigation"
+          : "Use calibrated camera";
+      }
       if (showNavigation || terrainNavigation) {
         const status =
           document.querySelector<HTMLOutputElement>("#navigation-status")!;
