@@ -4,6 +4,12 @@ import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
 import { RASTER_GRID_SIDE, type RasterImage } from "../core/rasterImagery";
 import type { FrameContext, RenderLayer } from "../core/renderLayer";
+import {
+  layoutSurfaceClips,
+  prepareFootprints,
+  type SurfaceClipLayout,
+  type SurfaceFootprint,
+} from "../core/surfaceClipping";
 import { pickSurface, type SurfaceHit } from "../core/surfacePicking";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
 import type {
@@ -11,6 +17,7 @@ import type {
   SubmissionScheduler,
 } from "../core/submissionScheduler";
 import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
+import { packSurfaceSeam, stitchSurfaceSeams } from "../core/surfaceSeams";
 import { tileKey, type TileId } from "../core/webMercator";
 import {
   createRasterLayer,
@@ -23,6 +30,8 @@ import {
   PATCH_RECORD_BYTES,
   type SurfaceDrawState,
 } from "./surfaceMapper";
+
+import { createSurfaceStorage } from "./surfaceStorage";
 
 type Rgba = readonly [number, number, number, number];
 
@@ -53,6 +62,8 @@ export type SurfaceLayerOptions = {
   readonly capMode?: "stretch" | "flat";
   readonly rasterLayers?: readonly RasterPageOptions[];
   readonly capColor?: Rgba;
+  /** Match the boundary of a finer terrain patch to its resident coarser neighbor. */
+  readonly stitchLodEdges?: boolean;
 };
 
 export type SurfaceLayer = RenderLayer & {
@@ -60,6 +71,8 @@ export type SurfaceLayer = RenderLayer & {
     entries: readonly SurfaceEntry[],
     images?: readonly (readonly RasterImage[])[],
   ): void;
+  /** Replace the terrain exclusions with the footprints of the meshes being drawn. */
+  setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
   capacityBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
@@ -141,6 +154,8 @@ export const createSurfaceLayer = (
   options.renderer.addActor(actor);
   const vertices = patchVertexCount(options.segments);
   const memory = options.memory.createOwner();
+  const clipStorage = createSurfaceStorage(memory, "terrain footprint edges");
+  const seamStorage = createSurfaceStorage(memory, "terrain stitched edges");
   const rasterPages = rasterOptions.map((page) =>
     createRasterLayer(page, options.memory, options.submissions),
   );
@@ -150,6 +165,23 @@ export const createSurfaceLayer = (
   let wanted: readonly SurfaceEntry[] = [];
   let images: readonly (readonly RasterImage[])[] = [];
   let presented: SurfacePresentation | null = null;
+  let footprints = prepareFootprints([]);
+  let clipLayout:
+    | {
+        source: typeof footprints;
+        keys: readonly string[];
+        data: SurfaceClipLayout;
+      }
+    | undefined;
+  let seamLayout:
+    | {
+        source: readonly SurfacePatch[];
+        stitched: ReadonlyMap<SurfacePatch, SurfacePatch>;
+        offsets: ReadonlyMap<SurfacePatch, number>;
+        packed: Float32Array<ArrayBuffer>;
+      }
+    | undefined;
+  let uploadedClips: SurfaceClipLayout | undefined;
   let refinements: ReadonlyMap<string, Refinement> = new Map();
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
   const floats = new Float32Array(records);
@@ -172,9 +204,61 @@ export const createSurfaceLayer = (
     page.lease.release();
   };
 
+  const clipsFor = (
+    entries: readonly SurfaceEntry[],
+  ): SurfaceClipLayout | undefined => {
+    if (!footprints.length) {
+      clipLayout = undefined;
+      return;
+    }
+    const tiles = entries.map(({ patch }) => patch.tile);
+    const keys = tiles.map(tileKey);
+    const cached = clipLayout;
+    if (
+      cached?.source === footprints &&
+      cached.keys.length === keys.length &&
+      keys.every((key, index) => key === cached.keys[index])
+    )
+      return cached.data;
+    const data = layoutSurfaceClips(footprints, tiles);
+    clipLayout = { source: footprints, keys, data };
+    return data;
+  };
+
+  const seamsFor = (entries: readonly SurfaceEntry[]) => {
+    if (!options.stitchLodEdges) return;
+    const source = entries.map(({ patch }) => patch);
+    const cached = seamLayout;
+    if (
+      cached?.source.length === source.length &&
+      source.every((patch, index) => patch === cached.source[index])
+    ) {
+      return cached;
+    }
+    const stitched = stitchSurfaceSeams(source);
+    const bands = [...stitched].map(
+      ([patch, next]) => [patch, packSurfaceSeam(next)] as const,
+    );
+    const packed = new Float32Array(
+      bands.reduce((count, [, band]) => count + band.length, 0),
+    );
+    const offsets = new Map<SurfacePatch, number>();
+    let cursor = 0;
+    for (const [patch, band] of bands) {
+      packed.set(band, cursor);
+      offsets.set(patch, cursor / 4 + 1);
+      cursor += band.length;
+    }
+    seamLayout = { source, stitched, offsets, packed };
+    return seamLayout;
+  };
+
   const release = () => {
     mapper.setDrawState(null);
     presented = null;
+    clipStorage.release();
+    seamStorage.release();
+    uploadedClips = undefined;
     refinements = new Map();
     for (const raster of rasterPages) raster.release();
     releasePage(replacementPage);
@@ -295,6 +379,9 @@ export const createSurfaceLayer = (
       wanted = entries;
       images = rasterImages;
     },
+    setClipFootprints(next) {
+      footprints = prepareFootprints(next);
+    },
     capacityBytes: () => capacityBytes,
     presentedFrame: () => presented,
     pick(cssX, cssY) {
@@ -304,6 +391,7 @@ export const createSurfaceLayer = (
         presented.entries.map(({ patch }) => patch),
         cssX,
         cssY,
+        uploadedClips,
       );
     },
     prepare() {
@@ -445,6 +533,21 @@ export const createSurfaceLayer = (
           rasterTile: coarsest,
         });
       }
+      const layout = clipsFor(drawn);
+      const clipping = clipStorage.write(page.device, layout?.records);
+      uploadedClips = clipping ? layout : undefined;
+      const seams = seamsFor(drawn);
+      const stitched = seamStorage.write(page.device, seams?.packed);
+      const visible = drawn.map((entry, index) => {
+        const { patch } = entry;
+        const range = uploadedClips?.ranges.get(tileKey(patch.tile));
+        const base = (index * PATCH_RECORD_BYTES) / 4;
+        words[base + 17] = range?.[0] ?? 0;
+        words[base + 18] = range?.[1] ?? 0;
+        words[base + 19] = stitched ? (seams?.offsets.get(patch) ?? 0) : 0;
+        const next = stitched && seams?.stitched.get(patch);
+        return next ? { ...entry, patch: next } : entry;
+      });
       page.device.queue.writeBuffer(
         page.patches,
         0,
@@ -452,11 +555,13 @@ export const createSurfaceLayer = (
         0,
         drawn.length * PATCH_RECORD_BYTES,
       );
-      presented = { ...context, entries: drawn };
+      presented = { ...context, entries: visible };
       const state: SurfaceDrawState = {
         patches: page.patches,
         positions: page.positions,
         uvs: page.uvs,
+        clipping,
+        stitched,
         instanceCount: drawn.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
@@ -473,7 +578,10 @@ export const createSurfaceLayer = (
         (bytes, page) =>
           bytes +
           (page ? page.positions.size + page.uvs.size + page.patches.size : 0),
-        rasterPages.reduce((bytes, page) => bytes + page.residentBytes(), 0),
+        rasterPages.reduce(
+          (bytes, page) => bytes + page.residentBytes(),
+          clipStorage.residentBytes() + seamStorage.residentBytes(),
+        ),
       ),
     releaseGraphicsResources: release,
     dispose() {

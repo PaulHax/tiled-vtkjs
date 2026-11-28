@@ -259,6 +259,61 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it.each([
+    { location: "the site", query: "dem=ridge", ground: "Ground 50.00 m" },
+    {
+      location: "the antimeridian",
+      query: "dem=right&dateLine=1",
+      ground: "Ground 30.00 m",
+    },
+  ])(
+    "clips terrain under a mesh footprint at $location while preserving a polygon hole",
+    async ({ query, ground }) => {
+      const page = await open(`scenario=terrain&clip=1&${query}`);
+      const canvas = page.locator("#viewer canvas");
+      const clippedPoints = [
+        { x: 350, y: 240 },
+        { x: 290, y: 240 },
+      ];
+      const hole = { x: 320, y: 240 };
+      const outside = { x: 365, y: 240 };
+      try {
+        await page.getByText("Terrain z16", { exact: true }).waitFor();
+        const before = await pixels(page);
+        for (const point of clippedPoints)
+          expect(isBlue(rgb(before, point.x, point.y))).toBe(false);
+
+        await page.getByRole("button", { name: "Clip terrain" }).click();
+        await page.getByRole("button", { name: "Restore terrain" }).waitFor();
+        const clipped = await pixels(page);
+        for (const point of clippedPoints) {
+          expect(isBlue(rgb(clipped, point.x, point.y))).toBe(true);
+          await canvas.click({ position: point });
+          expect(await page.locator("#hit").textContent()).toBe("No ground");
+        }
+        for (const point of [hole, outside]) {
+          expect(rgb(clipped, point.x, point.y)).toEqual(
+            rgb(before, point.x, point.y),
+          );
+          await canvas.click({ position: point });
+          expect(await page.locator("#hit").textContent()).toBe(ground);
+        }
+        await page.getByRole("button", { name: "Restore terrain" }).click();
+        await page.getByRole("button", { name: "Clip terrain" }).waitFor();
+        const restored = await pixels(page);
+        for (const point of clippedPoints) {
+          expect(rgb(restored, point.x, point.y)).toEqual(
+            rgb(before, point.x, point.y),
+          );
+          await canvas.click({ position: point });
+          expect(await page.locator("#hit").textContent()).toBe(ground);
+        }
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it("exaggerates the drawn ridge and reports its canonical height", async () => {
     const fixture = "scenario=terrain&dem=ridge&markerHeight=60";
     const flat = await open(fixture);
@@ -298,6 +353,32 @@ describe("WebGPU decoded terrain", () => {
       await page.close();
     }
   });
+
+  it.each([1, 2])(
+    "joins terrain edges across a %i-level LOD gap",
+    async (gap) => {
+      const page = await open(`scenario=terrain&dem=mixed&lodGap=${gap}`);
+      const canvas = page.locator("#viewer canvas");
+      try {
+        await page
+          .getByText(`Terrain z16 to z${16 + gap}`, { exact: true })
+          .waitFor();
+        const image = await pixels(page);
+        for (const x of [318, 321]) {
+          expect(isBlue(rgb(image, x, 240))).toBe(true);
+          await canvas.click({ position: { x, y: 240 } });
+          const label = await page.locator("#hit").textContent();
+          const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+          expect(Math.abs(height - 20)).toBeLessThan(4);
+        }
+        expect(isBlue(rgb(image, 400, 240))).toBe(false);
+        await canvas.click({ position: { x: 470, y: 240 } });
+        expect(await page.locator("#hit").textContent()).toBe("Ground 50.00 m");
+      } finally {
+        await page.close();
+      }
+    },
+  );
 
   it("stitches pixel-center heights from both sides of a tile edge", async () => {
     const page = await browser.newPage({

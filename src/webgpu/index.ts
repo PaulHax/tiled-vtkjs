@@ -72,3 +72,5 @@ export {
   tileRectangle,
   type TileId,
 } from "../core/webMercator";
+
+export type { SurfaceFootprint } from "../core/surfaceClipping";
