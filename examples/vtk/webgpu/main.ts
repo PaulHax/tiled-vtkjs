@@ -277,7 +277,10 @@ const terrainCamera = showTerrain
       );
       const bounds = tileRectangle(tile);
       const center = {
-        longitude: (bounds.west + bounds.east) / 2,
+        longitude:
+          params.get("dem") === "seam"
+            ? bounds.west
+            : (bounds.west + bounds.east) / 2,
         latitude: mercatorYToLatitude((tile.y + 0.5) / 2 ** tile.z),
         height: 0,
       };

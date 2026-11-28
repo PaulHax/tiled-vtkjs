@@ -16,6 +16,7 @@ import {
   type SceneCamera,
 } from "../../src/core/sceneCamera";
 import { sceneDirectionToEcef, sceneToEcef } from "../../src/core/sceneFrame";
+import { tileContaining } from "../../src/core/webMercator";
 import { EXAMPLE_DIST } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
@@ -187,6 +188,44 @@ describe("WebGPU decoded terrain", () => {
       }
     },
   );
+  it("stitches pixel-center heights from both sides of a tile edge", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const origin = sceneFrame().origin;
+    const boundary = tileContaining(origin.longitude, origin.latitude, 16).x;
+    try {
+      await page.route(
+        "**/webgpu-fixtures/terrain/seam.png?**",
+        async (route) => {
+          const tile = new URL(route.request().url()).searchParams;
+          const split = Math.floor(
+            boundary / 2 ** (16 - Number(tile.get("z"))),
+          );
+          const side = Number(tile.get("x")) < split ? "left" : "right";
+          const response = await route.fetch({
+            url: `${server.origin}/webgpu-fixtures/terrain/${side}.png`,
+          });
+          await route.fulfill({ response });
+        },
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=terrain&dem=seam`,
+      );
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const image = await pixels(page);
+      for (const x of [319, 320, 321]) {
+        expect(isBackground(rgb(image, x, 240))).toBe(false);
+        expect(isBlue(rgb(image, x, 240))).toBe(false);
+        await page.locator("#viewer canvas").click({ position: { x, y: 240 } });
+        const label = await page.locator("#hit").textContent();
+        const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+        expect(Math.abs(height - 20)).toBeLessThan(0.75);
+      }
+    } finally {
+      await page.close();
+    }
+  });
 });
 
 describe("WebGPU XYZ imagery", () => {

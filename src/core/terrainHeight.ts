@@ -2,10 +2,15 @@ import { readRgbaTile } from "./imagePixels";
 import { createLruCache } from "./lru";
 import { finiteAtLeast, integerAtLeast } from "./numeric";
 import type { OrientedBox } from "./orientedBox";
+import type { RequestStage } from "./requestAdmission";
 import { rasterTileUrl, type RasterSource } from "./rasterImagery";
 import type { SceneFrame } from "./sceneFrame";
 import type { SurfaceGeometrySource } from "./surfaceMember";
-import { DEFAULT_SEGMENTS, tessellatePatch } from "./surfacePatch";
+import {
+  DEFAULT_SEGMENTS,
+  tessellatePatch,
+  type SurfacePatch,
+} from "./surfacePatch";
 import type { SurfaceNode } from "./surfaceSelection";
 import { latitudeToMercatorY, tileKey, type TileId } from "./webMercator";
 
@@ -144,18 +149,23 @@ export const createTerrainSurfaceSource = (
   const metadata = createLruCache<string, SurfaceNode>({
     maxBytes: 512 * 1024,
   });
-  const decoded = createLruCache<string, ElevationTile>({
+  const decoded = createLruCache<string, ElevationTile | null>({
     maxBytes: 16 * 1024 * 1024,
   });
   const dataError = (tile: TileId) =>
     finestError * 2 ** Math.max(0, maxZoom - tile.z);
-  const patchFor = (tile: TileId, dem: ElevationTile) =>
+  const patchFor = (
+    tile: TileId,
+    dem: ElevationTile | undefined,
+    neighbors: ReadonlyMap<string, ElevationTile>,
+  ) =>
     tessellatePatch(frame, tile, {
       segments,
       dataError: dataError(tile),
       height(longitude, latitude) {
+        if (!dem) return undefined;
         const height = sampleElevation(dem, longitude, latitude, (id) =>
-          decoded.get(tileKey(id)),
+          neighbors.get(tileKey(id)),
         );
         if (height === undefined || source.reference.kind === "ellipsoidal")
           return height;
@@ -191,54 +201,85 @@ export const createTerrainSurfaceSource = (
         x: Math.floor(tile.x / divisor),
         y: Math.floor(tile.y / divisor),
       };
-      const key = tileKey(id);
-      const cached = decoded.get(key);
-      if (cached)
+      const ownKey = tileKey(id);
+      const neighborhood = new Map<string, TileId>([[ownKey, id]]);
+      const world = 2 ** z;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const y = id.y + dy;
+        if (y < 0 || y >= world) continue;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const adjacent = { z, x: (id.x + dx + world) % world, y };
+          neighborhood.set(tileKey(adjacent), adjacent);
+        }
+      }
+      const todo = [...neighborhood];
+      const samples = new Map<string, ElevationTile>();
+      const mesh: RequestStage<SurfacePatch> = {
+        lane: "compute",
+        start: () => ({ value: patchFor(tile, samples.get(ownKey), samples) }),
+      };
+      // Each edge dependency yields its network and compute admission before
+      // the next one starts, and the patch retains the inputs for its own cut.
+      const read = (index: number): RequestStage<SurfacePatch> => {
+        const entry = todo[index];
+        if (!entry) return mesh;
+        const [key, id] = entry;
+        const cached = decoded.get(key);
+        if (cached !== undefined) {
+          if (cached) samples.set(key, cached);
+          return cached || index !== 0 ? read(index + 1) : mesh;
+        }
         return {
-          lane: "compute",
-          start: () => ({ value: patchFor(tile, cached) }),
-        };
-      return {
-        lane: "network",
-        async start(signal) {
-          const response = await fetch(rasterTileUrl(source, id), { signal });
-          if (response.status === 404) {
+          lane: "network",
+          async start(signal) {
+            let response: Response;
+            try {
+              response = await fetch(rasterTileUrl(source, id), { signal });
+            } catch (error) {
+              signal.throwIfAborted();
+              if (index === 0) throw error;
+              return { next: read(index + 1) };
+            }
+            if (response.status === 404) {
+              decoded.set(key, null, 1);
+              return { next: index === 0 ? mesh : read(index + 1) };
+            }
+            if (!response.ok) {
+              if (index === 0)
+                throw new Error(
+                  `Elevation ${key} returned HTTP ${response.status}`,
+                );
+              return { next: read(index + 1) };
+            }
+            const body = await response.blob();
             return {
               next: {
                 lane: "compute",
-                start: () => ({
-                  value: tessellatePatch(frame, tile, {
-                    segments,
-                    height: () => undefined,
-                  }),
-                }),
+                async start(signal) {
+                  let elevation: ElevationTile;
+                  try {
+                    elevation = await decodeElevationTile(
+                      body,
+                      id,
+                      size,
+                      source.encoding,
+                      source.noDataAlpha,
+                    );
+                  } catch (error) {
+                    if (index === 0) throw error;
+                    return { next: read(index + 1) };
+                  }
+                  signal.throwIfAborted();
+                  decoded.set(key, elevation, elevation.heights.byteLength);
+                  samples.set(key, elevation);
+                  return { next: read(index + 1) };
+                },
               },
             };
-          }
-          if (!response.ok)
-            throw new Error(
-              `Elevation ${key} returned HTTP ${response.status}`,
-            );
-          const body = await response.blob();
-          return {
-            next: {
-              lane: "compute",
-              async start(signal) {
-                const dem = await decodeElevationTile(
-                  body,
-                  id,
-                  size,
-                  source.encoding,
-                  source.noDataAlpha,
-                );
-                signal.throwIfAborted();
-                decoded.set(key, dem, dem.heights.byteLength);
-                return { value: patchFor(tile, dem) };
-              },
-            },
-          };
-        },
+          },
+        };
       };
+      return read(0);
     },
   };
 };
