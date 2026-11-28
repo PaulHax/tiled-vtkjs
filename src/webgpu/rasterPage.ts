@@ -10,7 +10,10 @@ import { tileKey, tileParent, type TileId } from "../core/webMercator";
 
 export type RasterPageOptions = {
   readonly tileSize: number;
+  /** Total resident tiles, across all arrays for the layer. */
   readonly capacity: number;
+  /** Optional cap on each array below the device's maximum. */
+  readonly slotsPerPage?: number;
 };
 
 type Loaded = {
@@ -20,13 +23,16 @@ type Loaded = {
   ready: boolean;
 };
 
-export const createRasterPage = (
-  options: RasterPageOptions,
+// An address packs the page and one-based slot into an exactly represented f32.
+export const RASTER_PAGE_SLOT_STRIDE = 2 ** 16;
+export const MAX_ENCODED_RASTER_PAGES = 2 ** 24 / RASTER_PAGE_SLOT_STRIDE;
+
+const createRasterPage = (
+  size: number,
+  capacity: number,
   pool: MemoryPool,
   submissions: SubmissionScheduler,
 ) => {
-  const size = integerAtLeast("tileSize", options.tileSize, 1);
-  const capacity = integerAtLeast("raster capacity", options.capacity, 1);
   const owner = pool.createOwner();
   let page:
     | {
@@ -51,7 +57,7 @@ export const createRasterPage = (
     if (size > device.limits.maxTextureDimension2D) {
       throw new RangeError("Raster tile size exceeds the device limit");
     }
-    const layers = Math.min(capacity, device.limits.maxTextureArrayLayers);
+    const layers = capacity;
     const bytes = size * size * 4 * layers;
     let lease: MemoryLease;
     try {
@@ -92,9 +98,7 @@ export const createRasterPage = (
       if (!page) return;
       const current = page;
       const wanted = new Map(
-        images
-          .slice(0, current.texture.depthOrArrayLayers)
-          .map((image) => [tileKey(image.tile), image]),
+        images.map((image) => [tileKey(image.tile), image]),
       );
       for (const [key, resident] of current.slots) {
         if (wanted.get(key) === resident.image) continue;
@@ -125,8 +129,92 @@ export const createRasterPage = (
         });
       }
     },
+    lookup(key: string) {
+      const resident = page?.slots.get(key);
+      return resident?.ready ? resident : undefined;
+    },
+    texture: () => page?.texture,
+    residentBytes: () => page?.bytes ?? 0,
+    release,
+    dispose() {
+      release();
+      owner.close();
+    },
+  };
+};
+
+export const createRasterLayer = (
+  options: RasterPageOptions,
+  pool: MemoryPool,
+  submissions: SubmissionScheduler,
+) => {
+  const size = integerAtLeast("tileSize", options.tileSize, 1);
+  const capacity = integerAtLeast("raster capacity", options.capacity, 1);
+  const slotsPerPage = integerAtLeast(
+    "raster slots per page",
+    options.slotsPerPage ?? capacity,
+    1,
+  );
+  const pageSlots = (device: GPUDevice) =>
+    Math.min(
+      capacity,
+      slotsPerPage,
+      device.limits.maxTextureArrayLayers,
+      RASTER_PAGE_SLOT_STRIDE - 1,
+    );
+  const arrayCount = (device: GPUDevice) =>
+    Math.ceil(capacity / pageSlots(device));
+  let device: GPUDevice | undefined;
+  let pages: ReturnType<typeof createRasterPage>[] = [];
+  const assignment = new Map<string, number>();
+  const release = () => {
+    pages.forEach((page) => page.dispose());
+    assignment.clear();
+    pages = [];
+    device = undefined;
+  };
+
+  return {
+    arrayCount,
+    prepare(nextDevice: GPUDevice, images: readonly RasterImage[]) {
+      if (!images.length) {
+        release();
+        return;
+      }
+      if (device !== nextDevice) {
+        release();
+        device = nextDevice;
+        const slots = pageSlots(device);
+        pages = Array.from({ length: arrayCount(device) }, (_, page) =>
+          createRasterPage(
+            size,
+            Math.min(slots, capacity - page * slots),
+            pool,
+            submissions,
+          ),
+        );
+      }
+      const slots = pageSlots(device);
+      const wanted = new Map(
+        images.slice(0, capacity).map((image) => [tileKey(image.tile), image]),
+      );
+      const bins: RasterImage[][] = pages.map(() => []);
+      for (const [key, page] of assignment) {
+        const image = wanted.get(key);
+        if (image) bins[page]!.push(image);
+        else assignment.delete(key);
+      }
+      let page = 0;
+      for (const [key, image] of wanted) {
+        if (assignment.has(key)) continue;
+        while (bins[page]!.length === Math.min(slots, capacity - page * slots))
+          page += 1;
+        bins[page]!.push(image);
+        assignment.set(key, page);
+      }
+      pages.forEach((page, index) => page.prepare(nextDevice, bins[index]!));
+    },
     sample(tile: TileId, column: number, row: number) {
-      if (!page) return undefined;
       const cell = {
         z: tile.z + Math.log2(RASTER_GRID_SIDE),
         x: tile.x * RASTER_GRID_SIDE + column,
@@ -137,11 +225,14 @@ export const createRasterPage = (
         ancestor;
         ancestor = tileParent(ancestor)
       ) {
-        const resident = page.slots.get(tileKey(ancestor));
-        if (!resident?.ready) continue;
+        const key = tileKey(ancestor);
+        const page = assignment.get(key);
+        if (page === undefined) continue;
+        const resident = pages[page]?.lookup(key);
+        if (!resident) continue;
         const scale = 2 ** (ancestor.z - tile.z);
         return {
-          slot: resident.slot,
+          address: page * RASTER_PAGE_SLOT_STRIDE + resident.slot + 1,
           tile: resident.image.tile,
           scale,
           u: tile.x * scale - ancestor.x,
@@ -150,12 +241,13 @@ export const createRasterPage = (
       }
       return undefined;
     },
-    texture: () => page?.texture,
-    residentBytes: () => page?.bytes ?? 0,
+    textures: () =>
+      pages.flatMap((page, array) => {
+        const texture = page.texture();
+        return texture ? [{ array, texture }] : [];
+      }),
+    residentBytes: () =>
+      pages.reduce((total, page) => total + page.residentBytes(), 0),
     release,
-    dispose() {
-      release();
-      owner.close();
-    },
   };
 };

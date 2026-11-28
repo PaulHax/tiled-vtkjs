@@ -127,6 +127,9 @@ const surfaceLayerOptions = {
     ? Array.from({ length: showOverlay ? 2 : 1 }, () => ({
         tileSize: rasterTileSize,
         capacity: rasterCapacity,
+        slotsPerPage: params.has("rasterPageSlots")
+          ? Number(params.get("rasterPageSlots"))
+          : undefined,
       }))
     : undefined,
 } as const;

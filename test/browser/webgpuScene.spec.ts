@@ -364,6 +364,55 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("draws neighboring tiles from separate texture arrays in one raster layer", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const colors = [
+      { r: 220, g: 45, b: 30 },
+      { r: 30, g: 180, b: 90 },
+      { r: 120, g: 40, b: 190 },
+      { r: 210, g: 160, b: 30 },
+    ];
+    const images = await Promise.all(
+      colors.map((background) =>
+        sharp({ create: { width: 128, height: 128, channels: 4, background } })
+          .png()
+          .toBuffer(),
+      ),
+    );
+    try {
+      await page.route("**/webgpu-fixtures/imagery/1.png?**", async (route) => {
+        const { searchParams } = new URL(route.request().url());
+        const index =
+          Number(searchParams.get("y")) * 2 + Number(searchParams.get("x"));
+        await route.fulfill({ contentType: "image/png", body: images[index]! });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=3000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1&resetDevice=1`,
+      );
+      await page.getByText("Imagery z1", { exact: true }).waitFor();
+      const comparePages = async () => {
+        const image = await pixels(page);
+        const samples = [
+          [300, 220],
+          [340, 220],
+          [300, 260],
+          [340, 260],
+        ] as const;
+        for (const [i, [x, y]] of samples.entries()) {
+          expect(rgb(image, x, y)).toEqual(Object.values(colors[i]!));
+        }
+      };
+      await comparePages();
+      await page.getByRole("button", { name: "Recreate renderer" }).click();
+      await page.getByRole("button", { name: "Renderer recreated" }).waitFor();
+      await comparePages();
+    } finally {
+      await page.close();
+    }
+  });
+
   it("composites an ordered masked overlay above the basemap", async () => {
     const page = await open(
       "scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&overlay=1",
