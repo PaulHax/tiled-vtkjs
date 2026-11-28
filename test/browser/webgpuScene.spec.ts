@@ -187,6 +187,48 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("covers the antimeridian while sampling opposite source edges", async () => {
+    const page = await open(
+      "scenario=raster&lon=180&lat=0&alt=20000000&rasterZoom=0",
+    );
+    try {
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const image = await pixels(page);
+      expect(rgb(image, 300, 210)).toEqual([36, 184, 94]);
+      expect(rgb(image, 340, 210)).toEqual([224, 44, 24]);
+      for (let x = 316; x <= 324; x += 1) {
+        expect(isBackground(rgb(image, x, 210))).toBe(false);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it.each([
+    { dpr: 1, rule: "nearest", texels: "css", zoom: 0 },
+    { dpr: 2, rule: "nearest", texels: "css", zoom: 0 },
+    { dpr: 2, rule: "nearest", texels: "device", zoom: 1 },
+    { dpr: 1, rule: "at-most", texels: "css", zoom: 1 },
+  ])(
+    "uses imagery zoom $zoom at DPR $dpr with $rule $texels texels",
+    async ({ dpr, rule, texels, zoom }) => {
+      const page = await browser.newPage({
+        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+        deviceScaleFactor: dpr,
+      });
+      try {
+        await page.goto(
+          `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&levelRule=${rule}&texels=${texels}`,
+        );
+        await page.getByText(`Imagery z${zoom}`, { exact: true }).waitFor();
+        const color = rgb(await pixels(page), 340 * dpr, 260 * dpr);
+        expect(color).toEqual(zoom === 1 ? [20, 199, 233] : [233, 168, 20]);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it("draws a cropped ancestor while a child loads and blends a transparent tile", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -217,7 +259,7 @@ describe("WebGPU XYZ imagery", () => {
       });
       const request = page.waitForRequest((req) => southEast(req.url()));
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1`,
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0`,
       );
       await request;
       await page.getByText("Imagery loading", { exact: true }).waitFor();
@@ -231,6 +273,10 @@ describe("WebGPU XYZ imagery", () => {
       const detailed = await pixels(page);
       expect(rgb(detailed, 420, 340)).toEqual([20, 199, 233]);
       expect(rgb(detailed, 220, 340)).toEqual([64, 89, 115]);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 420, y: 340 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground zoom 0");
     } finally {
       releaseHeld();
       await page.close();

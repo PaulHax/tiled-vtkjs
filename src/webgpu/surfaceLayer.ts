@@ -2,7 +2,7 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
 import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
-import type { RasterImage } from "../core/rasterImagery";
+import { RASTER_GRID_SIDE, type RasterImage } from "../core/rasterImagery";
 import type { FrameContext, RenderLayer } from "../core/renderLayer";
 import { pickSurface, type SurfaceHit } from "../core/surfacePicking";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
@@ -387,17 +387,29 @@ export const createSurfaceLayer = (
         floats[base + 12] = entry.split;
         floats[base + 13] = entry.checks;
         words[base + 16] = resident.slot * vertices;
-        const sample = raster?.sample(resident.uploaded.tile);
-        words[base + 17] = sample ? sample.slot + 1 : 0;
-        if (sample) {
-          floats[base + 20] = sample.u;
-          floats[base + 21] = sample.v;
-          floats[base + 22] = sample.scale;
+        let coarsest: TileId | undefined;
+        if (raster) {
+          for (let row = 0; row < RASTER_GRID_SIDE; row += 1) {
+            for (let column = 0; column < RASTER_GRID_SIDE; column += 1) {
+              const sample = raster.sample(resident.uploaded.tile, column, row);
+              const cell = base + 20 + (row * RASTER_GRID_SIDE + column) * 4;
+              if (sample) {
+                floats[cell] = sample.u;
+                floats[cell + 1] = sample.v;
+                floats[cell + 2] = sample.scale;
+                floats[cell + 3] = sample.slot + 1;
+                if (!coarsest || sample.tile.z < coarsest.z)
+                  coarsest = sample.tile;
+              } else {
+                floats[cell + 3] = 0;
+              }
+            }
+          }
         }
         drawn.push({
           ...entry,
           patch: resident.uploaded,
-          rasterTile: sample?.tile,
+          rasterTile: coarsest,
         });
       }
       page.device.queue.writeBuffer(

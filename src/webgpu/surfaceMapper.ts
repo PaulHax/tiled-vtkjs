@@ -6,6 +6,8 @@ import vtkWebGPUSimpleMapper from "@kitware/vtk.js/Rendering/WebGPU/SimpleMapper
 import vtkWebGPUUniformBuffer from "@kitware/vtk.js/Rendering/WebGPU/UniformBuffer";
 import { registerOverride } from "@kitware/vtk.js/Rendering/WebGPU/ViewNodeFactory";
 
+import { RASTER_GRID_SIDE } from "../core/rasterImagery";
+
 /**
  * What one frame of the surface needs on the GPU. The surface layer owns the
  * buffers; this mapper only binds them and issues one instanced draw.
@@ -23,8 +25,8 @@ export type SurfaceDrawState = {
   readonly capColor: readonly [number, number, number, number];
 };
 
-/** Offset, fallback colors, parameters, geometry/image slots, and raster UV transform. */
-export const PATCH_RECORD_BYTES = 96;
+/** Offset, fallback colors, parameters, geometry slot, and raster cell transforms. */
+export const PATCH_RECORD_BYTES = 80 + RASTER_GRID_SIDE ** 2 * 16;
 
 // Each instance is one patch. Its triangles are expanded from the vertex index,
 // so every patch shares one topology and no index or vertex buffers are bound.
@@ -58,8 +60,7 @@ const vertexShader = `
   output.colorA = record.colorA;
   output.colorB = record.colorB;
   output.params = record.params;
-  output.imageSlot = record.base.y;
-  output.imageUv = record.imageUv;
+  output.patchIndex = input.instanceId;
   return output;
 }
 `;
@@ -206,8 +207,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
       vertex.addOutput("vec4<f32>", "colorA", "flat");
       vertex.addOutput("vec4<f32>", "colorB", "flat");
       vertex.addOutput("vec4<f32>", "params", "flat");
-      vertex.addOutput("u32", "imageSlot", "flat");
-      vertex.addOutput("vec4<f32>", "imageUv", "flat");
+      vertex.addOutput("u32", "patchIndex", "flat");
       // The mapper's storage declarations reach both stages, so both need the
       // record type.
       for (const stage of [vertex, pipeline.getShaderDescription("fragment")]) {
@@ -215,7 +215,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
           vtkWebGPUShaderCache.substitute(
             stage.getCode(),
             "//VTK::Surface::Dec",
-            "struct SurfacePatch { offset: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, imageUv: vec4f };",
+            `struct SurfacePatch { offset: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, images: array<vec4f, ${RASTER_GRID_SIDE ** 2}> };`,
           ).result,
         );
       }
@@ -226,11 +226,13 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
             fragment.getCode(),
             "//VTK::Surface::Raster",
             `
-    if (input.imageSlot > 0u) {
-      let uv = clamp(vec2f(u, cv), vec2f(0.0), vec2f(1.0));
+    let uv = clamp(vec2f(u, cv), vec2f(0.0), vec2f(1.0));
+    let cell = min(vec2u(uv * ${RASTER_GRID_SIDE}.0), vec2u(${RASTER_GRID_SIDE - 1}u));
+    let image = surfacePatches[input.patchIndex].images[cell.y * ${RASTER_GRID_SIDE}u + cell.x];
+    if (image.w > 0.0) {
       let sample = textureSampleLevel(
-        rasterPage, rasterSampler, input.imageUv.xy + uv * input.imageUv.z,
-        i32(input.imageSlot - 1u), 0.0
+        rasterPage, rasterSampler, image.xy + uv * image.z,
+        i32(image.w) - 1, 0.0
       );
       computedColor = vec4f(sample.rgb + computedColor.rgb * (1.0 - sample.a), 1.0);
     }`,

@@ -73,6 +73,7 @@ const covers = (
 
 export type SurfaceDrawSet = SurfaceSelection & {
   readonly raster?: readonly RasterImage[];
+  readonly rasterPending?: boolean;
 };
 
 export const createSurfaceMember = (
@@ -211,7 +212,7 @@ export const createSurfaceMember = (
           patch: patchFor,
         });
       }
-      imagery?.update(selection.drawn.map(({ tile }) => tile));
+      imagery?.update(selection.drawn, camera);
       if (source ? demanded.size > 0 : selection.drawn.length > 0) {
         const root = nodeFor(ROOT);
         rootError = projectedErrorCssPx(
@@ -224,7 +225,13 @@ export const createSurfaceMember = (
       }
     },
     drawSet: () =>
-      imagery ? { ...selection, raster: imagery.images() } : selection,
+      imagery
+        ? {
+            ...selection,
+            raster: imagery.images(),
+            rasterPending: imagery.work().operations > 0,
+          }
+        : selection,
     governorInputs() {
       const importance =
         rootError > 0 ? importanceFromRootSseCssPx(rootError, cutoff) : CULLED;

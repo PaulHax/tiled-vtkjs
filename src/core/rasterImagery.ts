@@ -1,6 +1,9 @@
 import { WGS84_A } from "./ellipsoid";
 import { createLruCache } from "./lru";
-import { integerAtLeast } from "./numeric";
+import { finiteAbove, integerAtLeast } from "./numeric";
+import { distanceToBox } from "./orientedBox";
+import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
+import type { SurfacePatch } from "./surfacePatch";
 import type { SceneStreamedMemberContext } from "./streamedMember";
 import { tileKey, tileParent, type TileId } from "./webMercator";
 
@@ -14,6 +17,9 @@ export type RasterSource = {
   readonly matrixPrefix?: string;
   /** Limit visible tiles and their fallback chain to the renderer's page capacity. */
   readonly maximumTiles: number;
+  readonly targetTexelSize?: number;
+  readonly texelUnits?: "css" | "device";
+  readonly levelRule?: "at-most" | "nearest";
 };
 
 export type RasterImage = {
@@ -81,7 +87,28 @@ export const decodeRasterImage = async (
   }
 };
 
+export const RASTER_GRID_SIDE = 4;
+const RASTER_GRID_DEPTH = Math.log2(RASTER_GRID_SIDE);
 const MAX_RASTER_ZOOM = 30;
+
+/** The imagery cut can run ahead of or behind the geometry cut. */
+const imageZoom = (
+  patch: SurfacePatch,
+  camera: SceneCamera,
+  size: number,
+  target: number,
+  rule: RasterSource["levelRule"],
+) => {
+  const bounds = patch.surfaceBounds;
+  const width = 2 * Math.max(bounds.halfExtents[0], bounds.halfExtents[1]);
+  const projectedWidth = projectedErrorCssPx(
+    camera,
+    width,
+    distanceToBox(bounds, camera.eye),
+  );
+  const zoom = patch.tile.z + Math.log2(projectedWidth / (size * target));
+  return rule === "nearest" ? Math.round(zoom) : Math.ceil(zoom);
+};
 
 export const createRasterImagery = (
   context: SceneStreamedMemberContext,
@@ -91,6 +118,11 @@ export const createRasterImagery = (
   const capacity = integerAtLeast("maximumTiles", source.maximumTiles, 1);
   const maxZoom = integerAtLeast("maxZoom", source.maxZoom, 0);
   const minZoom = integerAtLeast("minZoom", source.minZoom ?? 0, 0);
+  const texelSize = finiteAbove(
+    "targetTexelSize",
+    source.targetTexelSize ?? 1,
+    0,
+  );
   if (maxZoom > MAX_RASTER_ZOOM || minZoom > maxZoom) {
     throw new RangeError("Invalid raster zoom range");
   }
@@ -144,16 +176,48 @@ export const createRasterImagery = (
   });
 
   return {
-    update(tiles: readonly TileId[]) {
+    update(patches: readonly SurfacePatch[], camera?: SceneCamera) {
       const visible = new Map<string, TileId>();
-      for (const tile of tiles) {
-        let current: TileId | undefined = tile;
-        if (tile.z < minZoom) continue;
-        while (current) {
-          if (current.z <= maxZoom && current.z >= minZoom) {
-            visible.set(tileKey(current), current);
+      if (camera) {
+        const cssTexelSize =
+          source.texelUnits === "device"
+            ? texelSize / camera.devicePixelRatio
+            : texelSize;
+        for (const patch of patches) {
+          const tile = patch.tile;
+          const upper = Math.min(maxZoom, tile.z + RASTER_GRID_DEPTH);
+          if (minZoom > upper) continue;
+          const zoom = Math.max(
+            minZoom,
+            Math.min(
+              upper,
+              imageZoom(patch, camera, size, cssTexelSize, source.levelRule),
+            ),
+          );
+          const append = (target: TileId) => {
+            let current: TileId | undefined = target;
+            while (current && current.z >= minZoom) {
+              const key = tileKey(current);
+              if (visible.has(key)) break;
+              visible.set(key, current);
+              current = tileParent(current);
+            }
+          };
+          if (zoom <= tile.z) {
+            const divisor = 2 ** (tile.z - zoom);
+            append({
+              z: zoom,
+              x: Math.floor(tile.x / divisor),
+              y: Math.floor(tile.y / divisor),
+            });
+          } else {
+            const side = 2 ** (zoom - tile.z);
+            for (let y = 0; y < side; y += 1) {
+              for (let x = 0; x < side; x += 1) {
+                append({ z: zoom, x: tile.x * side + x, y: tile.y * side + y });
+              }
+            }
           }
-          current = tileParent(current);
         }
       }
       // Fund coverage first. Preserve traversal priority among a level's tiles.

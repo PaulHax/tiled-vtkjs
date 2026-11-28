@@ -1,7 +1,7 @@
 import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
 import { integerAtLeast } from "../core/numeric";
-import type { RasterImage } from "../core/rasterImagery";
+import { RASTER_GRID_SIDE, type RasterImage } from "../core/rasterImagery";
 import type {
   Submission,
   SubmissionScheduler,
@@ -125,10 +125,15 @@ export const createRasterPage = (
         });
       }
     },
-    sample(tile: TileId) {
+    sample(tile: TileId, column: number, row: number) {
       if (!page) return undefined;
+      const cell = {
+        z: tile.z + Math.log2(RASTER_GRID_SIDE),
+        x: tile.x * RASTER_GRID_SIDE + column,
+        y: tile.y * RASTER_GRID_SIDE + row,
+      };
       for (
-        let ancestor: TileId | undefined = tile;
+        let ancestor: TileId | undefined = cell;
         ancestor;
         ancestor = tileParent(ancestor)
       ) {

@@ -227,7 +227,7 @@ const calibratedScene = (): SceneCamera => {
   return camera;
 };
 
-if (coverageTransition || streamedSurface || showNavigation) {
+if (coverageTransition || streamedSurface || showNavigation || showRaster) {
   container.addEventListener("click", (event) => {
     const hit = document.querySelector<HTMLOutputElement>("#hit")!;
     const bounds = container.getBoundingClientRect();
@@ -305,6 +305,9 @@ const fixtureSource: SurfaceGeometrySource = {
   }),
 };
 const streamedCamera = streamedSurface ? calibratedGlobe() : undefined;
+const rasterCamera = showRaster
+  ? { ...globe(), devicePixelRatio: window.devicePixelRatio }
+  : undefined;
 const manualSurface = new Set([
   "calibrated",
   "coverage-transition",
@@ -322,13 +325,16 @@ const surface = manualSurface
       rendererBytes: layer.capacityBytes(),
       ...(showRaster
         ? {
-            maximumZoom: rasterZoom,
+            maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
             maximumErrorCssPx: 0.01,
             raster: {
               template: "../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}",
               tileSize: rasterTileSize,
               maxZoom: rasterZoom,
               maximumTiles: rasterCapacity,
+              levelRule:
+                params.get("levelRule") === "nearest" ? "nearest" : "at-most",
+              texelUnits: params.get("texels") === "device" ? "device" : "css",
             },
           }
         : {}),
@@ -398,8 +404,8 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
-  if (streamedCamera)
-    return { camera: streamedCamera, entries: [], report: {} };
+  const fixtureCamera = streamedCamera ?? rasterCamera;
+  if (fixtureCamera) return { camera: fixtureCamera, entries: [], report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
     const refined = hashNumber("refined", 0) === 1;
@@ -529,15 +535,14 @@ const paint = () => {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
         const entries = layer.presentedFrame()?.entries ?? [];
-        const someImage = entries.some(
-          ({ rasterTile }) => rasterTile !== undefined,
+        const zooms = entries.flatMap(({ rasterTile }) =>
+          rasterTile ? [rasterTile.z] : [],
         );
-        if (someImage) {
-          status.value = entries.every(
-            ({ rasterTile }) => rasterTile?.z === rasterZoom,
-          )
-            ? `Imagery z${rasterZoom}`
-            : "Imagery loading";
+        if (zooms.length) {
+          status.value =
+            selection?.rasterPending || result.uploadsPending
+              ? "Imagery loading"
+              : `Imagery z${Math.min(...zooms)}`;
           status.hidden = false;
         }
       }
