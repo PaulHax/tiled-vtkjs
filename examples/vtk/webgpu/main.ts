@@ -46,7 +46,14 @@ const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
-const memory = createMemoryPool(sharedMemory ? { totalBytes: 150_000 } : {});
+const memory = createMemoryPool(
+  sharedMemory || coverageTransition
+    ? {
+        totalBytes: 150_000,
+        transitionBytes: params.get("transition") === "1" ? 150_000 : 0,
+      }
+    : {},
+);
 const host = createSceneHost({
   container,
   memory,
