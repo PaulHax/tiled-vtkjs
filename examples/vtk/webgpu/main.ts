@@ -4,7 +4,8 @@ import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
-import { createMemoryPool } from "tiled-vtkjs/core";
+import { createMemoryPool, type MemberPickResult } from "tiled-vtkjs/core";
+import type { TileContentAdapterFactory } from "tiled-vtkjs/tiles3d/vtk";
 import {
   WGS84_A,
   cameraRight,
@@ -65,6 +66,8 @@ const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showMesh = scenario === "mesh" || showSite;
 const showPoints = scenario === "points" || showSite;
 const showSourceOver = scenario === "source-over";
+const showSplats =
+  scenario === "splats" || (showSite && params.get("splats") === "1");
 const showTerrain = scenario === "terrain" || showSite;
 const showClearance = showTerrain && params.get("dem") === "clearance";
 const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
@@ -129,11 +132,16 @@ const memory = createMemoryPool(
 const host = createSceneHost({
   container,
   memory,
-  translucency: showSourceOver ? "source-over" : undefined,
+  translucency: showSourceOver || showSplats ? "source-over" : undefined,
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
   scheduleRender:
-    streamedSurface || showRaster || showTerrain || showMesh || showPoints
+    streamedSurface ||
+    showRaster ||
+    showTerrain ||
+    showMesh ||
+    showPoints ||
+    showSplats
       ? schedulePaint
       : undefined,
 });
@@ -368,7 +376,7 @@ const assetSite =
       )
     : frame.origin;
 const assetCamera =
-  showMesh || showPoints
+  showMesh || showPoints || showSplats
     ? withCalibration(
         nadirCamera(frame, assetSite, Number(params.get("meshAltitude") ?? 30)),
       )
@@ -395,48 +403,86 @@ if (meshFootprint) {
     ]);
   }
 }
-const mesh = showMesh
-  ? await (async () => {
-      const [{ createWebGpuMeshMember }, { createEcefToEnuTransform }] =
-        await Promise.all([
+const { mesh, splats } =
+  showMesh || showSplats
+    ? await (async () => {
+        const [
+          {
+            createWebGpuTiles3dMember,
+            createGaussianContentAdapterFactory,
+            createGaussianSortWorkerBackend,
+          },
+          { createEcefToEnuTransform },
+        ] = await Promise.all([
           import("tiled-vtkjs/tiles3d/vtk"),
           import("tiled-vtkjs/tiles3d"),
         ]);
-      const workers = createDecodeWorkers(host.memory.admission);
-      const member = createWebGpuMeshMember(
-        host.memberContext(),
-        {
-          endpoint: new URL(
-            params.get("meshEndpoint") ?? "/mesh-fixture",
-            window.location.href,
-          ).href,
-          revision: "scene",
-          maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
-          tilesetToScene: createEcefToEnuTransform(
-            (frame.origin.longitude * 180) / Math.PI,
-            (frame.origin.latitude * 180) / Math.PI,
-            frame.origin.height,
-          ),
-          wasm: decodeWasmUrls(),
-          onError: reportError,
-        },
-        workers,
-      );
-      const registration = host.addActorMember(member, {
-        id: "mesh",
-        qualityManaged: true,
-      });
-      window.addEventListener(
-        "pagehide",
-        () => {
-          registration.release();
-          workers.dispose();
-        },
-        { once: true },
-      );
-      return member;
-    })()
-  : undefined;
+        const workers = createDecodeWorkers(host.memory.admission);
+        const tilesetToScene = createEcefToEnuTransform(
+          (frame.origin.longitude * 180) / Math.PI,
+          (frame.origin.latitude * 180) / Math.PI,
+          frame.origin.height,
+        );
+        const registrations: ReturnType<typeof host.addActorMember>[] = [];
+        const register = (
+          id: string,
+          endpoint: string,
+          adapter?: TileContentAdapterFactory,
+        ) => {
+          const member = createWebGpuTiles3dMember(
+            host.memberContext(),
+            {
+              endpoint: new URL(endpoint, window.location.href).href,
+              revision: "scene",
+              maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
+              tilesetToScene,
+              wasm: decodeWasmUrls(),
+              onError: reportError,
+            },
+            workers,
+            adapter,
+          );
+          registrations.push(
+            host.addActorMember(member, { id, qualityManaged: true }),
+          );
+          return member;
+        };
+
+        window.addEventListener(
+          "pagehide",
+          () => {
+            for (const registration of registrations) registration.release();
+            workers.dispose();
+          },
+          { once: true },
+        );
+
+        const mesh = showMesh
+          ? register("mesh", params.get("meshEndpoint") ?? "/mesh-fixture")
+          : undefined;
+        const splats = showSplats
+          ? register(
+              "splats",
+              "/splat-fixture",
+              createGaussianContentAdapterFactory({
+                backend: "webgpu",
+                createSortBackend: (onIdleFailure) =>
+                  createGaussianSortWorkerBackend(
+                    new Worker(
+                      new URL(
+                        "../../../src/tiles3d/gaussianSort.worker.ts",
+                        import.meta.url,
+                      ),
+                      { type: "module" },
+                    ),
+                    onIdleFailure,
+                  ),
+              }),
+            )
+          : undefined;
+        return { mesh, splats };
+      })()
+    : {};
 const pointCloud = showPoints
   ? await (async () => {
       const [
@@ -531,27 +577,30 @@ if (assetCamera) {
     const y = event.clientY - bounds.top;
     const camera = layer.presentedFrame()?.camera ?? assetCamera;
     const groundHit = layer.pick(x, y);
-    const meshHit = mesh?.pick(camera, x, y);
-    const pointHit = pointCloud?.pick(camera, x, y);
+    const actors = [
+      ["Mesh", mesh],
+      ["Point", pointCloud],
+      ["Splat", splats],
+    ] as const;
+    let nearest:
+      | { name: string; hit: Extract<MemberPickResult, { status: "hit" }> }
+      | undefined;
+    for (const [name, member] of actors) {
+      const hit = member?.pick(camera, x, y);
+      if (hit?.status !== "hit") continue;
+      if (
+        showSite &&
+        name === "Point" &&
+        hit.distancePx > PCT1_DIAMETER_CSS_PX / 2
+      )
+        continue;
+      if (!nearest || hit.rayDepth < nearest.hit.rayDepth)
+        nearest = { name, hit };
+    }
     const output = document.querySelector<HTMLOutputElement>("#hit")!;
-    const meshDepth = meshHit?.status === "hit" ? meshHit.rayDepth : Infinity;
-    const pointDepth =
-      pointHit?.status === "hit" &&
-      (!showSite || pointHit.distancePx <= PCT1_DIAMETER_CSS_PX / 2)
-        ? pointHit.rayDepth
-        : Infinity;
-    const nearest =
-      meshDepth < pointDepth
-        ? meshHit
-        : Number.isFinite(pointDepth)
-          ? pointHit
-          : null;
-    if (
-      nearest?.status === "hit" &&
-      (!groundHit || nearest.rayDepth < groundHit.rayDepth)
-    ) {
-      const height = sceneToGeodetic(frame, nearest.scenePoint).height;
-      output.value = `${nearest === meshHit ? "Mesh" : "Point"} ${height.toFixed(2)} m`;
+    if (nearest && (!groundHit || nearest.hit.rayDepth < groundHit.rayDepth)) {
+      const height = sceneToGeodetic(frame, nearest.hit.scenePoint).height;
+      output.value = `${nearest.name} ${height.toFixed(2)} m`;
     } else if (groundHit) {
       const height = sceneToGeodetic(frame, groundHit.scenePoint).height;
       output.value = showSite
@@ -1064,7 +1113,8 @@ const paint = () => {
         const ready =
           drawn.some(({ rasterTile }) => rasterTile) &&
           (mesh?.stats().renderer.drawnTiles ?? 0) > 0 &&
-          (pointCloud?.stats().renderer.drawnPoints ?? 0) > 0;
+          (pointCloud?.stats().renderer.drawnPoints ?? 0) > 0 &&
+          (!showSplats || (splats?.stats().renderer.drawnTiles ?? 0) > 0);
         status.value = ready ? "Site ready" : "Loading site";
         status.hidden = false;
       }
@@ -1075,6 +1125,14 @@ const paint = () => {
         status.value = count
           ? `Mesh ready (${count} ${count === 1 ? "tile" : "tiles"})`
           : "Loading mesh";
+        status.hidden = false;
+      }
+      if (splats && !showSite) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        status.value = splats.stats().renderer.drawnTiles
+          ? "Splats ready"
+          : "Loading splats";
         status.hidden = false;
       }
       if (pointCloud && !showSite) {
