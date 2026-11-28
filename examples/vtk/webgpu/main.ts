@@ -5,11 +5,16 @@ import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 import type { Vec3 } from "../../../src/core/geometry";
 import { createMemoryPool } from "../../../src/core/memoryPool";
 import {
+  cameraRight,
   lookAt,
   rayThroughCssPixel,
   type SceneCamera,
 } from "../../../src/core/sceneCamera";
-import { geodeticToScene } from "../../../src/core/sceneFrame";
+import {
+  geodeticToScene,
+  sceneToGeodetic,
+  sceneUp,
+} from "../../../src/core/sceneFrame";
 import {
   tessellatePatch,
   type SurfacePatch,
@@ -29,6 +34,7 @@ import {
   createSurfaceLayer,
   type SurfaceEntry,
 } from "../../../src/webgpu/surfaceLayer";
+import { installGlobeNavigation } from "./navigation";
 import {
   depthScene,
   globeCamera,
@@ -50,6 +56,7 @@ const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
+const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
 const schedulePaint = () => {
   if (scheduledPaint) return;
@@ -212,7 +219,7 @@ const calibratedScene = (): SceneCamera => {
   return camera;
 };
 
-if (coverageTransition || streamedSurface) {
+if (coverageTransition || streamedSurface || showNavigation) {
   container.addEventListener("click", (event) => {
     const hit = document.querySelector<HTMLOutputElement>("#hit")!;
     const bounds = container.getBoundingClientRect();
@@ -220,12 +227,36 @@ if (coverageTransition || streamedSurface) {
       event.clientX - bounds.left,
       event.clientY - bounds.top,
     );
-    hit.value = picked ? `Ground zoom ${picked.patch.tile.z}` : "No ground";
+    if (showNavigation && picked) {
+      const { longitude, latitude } = sceneToGeodetic(frame, picked.scenePoint);
+      hit.value = `Ground ${((latitude * 180) / Math.PI).toFixed(6)}, ${((longitude * 180) / Math.PI).toFixed(6)}`;
+    } else {
+      hit.value = picked ? `Ground zoom ${picked.patch.tile.z}` : "No ground";
+    }
     hit.hidden = false;
   });
 }
 
 const frame = sceneFrame();
+const globe = () =>
+  globeCamera(
+    frame,
+    Number(params.get("lon") ?? -122.4194),
+    Number(params.get("lat") ?? 37.7749),
+    Number(params.get("alt") ?? 2e7),
+  );
+const navigationCamera =
+  showNavigation || scenario === "globe"
+    ? installGlobeNavigation({
+        container,
+        frame,
+        layer,
+        camera: globe(),
+        schedulePaint,
+        beginInteraction: host.beginInteraction,
+        endInteraction: host.endInteraction,
+      })
+    : globe;
 const calibratedGlobe = () => {
   const globe = globeCamera(frame, 0, 0, 1e6);
   const target: Vec3 = [
@@ -411,13 +442,7 @@ const prepare = (): Prepared => {
       report: {},
     };
   }
-  const camera = globeCamera(
-    frame,
-    Number(params.get("lon") ?? -122.4194),
-    Number(params.get("lat") ?? 37.7749),
-    Number(params.get("alt") ?? 2e7),
-  );
-  return { camera, entries: [], report: {} };
+  return { camera: navigationCamera(), entries: [], report: {} };
 };
 
 let painting = Promise.resolve();
@@ -457,6 +482,26 @@ const paint = () => {
         uploadsPending: result.uploadsPending,
         adapter: await host.adapterInfo(),
       });
+      if (showNavigation) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#navigation-status")!;
+        const view = layer.presentedFrame()?.camera ?? camera;
+        const { height } = sceneToGeodetic(frame, view.eye);
+        const normal = sceneUp(frame, view.eye);
+        const right = cameraRight(view);
+        const roll = Math.asin(
+          Math.min(
+            1,
+            Math.abs(
+              right[0] * normal[0] +
+                right[1] * normal[1] +
+                right[2] * normal[2],
+            ),
+          ),
+        );
+        status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
+        status.hidden = false;
+      }
       if (streamedSurface) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
