@@ -188,6 +188,27 @@ describe("WebGPU decoded terrain", () => {
       }
     },
   );
+  it("exaggerates the drawn ridge and reports its canonical height", async () => {
+    const fixture = "scenario=terrain&dem=ridge&markerHeight=60";
+    const flat = await open(fixture);
+    const exaggerated = await open(`${fixture}&exaggeration=1.5`);
+    try {
+      for (const page of [flat, exaggerated]) {
+        await page.getByText("Terrain z16", { exact: true }).waitFor();
+        await page
+          .locator("#viewer canvas")
+          .click({ position: { x: 320, y: 240 } });
+        expect(await page.locator("#hit").textContent()).toBe("Ground 50.00 m");
+      }
+      expect(isBlue(rgb(await pixels(flat), 320, 240))).toBe(true);
+      const raised = rgb(await pixels(exaggerated), 320, 240);
+      expect(isBackground(raised)).toBe(false);
+      expect(isBlue(raised)).toBe(false);
+    } finally {
+      await Promise.all([flat.close(), exaggerated.close()]);
+    }
+  });
+
   it("stitches pixel-center heights from both sides of a tile edge", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

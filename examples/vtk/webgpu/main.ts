@@ -289,7 +289,7 @@ const terrainCamera = showTerrain
           longitude:
             center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
           latitude: center.latitude + n / WGS84_A,
-          height: 10,
+          height: Number(params.get("markerHeight") ?? 10),
         });
       addStockQuad(
         [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
@@ -425,6 +425,10 @@ const surface = manualSurface
               minimumHeight: 0,
               maximumHeight: 50,
               finestError: 2,
+              exaggeration: {
+                scale: Number(params.get("exaggeration") ?? 1),
+                relativeHeight: 0,
+              },
               segments: SEGMENTS,
               reference: { kind: "ellipsoidal" },
             }),
