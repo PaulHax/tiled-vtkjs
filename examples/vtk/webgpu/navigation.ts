@@ -1,0 +1,98 @@
+import type { SceneCamera } from "../../../src/core/sceneCamera";
+import { createSceneNavigation } from "../../../src/core/sceneNavigation";
+import type { SceneFrame } from "../../../src/core/sceneFrame";
+import type { SurfaceLayer } from "../../../src/webgpu/surfaceLayer";
+
+type Options = {
+  readonly container: HTMLElement;
+  readonly frame: SceneFrame;
+  readonly layer: SurfaceLayer;
+  readonly camera: SceneCamera;
+  readonly schedulePaint: () => void;
+  readonly beginInteraction: () => void;
+  readonly endInteraction: () => void;
+};
+
+export const installGlobeNavigation = (options: Options) => {
+  const { container, frame, layer } = options;
+  let camera = options.camera;
+  const controller = createSceneNavigation({
+    frame,
+    pick: (view, x, y) =>
+      layer.presentedFrame()?.camera === view
+        ? layer.pick(x, y)?.scenePoint
+        : undefined,
+  });
+  const pointer = (event: MouseEvent): readonly [number, number] => {
+    const rect = container.getBoundingClientRect();
+    return [event.clientX - rect.left, event.clientY - rect.top];
+  };
+  const update = (next: SceneCamera) => {
+    if (next === camera) return;
+    camera = next;
+    options.schedulePaint();
+  };
+  let drag:
+    | {
+        readonly id: number;
+        readonly move: (x: number, y: number) => SceneCamera;
+      }
+    | undefined;
+  let wheel:
+    | {
+        readonly x: number;
+        readonly y: number;
+        readonly move: (ratio: number) => SceneCamera;
+        ratio: number;
+      }
+    | undefined;
+
+  container.style.touchAction = "none";
+  container.addEventListener("contextmenu", (event) => event.preventDefault());
+  container.addEventListener("pointerdown", (event) => {
+    if (drag || (event.button !== 0 && event.button !== 2)) return;
+    const [x, y] = pointer(event);
+    const begin =
+      event.button === 0 ? controller.beginPan : controller.beginOrbit;
+    wheel = undefined;
+    drag = { id: event.pointerId, move: begin(camera, x, y) };
+    container.setPointerCapture(event.pointerId);
+    options.beginInteraction();
+  });
+  container.addEventListener("pointermove", (event) => {
+    if (drag?.id === event.pointerId) update(drag.move(...pointer(event)));
+    else if (wheel) {
+      const [x, y] = pointer(event);
+      if (x !== wheel.x || y !== wheel.y) wheel = undefined;
+    }
+  });
+  const end = (event: PointerEvent) => {
+    if (drag?.id !== event.pointerId) return;
+    drag = undefined;
+    options.endInteraction();
+  };
+  container.addEventListener("pointerup", end);
+  container.addEventListener("pointercancel", end);
+  container.addEventListener("lostpointercapture", end);
+  container.addEventListener(
+    "wheel",
+    (event) => {
+      event.preventDefault();
+      if (drag) return;
+      const [x, y] = pointer(event);
+      if (!wheel || wheel.x !== x || wheel.y !== y) {
+        wheel = { x, y, move: controller.beginZoom(camera, x, y), ratio: 0 };
+      }
+      const step =
+        event.deltaMode === 1
+          ? 16
+          : event.deltaMode === 2
+            ? camera.viewportCssPx[1]
+            : 1;
+      wheel.ratio += event.deltaY * step * 0.002;
+      update(wheel.move(wheel.ratio));
+    },
+    { passive: false },
+  );
+  return () => camera;
+};

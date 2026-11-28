@@ -48,6 +48,8 @@ export type SceneHost = {
   addLayer(layer: RenderLayer): void;
   removeLayer(layer: RenderLayer): void;
   setCamera(camera: SceneCamera): void;
+  beginInteraction(): void;
+  endInteraction(): void;
   /** Prepares layers, drains one upload slice, renders, and waits for the GPU. */
   renderFrame(): Promise<FrameReport>;
   adapterInfo(): Promise<Record<string, unknown> | null>;
@@ -201,6 +203,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     setCamera(next) {
       camera = next;
     },
+    beginInteraction: coordinator.beginInteraction,
+    endInteraction: coordinator.endInteraction,
     async renderFrame() {
       if (!camera) throw new Error("set a camera before rendering");
       await initialize();

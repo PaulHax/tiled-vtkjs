@@ -21,7 +21,8 @@
           1rem system-ui,
           sans-serif;
       }
-      #surface-status {
+      #surface-status,
+      #navigation-status {
         position: absolute;
         inset: 0 0 auto auto;
         margin: 1rem;
@@ -41,6 +42,7 @@
     <p id="error" role="alert" hidden></p>
     <output id="hit" hidden></output>
     <output id="surface-status" hidden></output>
+    <output id="navigation-status" hidden></output>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>
