@@ -1,21 +1,33 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   globeCamera,
+  nadirCamera,
   precisionEdge,
   precisionScene,
   sceneFrame,
   VIEWPORT,
 } from "../../examples/vtk/webgpu/scenarios";
-import { WGS84_A, WGS84_B } from "../../src/core/ellipsoid";
 import {
+  geodeticFromDegrees,
+  WGS84_A,
+  WGS84_B,
+} from "../../src/core/ellipsoid";
+import {
+  lookAt,
   projectToCssPx,
   rayThroughCssPixel,
   type SceneCamera,
 } from "../../src/core/sceneCamera";
-import { sceneDirectionToEcef, sceneToEcef } from "../../src/core/sceneFrame";
+import {
+  geodeticToScene,
+  sceneDirectionToEcef,
+  sceneToEcef,
+} from "../../src/core/sceneFrame";
 import { tileContaining } from "../../src/core/webMercator";
 import { EXAMPLE_DIST, FIXTURES } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
@@ -366,7 +378,7 @@ describe("WebGPU streamed meshes", () => {
           route.fulfill({ json: content }),
         );
         await page.goto(`${server.origin}/webgpu/index.html?scenario=mesh`);
-        const ready = page.getByText("Mesh ready", { exact: true });
+        const ready = page.getByText("Mesh ready (1 tile)", { exact: true });
         const error = page.getByRole("alert");
         await ready.or(error).first().waitFor();
         if (await error.isVisible())
@@ -393,6 +405,103 @@ describe("WebGPU streamed meshes", () => {
       }
     },
   );
+
+  it("keeps the distant implicit mesh parent until its four children render", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const samples = JSON.parse(
+      await readFile(
+        join(FIXTURES, "tiles3d-implicit", "quadrants.json"),
+        "utf8",
+      ),
+    ) as {
+      quadrants: {
+        sampleWgs84: { longitude: number; latitude: number };
+        sampleHeight: number;
+        expectedRgb: Rgb;
+      }[];
+    };
+    const frame = sceneFrame();
+    const site = geodeticFromDegrees(-67.5, -21, 0);
+    const nadir = nadirCamera(frame, site, 6000000);
+    const camera = lookAt(nadir.eye, geodeticToScene(frame, site), nadir.up, {
+      viewportCssPx: VIEWPORT,
+      calibration: {
+        viewportCssPx: [80, 80, 480, 320],
+        imageSizePx: [960, 640],
+        fx: 1000,
+        fy: 660,
+        cx: 300,
+        cy: 220,
+      },
+    });
+    const positions = samples.quadrants.map(({ sampleWgs84, sampleHeight }) =>
+      projectToCssPx(
+        camera,
+        geodeticToScene(
+          frame,
+          geodeticFromDegrees(
+            sampleWgs84.longitude,
+            sampleWgs84.latitude,
+            sampleHeight,
+          ),
+        ),
+      )!,
+    );
+    let releaseChildren!: () => void;
+    const childGate = new Promise<void>((resolve) => {
+      releaseChildren = resolve;
+    });
+    try {
+      await page.route("**/tiles3d-implicit/content/1/**", async (route) => {
+        await childGate;
+        await route.continue();
+      });
+      const query = new URLSearchParams({
+        scenario: "mesh",
+        meshEndpoint: "/fixtures/tiles3d-implicit",
+        meshLon: "-67.5",
+        meshLat: "-21",
+        meshAltitude: "6000000",
+        meshSse: "0.1",
+        meshFootprint: "-88,-39,-47,-2",
+      });
+      await page.goto(`${server.origin}/webgpu/index.html?${query}`);
+      const error = page.getByRole("alert");
+      const parent = page.getByText("Mesh ready (1 tile)", { exact: true });
+      await parent.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error((await error.textContent()) ?? "Mesh failed");
+      const before = await pixels(page);
+      for (const [x, y] of positions)
+        expect(rgb(before, x, y)).toEqual([210, 210, 210]);
+      releaseChildren();
+
+      const children = page.getByText("Mesh ready (4 tiles)", { exact: true });
+      await children.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error(
+          (await error.textContent()) ?? "Mesh refinement failed",
+        );
+      const after = await pixels(page);
+      positions.forEach(([x, y], i) => {
+        const color = rgb(after, x, y);
+        samples.quadrants[i]!.expectedRgb.forEach((channel, channelIndex) => {
+          expect(Math.abs(color[channelIndex]! - channel)).toBeLessThan(20);
+        });
+      });
+      const [x, y] = positions[0]!;
+      await page.locator("#viewer canvas").click({ position: { x, y } });
+      const label = await page.locator("#hit").textContent();
+      const height = Number(label?.match(/^Mesh (-?[0-9.]+) m$/)?.[1]);
+      // The fixture's long triangle chords pass below the reference ellipsoid.
+      expect(height).toBeCloseTo(-2833, -1);
+    } finally {
+      releaseChildren();
+      await page.close();
+    }
+  });
 });
 
 describe("WebGPU streamed points", () => {

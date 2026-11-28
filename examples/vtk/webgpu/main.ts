@@ -11,6 +11,7 @@ import {
   createSurfaceMember,
   createTerrainSurfaceSource,
   decodeGeoidGrid,
+  geodeticFromDegrees,
   geodeticToScene,
   lookAt,
   mercatorYToLatitude,
@@ -316,10 +317,42 @@ if (
 }
 
 const frame = sceneFrame();
+const assetSite =
+  showMesh && params.has("meshLon") && params.has("meshLat")
+    ? geodeticFromDegrees(
+        Number(params.get("meshLon")),
+        Number(params.get("meshLat")),
+        0,
+      )
+    : frame.origin;
 const assetCamera =
   showMesh || showPoints
-    ? withCalibration(nadirCamera(frame, frame.origin, 30))
+    ? withCalibration(
+        nadirCamera(frame, assetSite, Number(params.get("meshAltitude") ?? 30)),
+      )
     : undefined;
+const meshFootprint = showMesh ? params.get("meshFootprint") : null;
+if (meshFootprint) {
+  const [west, south, east, north] = meshFootprint.split(",").map(Number);
+  if ([west, south, east, north].every(Number.isFinite)) {
+    const edge = [
+      [west!, south!],
+      [east!, south!],
+      [east!, north!],
+      [west!, north!],
+    ] as const;
+    layer.setClipFootprints([
+      {
+        rings: [
+          edge.map(
+            ([lon, lat]) =>
+              [(lon * Math.PI) / 180, (lat * Math.PI) / 180] as const,
+          ),
+        ],
+      },
+    ]);
+  }
+}
 const mesh = showMesh
   ? await (async () => {
       const [{ createWebGpuMeshMember }, { createEcefToEnuTransform }] =
@@ -336,6 +369,7 @@ const mesh = showMesh
             window.location.href,
           ).href,
           revision: "scene",
+          maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
           tilesetToScene: createEcefToEnuTransform(
             (frame.origin.longitude * 180) / Math.PI,
             (frame.origin.latitude * 180) / Math.PI,
@@ -953,8 +987,9 @@ const paint = () => {
       if (mesh) {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
-        status.value = mesh.stats().renderer.drawnTiles
-          ? "Mesh ready"
+        const count = mesh.stats().renderer.drawnTiles;
+        status.value = count
+          ? `Mesh ready (${count} ${count === 1 ? "tile" : "tiles"})`
           : "Loading mesh";
         status.hidden = false;
       }
