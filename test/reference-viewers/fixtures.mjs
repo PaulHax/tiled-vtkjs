@@ -496,6 +496,14 @@ export async function createFixtures(directory, here) {
       "native-splats",
     ],
     [
+      "tiled-vtkjs-webgpu-raster",
+      "tiled-vtkjs-webgpu",
+      "xyz",
+      "raster/{z}/{x}/{y}.png",
+      mapCamera,
+      "xyz-raster",
+    ],
+    [
       "maplibre-raster",
       "maplibre",
       "xyz",
@@ -522,7 +530,7 @@ export async function createFixtures(directory, here) {
       camera,
       workload,
       ...(["copc", "pnts"].includes(format) ? { pointSize: 2, sse: 1 } : {}),
-      ...(viewer === "maplibre" ? { maxZoom: 3 } : {}),
+      ...(format === "xyz" ? { maxZoom: 3 } : {}),
       ...(["3d-tiles", "gaussian-3d-tiles", "mesh-in-one-tile"].includes(format)
         ? { sse: 8 }
         : {}),

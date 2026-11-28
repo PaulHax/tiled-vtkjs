@@ -364,6 +364,79 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("loads closer imagery during wheel navigation and restores the globe overview", async () => {
+    const page = await open(
+      "scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&navigation=1&levelRule=nearest",
+    );
+    try {
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const overview = await pixels(page);
+      expect(rgb(overview, 340, 260)).toEqual([233, 168, 20]);
+
+      await page.mouse.move(320, 240);
+      await page.mouse.wheel(0, -1700);
+      await page.getByText("Imagery z1", { exact: true }).waitFor();
+      expect(rgb(await pixels(page), 420, 340)).toEqual([20, 199, 233]);
+
+      await page.mouse.wheel(0, 1700);
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const returned = await pixels(page);
+      expect(rgb(returned, 340, 260)).toEqual(rgb(overview, 340, 260));
+      expect(isBackground(rgb(returned, 20, 20))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("draws neighboring tiles from separate texture arrays in one raster layer", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const colors = [
+      { r: 220, g: 45, b: 30 },
+      { r: 30, g: 180, b: 90 },
+      { r: 120, g: 40, b: 190 },
+      { r: 210, g: 160, b: 30 },
+    ];
+    const images = await Promise.all(
+      colors.map((background) =>
+        sharp({ create: { width: 128, height: 128, channels: 4, background } })
+          .png()
+          .toBuffer(),
+      ),
+    );
+    try {
+      await page.route("**/webgpu-fixtures/imagery/1.png?**", async (route) => {
+        const { searchParams } = new URL(route.request().url());
+        const index =
+          Number(searchParams.get("y")) * 2 + Number(searchParams.get("x"));
+        await route.fulfill({ contentType: "image/png", body: images[index]! });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=3000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1&resetDevice=1`,
+      );
+      await page.getByText("Imagery z1", { exact: true }).waitFor();
+      const comparePages = async () => {
+        const image = await pixels(page);
+        const samples = [
+          [300, 220],
+          [340, 220],
+          [300, 260],
+          [340, 260],
+        ] as const;
+        for (const [i, [x, y]] of samples.entries()) {
+          expect(rgb(image, x, y)).toEqual(Object.values(colors[i]!));
+        }
+      };
+      await comparePages();
+      await page.getByRole("button", { name: "Recreate renderer" }).click();
+      await page.getByRole("button", { name: "Renderer recreated" }).waitFor();
+      await comparePages();
+    } finally {
+      await page.close();
+    }
+  });
+
   it("composites an ordered masked overlay above the basemap", async () => {
     const page = await open(
       "scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&overlay=1",
@@ -456,13 +529,18 @@ describe("WebGPU XYZ imagery", () => {
     },
   );
 
-  it("draws a cropped ancestor while a child loads and blends a transparent tile", async () => {
+  it("keeps the cropped ancestor visible while a failed raster tile retries", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
     let releaseHeld!: () => void;
     const held = new Promise<void>((resolve) => {
       releaseHeld = resolve;
+    });
+    let attempts = 0;
+    let retryArrived!: () => void;
+    const retried = new Promise<void>((resolve) => {
+      retryArrived = resolve;
     });
     try {
       const southEast = (url: string) => {
@@ -474,7 +552,15 @@ describe("WebGPU XYZ imagery", () => {
         );
       };
       await page.route("**/webgpu-fixtures/imagery/1.png?**", async (route) => {
-        if (southEast(route.request().url())) await held;
+        if (southEast(route.request().url())) {
+          attempts += 1;
+          if (attempts === 1) {
+            await route.fulfill({ status: 503 });
+            return;
+          }
+          retryArrived();
+          await held;
+        }
         if (new URL(route.request().url()).searchParams.get("x") === "0") {
           const response = await route.fetch({
             url: `${server.origin}/webgpu-fixtures/imagery/masked.png`,
@@ -484,12 +570,11 @@ describe("WebGPU XYZ imagery", () => {
           await route.continue();
         }
       });
-      const request = page.waitForRequest((req) => southEast(req.url()));
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0`,
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1`,
       );
-      await request;
-      await page.getByText("Imagery loading", { exact: true }).waitFor();
+      await retried;
+      await page.getByText("Imagery z0 loading", { exact: true }).waitFor();
       const overview = await pixels(page);
       const ancestor = rgb(overview, 420, 340);
       expect(ancestor[0]).toBeGreaterThan(180);
@@ -498,6 +583,7 @@ describe("WebGPU XYZ imagery", () => {
       releaseHeld();
       await page.getByText("Imagery z1", { exact: true }).waitFor();
       const detailed = await pixels(page);
+      expect(attempts).toBe(2);
       expect(rgb(detailed, 420, 340)).toEqual([20, 199, 233]);
       expect(rgb(detailed, 220, 340)).toEqual([64, 89, 115]);
       await page

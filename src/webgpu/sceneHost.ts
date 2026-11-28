@@ -54,6 +54,8 @@ export type SceneHost = {
   requestDeviceReset(): void;
   /** Prepares layers, drains one upload slice, renders, and waits for the GPU. */
   renderFrame(): Promise<FrameReport>;
+  /** Read the resolved color attachment after rendering a frame. */
+  readColorPixels(): Promise<ImageData>;
   adapterInfo(): Promise<Record<string, unknown> | null>;
   dispose(): void;
 };
@@ -273,6 +275,12 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         ),
       };
     },
+    async readColorPixels() {
+      if (!device() || !frame)
+        throw new Error("Render a frame before reading color");
+      const { colorValues, width, height } = await view.getPixelsAsync();
+      return new ImageData(colorValues, width, height);
+    },
     async adapterInfo() {
       const current = device();
       if (!current) return null;
@@ -281,6 +289,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       return {
         vendor: info?.vendor,
         architecture: info?.architecture,
+        device: info?.device,
+        isFallbackAdapter: info?.isFallbackAdapter,
         description: info?.description,
         limits: {
           maxStorageBufferBindingSize:

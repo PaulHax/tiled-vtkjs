@@ -12,7 +12,11 @@ import type {
 } from "../core/submissionScheduler";
 import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
 import { tileKey, type TileId } from "../core/webMercator";
-import { createRasterPage, type RasterPageOptions } from "./rasterPage";
+import {
+  createRasterLayer,
+  MAX_ENCODED_RASTER_PAGES,
+  type RasterPageOptions,
+} from "./rasterPage";
 import {
   MAX_RASTER_LAYERS,
   newSurfaceMapper,
@@ -138,8 +142,9 @@ export const createSurfaceLayer = (
   const vertices = patchVertexCount(options.segments);
   const memory = options.memory.createOwner();
   const rasterPages = rasterOptions.map((page) =>
-    createRasterPage(page, options.memory, options.submissions),
+    createRasterLayer(page, options.memory, options.submissions),
   );
+  let rasterDevice: GPUDevice | undefined;
   let activePage: SurfacePage | undefined;
   let replacementPage: SurfacePage | undefined;
   let wanted: readonly SurfaceEntry[] = [];
@@ -309,6 +314,22 @@ export const createSurfaceLayer = (
       }
       if (!device) return;
       if (activePage && activePage.device !== device) release();
+      if (rasterDevice !== device) {
+        const arrays = rasterPages.reduce(
+          (count, layer) => count + layer.arrayCount(device),
+          0,
+        );
+        const limit = Math.min(
+          device.limits.maxSampledTexturesPerShaderStage,
+          device.limits.maxSamplersPerShaderStage,
+          MAX_ENCODED_RASTER_PAGES,
+        );
+        if (arrays > limit)
+          throw new RangeError(
+            `Raster layers need ${arrays} texture arrays, device supports ${limit}`,
+          );
+        rasterDevice = device;
+      }
       activePage ??= allocatePage(device);
       if (!activePage) return;
       rasterPages.forEach((raster, index) =>
@@ -409,7 +430,7 @@ export const createSurfaceLayer = (
                 floats[cell] = sample.u;
                 floats[cell + 1] = sample.v;
                 floats[cell + 2] = sample.scale;
-                floats[cell + 3] = sample.slot + 1;
+                floats[cell + 3] = sample.address;
                 if (!coarsest || sample.tile.z < coarsest.z)
                   coarsest = sample.tile;
               } else {
@@ -440,10 +461,9 @@ export const createSurfaceLayer = (
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
         capMode: options.capMode ?? "flat",
-        rasterTextures: rasterPages.flatMap((page, layer) => {
-          const texture = page.texture();
-          return texture ? [{ layer, texture }] : [];
-        }),
+        rasterTextures: rasterPages.flatMap((page, layer) =>
+          page.textures().map((entry) => ({ ...entry, layer })),
+        ),
         capColor: options.capColor ?? [0.85, 0.88, 0.92, 1],
       };
       mapper.setDrawState(state);
@@ -461,7 +481,6 @@ export const createSurfaceLayer = (
       options.renderer.removeActor(actor);
       actor.delete();
       mapper.delete();
-      for (const raster of rasterPages) raster.dispose();
       memory.close();
     },
   };

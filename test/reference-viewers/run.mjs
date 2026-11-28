@@ -1,4 +1,11 @@
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -344,13 +351,41 @@ try {
       "/laz-perf.wasm",
     ].map((prefix) => [prefix, fileServer.origin]),
   );
+  const includeWebGPU = tests.some(
+    (test) => test.viewer === "tiled-vtkjs-webgpu",
+  );
+  const vtkJs = includeWebGPU
+    ? await realpath(
+        resolve(
+          process.env.VTK_JS_DIR ??
+            resolve(repo, "node_modules/@kitware/vtk.js"),
+        ),
+      )
+    : undefined;
   server = await createServer({
     root: here,
     configFile: false,
+    resolve: vtkJs
+      ? {
+          alias: [
+            {
+              find: "tiled-vtkjs/webgpu",
+              replacement: resolve(repo, "dist/webgpu.js"),
+            },
+            {
+              find: /^@kitware\/vtk\.js\/(.+)$/,
+              replacement: `${vtkJs}/$1.js`,
+            },
+          ],
+        }
+      : undefined,
     cacheDir: resolve(here, "node_modules/.vite"),
     optimizeDeps: {
+      // Local vtk.js and tiled-vtkjs artifacts keep the same paths after rebuilds.
+      force: includeWebGPU,
       noDiscovery: true,
       include: [
+        ...(vtkJs ? ["tiled-vtkjs/webgpu"] : []),
         "ol/Map.js",
         "ol/View.js",
         "ol/source/GeoTIFF.js",
@@ -366,7 +401,14 @@ try {
         ).filter((name) => name !== "cesium" && name !== "ol"),
       ],
     },
-    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null, proxy },
+    server: {
+      host: "127.0.0.1",
+      port: 0,
+      hmr: false,
+      watch: null,
+      proxy,
+      fs: vtkJs ? { allow: [repo, vtkJs] } : undefined,
+    },
   });
   await server.listen();
   const origin = server.resolvedUrls.local[0];
@@ -381,6 +423,14 @@ try {
         "--use-angle=swiftshader",
         "--enable-unsafe-swiftshader",
         "--disable-dev-shm-usage",
+        ...(includeWebGPU
+          ? [
+              "--enable-unsafe-webgpu",
+              "--enable-features=Vulkan",
+              "--use-vulkan=swiftshader",
+              "--use-webgpu-adapter=swiftshader",
+            ]
+          : []),
       ],
     });
   }
@@ -582,6 +632,7 @@ try {
             throw new Error(globalThis.benchmarkInitError);
           return {
             gpu: globalThis.referenceBenchmark.gpu,
+            webgpu: globalThis.referenceBenchmark.webgpu,
             canvas: globalThis.referenceBenchmark.canvas,
             initialSettledMs: globalThis.referenceBenchmark.initialSettledMs,
             navigationToReadyMs:
@@ -602,10 +653,13 @@ try {
           );
         if (
           values.gpu &&
-          (!environment.gpu || isSoftwareRenderer(environment.gpu))
+          (!environment.gpu ||
+            isSoftwareRenderer(environment.gpu) ||
+            (test.viewer === "tiled-vtkjs-webgpu" &&
+              environment.webgpu?.isFallbackAdapter !== false))
         )
           throw new Error(
-            "Hardware timing requires a verified WebGL renderer, got " +
+            "Hardware timing requires a verified graphics adapter, got " +
               environment.gpu,
           );
 

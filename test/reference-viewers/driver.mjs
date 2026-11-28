@@ -119,9 +119,14 @@ export async function initialize(config) {
   canvas.dataset.benchmarkCanvas = "";
   const gl = globalThis.benchmarkContexts.get(canvas);
   const extension = gl?.getExtension("WEBGL_debug_renderer_info");
+  const webgpu = await viewer.graphicsInfo?.();
   const gpu = extension
     ? gl.getParameter(extension.UNMASKED_RENDERER_WEBGL)
-    : null;
+    : webgpu
+      ? [webgpu.vendor, webgpu.architecture, webgpu.device, webgpu.description]
+          .filter(Boolean)
+          .join(" ")
+      : null;
 
   const probe =
     config.coverage && !config.checkpoints
@@ -129,11 +134,16 @@ export async function initialize(config) {
           willReadFrequently: true,
         })
       : null;
-  if (config.coverage && !gl?.getContextAttributes()?.preserveDrawingBuffer)
+  if (
+    config.coverage &&
+    !viewer.captureSource &&
+    !gl?.getContextAttributes()?.preserveDrawingBuffer
+  )
     throw new Error("Coverage pass requires a preserved WebGL drawing buffer");
+  const captureSource = () => viewer.captureSource?.() ?? canvas;
   const coverage = () => {
     probe.clearRect(0, 0, 96, 72);
-    probe.drawImage(canvas, 0, 0, 96, 72);
+    probe.drawImage(captureSource(), 0, 0, 96, 72);
     return foregroundFraction(
       probe.getImageData(0, 0, 96, 72).data,
       4,
@@ -149,7 +159,7 @@ export async function initialize(config) {
       elapsed,
       pose: poseAt(config, exact),
       ...(recovery ? { recovery } : {}),
-      image: createImageBitmap(canvas),
+      image: createImageBitmap(captureSource()),
     });
   };
   const exactPose = (keyframes, at) => {
@@ -195,6 +205,7 @@ export async function initialize(config) {
       return captures;
     },
     gpu,
+    webgpu,
     navigationToReadyMs,
     initialSettledMs,
     canvas: { width: canvas.width, height: canvas.height },
