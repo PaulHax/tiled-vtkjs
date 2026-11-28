@@ -1,10 +1,12 @@
+import type { Vec3 } from "./geometry";
+import { occludeeFromPositions } from "./horizon";
 import { readRgbaTile } from "./imagePixels";
 import { createLruCache } from "./lru";
 import { finiteAtLeast, integerAtLeast } from "./numeric";
 import type { OrientedBox } from "./orientedBox";
 import type { RequestStage } from "./requestAdmission";
 import { rasterTileUrl, type RasterSource } from "./rasterImagery";
-import type { SceneFrame } from "./sceneFrame";
+import { sceneToEcef, type SceneFrame } from "./sceneFrame";
 import type { SurfaceGeometrySource } from "./surfaceMember";
 import {
   DEFAULT_SEGMENTS,
@@ -130,6 +132,33 @@ const pad = (box: OrientedBox, distance: number): OrientedBox => ({
   ],
 });
 
+const boxOccludee = (
+  frame: SceneFrame,
+  box: OrientedBox,
+  minimumHeight: number,
+) => {
+  const corners: number[] = [];
+  for (const x of [-1, 1]) {
+    for (const y of [-1, 1]) {
+      for (const z of [-1, 1]) {
+        const corner = box.center.map(
+          (p, i) =>
+            p +
+            box.axes[0][i]! * box.halfExtents[0] * x +
+            box.axes[1][i]! * box.halfExtents[1] * y +
+            box.axes[2][i]! * box.halfExtents[2] * z,
+        ) as unknown as Vec3;
+        corners.push(...sceneToEcef(frame, corner));
+      }
+    }
+  }
+  return occludeeFromPositions(
+    corners,
+    sceneToEcef(frame, box.center),
+    minimumHeight,
+  );
+};
+
 export const createTerrainSurfaceSource = (
   frame: SceneFrame,
   source: TerrainSource,
@@ -146,10 +175,15 @@ export const createTerrainSurfaceSource = (
   }
   const finestError = finiteAtLeast("finestError", source.finestError, 0);
   const segments = source.segments ?? DEFAULT_SEGMENTS;
-  const boundsPadding = Math.max(
-    Math.abs(exaggerateHeight(source.minimumHeight, source.exaggeration)),
-    Math.abs(exaggerateHeight(source.maximumHeight, source.exaggeration)),
+  const minimum = Math.min(
+    0,
+    exaggerateHeight(source.minimumHeight, source.exaggeration),
   );
+  const maximum = Math.max(
+    0,
+    exaggerateHeight(source.maximumHeight, source.exaggeration),
+  );
+  const boundsPadding = Math.max(-minimum, maximum);
   const metadata = createLruCache<string, SurfaceNode>({
     maxBytes: 512 * 1024,
   });
@@ -170,6 +204,7 @@ export const createTerrainSurfaceSource = (
       segments,
       dataError: dataError(tile),
       exaggeration: source.exaggeration,
+      horizonMinimumHeight: minimum,
       height(longitude, latitude) {
         if (!dem) return undefined;
         const height = sampleElevation(dem, longitude, latitude, (id) =>
@@ -191,11 +226,12 @@ export const createTerrainSurfaceSource = (
         segments,
         dataError: dataError(tile),
       });
+      const bounds = pad(patch.bounds, boundsPadding);
       const description: SurfaceNode = {
         tile,
-        bounds: pad(patch.bounds, boundsPadding),
+        bounds,
         surfaceBounds: pad(patch.surfaceBounds, boundsPadding),
-        occludee: undefined,
+        occludee: boxOccludee(frame, bounds, minimum - patch.errors.chordSag),
         errors: patch.errors,
         geometricError: patch.geometricError,
       };

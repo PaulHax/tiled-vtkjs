@@ -59,6 +59,7 @@ const showRaster = scenario === "raster";
 const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showMesh = scenario === "mesh";
 const showTerrain = scenario === "terrain";
+const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
 const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
 const showTerrainClip = showTerrain && params.get("clip") === "1";
 const terrainNavigation = showTerrain && params.get("navigation") === "1";
@@ -375,13 +376,31 @@ const mesh = showMesh
       return member;
     })()
   : undefined;
-const terrainZoom = 16;
+const terrainZoom = showBathymetry ? 10 : 16;
 let mixedTerrainEntries: SurfaceEntry[] = [];
 const clipTerrainButton =
   document.querySelector<HTMLButtonElement>("#clip-terrain")!;
 let clipTerrain = false;
 const terrainCamera = showTerrain
   ? (() => {
+      if (showBathymetry) {
+        const { longitude, latitude } = frame.origin;
+        const eye = geodeticToScene(frame, {
+          longitude,
+          latitude,
+          height: -50,
+        });
+        const target = geodeticToScene(frame, {
+          longitude: longitude + 38000 / (WGS84_A * Math.cos(latitude)),
+          latitude,
+          height: -300,
+        });
+        return lookAt(eye, target, [0, 0, 1], {
+          viewportCssPx: VIEWPORT,
+          verticalFov: Math.PI / 90,
+          devicePixelRatio: window.devicePixelRatio,
+        });
+      }
       const clipsDateLine = showTerrainClip && params.get("dateLine") === "1";
       const tile = tileContaining(
         clipsDateLine ? Math.PI : frame.origin.longitude,
@@ -581,13 +600,15 @@ const surface = manualSurface
         ? {
             maximumZoom: terrainZoom,
             maximumDataZoom: terrainZoom,
+            ...(showBathymetry ? { maximumErrorCssPx: 0.01 } : {}),
             source: createTerrainSurfaceSource(frame, {
               template: `../webgpu-fixtures/terrain/${params.get("dem") ?? "ridge"}.png?z={z}&x={x}&y={y}`,
               tileSize: 64,
               encoding:
                 params.get("dem") === "rgb" ? "terrain-rgb" : "terrarium",
               maxZoom: terrainZoom,
-              minimumHeight: geoid?.minimumOffset ?? 0,
+              minimumHeight:
+                (showBathymetry ? -300 : 0) + (geoid?.minimumOffset ?? 0),
               maximumHeight: 50 + (geoid?.maximumOffset ?? 0),
               finestError: 2,
               exaggeration: {

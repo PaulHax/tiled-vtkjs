@@ -417,6 +417,43 @@ describe("WebGPU decoded terrain", () => {
       }
     },
   );
+  it("draws and picks bathymetry from below sea level near the horizon", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const tile = await sharp({
+      create: {
+        width: 64,
+        height: 64,
+        channels: 4,
+        background: { r: 126, g: 212, b: 0, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+    try {
+      await page.route(
+        "**/webgpu-fixtures/terrain/bathymetry.png?**",
+        (route) => route.fulfill({ body: tile, contentType: "image/png" }),
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=terrain&dem=bathymetry`,
+      );
+      await page.getByText("Terrain z10", { exact: true }).waitFor();
+      const image = await pixels(page);
+      expect(isBackground(rgb(image, 320, 75))).toBe(true);
+      expect(isBackground(rgb(image, 320, 240))).toBe(false);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 320, y: 240 } });
+      const label = await page.locator("#hit").textContent();
+      const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+      expect(Math.abs(height + 300)).toBeLessThan(1);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("converts orthometric DEM samples before drawing and picking terrain", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
