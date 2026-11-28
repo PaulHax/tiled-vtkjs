@@ -505,13 +505,18 @@ describe("WebGPU XYZ imagery", () => {
     },
   );
 
-  it("draws a cropped ancestor while a child loads and blends a transparent tile", async () => {
+  it("keeps the cropped ancestor visible while a failed raster tile retries", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
     let releaseHeld!: () => void;
     const held = new Promise<void>((resolve) => {
       releaseHeld = resolve;
+    });
+    let attempts = 0;
+    let retryArrived!: () => void;
+    const retried = new Promise<void>((resolve) => {
+      retryArrived = resolve;
     });
     try {
       const southEast = (url: string) => {
@@ -523,7 +528,15 @@ describe("WebGPU XYZ imagery", () => {
         );
       };
       await page.route("**/webgpu-fixtures/imagery/1.png?**", async (route) => {
-        if (southEast(route.request().url())) await held;
+        if (southEast(route.request().url())) {
+          attempts += 1;
+          if (attempts === 1) {
+            await route.fulfill({ status: 503 });
+            return;
+          }
+          retryArrived();
+          await held;
+        }
         if (new URL(route.request().url()).searchParams.get("x") === "0") {
           const response = await route.fetch({
             url: `${server.origin}/webgpu-fixtures/imagery/masked.png`,
@@ -533,11 +546,10 @@ describe("WebGPU XYZ imagery", () => {
           await route.continue();
         }
       });
-      const request = page.waitForRequest((req) => southEast(req.url()));
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0`,
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1`,
       );
-      await request;
+      await retried;
       await page.getByText("Imagery loading", { exact: true }).waitFor();
       const overview = await pixels(page);
       const ancestor = rgb(overview, 420, 340);
@@ -547,6 +559,7 @@ describe("WebGPU XYZ imagery", () => {
       releaseHeld();
       await page.getByText("Imagery z1", { exact: true }).waitFor();
       const detailed = await pixels(page);
+      expect(attempts).toBe(2);
       expect(rgb(detailed, 420, 340)).toEqual([20, 199, 233]);
       expect(rgb(detailed, 220, 340)).toEqual([64, 89, 115]);
       await page
