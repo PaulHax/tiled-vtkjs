@@ -17,7 +17,7 @@ import {
 } from "../../src/core/sceneCamera";
 import { sceneDirectionToEcef, sceneToEcef } from "../../src/core/sceneFrame";
 import { tileContaining } from "../../src/core/webMercator";
-import { EXAMPLE_DIST } from "./browserSession";
+import { EXAMPLE_DIST, FIXTURES } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
 /**
@@ -37,7 +37,10 @@ let browser: Browser;
 let server: StaticServer;
 
 beforeAll(async () => {
-  server = await startStaticServer({ "/": EXAMPLE_DIST });
+  server = await startStaticServer({
+    "/fixtures": FIXTURES,
+    "/": EXAMPLE_DIST,
+  });
   browser = await chromium.launch({ args: WEBGPU_ARGS });
 });
 
@@ -390,6 +393,118 @@ describe("WebGPU streamed meshes", () => {
       }
     },
   );
+});
+
+describe("WebGPU streamed points", () => {
+  it("draws and picks a reflected PCT1 cloud in a calibrated image viewport", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const pointCount = 25;
+    const origin = [6378137, -2000000, 1000000];
+    const points = Buffer.alloc(40 + pointCount * 15);
+    points.write("PCT1", 0, "ascii");
+    points.writeUInt32LE(pointCount, 4);
+    points.writeUInt32LE(1, 8);
+    origin.forEach((value, i) => points.writeDoubleLE(value, 16 + i * 8));
+    for (let i = 0; i < pointCount; i += 1) {
+      points.writeFloatLE(((i % 5) - 2) * 10, 40 + i * 12);
+      points.writeFloatLE((Math.floor(i / 5) - 2) * 10, 44 + i * 12);
+      const colors = 40 + pointCount * 12 + 3 * i;
+      points[colors] = 235;
+      points[colors + 1] = 0;
+      points[colors + 2] = 145;
+    }
+    try {
+      await page.route("**/point-fixture/hierarchy/0-0-0-0.json", (route) =>
+        route.fulfill({
+          json: {
+            nodes: {
+              "0-0-0-0": {
+                pointCount,
+                spacing: 10,
+                page: null,
+                children: [],
+                bounds: {
+                  min: [origin[0]! - 20, origin[1]! - 20, origin[2]],
+                  max: [origin[0]! + 20, origin[1]! + 20, origin[2]],
+                },
+              },
+            },
+          },
+        }),
+      );
+      await page.route("**/point-fixture/tile/0-0-0-0.bin", (route) =>
+        route.fulfill({
+          body: points,
+          contentType: "application/octet-stream",
+        }),
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=points&format=pct1`,
+      );
+      const ready = page.getByText("25 points", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error((await error.textContent()) ?? "Point load failed");
+      const image = await pixels(page);
+      const [r, g, b] = rgb(image, 230, 190);
+      expect(r).toBeGreaterThan(160);
+      expect(g).toBeLessThan(50);
+      expect(b).toBeGreaterThan(100);
+      const canvas = page.locator("#viewer canvas");
+      await canvas.click({ position: { x: 230, y: 190 } });
+      expect(await page.locator("#hit").textContent()).toBe("Point 15.00 m");
+      expect(isBackground(rgb(image, 230, 70))).toBe(true);
+      await canvas.click({ position: { x: 230, y: 70 } });
+      expect(await page.locator("#hit").textContent()).toBe("No surface");
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("draws and picks multi-page COPC loaded by a worker over HTTP ranges", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      let usedRange = false;
+      page.on("response", (response) => {
+        if (
+          response.url().endsWith("/fixtures/multipage.copc.laz") &&
+          response.status() === 206
+        )
+          usedRange = true;
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=points&format=copc`,
+      );
+      const ready = page.getByText(/^(2[5-9][0-9]{2}|3000) points$/);
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error((await error.textContent()) ?? "Point load failed");
+      expect(usedRange).toBe(true);
+      const image = await pixels(page);
+      const colors = new Set<string>();
+      for (let y = 141; y < 241; y += 4) {
+        for (let x = 180; x < 280; x += 4) {
+          colors.add(rgb(image, x, y).join(","));
+        }
+      }
+      expect(colors.size).toBeGreaterThan(30);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 230, y: 190 } });
+      const label = await page.locator("#hit").textContent();
+      const height = Number(label?.match(/^Point ([0-9.]+) m$/)?.[1]);
+      expect(height).toBeGreaterThan(17);
+      expect(height).toBeLessThan(21);
+    } finally {
+      await page.close();
+    }
+  });
 });
 
 describe("WebGPU decoded terrain", () => {

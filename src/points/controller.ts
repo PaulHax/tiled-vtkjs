@@ -10,17 +10,13 @@
  * selection debounce, and runs one selection pass whenever any of them moves.
  */
 
+import { modelFrameOf, type ModelFrame } from "../core/camera";
 import {
-  copyCameraView,
-  modelFrameOf,
-  prepareView,
-  sameCameraView,
-  usableView,
-  viewInModelFrame,
-  type CameraView,
-  type ModelFrame,
-  type PreparedView,
-} from "../core/camera";
+  copySelectionCamera,
+  sameSelectionCamera,
+  usableSelectionCamera,
+  type SelectionCamera,
+} from "../core/selectionCamera";
 import {
   resourcePolicyError,
   reuseMemoryResult,
@@ -71,6 +67,8 @@ import {
   selectPoints,
   type Hierarchy,
   type HierarchyEntry,
+  preparePointView,
+  type PreparedPointView,
   type PointSelection,
 } from "./pointSelection";
 import { pointCapacity } from "./pointQuality";
@@ -366,7 +364,7 @@ export type LodController = {
    * (not a similarity), camera updates are held and the last good view stays
    * in force.
    */
-  setCamera(view: CameraView): void;
+  setCamera(view: SelectionCamera): void;
   /**
    * The transform the tiles draw under (the host actor's model/user matrix),
    * or null for identity. The controller's frustum/SSE math needs a
@@ -446,7 +444,7 @@ export type LodController = {
    * caller its fallback is authorized.
    */
   pickPoint(
-    view: CameraView,
+    view: SelectionCamera,
     cursorXCssPx: number,
     cursorYCssPx: number,
   ): PointPickResult | null;
@@ -570,10 +568,10 @@ export const createLodController = (
       : INITIAL_AUTO_DIAMETER_CSS_PX;
   let active = options.active ?? true;
   /** The camera in the tiles' local frame: what all selection math reads. */
-  let view: PreparedView | null = null;
+  let view: PreparedPointView | null = null;
   /** The camera as the host supplied it, kept to re-derive `view` when the
    * model matrix changes. */
-  let worldView: CameraView | null = null;
+  let worldView: SelectionCamera | null = null;
   /**
    * The model transform tiles draw under, resolved once per change: the
    * matrix as applied (for the no-op guard), the frame (inverse + uniform
@@ -1056,9 +1054,7 @@ export const createLodController = (
   /** Adopt the local restatement of the stored world camera, if usable. */
   const applyWorldView = (): void => {
     if (worldView === null || !modelMatrixUsable) return;
-    view = prepareView(
-      modelFrame ? viewInModelFrame(worldView, modelFrame) : worldView,
-    );
+    view = preparePointView(worldView, modelFrame);
     if (active) requestSelection();
   };
 
@@ -1077,11 +1073,12 @@ export const createLodController = (
     },
     trimCache: (bytes) => residency.trimCache(bytes),
     setCamera(nextView) {
-      if (disposed || !usableView(nextView)) return;
+      if (disposed || !usableSelectionCamera(nextView)) return;
       // Hosts feed the camera on every render, so an unchanged view is a
       // no-op rather than a reason to rerun selection.
-      if (worldView !== null && sameCameraView(worldView, nextView)) return;
-      worldView = copyCameraView(nextView);
+      if (worldView !== null && sameSelectionCamera(worldView, nextView))
+        return;
+      worldView = copySelectionCamera(nextView);
       applyWorldView();
     },
 
@@ -1300,11 +1297,8 @@ export const createLodController = (
     },
 
     pickPoint(pickView, cursorXCssPx, cursorYCssPx) {
-      if (disposed || !active || !usableView(pickView)) return null;
+      if (disposed || !active || !usableSelectionCamera(pickView)) return null;
       if (!modelMatrixUsable) return null;
-      const localView = modelFrame
-        ? viewInModelFrame(pickView, modelFrame)
-        : pickView;
       const pickTiles: PickTile[] = [];
       for (const { keyString, tile, pointCount } of presentedTiles()) {
         if (pointCount === 0) continue;
@@ -1316,10 +1310,11 @@ export const createLodController = (
         });
       }
       const result = pickPointInTiles(
-        localView,
+        pickView,
         cursorXCssPx,
         cursorYCssPx,
         pickTiles,
+        modelFrame,
       );
       // The sweep solved on the model-local ray; hand the answer back in the
       // caller's world coordinates through the same matrix.
