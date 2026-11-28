@@ -4,6 +4,12 @@ import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
 import { RASTER_GRID_SIDE, type RasterImage } from "../core/rasterImagery";
 import type { FrameContext, RenderLayer } from "../core/renderLayer";
+import {
+  layoutSurfaceClips,
+  prepareFootprints,
+  type SurfaceClipLayout,
+  type SurfaceFootprint,
+} from "../core/surfaceClipping";
 import { pickSurface, type SurfaceHit } from "../core/surfacePicking";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
 import type {
@@ -60,6 +66,8 @@ export type SurfaceLayer = RenderLayer & {
     entries: readonly SurfaceEntry[],
     images?: readonly (readonly RasterImage[])[],
   ): void;
+  /** Replace the terrain exclusions with the footprints of the meshes being drawn. */
+  setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
   capacityBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
@@ -150,6 +158,16 @@ export const createSurfaceLayer = (
   let wanted: readonly SurfaceEntry[] = [];
   let images: readonly (readonly RasterImage[])[] = [];
   let presented: SurfacePresentation | null = null;
+  let footprints = prepareFootprints([]);
+  let clipLayout:
+    | {
+        source: typeof footprints;
+        keys: readonly string[];
+        data: SurfaceClipLayout;
+      }
+    | undefined;
+  let clipBuffer: { buffer: GPUBuffer; lease: MemoryLease } | undefined;
+  let uploadedClips: SurfaceClipLayout | undefined;
   let refinements: ReadonlyMap<string, Refinement> = new Map();
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
   const floats = new Float32Array(records);
@@ -172,9 +190,83 @@ export const createSurfaceLayer = (
     page.lease.release();
   };
 
+  const releaseClipBuffer = () => {
+    clipBuffer?.buffer.destroy();
+    clipBuffer?.lease.release();
+    clipBuffer = undefined;
+    uploadedClips = undefined;
+  };
+
+  const updateClips = (device: GPUDevice, entries: readonly SurfaceEntry[]) => {
+    if (!footprints.length) {
+      releaseClipBuffer();
+      clipLayout = undefined;
+      return;
+    }
+    const tiles = entries.map(({ patch }) => patch.tile);
+    const keys = tiles.map(tileKey);
+    if (
+      !clipLayout ||
+      clipLayout.source !== footprints ||
+      keys.length !== clipLayout.keys.length ||
+      keys.some((key, index) => key !== clipLayout!.keys[index])
+    ) {
+      clipLayout = {
+        source: footprints,
+        keys,
+        data: layoutSurfaceClips(footprints, tiles),
+      };
+    }
+    const data = clipLayout.data;
+    const bytes = data.records.byteLength;
+    if (!bytes) {
+      releaseClipBuffer();
+      return;
+    }
+    if (
+      bytes >
+      Math.min(
+        device.limits.maxStorageBufferBindingSize,
+        device.limits.maxBufferSize,
+      )
+    ) {
+      throw new RangeError(
+        "Terrain footprints exceed the device's storage buffer limit",
+      );
+    }
+    if ((clipBuffer?.buffer.size ?? 0) < bytes) {
+      releaseClipBuffer();
+      let lease: MemoryLease;
+      try {
+        lease = memory.reserveRenderer(bytes);
+      } catch (error) {
+        if (resourcePolicyError(error)) return;
+        throw error;
+      }
+      try {
+        clipBuffer = {
+          lease,
+          buffer: device.createBuffer({
+            label: "terrain footprint edges",
+            size: bytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          }),
+        };
+      } catch (error) {
+        lease.release();
+        throw error;
+      }
+    }
+    if (clipBuffer && uploadedClips !== data) {
+      device.queue.writeBuffer(clipBuffer.buffer, 0, data.records);
+      uploadedClips = data;
+    }
+  };
+
   const release = () => {
     mapper.setDrawState(null);
     presented = null;
+    releaseClipBuffer();
     refinements = new Map();
     for (const raster of rasterPages) raster.release();
     releasePage(replacementPage);
@@ -295,6 +387,9 @@ export const createSurfaceLayer = (
       wanted = entries;
       images = rasterImages;
     },
+    setClipFootprints(next) {
+      footprints = prepareFootprints(next);
+    },
     capacityBytes: () => capacityBytes,
     presentedFrame: () => presented,
     pick(cssX, cssY) {
@@ -304,6 +399,7 @@ export const createSurfaceLayer = (
         presented.entries.map(({ patch }) => patch),
         cssX,
         cssY,
+        uploadedClips,
       );
     },
     prepare() {
@@ -445,6 +541,13 @@ export const createSurfaceLayer = (
           rasterTile: coarsest,
         });
       }
+      updateClips(page.device, drawn);
+      drawn.forEach(({ patch }, index) => {
+        const range = uploadedClips?.ranges.get(tileKey(patch.tile));
+        const base = (index * PATCH_RECORD_BYTES) / 4;
+        words[base + 17] = range?.[0] ?? 0;
+        words[base + 18] = range?.[1] ?? 0;
+      });
       page.device.queue.writeBuffer(
         page.patches,
         0,
@@ -457,6 +560,7 @@ export const createSurfaceLayer = (
         patches: page.patches,
         positions: page.positions,
         uvs: page.uvs,
+        clipping: clipBuffer?.buffer,
         instanceCount: drawn.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
@@ -473,7 +577,10 @@ export const createSurfaceLayer = (
         (bytes, page) =>
           bytes +
           (page ? page.positions.size + page.uvs.size + page.patches.size : 0),
-        rasterPages.reduce((bytes, page) => bytes + page.residentBytes(), 0),
+        rasterPages.reduce(
+          (bytes, page) => bytes + page.residentBytes(),
+          clipBuffer?.buffer.size ?? 0,
+        ),
       ),
     releaseGraphicsResources: release,
     dispose() {

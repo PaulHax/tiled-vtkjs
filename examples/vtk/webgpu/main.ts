@@ -23,6 +23,7 @@ import {
   tileRectangle,
   type SceneCamera,
   type SurfaceEntry,
+  type SurfaceFootprint,
   type SurfaceGeometrySource,
   type SurfacePatch,
   type TileId,
@@ -55,6 +56,7 @@ const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
 const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showTerrain = scenario === "terrain";
+const showTerrainClip = showTerrain && params.get("clip") === "1";
 const terrainNavigation = showTerrain && params.get("navigation") === "1";
 const showOverlay = showRaster && params.get("overlay") === "1";
 const rasterZoom = Number(params.get("rasterZoom") ?? 1);
@@ -295,17 +297,22 @@ if (
 
 const frame = sceneFrame();
 const terrainZoom = 16;
+const clipTerrainButton =
+  document.querySelector<HTMLButtonElement>("#clip-terrain")!;
+let clipTerrain = false;
 const terrainCamera = showTerrain
   ? (() => {
+      const clipsDateLine = showTerrainClip && params.get("dateLine") === "1";
       const tile = tileContaining(
-        frame.origin.longitude,
-        frame.origin.latitude,
+        clipsDateLine ? Math.PI : frame.origin.longitude,
+        clipsDateLine ? 0 : frame.origin.latitude,
         terrainZoom,
       );
       const bounds = tileRectangle(tile);
       const center = {
-        longitude:
-          params.get("dem") === "seam"
+        longitude: clipsDateLine
+          ? Math.PI
+          : params.get("dem") === "seam"
             ? bounds.west
             : (bounds.west + bounds.east) / 2,
         latitude: mercatorYToLatitude((tile.y + 0.5) / 2 ** tile.z),
@@ -318,6 +325,30 @@ const terrainCamera = showTerrain
           latitude: center.latitude + n / WGS84_A,
           height: Number(params.get("markerHeight") ?? 10),
         });
+      if (showTerrainClip) {
+        const ring = (extent: number): SurfaceFootprint["rings"][number] => {
+          const corners = [
+            [-extent, -extent],
+            [extent, -extent],
+            [extent, extent],
+            [-extent, extent],
+            [-extent, -extent],
+          ] as const;
+          return corners.map(([e, n]) => [
+            center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
+            center.latitude + n / WGS84_A,
+          ]);
+        };
+        const footprint: SurfaceFootprint = {
+          rings: [ring(clipsDateLine ? 6 : 5), ring(1.2)],
+        };
+        clipTerrainButton.hidden = false;
+        clipTerrainButton.addEventListener("click", () => {
+          clipTerrain = !clipTerrain;
+          layer.setClipFootprints(clipTerrain ? [footprint] : []);
+          schedulePaint();
+        });
+      }
       addStockQuad(
         [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
         BLUE,
@@ -691,6 +722,11 @@ const paint = () => {
         if (terrainNavigation || rasterNavigation) status.style.top = "1.75rem";
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
         status.hidden = false;
+      }
+      if (showTerrainClip) {
+        clipTerrainButton.textContent = clipTerrain
+          ? "Restore terrain"
+          : "Clip terrain";
       }
       if (showTerrain) {
         const status =
