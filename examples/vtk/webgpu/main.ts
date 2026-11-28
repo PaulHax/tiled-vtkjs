@@ -305,7 +305,7 @@ const globe = () =>
     Number(params.get("lat") ?? 37.7749),
     Number(params.get("alt") ?? 2e7),
   );
-const navigationCamera =
+const navigation =
   showNavigation || scenario === "globe"
     ? installGlobeNavigation({
         container,
@@ -316,7 +316,20 @@ const navigationCamera =
         beginInteraction: host.beginInteraction,
         endInteraction: host.endInteraction,
       })
-    : globe;
+    : undefined;
+const navigationControls = document.querySelector<HTMLElement>(
+  "#navigation-controls",
+)!;
+if (showNavigation && navigation) {
+  navigationControls.hidden = false;
+  const site = { center: geodeticToScene(frame, frame.origin), radius: 50 };
+  document
+    .querySelector("#fly-site")
+    ?.addEventListener("click", () => navigation.flyTo(site));
+  document
+    .querySelector("#fit-site")
+    ?.addEventListener("click", () => navigation.fit(site));
+}
 const calibratedGlobe = () => {
   const globe = globeCamera(frame, 0, 0, 1e6);
   const target: Vec3 = [
@@ -549,7 +562,7 @@ const prepare = (): Prepared => {
       report: {},
     };
   }
-  return { camera: navigationCamera(), entries: [], report: {} };
+  return { camera: navigation?.camera() ?? globe(), entries: [], report: {} };
 };
 
 const resetDeviceButton =
