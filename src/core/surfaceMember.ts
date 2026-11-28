@@ -1,5 +1,10 @@
 import { createLruCache } from "./lru";
 import { distanceToBox } from "./orientedBox";
+import {
+  createRasterImagery,
+  type RasterImage,
+  type RasterSource,
+} from "./rasterImagery";
 import type { RequestStage } from "./requestAdmission";
 import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
 import type { SceneFrame } from "./sceneFrame";
@@ -33,6 +38,7 @@ export type SurfaceMemberOptions = Omit<SurfaceSelectionOptions, "patch"> & {
   readonly frame: SceneFrame;
   readonly geometry?: PatchOptions;
   readonly source?: SurfaceGeometrySource;
+  readonly rasterLayers?: readonly RasterSource[];
   readonly cacheBytes?: number;
   /** Renderer demand for the layer's current page layout. */
   readonly rendererBytes: number;
@@ -65,10 +71,18 @@ const covers = (
   });
 };
 
+export type SurfaceDrawSet = SurfaceSelection & {
+  readonly rasterLayers?: readonly (readonly RasterImage[])[];
+  readonly rasterPending?: boolean;
+};
+
 export const createSurfaceMember = (
   context: SceneStreamedMemberContext,
   options: SurfaceMemberOptions,
-): SceneStreamedMember<SurfaceSelection> => {
+): SceneStreamedMember<SurfaceDrawSet> => {
+  const imagery = (options.rasterLayers ?? []).map((source) =>
+    createRasterImagery(context, source),
+  );
   const geometry = createLruCache<string, SurfacePatch>({
     maxBytes: options.cacheBytes ?? 32 * 1024 * 1024,
   });
@@ -166,6 +180,7 @@ export const createSurfaceMember = (
         rootError = 0;
         selectedFor = undefined;
         if (requests) readSourceCut([]);
+        for (const layer of imagery) layer.update([]);
       }
     },
     prepareFrame() {
@@ -198,6 +213,7 @@ export const createSurfaceMember = (
           patch: patchFor,
         });
       }
+      for (const layer of imagery) layer.update(selection.drawn, camera);
       if (source ? demanded.size > 0 : selection.drawn.length > 0) {
         const root = nodeFor(ROOT);
         rootError = projectedErrorCssPx(
@@ -209,24 +225,43 @@ export const createSurfaceMember = (
         rootError = 0;
       }
     },
-    drawSet: () => selection,
+    drawSet: () =>
+      imagery.length
+        ? {
+            ...selection,
+            rasterLayers: imagery.map((layer) => layer.images()),
+            rasterPending: imagery.some((layer) => layer.work().operations > 0),
+          }
+        : selection,
     governorInputs() {
       const importance =
         rootError > 0 ? importanceFromRootSseCssPx(rootError, cutoff) : CULLED;
       const pageBytes = rootError > 0 ? options.rendererBytes : 0;
       const counts = requests?.counts();
+      const rasterWork = imagery.reduce(
+        (total, layer) => {
+          const work = layer.work();
+          return {
+            operations: total.operations + work.operations,
+            progressSerial: total.progressSerial + work.progressSerial,
+            physical: total.physical + work.physical,
+          };
+        },
+        { operations: 0, progressSerial: 0, physical: 0 },
+      );
       return {
         projectedImportance: importance,
         qualityDemand: rootError > cutoff ? 1 : 0,
         memoryDemand: { minimumBytes: pageBytes, desiredBytes: pageBytes },
         residentBytes: 0,
         work: {
-          operations: counts
-            ? counts.queued + counts.retrying + counts.wantedReading
-            : 0,
-          progressSerial: progress,
+          operations:
+            (counts
+              ? counts.queued + counts.retrying + counts.wantedReading
+              : 0) + rasterWork.operations,
+          progressSerial: progress + rasterWork.progressSerial,
         },
-        physicalTileOperations: counts?.physical ?? 0,
+        physicalTileOperations: (counts?.physical ?? 0) + rasterWork.physical,
         physicalHierarchyOperations: 0,
       };
     },
@@ -240,6 +275,7 @@ export const createSurfaceMember = (
       camera = selectedFor = undefined;
       selection = EMPTY;
       requests?.dispose();
+      for (const layer of imagery) layer.dispose();
       resident.clear();
       geometry.clear();
       demanded.clear();
