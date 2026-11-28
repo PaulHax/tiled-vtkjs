@@ -1,5 +1,10 @@
 import { createLruCache } from "./lru";
 import { distanceToBox } from "./orientedBox";
+import {
+  createRasterImagery,
+  type RasterImage,
+  type RasterSource,
+} from "./rasterImagery";
 import type { RequestStage } from "./requestAdmission";
 import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
 import type { SceneFrame } from "./sceneFrame";
@@ -33,6 +38,7 @@ export type SurfaceMemberOptions = Omit<SurfaceSelectionOptions, "patch"> & {
   readonly frame: SceneFrame;
   readonly geometry?: PatchOptions;
   readonly source?: SurfaceGeometrySource;
+  readonly raster?: RasterSource;
   readonly cacheBytes?: number;
   /** Renderer demand for the layer's current page layout. */
   readonly rendererBytes: number;
@@ -65,10 +71,16 @@ const covers = (
   });
 };
 
+export type SurfaceDrawSet = SurfaceSelection & {
+  readonly raster?: readonly RasterImage[];
+};
+
 export const createSurfaceMember = (
   context: SceneStreamedMemberContext,
   options: SurfaceMemberOptions,
-): SceneStreamedMember<SurfaceSelection> => {
+): SceneStreamedMember<SurfaceDrawSet> => {
+  const imagery =
+    options.raster && createRasterImagery(context, options.raster);
   const geometry = createLruCache<string, SurfacePatch>({
     maxBytes: options.cacheBytes ?? 32 * 1024 * 1024,
   });
@@ -166,6 +178,7 @@ export const createSurfaceMember = (
         rootError = 0;
         selectedFor = undefined;
         if (requests) readSourceCut([]);
+        imagery?.update([]);
       }
     },
     prepareFrame() {
@@ -198,6 +211,7 @@ export const createSurfaceMember = (
           patch: patchFor,
         });
       }
+      imagery?.update(selection.drawn.map(({ tile }) => tile));
       if (source ? demanded.size > 0 : selection.drawn.length > 0) {
         const root = nodeFor(ROOT);
         rootError = projectedErrorCssPx(
@@ -209,24 +223,28 @@ export const createSurfaceMember = (
         rootError = 0;
       }
     },
-    drawSet: () => selection,
+    drawSet: () =>
+      imagery ? { ...selection, raster: imagery.images() } : selection,
     governorInputs() {
       const importance =
         rootError > 0 ? importanceFromRootSseCssPx(rootError, cutoff) : CULLED;
       const pageBytes = rootError > 0 ? options.rendererBytes : 0;
       const counts = requests?.counts();
+      const rasterWork = imagery?.work();
       return {
         projectedImportance: importance,
         qualityDemand: rootError > cutoff ? 1 : 0,
         memoryDemand: { minimumBytes: pageBytes, desiredBytes: pageBytes },
         residentBytes: 0,
         work: {
-          operations: counts
-            ? counts.queued + counts.retrying + counts.wantedReading
-            : 0,
-          progressSerial: progress,
+          operations:
+            (counts
+              ? counts.queued + counts.retrying + counts.wantedReading
+              : 0) + (rasterWork?.operations ?? 0),
+          progressSerial: progress + (rasterWork?.progressSerial ?? 0),
         },
-        physicalTileOperations: counts?.physical ?? 0,
+        physicalTileOperations:
+          (counts?.physical ?? 0) + (rasterWork?.physical ?? 0),
         physicalHierarchyOperations: 0,
       };
     },
@@ -240,6 +258,7 @@ export const createSurfaceMember = (
       camera = selectedFor = undefined;
       selection = EMPTY;
       requests?.dispose();
+      imagery?.dispose();
       resident.clear();
       geometry.clear();
       demanded.clear();

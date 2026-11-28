@@ -2,6 +2,7 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
 import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
+import type { RasterImage } from "../core/rasterImagery";
 import type { FrameContext, RenderLayer } from "../core/renderLayer";
 import { pickSurface, type SurfaceHit } from "../core/surfacePicking";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
@@ -10,7 +11,8 @@ import type {
   SubmissionScheduler,
 } from "../core/submissionScheduler";
 import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
-import { tileKey } from "../core/webMercator";
+import { tileKey, type TileId } from "../core/webMercator";
+import { createRasterPage, type RasterPageOptions } from "./rasterPage";
 import {
   newSurfaceMapper,
   PATCH_RECORD_BYTES,
@@ -44,19 +46,25 @@ export type SurfaceLayerOptions = {
   /** Patch slots in the vertex pool. */
   readonly capacity: number;
   readonly capMode?: "stretch" | "flat";
+  readonly raster?: RasterPageOptions;
   readonly capColor?: Rgba;
 };
 
 export type SurfaceLayer = RenderLayer & {
-  setEntries(entries: readonly SurfaceEntry[]): void;
+  setEntries(
+    entries: readonly SurfaceEntry[],
+    images?: readonly RasterImage[],
+  ): void;
   capacityBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
 };
 
+type PresentedSurfaceEntry = SurfaceEntry & { readonly rasterTile?: TileId };
+
 export type SurfacePresentation = FrameContext & {
   /** Exact entries and geometry revisions submitted with this frame's camera. */
-  readonly entries: readonly SurfaceEntry[];
+  readonly entries: readonly PresentedSurfaceEntry[];
 };
 
 type Resident = {
@@ -122,9 +130,13 @@ export const createSurfaceLayer = (
   options.renderer.addActor(actor);
   const vertices = patchVertexCount(options.segments);
   const memory = options.memory.createOwner();
+  const raster =
+    options.raster &&
+    createRasterPage(options.raster, options.memory, options.submissions);
   let activePage: SurfacePage | undefined;
   let replacementPage: SurfacePage | undefined;
   let wanted: readonly SurfaceEntry[] = [];
+  let images: readonly RasterImage[] = [];
   let presented: SurfacePresentation | null = null;
   let refinements: ReadonlyMap<string, Refinement> = new Map();
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
@@ -148,6 +160,7 @@ export const createSurfaceLayer = (
     mapper.setDrawState(null);
     presented = null;
     refinements = new Map();
+    raster?.release();
     releasePage(replacementPage);
     releasePage(activePage);
     replacementPage = activePage = undefined;
@@ -262,8 +275,9 @@ export const createSurfaceLayer = (
 
   return {
     pass: "ground",
-    setEntries(entries) {
+    setEntries(entries, rasterImages = []) {
       wanted = entries;
+      images = rasterImages;
     },
     capacityBytes: () => capacityBytes,
     presentedFrame: () => presented,
@@ -286,6 +300,7 @@ export const createSurfaceLayer = (
       if (activePage && activePage.device !== device) release();
       activePage ??= allocatePage(device);
       if (!activePage) return;
+      raster?.prepare(device, images);
 
       const ids = new Set(wanted.map((entry) => entry.id));
       refinements = refinementsOf(presented?.entries ?? [], wanted, ids);
@@ -341,7 +356,7 @@ export const createSurfaceLayer = (
         }
       }
       const page = activePage;
-      const drawn: SurfaceEntry[] = [];
+      const drawn: PresentedSurfaceEntry[] = [];
       const pendingChildren = new Set<string>();
       const parents: SurfaceEntry[] = [];
       for (const { parent, children } of replacementPage
@@ -372,7 +387,18 @@ export const createSurfaceLayer = (
         floats[base + 12] = entry.split;
         floats[base + 13] = entry.checks;
         words[base + 16] = resident.slot * vertices;
-        drawn.push({ ...entry, patch: resident.uploaded });
+        const sample = raster?.sample(resident.uploaded.tile);
+        words[base + 17] = sample ? sample.slot + 1 : 0;
+        if (sample) {
+          floats[base + 20] = sample.u;
+          floats[base + 21] = sample.v;
+          floats[base + 22] = sample.scale;
+        }
+        drawn.push({
+          ...entry,
+          patch: resident.uploaded,
+          rasterTile: sample?.tile,
+        });
       }
       page.device.queue.writeBuffer(
         page.patches,
@@ -389,7 +415,8 @@ export const createSurfaceLayer = (
         instanceCount: drawn.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
-        capMode: options.capMode ?? "stretch",
+        capMode: options.capMode ?? "flat",
+        rasterTexture: raster?.texture(),
         capColor: options.capColor ?? [0.85, 0.88, 0.92, 1],
       };
       mapper.setDrawState(state);
@@ -399,7 +426,7 @@ export const createSurfaceLayer = (
         (bytes, page) =>
           bytes +
           (page ? page.positions.size + page.uvs.size + page.patches.size : 0),
-        0,
+        raster?.residentBytes() ?? 0,
       ),
     releaseGraphicsResources: release,
     dispose() {
@@ -407,6 +434,7 @@ export const createSurfaceLayer = (
       options.renderer.removeActor(actor);
       actor.delete();
       mapper.delete();
+      raster?.dispose();
       memory.close();
     },
   };

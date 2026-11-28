@@ -56,6 +56,11 @@ const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
+const showRaster = scenario === "raster";
+const rasterZoom = Number(params.get("rasterZoom") ?? 1);
+const rasterTileSize = 128;
+const rasterCapacity = 16;
+const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
 const schedulePaint = () => {
@@ -79,7 +84,7 @@ const host = createSceneHost({
   memory,
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
-  scheduleRender: streamedSurface ? schedulePaint : undefined,
+  scheduleRender: streamedSurface || showRaster ? schedulePaint : undefined,
 });
 const surfaceLayerOptions = {
   memory: host.memory,
@@ -91,10 +96,13 @@ const surfaceLayerOptions = {
     ? Number(params.get("slots") ?? 5)
     : scenario === "budget" || sharedMemory
       ? 4
-      : streamedSurface
+      : streamedSurface || showRaster
         ? 5
         : 1024,
-  capMode: params.get("cap") === "flat" ? "flat" : "stretch",
+  capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
+  raster: showRaster
+    ? { tileSize: rasterTileSize, capacity: rasterCapacity }
+    : undefined,
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
 const secondLayer = sharedMemory
@@ -312,6 +320,18 @@ const surface = manualSurface
       geometry: { segments: SEGMENTS, dataError: fixtureDataError },
       maximumPatches: surfaceLayerOptions.capacity,
       rendererBytes: layer.capacityBytes(),
+      ...(showRaster
+        ? {
+            maximumZoom: rasterZoom,
+            maximumErrorCssPx: 0.01,
+            raster: {
+              template: "../webgpu-fixtures/imagery/{z}.png?x={x}&y={y}",
+              tileSize: rasterTileSize,
+              maxZoom: rasterZoom,
+              maximumTiles: rasterCapacity,
+            },
+          }
+        : {}),
       ...(streamedSurface
         ? { source: fixtureSource, maximumZoom: 1, maximumErrorCssPx: 0.01 }
         : {}),
@@ -327,23 +347,26 @@ if (surface) {
   host.addMember(
     surface,
     layer,
-    ({ drawn }) => {
+    ({ drawn, raster }) => {
       layer.setEntries(
         drawn.map((patch) => {
-          const color = streamedSurface
-            ? patch.tile.z === 0
-              ? RED
-              : BLUE
-            : tileColor(patch.tile);
+          const color = showRaster
+            ? RASTER_BACKGROUND
+            : streamedSurface
+              ? patch.tile.z === 0
+                ? RED
+                : BLUE
+              : tileColor(patch.tile);
           return {
             id: tileKey(patch.tile),
             patch,
             colorA: color,
             colorB: color,
             split: 1,
-            checks: streamedSurface ? 0 : 4,
+            checks: streamedSurface || showRaster ? 0 : 4,
           };
         }),
+        raster,
       );
     },
     { id: "surface", qualityManaged: true },
@@ -501,6 +524,22 @@ const paint = () => {
         );
         status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
         status.hidden = false;
+      }
+      if (showRaster) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        const entries = layer.presentedFrame()?.entries ?? [];
+        const someImage = entries.some(
+          ({ rasterTile }) => rasterTile !== undefined,
+        );
+        if (someImage) {
+          status.value = entries.every(
+            ({ rasterTile }) => rasterTile?.z === rasterZoom,
+          )
+            ? `Imagery z${rasterZoom}`
+            : "Imagery loading";
+          status.hidden = false;
+        }
       }
       if (streamedSurface) {
         const status =

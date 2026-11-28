@@ -162,6 +162,82 @@ describe("WebGPU calibrated camera", () => {
   });
 });
 
+describe("WebGPU XYZ imagery", () => {
+  it("orients an asymmetric image on an ellipsoid", async () => {
+    const page = await open(
+      "scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0",
+    );
+    try {
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const image = await pixels(page);
+      const expected = [
+        [290, 210, [224, 44, 24]],
+        [350, 210, [36, 184, 94]],
+        [290, 270, [140, 37, 213]],
+        [350, 270, [233, 168, 20]],
+      ] as const;
+      for (const [x, y, color] of expected) {
+        rgb(image, x, y).forEach((channel, i) => {
+          expect(Math.abs(channel - color[i]!)).toBeLessThanOrEqual(3);
+        });
+      }
+      expect(isBackground(rgb(image, 20, 20))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("draws a cropped ancestor while a child loads and blends a transparent tile", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let releaseHeld!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseHeld = resolve;
+    });
+    try {
+      const southEast = (url: string) => {
+        const tile = new URL(url);
+        return (
+          tile.pathname.endsWith("/imagery/1.png") &&
+          tile.searchParams.get("x") === "1" &&
+          tile.searchParams.get("y") === "1"
+        );
+      };
+      await page.route("**/webgpu-fixtures/imagery/1.png?**", async (route) => {
+        if (southEast(route.request().url())) await held;
+        if (new URL(route.request().url()).searchParams.get("x") === "0") {
+          const response = await route.fetch({
+            url: `${server.origin}/webgpu-fixtures/imagery/masked.png`,
+          });
+          await route.fulfill({ response });
+        } else {
+          await route.continue();
+        }
+      });
+      const request = page.waitForRequest((req) => southEast(req.url()));
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1`,
+      );
+      await request;
+      await page.getByText("Imagery loading", { exact: true }).waitFor();
+      const overview = await pixels(page);
+      const ancestor = rgb(overview, 420, 340);
+      expect(ancestor[0]).toBeGreaterThan(180);
+      expect(ancestor[1]).toBeGreaterThan(130);
+      expect(ancestor[2]).toBeLessThan(60);
+      releaseHeld();
+      await page.getByText("Imagery z1", { exact: true }).waitFor();
+      const detailed = await pixels(page);
+      expect(rgb(detailed, 420, 340)).toEqual([20, 199, 233]);
+      expect(rgb(detailed, 220, 340)).toEqual([64, 89, 115]);
+    } finally {
+      releaseHeld();
+      await page.close();
+    }
+  });
+});
+
 describe("WebGPU globe navigation", () => {
   it("keeps the grabbed point under the cursor during a pan", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=160000");
