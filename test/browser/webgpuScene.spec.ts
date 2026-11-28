@@ -207,6 +207,29 @@ describe("WebGPU surface coverage", () => {
     }
   });
 
+  it("keeps the same visible mesh when a coarse DEM has no finer samples", async () => {
+    const query = "scenario=source-limit&alt=1000";
+    const base = await open(`${query}&dataError=0`);
+    const coarse = await open(`${query}&dataError=100`);
+    try {
+      await Promise.all([settled(base), settled(coarse)]);
+      const reference = await pixels(base);
+      const actual = await pixels(coarse);
+      for (const [x, y] of [
+        [150, 125],
+        [250, 275],
+        [420, 360],
+        [480, 200],
+      ] as const) {
+        const expected = rgb(reference, x, y);
+        expect(isBackground(expected)).toBe(false);
+        expect(rgb(actual, x, y), `pixel ${x}, ${y}`).toEqual(expected);
+      }
+    } finally {
+      await Promise.all([base.close(), coarse.close()]);
+    }
+  });
+
   it("draws revised geometry for a patch that keeps the same ID", async () => {
     const page = await open("scenario=replacement");
     try {

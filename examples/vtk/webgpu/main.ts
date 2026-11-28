@@ -39,6 +39,7 @@ const RED = [0.9, 0.1, 0.1, 1] as const;
 const BLUE = [0.1, 0.2, 0.9, 1] as const;
 
 const params = new URLSearchParams(window.location.search);
+const fixtureDataError = Number(params.get("dataError") ?? 0);
 const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const host = createSceneHost({ container });
@@ -178,7 +179,10 @@ const patchFor = (tile: TileId) => {
   if (!patch)
     cache.set(
       key,
-      (patch = tessellatePatch(frame, tile, { segments: SEGMENTS })),
+      (patch = tessellatePatch(frame, tile, {
+        segments: SEGMENTS,
+        dataError: fixtureDataError,
+      })),
     );
   return patch;
 };
@@ -238,6 +242,9 @@ const prepare = (): Prepared => {
     patch: patchFor,
     ...(scenario === "budget"
       ? { maximumPatches: 4, maximumZoom: 10, maximumErrorCssPx: 0.000001 }
+      : {}),
+    ...(scenario === "source-limit"
+      ? { maximumDataZoom: 0, maximumZoom: 14 }
       : {}),
   });
   return {
