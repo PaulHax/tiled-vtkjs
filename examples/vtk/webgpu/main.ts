@@ -14,7 +14,7 @@ import {
   tessellatePatch,
   type SurfacePatch,
 } from "../../../src/core/surfacePatch";
-import { selectSurfacePatches } from "../../../src/core/surfaceSelection";
+import { createSurfaceMember } from "../../../src/core/surfaceMember";
 import {
   mercatorYToLatitude,
   tileChildren,
@@ -67,11 +67,9 @@ const surfaceLayerOptions = {
   capMode: params.get("cap") === "flat" ? "flat" : "stretch",
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
-host.addLayer(layer);
 const secondLayer = sharedMemory
   ? createSurfaceLayer(surfaceLayerOptions)
   : undefined;
-if (secondLayer) host.addLayer(secondLayer);
 
 const hashNumber = (name: string, fallback: number) => {
   const value = Number(
@@ -205,6 +203,55 @@ if (coverageTransition) {
 }
 
 const frame = sceneFrame();
+const manualSurface = new Set([
+  "calibrated",
+  "coverage-transition",
+  "depth",
+  "precision",
+  "replacement",
+  "shared-memory",
+]).has(scenario);
+const surface = manualSurface
+  ? undefined
+  : createSurfaceMember({
+      frame,
+      geometry: { segments: SEGMENTS, dataError: fixtureDataError },
+      maximumPatches: surfaceLayerOptions.capacity,
+      rendererBytes: layer.capacityBytes(),
+      ...(scenario === "budget"
+        ? { maximumZoom: 10, maximumErrorCssPx: 0.000001 }
+        : {}),
+      ...(scenario === "source-limit"
+        ? { maximumDataZoom: 0, maximumZoom: 14 }
+        : {}),
+    });
+
+if (surface) {
+  host.addMember(
+    surface,
+    layer,
+    ({ drawn }) => {
+      layer.setEntries(
+        drawn.map((patch) => {
+          const color = tileColor(patch.tile);
+          return {
+            id: tileKey(patch.tile),
+            patch,
+            colorA: color,
+            colorB: color,
+            split: 1,
+            checks: 4,
+          };
+        }),
+      );
+    },
+    { id: "surface", qualityManaged: true },
+  );
+} else {
+  host.addLayer(layer);
+}
+if (secondLayer) host.addLayer(secondLayer);
+
 const cache = new Map<string, SurfacePatch>();
 const patchFor = (tile: TileId) => {
   const key = tileKey(tile);
@@ -304,61 +351,48 @@ const prepare = (): Prepared => {
     Number(params.get("lat") ?? 37.7749),
     Number(params.get("alt") ?? 2e7),
   );
-  const selection = selectSurfacePatches(frame, camera, {
-    patch: patchFor,
-    maximumPatches: surfaceLayerOptions.capacity,
-    ...(scenario === "budget"
-      ? { maximumZoom: 10, maximumErrorCssPx: 0.000001 }
-      : {}),
-    ...(scenario === "source-limit"
-      ? { maximumDataZoom: 0, maximumZoom: 14 }
-      : {}),
-  });
-  return {
-    camera,
-    entries: selection.drawn.map((patch) => ({
-      id: tileKey(patch.tile),
-      patch,
-      colorA: tileColor(patch.tile),
-      colorB: tileColor(patch.tile),
-      split: 1,
-      checks: 4,
-    })),
-    report: {
-      drawn: selection.drawn.length,
-      visited: selection.visited,
-      frustumCulled: selection.frustumCulled,
-      horizonCulled: selection.horizonCulled,
-      deepestZoom: Math.max(...selection.drawn.map((p) => p.tile.z)),
-    },
-  };
+  return { camera, entries: [], report: {} };
 };
 
 let painting = Promise.resolve();
 const paint = () => {
   painting = painting.then(async () => {
     try {
+      const hash = window.location.hash;
       const { camera, entries, report } = prepare();
       host.setCamera(camera);
-      layer.setEntries(entries);
+      if (!surface) layer.setEntries(entries);
       let result = await host.renderFrame();
       // Draw until every queued upload has landed, bounded so a stuck queue
       // shows up as a failure instead of a hang.
       if (!coverageTransition) {
         for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
+          await new Promise(requestAnimationFrame);
           result = await host.renderFrame();
         }
         result = await host.renderFrame();
       }
+      const selection = surface?.drawSet();
       document.body.dataset.report = JSON.stringify({
         ...report,
+        ...(selection
+          ? {
+              drawn: selection.drawn.length,
+              visited: selection.visited,
+              frustumCulled: selection.frustumCulled,
+              horizonCulled: selection.horizonCulled,
+              deepestZoom: Math.max(
+                ...selection.drawn.map((patch) => patch.tile.z),
+              ),
+            }
+          : {}),
         drawnPatches: layer.presentedFrame()?.entries.length ?? 0,
         residentBytes: result.residentBytes,
         uploadsPending: result.uploadsPending,
         adapter: await host.adapterInfo(),
       });
       document.body.dataset.frame = String(result.frame);
-      document.body.dataset.hash = window.location.hash;
+      document.body.dataset.hash = hash;
     } catch (error) {
       document.body.dataset.error = String(
         error instanceof Error ? error.stack : error,

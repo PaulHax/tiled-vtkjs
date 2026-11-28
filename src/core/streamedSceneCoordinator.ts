@@ -14,8 +14,10 @@ import {
   type AllocationRegime,
   type GovernorInputs,
   type Importance,
+  type SceneStreamedMemberContext,
   type StreamedMember,
   type StreamedMemberContext,
+  type StreamedWorkMember,
 } from "./streamedMember";
 import {
   createViewGovernor,
@@ -40,14 +42,17 @@ export type StreamedMemberRegistrationOptions = {
   readonly qualityTargets?: AdaptiveQualityTargets;
 };
 
-export type StreamedMemberRegistration = {
+export type StreamedWorkRegistration = {
+  setActive(active: boolean): void;
+  setQualityPolicy(managed: boolean, targets?: AdaptiveQualityTargets): void;
+  release(): void;
+};
+
+export type StreamedMemberRegistration = StreamedWorkRegistration & {
   setCamera(view: CameraView): void;
   setModelMatrix(matrix: Mat16 | null): void;
   setDevicePixelRatio(devicePixelRatio: number): void;
-  setActive(active: boolean): void;
   setConfig(kindConfig: object): void;
-  setQualityPolicy(managed: boolean, targets?: AdaptiveQualityTargets): void;
-  release(): void;
 };
 
 export type StreamedSceneCoordinatorOptions = {
@@ -57,6 +62,8 @@ export type StreamedSceneCoordinatorOptions = {
   /** Required page-wide pool shared by every view coordinator on the GPU. */
   readonly memory: MemoryPool;
   readonly devicePixelRatio?: number;
+  /** Configure on the first coordinator that uses this page pool. */
+  readonly maxUploadBytesPerFrame?: number;
   /** Injectable monotonic-ish clock for deterministic stall tests. */
   readonly now?: () => number;
   /** Motion/sample policy. Quality range and member target override are owned here. */
@@ -85,6 +92,12 @@ export type StreamedSceneCoordinatorStats = {
 };
 
 export type StreamedSceneCoordinator = {
+  readonly submissions: SubmissionScheduler;
+  workContext(): SceneStreamedMemberContext;
+  registerWork(
+    member: StreamedWorkMember,
+    options?: StreamedMemberRegistrationOptions,
+  ): StreamedWorkRegistration;
   /**
    * Build one member context. Renderer and initial DPR belong to the anchor,
    * while memory/submissions remain shared by the view/page.
@@ -107,7 +120,11 @@ export type StreamedSceneCoordinator = {
    * admission drain, one read of every member's inputs, and the frame's
    * allocations. Shares the current frame's allowance with background work.
    */
-  prepareFrame(frameSerial: number, pageFrame?: number): void;
+  prepareFrame(
+    frameSerial: number,
+    pageFrame?: number,
+    prepareLayers?: () => void,
+  ): void;
   /** Prepare on the owning live view without reporting a paint. */
   prepareWork(pageFrame: number): void;
   /**
@@ -128,7 +145,7 @@ export type StreamedSceneCoordinator = {
 };
 
 type MemberState = {
-  readonly member: StreamedMember;
+  readonly member: StreamedWorkMember;
   readonly id: string | null;
   active: boolean;
   qualityManaged: boolean;
@@ -279,8 +296,15 @@ export const createStreamedSceneCoordinator = (
   const memory = options.memory;
   let budget = preparationBudgets.get(memory);
   if (!budget) {
-    budget = createSubmissionFrameBudget();
+    budget = createSubmissionFrameBudget(options.maxUploadBytesPerFrame);
     preparationBudgets.set(memory, budget);
+  } else if (
+    options.maxUploadBytesPerFrame !== undefined &&
+    options.maxUploadBytesPerFrame !== budget.maxBytes
+  ) {
+    throw new RangeError(
+      "views sharing a memory pool must use the same upload budget",
+    );
   }
   const requestPreparation =
     options.schedulePreparation ?? options.scheduleRender;
@@ -516,7 +540,11 @@ export const createStreamedSceneCoordinator = (
     queueMicrotask(checkInputs);
   };
 
-  const prepare = (pageFrame: number, painting: boolean): void => {
+  const prepare = (
+    pageFrame: number,
+    painting: boolean,
+    prepareLayers?: () => void,
+  ): void => {
     if (disposed) return;
     const first =
       !options.schedulePreparation || lastPreparedPageFrame !== pageFrame;
@@ -529,6 +557,7 @@ export const createStreamedSceneCoordinator = (
         if (state.active) state.member.prepareFrame();
       }
     }
+    prepareLayers?.();
     // A queued preparation callback can follow a paint in the same frame.
     // Drain against the same allowance so any deferred work is scheduled again.
     submissions.prepareFrame(pageFrame, painting);
@@ -542,7 +571,106 @@ export const createStreamedSceneCoordinator = (
     }
   };
 
+  const registerWork = (
+    member: StreamedWorkMember,
+    registration: StreamedMemberRegistrationOptions,
+  ): StreamedWorkRegistration => {
+    const state: MemberState = {
+      member,
+      id: registration.id ?? null,
+      active: registration.active ?? true,
+      qualityManaged: registration.qualityManaged ?? false,
+      qualityTargets: registration.qualityTargets,
+      memoryMember: null,
+      inputs: EMPTY_INPUTS,
+      allocation: {
+        qualityFraction: -1,
+        memoryBudgetBytes: -1,
+        regime: "stationary",
+      },
+      lastProgressSerial: 0,
+      lastProgressAt: now(),
+      stalled: false,
+      stallReported: false,
+    };
+    if (disposed) {
+      member.dispose();
+      return {
+        setActive() {},
+        setQualityPolicy() {},
+        release() {},
+      };
+    }
+    members.add(state);
+    appliedViewFraction = null;
+    if (state.active) {
+      invalidateCapacity();
+      state.memoryMember = memory.register(markStale);
+    }
+    member.setActive(state.active);
+    // A member can be realized or rebuilt while the view is already inside
+    // one or more nested interactions. Replay every held begin so its
+    // eventual end calls remain balanced and format-local interaction state
+    // never starts stationary in the middle of a gesture.
+    for (let index = 0; index < motionReferences.length; index += 1) {
+      member.beginInteraction();
+    }
+    updateTargets();
+    markStale();
+    let released = false;
+    return {
+      setActive(active) {
+        if (released || disposed || active === state.active) return;
+        state.active = active;
+        appliedViewFraction = null;
+        invalidateCapacity();
+        if (active) state.memoryMember = memory.register(markStale);
+        else {
+          state.memoryMember?.release();
+          state.memoryMember = null;
+        }
+        state.member.setActive(active);
+        updateTargets();
+        markStale();
+      },
+      setQualityPolicy(managed, targets) {
+        if (released || disposed) return;
+        if (
+          managed === state.qualityManaged &&
+          sameTargets(state.qualityTargets, targets)
+        )
+          return;
+        state.qualityManaged = managed;
+        appliedViewFraction = null;
+        state.qualityTargets = targets;
+        if (state.active) invalidateCapacity();
+        updateTargets();
+        markStale();
+      },
+      release() {
+        if (released) return;
+        released = true;
+        if (!members.delete(state)) return;
+        appliedViewFraction = null;
+        if (state.active) invalidateCapacity();
+        state.memoryMember?.release();
+        state.memoryMember = null;
+        state.member.dispose();
+        updateTargets();
+        markStale();
+      },
+    };
+  };
+
   return {
+    submissions,
+    workContext: () => ({
+      memory,
+      scheduleRender: options.scheduleRender,
+      onWorkChange: markStale,
+    }),
+    registerWork: (member, registration = {}) =>
+      registerWork(member, registration),
     context: (renderer, devicePixelRatio = options.devicePixelRatio ?? 1) => ({
       renderer,
       scheduleRender: options.scheduleRender,
@@ -553,63 +681,20 @@ export const createStreamedSceneCoordinator = (
     }),
 
     register(member, registration = {}) {
-      const state: MemberState = {
-        member,
-        id: registration.id ?? null,
-        active: registration.active ?? true,
-        qualityManaged: registration.qualityManaged ?? false,
-        qualityTargets: registration.qualityTargets,
-        memoryMember: null,
-        inputs: EMPTY_INPUTS,
-        allocation: {
-          qualityFraction: -1,
-          memoryBudgetBytes: -1,
-          regime: "stationary",
-        },
-        lastProgressSerial: 0,
-        lastProgressAt: now(),
-        stalled: false,
-        stallReported: false,
-      };
-      if (disposed) {
-        member.dispose();
-        return {
-          setCamera() {},
-          setModelMatrix() {},
-          setDevicePixelRatio() {},
-          setActive() {},
-          setConfig() {},
-          setQualityPolicy() {},
-          release() {},
-        };
-      }
-      members.add(state);
-      appliedViewFraction = null;
-      if (state.active) {
-        invalidateCapacity();
-        state.memoryMember = memory.register(markStale);
-      }
-      member.setActive(state.active);
-      // A member can be realized or rebuilt while the view is already inside
-      // one or more nested interactions. Replay every held begin so its
-      // eventual end calls remain balanced and format-local interaction state
-      // never starts stationary in the middle of a gesture.
-      for (let index = 0; index < motionReferences.length; index += 1) {
-        member.beginInteraction();
-      }
-      updateTargets();
-      markStale();
+      const work = registerWork(member, registration);
       let released = false;
+      let registrationActive = registration.active ?? true;
       let lastCamera: CameraView | null = null;
       let lastModelMatrix: Mat16 | null = null;
       let modelMatrixSet = false;
       let lastDevicePixelRatio: number | null = null;
       return {
+        ...work,
         setCamera(view) {
           if (released || disposed) return;
           if (lastCamera !== null && sameCameraView(lastCamera, view)) return;
           lastCamera = copyCameraView(view);
-          state.member.setCamera(view);
+          member.setCamera(view);
           markStale();
         },
         setModelMatrix(matrix) {
@@ -618,60 +703,29 @@ export const createStreamedSceneCoordinator = (
           modelMatrixSet = true;
           lastModelMatrix =
             matrix === null ? null : (Array.from(matrix) as Mat16);
-          state.member.setModelMatrix(matrix);
+          member.setModelMatrix(matrix);
           markStale();
         },
         setDevicePixelRatio(devicePixelRatio) {
           if (released || disposed) return;
           if (devicePixelRatio === lastDevicePixelRatio) return;
           lastDevicePixelRatio = devicePixelRatio;
-          state.member.setDevicePixelRatio(devicePixelRatio);
-        },
-        setActive(active) {
-          if (released || disposed || active === state.active) return;
-          state.active = active;
-          appliedViewFraction = null;
-          invalidateCapacity();
-          if (active) state.memoryMember = memory.register(markStale);
-          else {
-            state.memoryMember?.release();
-            state.memoryMember = null;
-          }
-          state.member.setActive(active);
-          updateTargets();
-          markStale();
+          member.setDevicePixelRatio(devicePixelRatio);
         },
         setConfig(kindConfig) {
           if (released || disposed) return;
-          if (state.active) invalidateCapacity();
-          state.member.setConfig(kindConfig);
+          if (registrationActive) invalidateCapacity();
+          member.setConfig(kindConfig);
           markStale();
         },
-        setQualityPolicy(managed, targets) {
+        setActive(active) {
           if (released || disposed) return;
-          if (
-            managed === state.qualityManaged &&
-            sameTargets(state.qualityTargets, targets)
-          )
-            return;
-          state.qualityManaged = managed;
-          appliedViewFraction = null;
-          state.qualityTargets = targets;
-          if (state.active) invalidateCapacity();
-          updateTargets();
-          markStale();
+          registrationActive = active;
+          work.setActive(active);
         },
         release() {
-          if (released) return;
           released = true;
-          if (!members.delete(state)) return;
-          appliedViewFraction = null;
-          if (state.active) invalidateCapacity();
-          state.memoryMember?.release();
-          state.memoryMember = null;
-          state.member.dispose();
-          updateTargets();
-          markStale();
+          work.release();
         },
       };
     },
@@ -702,7 +756,7 @@ export const createStreamedSceneCoordinator = (
       markStale();
     },
 
-    prepareFrame(frameSerial, pageFrame) {
+    prepareFrame(frameSerial, pageFrame, prepareLayers) {
       if (disposed) return;
       if (!Number.isSafeInteger(frameSerial) || frameSerial < 0) {
         throw new TypeError("frameSerial must be a non-negative safe integer");
@@ -714,6 +768,7 @@ export const createStreamedSceneCoordinator = (
       prepare(
         pageFrame ?? (typeof timeline === "number" ? timeline : frameSerial),
         true,
+        prepareLayers,
       );
     },
 

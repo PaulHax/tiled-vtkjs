@@ -49,6 +49,7 @@ export type SurfaceLayerOptions = {
 
 export type SurfaceLayer = RenderLayer & {
   setEntries(entries: readonly SurfaceEntry[]): void;
+  capacityBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
 };
@@ -133,6 +134,7 @@ export const createSurfaceLayer = (
   const words = new Uint32Array(records);
   const positionsBytes = options.capacity * vertices * POSITION_BYTES;
   const uvBytes = options.capacity * vertices * UV_BYTES;
+  const capacityBytes = positionsBytes + uvBytes + records.byteLength;
 
   const release = () => {
     mapper.setDrawState(null);
@@ -164,9 +166,7 @@ export const createSurfaceLayer = (
     }
     let lease: MemoryLease;
     try {
-      lease = memory.reserveRenderer(
-        positionsBytes + uvBytes + records.byteLength,
-      );
+      lease = memory.reserveRenderer(capacityBytes);
     } catch (error) {
       if (resourcePolicyError(error)) return undefined;
       throw error;
@@ -226,6 +226,7 @@ export const createSurfaceLayer = (
     setEntries(entries) {
       wanted = entries;
     },
+    capacityBytes: () => capacityBytes,
     presentedFrame: () => presented,
     pick(cssX, cssY) {
       if (!presented) return undefined;
