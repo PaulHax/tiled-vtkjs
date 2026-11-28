@@ -354,6 +354,32 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it.each([1, 2])(
+    "joins terrain edges across a %i-level LOD gap",
+    async (gap) => {
+      const page = await open(`scenario=terrain&dem=mixed&lodGap=${gap}`);
+      const canvas = page.locator("#viewer canvas");
+      try {
+        await page
+          .getByText(`Terrain z16 to z${16 + gap}`, { exact: true })
+          .waitFor();
+        const image = await pixels(page);
+        for (const x of [318, 321]) {
+          expect(isBlue(rgb(image, x, 240))).toBe(true);
+          await canvas.click({ position: { x, y: 240 } });
+          const label = await page.locator("#hit").textContent();
+          const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+          expect(Math.abs(height - 20)).toBeLessThan(4);
+        }
+        expect(isBlue(rgb(image, 400, 240))).toBe(false);
+        await canvas.click({ position: { x: 470, y: 240 } });
+        expect(await page.locator("#hit").textContent()).toBe("Ground 50.00 m");
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it("stitches pixel-center heights from both sides of a tile edge", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

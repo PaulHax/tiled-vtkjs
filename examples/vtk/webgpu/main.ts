@@ -56,6 +56,7 @@ const streamedSurface = scenario === "streamed-surface";
 const showRaster = scenario === "raster";
 const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showTerrain = scenario === "terrain";
+const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
 const showTerrainClip = showTerrain && params.get("clip") === "1";
 const terrainNavigation = showTerrain && params.get("navigation") === "1";
 const showOverlay = showRaster && params.get("overlay") === "1";
@@ -125,6 +126,7 @@ const surfaceLayerOptions = {
         : showTerrain
           ? 16
           : 1024,
+  stitchLodEdges: showTerrain,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
   rasterLayers: showRaster
     ? Array.from({ length: showOverlay ? 2 : 1 }, () => ({
@@ -297,6 +299,7 @@ if (
 
 const frame = sceneFrame();
 const terrainZoom = 16;
+let mixedTerrainEntries: SurfaceEntry[] = [];
 const clipTerrainButton =
   document.querySelector<HTMLButtonElement>("#clip-terrain")!;
 let clipTerrain = false;
@@ -312,18 +315,44 @@ const terrainCamera = showTerrain
       const center = {
         longitude: clipsDateLine
           ? Math.PI
-          : params.get("dem") === "seam"
-            ? bounds.west
-            : (bounds.west + bounds.east) / 2,
-        latitude: mercatorYToLatitude((tile.y + 0.5) / 2 ** tile.z),
+          : showMixedTerrain
+            ? bounds.east
+            : params.get("dem") === "seam"
+              ? bounds.west
+              : (bounds.west + bounds.east) / 2,
+        latitude: mercatorYToLatitude(
+          (tile.y + (showMixedTerrain ? 0.22 : 0.5)) / 2 ** tile.z,
+        ),
         height: 0,
       };
+      if (showMixedTerrain) {
+        const gap = params.get("lodGap") === "2" ? 2 : 1;
+        const divisions = 2 ** gap;
+        const fine = Array.from({ length: divisions }, (_, offset) => ({
+          z: tile.z + gap,
+          x: (tile.x + 1) * divisions,
+          y: tile.y * divisions + offset,
+        }));
+        mixedTerrainEntries = [tile, ...fine].map((id) => ({
+          ...split(
+            tileKey(id),
+            tessellatePatch(frame, id, {
+              segments: SEGMENTS,
+              height: () => (id === tile ? 20 : 50),
+            }),
+          ),
+          colorA: RED,
+          colorB: RED,
+        }));
+      }
       const corner = (e: number, n: number) =>
         geodeticToScene(frame, {
           longitude:
             center.longitude + e / (WGS84_A * Math.cos(center.latitude)),
           latitude: center.latitude + n / WGS84_A,
-          height: Number(params.get("markerHeight") ?? 10),
+          height: Number(
+            params.get("markerHeight") ?? (showMixedTerrain ? 30 : 10),
+          ),
         });
       if (showTerrainClip) {
         const ring = (extent: number): SurfaceFootprint["rings"][number] => {
@@ -353,7 +382,7 @@ const terrainCamera = showTerrain
         [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
         BLUE,
       );
-      return nadirCamera(frame, center, 100);
+      return nadirCamera(frame, center, showMixedTerrain ? 75 : 100);
     })()
   : undefined;
 const terrainSensorCamera =
@@ -442,14 +471,16 @@ const fixtureSource: SurfaceGeometrySource = {
   }),
 };
 const streamedCamera = streamedSurface ? calibratedGlobe() : undefined;
-const manualSurface = new Set([
-  "calibrated",
-  "coverage-transition",
-  "depth",
-  "precision",
-  "replacement",
-  "shared-memory",
-]).has(scenario);
+const manualSurface =
+  showMixedTerrain ||
+  new Set([
+    "calibrated",
+    "coverage-transition",
+    "depth",
+    "precision",
+    "replacement",
+    "shared-memory",
+  ]).has(scenario);
 const surface = manualSurface
   ? undefined
   : createSurfaceMember(host.memberContext(), {
@@ -575,7 +606,8 @@ const prepare = (): Prepared => {
     (rasterNavigation ? navigation?.camera() : rasterCamera) ??
     (useTerrainSensor ? terrainSensorCamera : undefined) ??
     (terrainNavigation ? navigation?.camera() : terrainCamera);
-  if (fixtureCamera) return { camera: fixtureCamera, entries: [], report: {} };
+  if (fixtureCamera)
+    return { camera: fixtureCamera, entries: mixedTerrainEntries, report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
     const refined = hashNumber("refined", 0) === 1;
@@ -732,9 +764,14 @@ const paint = () => {
         const status =
           document.querySelector<HTMLOutputElement>("#surface-status")!;
         const drawn = layer.presentedFrame()?.entries ?? [];
-        status.value = drawn.length
-          ? `Terrain z${Math.max(...drawn.map(({ patch }) => patch.tile.z))}`
-          : "Loading terrain";
+        const levels = drawn.map(({ patch }) => patch.tile.z);
+        const maximum = Math.max(...levels);
+        const minimum = Math.min(...levels);
+        status.value = !levels.length
+          ? "Loading terrain"
+          : showMixedTerrain && minimum < maximum
+            ? `Terrain z${minimum} to z${maximum}`
+            : `Terrain z${maximum}`;
         status.hidden = false;
       }
       if (showRaster) {
