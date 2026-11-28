@@ -10,7 +10,13 @@ import { sceneToEcef, type SceneFrame } from "./sceneFrame";
 import type { SurfacePatch } from "./surfacePatch";
 import { tileChildren, type TileId } from "./webMercator";
 
-export type SurfaceSelectionOptions = {
+/** Conservative bounds and error available before a patch has loaded. */
+export type SurfaceNode = Pick<
+  SurfacePatch,
+  "tile" | "bounds" | "surfaceBounds" | "occludee" | "errors" | "geometricError"
+>;
+
+export type SurfaceSelectionOptions<Node extends SurfaceNode = SurfacePatch> = {
   /** Largest acceptable projected error in CSS pixels. */
   readonly maximumErrorCssPx?: number;
   /** Maximum geometry zoom, including subdivisions of the finest source tile. */
@@ -19,11 +25,11 @@ export type SurfaceSelectionOptions = {
   readonly maximumDataZoom?: number;
   readonly maximumPatches?: number;
   /** Returns the patch for a tile, typically from a cache. */
-  readonly patch: (tile: TileId) => SurfacePatch;
+  readonly patch: (tile: TileId) => Node;
 };
 
-export type SurfaceSelection = {
-  readonly drawn: readonly SurfacePatch[];
+export type SurfaceSelection<Node extends SurfaceNode = SurfacePatch> = {
+  readonly drawn: readonly Node[];
   readonly visited: number;
   readonly frustumCulled: number;
   readonly horizonCulled: number;
@@ -33,11 +39,11 @@ export type SurfaceSelection = {
  * Picks patches by projected source, curvature, and precision error. Beyond
  * the finest source level, subdivision can only improve curvature and precision.
  */
-export const selectSurfacePatches = (
+export const selectSurfacePatches = <Node extends SurfaceNode>(
   frame: SceneFrame,
   camera: SceneCamera,
-  options: SurfaceSelectionOptions,
-): SurfaceSelection => {
+  options: SurfaceSelectionOptions<Node>,
+): SurfaceSelection<Node> => {
   const maximumError = options.maximumErrorCssPx ?? 1;
   const maximumZoom = options.maximumZoom ?? 24;
   const maximumDataZoom = options.maximumDataZoom ?? maximumZoom;
@@ -48,13 +54,13 @@ export const selectSurfacePatches = (
   );
   const planes = cullingPlanes(camera);
   const cameraEcef = sceneToEcef(frame, camera.eye);
-  const drawn: SurfacePatch[] = [];
+  const drawn: Node[] = [];
   let visited = 0;
   let frustumCulled = 0;
   let horizonCulled = 0;
 
   const visiblePatches = (tiles: readonly TileId[]) => {
-    const patches: SurfacePatch[] = [];
+    const patches: Node[] = [];
     for (const tile of tiles) {
       visited += 1;
       const patch = options.patch(tile);

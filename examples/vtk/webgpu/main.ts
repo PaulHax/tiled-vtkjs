@@ -14,7 +14,10 @@ import {
   tessellatePatch,
   type SurfacePatch,
 } from "../../../src/core/surfacePatch";
-import { createSurfaceMember } from "../../../src/core/surfaceMember";
+import {
+  createSurfaceMember,
+  type SurfaceGeometrySource,
+} from "../../../src/core/surfaceMember";
 import {
   mercatorYToLatitude,
   tileChildren,
@@ -46,6 +49,16 @@ const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
+const streamedSurface = scenario === "streamed-surface";
+let scheduledPaint = false;
+const schedulePaint = () => {
+  if (scheduledPaint) return;
+  scheduledPaint = true;
+  requestAnimationFrame(() => {
+    scheduledPaint = false;
+    paint();
+  });
+};
 const memory = createMemoryPool(
   sharedMemory || coverageTransition
     ? {
@@ -59,6 +72,7 @@ const host = createSceneHost({
   memory,
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
+  scheduleRender: streamedSurface ? schedulePaint : undefined,
 });
 const surfaceLayerOptions = {
   memory: host.memory,
@@ -70,7 +84,9 @@ const surfaceLayerOptions = {
     ? Number(params.get("slots") ?? 5)
     : scenario === "budget" || sharedMemory
       ? 4
-      : 1024,
+      : streamedSurface
+        ? 5
+        : 1024,
   capMode: params.get("cap") === "flat" ? "flat" : "stretch",
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
@@ -196,7 +212,7 @@ const calibratedScene = (): SceneCamera => {
   return camera;
 };
 
-if (coverageTransition) {
+if (coverageTransition || streamedSurface) {
   container.addEventListener("click", (event) => {
     const hit = document.querySelector<HTMLOutputElement>("#hit")!;
     const bounds = container.getBoundingClientRect();
@@ -210,6 +226,46 @@ if (coverageTransition) {
 }
 
 const frame = sceneFrame();
+const calibratedGlobe = () => {
+  const globe = globeCamera(frame, 0, 0, 1e6);
+  const target: Vec3 = [
+    globe.eye[0] + globe.forward[0],
+    globe.eye[1] + globe.forward[1],
+    globe.eye[2] + globe.forward[2],
+  ];
+  return lookAt(globe.eye, target, globe.up, cameraOptions);
+};
+const fixtureSource: SurfaceGeometrySource = {
+  describe: (tile) => tessellatePatch(frame, tile, { segments: SEGMENTS }),
+  request: (tile) => ({
+    lane: "network",
+    async start(signal) {
+      const url = new URL("../webgpu-fixtures/height.json", location.href);
+      url.searchParams.set("tile", tileKey(tile));
+      const response = await fetch(url, { signal });
+      if (!response.ok)
+        throw new Error(`Could not load surface tile ${tileKey(tile)}`);
+      const body = await response.text();
+      return {
+        next: {
+          lane: "compute",
+          start() {
+            const { height } = JSON.parse(body);
+            if (!Number.isFinite(height))
+              throw new Error("Invalid surface height");
+            return {
+              value: tessellatePatch(frame, tile, {
+                segments: SEGMENTS,
+                height: () => height,
+              }),
+            };
+          },
+        },
+      };
+    },
+  }),
+};
+const streamedCamera = streamedSurface ? calibratedGlobe() : undefined;
 const manualSurface = new Set([
   "calibrated",
   "coverage-transition",
@@ -220,11 +276,14 @@ const manualSurface = new Set([
 ]).has(scenario);
 const surface = manualSurface
   ? undefined
-  : createSurfaceMember({
+  : createSurfaceMember(host.memberContext(), {
       frame,
       geometry: { segments: SEGMENTS, dataError: fixtureDataError },
       maximumPatches: surfaceLayerOptions.capacity,
       rendererBytes: layer.capacityBytes(),
+      ...(streamedSurface
+        ? { source: fixtureSource, maximumZoom: 1, maximumErrorCssPx: 0.01 }
+        : {}),
       ...(scenario === "budget"
         ? { maximumZoom: 10, maximumErrorCssPx: 0.000001 }
         : {}),
@@ -240,14 +299,18 @@ if (surface) {
     ({ drawn }) => {
       layer.setEntries(
         drawn.map((patch) => {
-          const color = tileColor(patch.tile);
+          const color = streamedSurface
+            ? patch.tile.z === 0
+              ? RED
+              : BLUE
+            : tileColor(patch.tile);
           return {
             id: tileKey(patch.tile),
             patch,
             colorA: color,
             colorB: color,
             split: 1,
-            checks: 4,
+            checks: streamedSurface ? 0 : 4,
           };
         }),
       );
@@ -281,17 +344,13 @@ type Prepared = {
 };
 
 const prepare = (): Prepared => {
+  if (streamedCamera)
+    return { camera: streamedCamera, entries: [], report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
     const refined = hashNumber("refined", 0) === 1;
-    const globe = globeCamera(frame, 0, 0, 1e6);
-    const target: Vec3 = [
-      globe.eye[0] + globe.forward[0],
-      globe.eye[1] + globe.forward[1],
-      globe.eye[2] + globe.forward[2],
-    ];
     return {
-      camera: lookAt(globe.eye, target, globe.up, cameraOptions),
+      camera: calibratedGlobe(),
       entries: (refined ? tileChildren(root) : [root]).map((tile) => ({
         ...split(tileKey(tile), patchFor(tile)),
         colorA: refined ? BLUE : RED,
@@ -398,6 +457,17 @@ const paint = () => {
         uploadsPending: result.uploadsPending,
         adapter: await host.adapterInfo(),
       });
+      if (streamedSurface) {
+        const status =
+          document.querySelector<HTMLOutputElement>("#surface-status")!;
+        const entries = layer.presentedFrame()?.entries;
+        status.value = entries?.some(({ patch }) => patch.tile.z > 0)
+          ? "Detailed surface"
+          : entries?.length
+            ? "Surface overview"
+            : "Loading surface";
+        status.hidden = false;
+      }
       document.body.dataset.frame = String(result.frame);
       document.body.dataset.hash = hash;
     } catch (error) {

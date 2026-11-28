@@ -53,4 +53,7 @@ export const tileChildren = ({ z, x, y }: TileId): TileId[] => [
   { z: z + 1, x: 2 * x + 1, y: 2 * y + 1 },
 ];
 
+export const tileParent = ({ z, x, y }: TileId): TileId | undefined =>
+  z > 0 ? { z: z - 1, x: Math.floor(x / 2), y: Math.floor(y / 2) } : undefined;
+
 export const tileKey = ({ z, x, y }: TileId): string => `${z}/${x}/${y}`;
