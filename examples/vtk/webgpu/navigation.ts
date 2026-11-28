@@ -1,10 +1,10 @@
-import type { SceneCamera } from "../../../src/core/sceneCamera";
 import {
   createSceneNavigation,
+  type SceneCamera,
   type SceneExtent,
-} from "../../../src/core/sceneNavigation";
-import type { SceneFrame } from "../../../src/core/sceneFrame";
-import type { SurfaceLayer } from "../../../src/webgpu/surfaceLayer";
+  type SceneFrame,
+  type SurfaceLayer,
+} from "tiled-vtkjs/webgpu";
 
 type Options = {
   readonly container: HTMLElement;

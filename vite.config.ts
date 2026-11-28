@@ -10,6 +10,7 @@ export default defineConfig({
       entry: {
         index: "src/index.ts",
         core: "src/core/index.ts",
+        webgpu: "src/webgpu/index.ts",
         points: "src/points/index.ts",
         "points-vtk": "src/points/vtk.ts",
         copcWorker: "src/points/copcWorker.ts",

@@ -44,6 +44,10 @@
       "types": "./dist/core/index.d.ts",
       "import": "./dist/core.js"
     },
+    "./webgpu": {
+      "types": "./dist/webgpu/index.d.ts",
+      "import": "./dist/webgpu.js"
+    },
     "./points": {
       "types": "./dist/points/index.d.ts",
       "import": "./dist/points.js"
