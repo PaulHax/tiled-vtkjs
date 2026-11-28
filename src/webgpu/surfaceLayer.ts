@@ -2,7 +2,8 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
 import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
-import type { RenderLayer } from "../core/renderLayer";
+import type { FrameContext, RenderLayer } from "../core/renderLayer";
+import { pickSurface, type SurfaceHit } from "../core/surfacePicking";
 import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
 import type {
   Submission,
@@ -48,8 +49,13 @@ export type SurfaceLayerOptions = {
 
 export type SurfaceLayer = RenderLayer & {
   setEntries(entries: readonly SurfaceEntry[]): void;
-  /** Exact entries and geometry revisions submitted in the last frame. */
-  presentedEntries(): readonly SurfaceEntry[];
+  presentedFrame(): SurfacePresentation | null;
+  pick(cssX: number, cssY: number): SurfaceHit | undefined;
+};
+
+export type SurfacePresentation = FrameContext & {
+  /** Exact entries and geometry revisions submitted with this frame's camera. */
+  readonly entries: readonly SurfaceEntry[];
 };
 
 type Resident = {
@@ -120,7 +126,7 @@ export const createSurfaceLayer = (
     (_, i) => options.capacity - 1 - i,
   );
   let wanted: readonly SurfaceEntry[] = [];
-  let presented: readonly SurfaceEntry[] = [];
+  let presented: SurfacePresentation | null = null;
   let refinements: ReadonlyMap<string, Refinement> = new Map();
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
   const floats = new Float32Array(records);
@@ -130,7 +136,7 @@ export const createSurfaceLayer = (
 
   const release = () => {
     mapper.setDrawState(null);
-    presented = [];
+    presented = null;
     buffers?.positions.destroy();
     buffers?.uvs.destroy();
     buffers?.patches.destroy();
@@ -220,11 +226,20 @@ export const createSurfaceLayer = (
     setEntries(entries) {
       wanted = entries;
     },
-    presentedEntries: () => presented,
+    presentedFrame: () => presented,
+    pick(cssX, cssY) {
+      if (!presented) return undefined;
+      return pickSurface(
+        presented.camera,
+        presented.entries.map(({ patch }) => patch),
+        cssX,
+        cssY,
+      );
+    },
     prepare() {
       const device = options.device();
       const ids = new Set(wanted.map((entry) => entry.id));
-      refinements = refinementsOf(presented, wanted, ids);
+      refinements = refinementsOf(presented?.entries ?? [], wanted, ids);
       for (const [id, resident] of residents) {
         if (ids.has(id) || refinements.has(id)) continue;
         resident.pending?.submission.cancel();
@@ -260,8 +275,9 @@ export const createSurfaceLayer = (
         if (missing.length <= free.length) group.children.forEach(stage);
       }
     },
-    commit({ camera }) {
+    commit(context) {
       if (!buffers) return;
+      const { camera } = context;
       const drawn: SurfaceEntry[] = [];
       const pendingChildren = new Set<string>();
       const parents: SurfaceEntry[] = [];
@@ -302,7 +318,7 @@ export const createSurfaceLayer = (
         0,
         drawn.length * PATCH_RECORD_BYTES,
       );
-      presented = drawn;
+      presented = { ...context, entries: drawn };
       const state: SurfaceDrawState = {
         patches: buffers.patches,
         positions: buffers.positions,

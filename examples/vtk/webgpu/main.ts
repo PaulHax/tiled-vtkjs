@@ -137,18 +137,18 @@ const addStockQuads = (tile: TileId) => {
   }
 };
 
+const cameraOptions = {
+  viewportCssPx: VIEWPORT,
+  calibration: {
+    viewportCssPx: [80, 80, 480, 320] as const,
+    imageSizePx: [960, 640] as const,
+    fx: 1000,
+    fy: 660,
+    cx: 300,
+    cy: 220,
+  },
+};
 const calibratedScene = (): SceneCamera => {
-  const cameraOptions = {
-    viewportCssPx: VIEWPORT,
-    calibration: {
-      viewportCssPx: [80, 80, 480, 320] as const,
-      imageSizePx: [960, 640] as const,
-      fx: 1000,
-      fy: 660,
-      cx: 300,
-      cy: 220,
-    },
-  };
   const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], cameraOptions);
   if (!stockAdded) {
     stockAdded = true;
@@ -191,6 +191,19 @@ const calibratedScene = (): SceneCamera => {
   return camera;
 };
 
+if (coverageTransition) {
+  container.addEventListener("click", (event) => {
+    const hit = document.querySelector<HTMLOutputElement>("#hit")!;
+    const bounds = container.getBoundingClientRect();
+    const picked = layer.pick(
+      event.clientX - bounds.left,
+      event.clientY - bounds.top,
+    );
+    hit.value = picked ? `Ground zoom ${picked.patch.tile.z}` : "No ground";
+    hit.hidden = false;
+  });
+}
+
 const frame = sceneFrame();
 const cache = new Map<string, SurfacePatch>();
 const patchFor = (tile: TileId) => {
@@ -217,8 +230,14 @@ const prepare = (): Prepared => {
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
     const refined = hashNumber("refined", 0) === 1;
+    const globe = globeCamera(frame, 0, 0, 1e6);
+    const target: Vec3 = [
+      globe.eye[0] + globe.forward[0],
+      globe.eye[1] + globe.forward[1],
+      globe.eye[2] + globe.forward[2],
+    ];
     return {
-      camera: globeCamera(frame, 0, 0, 1e6),
+      camera: lookAt(globe.eye, target, globe.up, cameraOptions),
       entries: (refined ? tileChildren(root) : [root]).map((tile) => ({
         ...split(tileKey(tile), patchFor(tile)),
         colorA: refined ? BLUE : RED,
@@ -333,7 +352,7 @@ const paint = () => {
       }
       document.body.dataset.report = JSON.stringify({
         ...report,
-        drawnPatches: layer.presentedEntries().length,
+        drawnPatches: layer.presentedFrame()?.entries.length ?? 0,
         residentBytes: result.residentBytes,
         uploadsPending: result.uploadsPending,
         adapter: await host.adapterInfo(),
