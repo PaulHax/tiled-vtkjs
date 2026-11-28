@@ -1,3 +1,5 @@
+import vtkDataArray from "@kitware/vtk.js/Common/Core/DataArray";
+import vtkPointGaussianMapper from "@kitware/vtk.js/Rendering/Core/PointGaussianMapper";
 import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
@@ -60,6 +62,7 @@ const showRaster = scenario === "raster";
 const rasterNavigation = showRaster && params.get("navigation") === "1";
 const showMesh = scenario === "mesh";
 const showPoints = scenario === "points";
+const showSourceOver = scenario === "source-over";
 const showTerrain = scenario === "terrain";
 const showClearance = showTerrain && params.get("dem") === "clearance";
 const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
@@ -123,6 +126,7 @@ const memory = createMemoryPool(
 const host = createSceneHost({
   container,
   memory,
+  translucency: showSourceOver ? "source-over" : undefined,
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame: coverageTransition ? 30_000 : undefined,
   scheduleRender:
@@ -194,6 +198,40 @@ const addStockQuad = (
   actor.getProperty().setColor(color[0], color[1], color[2]);
   actor.getProperty().setLighting(false);
   host.renderer.addActor(actor);
+};
+
+const setupSourceOver = (): SceneCamera => {
+  const source = vtkPolyData.newInstance();
+  source.getPoints().setData(Float32Array.of(-0.5, 0, 0, 0.5, 0, 0), 3);
+  source.getPointData().addArray(
+    vtkDataArray.newInstance({
+      name: "rgba",
+      numberOfComponents: 4,
+      values: Float32Array.of(0, 0, 1, 0.5, 0, 0, 1, 0.5),
+    }),
+  );
+  const mapper = vtkPointGaussianMapper.newInstance({
+    directColorArray: "rgba",
+    emissive: false,
+    scaleFactor: 0.08,
+  });
+  mapper.setInputData(source);
+  const actor = vtkActor.newInstance();
+  actor.setMapper(mapper);
+  actor.setForceTranslucent(true);
+  host.renderer.addActor(actor);
+  addStockQuad(
+    [
+      [0.25, -0.25, 0.5],
+      [0.75, -0.25, 0.5],
+      [0.75, 0.25, 0.5],
+      [0.25, 0.25, 0.5],
+    ],
+    [0, 1, 0, 1],
+  );
+  return withCalibration(
+    lookAt([0, 0, 4], [0, 0, 0], [0, 1, 0], cameraOptions),
+  );
 };
 
 let stockAdded = false;
@@ -317,6 +355,7 @@ if (
 }
 
 const frame = sceneFrame();
+const sourceOverCamera = showSourceOver ? setupSourceOver() : undefined;
 const assetSite =
   showMesh && params.has("meshLon") && params.has("meshLat")
     ? geodeticFromDegrees(
@@ -701,6 +740,7 @@ const manualSurface =
     "precision",
     "replacement",
     "shared-memory",
+    "source-over",
   ]).has(scenario);
 const surface = manualSurface
   ? undefined
@@ -830,6 +870,7 @@ type Prepared = {
 
 const prepare = (): Prepared => {
   const fixtureCamera =
+    sourceOverCamera ??
     assetCamera ??
     streamedCamera ??
     (rasterNavigation ? navigation?.camera() : rasterCamera) ??

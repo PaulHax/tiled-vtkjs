@@ -217,6 +217,24 @@ describe("WebGPU calibrated camera", () => {
   });
 });
 
+describe("WebGPU source-over composition", () => {
+  it("blends translucent splats while keeping the opaque depth test", async () => {
+    const page = await open("scenario=source-over");
+    try {
+      const image = await pixels(page);
+      const [r, g, b] = rgb(image, 168, 190);
+      expect(r).toBeLessThan(10);
+      expect(g).toBeLessThan(10);
+      expect(b).toBeGreaterThan(110);
+      expect(b).toBeLessThan(145);
+      expect(rgb(image, 293, 190)).toEqual([0, 255, 0]);
+      expect(isBackground(rgb(image, 230, 70))).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("WebGPU streamed meshes", () => {
   it.each([
     { bound: "sphere", mask: false },
