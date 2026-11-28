@@ -504,6 +504,14 @@ export async function createFixtures(directory, here) {
       "xyz-raster",
     ],
     [
+      "three-tiles-raster",
+      "three-tiles-raster",
+      "xyz",
+      "raster/{z}/{x}/{y}.png",
+      mapCamera,
+      "xyz-raster",
+    ],
+    [
       "maplibre-raster",
       "maplibre",
       "xyz",
