@@ -75,6 +75,8 @@ export type PatchOptions = {
   readonly height?: HeightSampler;
   readonly dataError?: number;
   readonly exaggeration?: HeightExaggeration;
+  /** Lowest nearby surface elevation that can act as a horizon occluder. */
+  readonly horizonMinimumHeight?: number;
 };
 
 export const DEFAULT_SEGMENTS = 32;
@@ -273,7 +275,7 @@ export const tessellatePatch = (
         latitude: centerLatitude,
         height: 0,
       }),
-      minimumHeight,
+      Math.min(minimumHeight, options.horizonMinimumHeight ?? 0),
     ),
     errors,
     geometricError: Math.max(errors.data, errors.chordSag, errors.precision),

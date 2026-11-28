@@ -4,6 +4,7 @@ import { createLruCache } from "./lru";
 import { finiteAbove, integerAtLeast } from "./numeric";
 import { distanceToBox } from "./orientedBox";
 import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
+import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfacePatch } from "./surfacePatch";
 import type { SceneStreamedMemberContext } from "./streamedMember";
 import { tileKey, tileParent, type TileId } from "./webMercator";
@@ -97,15 +98,6 @@ const imageZoom = (
   return rule === "nearest" ? Math.round(zoom) : Math.ceil(zoom);
 };
 
-class RasterResponseError extends Error {
-  constructor(
-    key: string,
-    readonly status: number,
-  ) {
-    super(`Raster ${key} returned HTTP ${status}`);
-  }
-}
-
 export const createRasterImagery = (
   context: SceneStreamedMemberContext,
   source: RasterSource,
@@ -139,21 +131,15 @@ export const createRasterImagery = (
   const requests = context.memory.admission.createOwner({
     concurrency: context.memory.admission.capacity(),
     retryLimit: 2,
-    shouldRetry(error) {
-      if (error instanceof RasterResponseError) {
-        return (
-          error.status === 408 || error.status === 429 || error.status >= 500
-        );
-      }
-      return error instanceof TypeError;
-    },
+    shouldRetry: retryTileResponse,
     operation(key) {
       const tile = demanded.get(key)!;
       return {
         lane: "network",
         async start(signal) {
           const response = await fetch(rasterTileUrl(source, tile), { signal });
-          if (!response.ok) throw new RasterResponseError(key, response.status);
+          if (!response.ok)
+            throw new TileResponseError(`Raster ${key}`, response.status);
           const blob = await response.blob();
           return {
             next: {

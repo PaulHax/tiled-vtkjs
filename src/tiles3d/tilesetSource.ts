@@ -15,6 +15,8 @@ import {
 } from "../core/memoryResponse";
 import type { MemoryWork } from "../core/memoryResources";
 
+import { regionBounds } from "./regionBounds";
+
 export type TilesetFetchResponse = Partial<BufferedResponse> & {
   readonly ok: boolean;
   readonly status: number;
@@ -43,11 +45,41 @@ export type TilesetBox = {
   ];
 };
 
+export type TilesetSphere = {
+  readonly center: TilesetBox["center"];
+  readonly radius: number;
+};
+
+export type TilesetRegion = {
+  readonly region: readonly [
+    west: number,
+    south: number,
+    east: number,
+    north: number,
+    low: number,
+    high: number,
+  ];
+  readonly bounds: TilesetBox;
+};
+
+export type TilesetBoundingVolume = TilesetBox | TilesetSphere | TilesetRegion;
+
+export const encloseTilesetVolume = (
+  volume: TilesetBoundingVolume,
+): TilesetBox => {
+  if ("region" in volume) return volume.bounds;
+  if ("radius" in volume) {
+    const r = volume.radius;
+    return { center: volume.center, halfAxes: [r, 0, 0, 0, r, 0, 0, 0, r] };
+  }
+  return volume;
+};
+
 export type TilesetTile = {
   /** Stable explicit-hierarchy path (`root`, `root/0`, ...). */
   readonly id: string;
   readonly geometricError: number;
-  readonly boundingVolume: TilesetBox;
+  readonly boundingVolume: TilesetBoundingVolume;
   /** Tile-local column-major affine transform. */
   readonly transform: readonly number[];
   /** Parent-to-child accumulated column-major transform, retained as f64 numbers. */
@@ -326,10 +358,46 @@ export const resolveTilesetContentUri = (
   return `${base}/${normalizedSegments.join("/")}`;
 };
 
-const boundingBox = (value: unknown, path: string): TilesetBox => {
+const boundingVolume = (
+  value: unknown,
+  path: string,
+): TilesetBoundingVolume => {
   const volume = objectAt(value, path);
-  if ("sphere" in volume || "region" in volume || !("box" in volume)) {
+  const names = ["box", "sphere", "region"].filter((name) => name in volume);
+  if (names.length === 0)
     throw new TilesetUnsupportedError("boundingVolume", path);
+  if (names.length > 1) {
+    throw new TilesetValidationError(
+      path,
+      "expected one box, sphere, or region",
+    );
+  }
+  if ("sphere" in volume) {
+    const raw = finiteArray(volume.sphere, 4, `${path}.sphere`);
+    const radius = finiteAtLeastZero(raw[3], `${path}.sphere[3]`);
+    return Object.freeze({
+      center: Object.freeze([raw[0]!, raw[1]!, raw[2]!] as const),
+      radius,
+    });
+  }
+  if ("region" in volume) {
+    const raw = finiteArray(volume.region, 6, `${path}.region`);
+    const region = Object.freeze(raw) as TilesetRegion["region"];
+    const [west, south, east, north, low, high] = region;
+    if (
+      Math.abs(west) > Math.PI ||
+      Math.abs(east) > Math.PI ||
+      south < -Math.PI / 2 ||
+      north > Math.PI / 2 ||
+      south > north ||
+      low > high
+    ) {
+      throw new TilesetValidationError(
+        `${path}.region`,
+        "invalid geographic or height bounds",
+      );
+    }
+    return Object.freeze({ region, bounds: regionBounds(region) });
   }
   const raw = finiteArray(volume.box, 12, `${path}.box`);
   const halfAxes = raw.slice(3);
@@ -561,7 +629,10 @@ const parseImplicitRootTile = (
       raw.geometricError,
       `${path}.geometricError`,
     ),
-    boundingVolume: boundingBox(raw.boundingVolume, `${path}.boundingVolume`),
+    boundingVolume: boundingVolume(
+      raw.boundingVolume,
+      `${path}.boundingVolume`,
+    ),
     transform,
     worldTransform,
     children: Object.freeze([]),
@@ -628,7 +699,10 @@ const parseTile = (
       raw.geometricError,
       `${path}.geometricError`,
     ),
-    boundingVolume: boundingBox(raw.boundingVolume, `${path}.boundingVolume`),
+    boundingVolume: boundingVolume(
+      raw.boundingVolume,
+      `${path}.boundingVolume`,
+    ),
     transform,
     worldTransform,
     ...(uri === undefined || resolved === undefined

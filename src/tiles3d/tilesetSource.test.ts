@@ -105,17 +105,9 @@ describe("loadTileset", () => {
         endpoint: "/tiles",
         fetch: async () => response(body),
       });
-      expect(source.root.boundingVolume.halfAxes).toEqual([
-        scale,
-        0,
-        0,
-        0,
-        0,
-        -scale,
-        0,
-        scale,
-        0,
-      ]);
+      expect(source.root.boundingVolume).toMatchObject({
+        halfAxes: [scale, 0, 0, 0, 0, -scale, 0, scale, 0],
+      });
       expect(source.tileById.size).toBe(3);
     },
   );
@@ -408,6 +400,22 @@ describe("loadTileset", () => {
       "root.boundingVolume.box",
     ],
     [
+      "negative sphere radius",
+      {
+        ...document(),
+        root: { ...tile(), boundingVolume: { sphere: [0, 0, 0, -1] } },
+      },
+      "root.boundingVolume.sphere[3]",
+    ],
+    [
+      "reversed region latitudes",
+      {
+        ...document(),
+        root: { ...tile(), boundingVolume: { region: [0, 1, 0, 0, 0, 0] } },
+      },
+      "root.boundingVolume.region",
+    ],
+    [
       "bad children",
       { ...document(), root: { ...tile(), children: {} } },
       "root.children",
@@ -426,16 +434,6 @@ describe("loadTileset", () => {
       "multiple contents",
       { ...tile(), contents: [{ uri: "a.glb" }] },
       "contents",
-    ],
-    [
-      "sphere volume",
-      { ...tile(), boundingVolume: { sphere: [0, 0, 0, 1] } },
-      "boundingVolume",
-    ],
-    [
-      "region volume",
-      { ...tile(), boundingVolume: { region: [0, 0, 0, 0, 0, 0] } },
-      "boundingVolume",
     ],
     ["legacy url", { ...tile(), content: { uri: "root.b3dm" } }, "content.uri"],
     [

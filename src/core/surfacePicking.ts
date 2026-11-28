@@ -2,7 +2,12 @@ import { scenePoint, type ScenePoint } from "./frames";
 import type { Vec3 } from "./geometry";
 import { boxIntersectsRay } from "./orientedBox";
 import { triangleHit } from "./rayTriangle";
-import { rayThroughCssPixel, type SceneCamera } from "./sceneCamera";
+import {
+  containsScenePixel,
+  rayNearDepth,
+  rayThroughCssPixel,
+  type SceneCamera,
+} from "./sceneCamera";
 import {
   isSurfaceClipped,
   type SurfaceClipLayout,
@@ -32,21 +37,9 @@ export const pickSurface = (
   cssY: number,
   clipping?: SurfaceClipLayout,
 ): SurfaceHit | undefined => {
-  const [left, top, width, height] = camera.projection.viewport;
-  if (
-    cssX < left ||
-    cssX >= left + width ||
-    cssY < top ||
-    cssY >= top + height
-  ) {
-    return undefined;
-  }
+  if (!containsScenePixel(camera, cssX, cssY)) return undefined;
   const ray = rayThroughCssPixel(camera, cssX, cssY);
-  const minimumDepth =
-    camera.near /
-    (ray.direction[0] * camera.forward[0] +
-      ray.direction[1] * camera.forward[1] +
-      ray.direction[2] * camera.forward[2]);
+  const minimumDepth = rayNearDepth(camera, ray);
   let nearest = Number.POSITIVE_INFINITY;
   let selected: SurfacePatch | undefined;
   let nearestHasData = false;

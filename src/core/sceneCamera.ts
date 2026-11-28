@@ -190,6 +190,20 @@ export const rayThroughCssPixel = (
   };
 };
 
+export const containsScenePixel = (
+  camera: SceneCamera,
+  cssX: number,
+  cssY: number,
+) => {
+  const [left, top, width, height] = camera.projection.viewport;
+  return (
+    cssX >= left && cssX < left + width && cssY >= top && cssY < top + height
+  );
+};
+
+export const rayNearDepth = (camera: SceneCamera, ray: Ray) =>
+  camera.near / dot(ray.direction, camera.forward);
+
 /** CSS pixel position of a scene point, or null behind the eye. */
 export const projectToCssPx = (
   camera: SceneCamera,

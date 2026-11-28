@@ -56,6 +56,7 @@ export type MeshAdapterOptions = {
     removeActor(actor: unknown): void;
   };
   readonly scheduleRender: () => void;
+  readonly backend?: "webgpu";
   /** Optional owning view for pre-uploading new triangle vertex/index chunks.
    * Material textures and recovery of resident mesh buffers use VTK's render path.
    */
@@ -667,11 +668,23 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
         );
       actor.setForceOpaque(authored.alphaMode !== "BLEND");
       actor.setForceTranslucent(authored.alphaMode === "BLEND");
-      const replacement = alphaShaderReplacement(authored);
-      if (replacement) {
-        mapper.setViewSpecificProperties({
-          OpenGL: { ShaderReplacements: [replacement] },
-        });
+      if (options.backend === "webgpu") {
+        const property = actor.getProperty();
+        property.setAlphaMode(
+          authored.alphaMode === "MASK"
+            ? 1
+            : authored.alphaMode === "BLEND"
+              ? 2
+              : 0,
+        );
+        property.setAlphaCutoff(authored.alphaCutoff);
+      } else {
+        const replacement = alphaShaderReplacement(authored);
+        if (replacement) {
+          mapper.setViewSpecificProperties({
+            OpenGL: { ShaderReplacements: [replacement] },
+          });
+        }
       }
       const decodedTexture = primitive.material.baseColorTexture;
       if (decodedTexture) {

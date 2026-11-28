@@ -1,4 +1,5 @@
-export { createTiles3dMember } from "./member";
+export { createTiles3dMember, type Tiles3dMember } from "./member";
+export { createWebGpuMeshMember } from "./webgpuMesh";
 export { createMeshContentAdapter } from "./meshContentAdapter";
 export {
   createGaussianAlphaPass,
