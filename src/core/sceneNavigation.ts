@@ -1,4 +1,4 @@
-import { WGS84_A, WGS84_B } from "./ellipsoid";
+import { enuBasis, type Geodetic, WGS84_A, WGS84_B } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
 import {
   cameraRight,
@@ -9,6 +9,7 @@ import {
 import {
   ecefDirectionToScene,
   ecefToScene,
+  geodeticToScene,
   sceneDirectionToEcef,
   sceneToEcef,
   sceneToGeodetic,
@@ -31,8 +32,17 @@ export type SceneNavigationOptions = {
 
 type PointerGesture = (cssX: number, cssY: number) => SceneCamera;
 type ZoomGesture = (logDistanceRatio: number) => SceneCamera;
+export type SceneExtent = {
+  readonly center: Vec3;
+  readonly radius: number;
+};
 
 export type SceneNavigation = {
+  fit(camera: SceneCamera, target: SceneExtent): SceneCamera;
+  beginFlyTo(
+    camera: SceneCamera,
+    target: SceneExtent,
+  ): (fraction: number) => SceneCamera;
   beginPan(camera: SceneCamera, cssX: number, cssY: number): PointerGesture;
   beginOrbit(camera: SceneCamera, cssX: number, cssY: number): PointerGesture;
   beginZoom(camera: SceneCamera, cssX: number, cssY: number): ZoomGesture;
@@ -170,6 +180,34 @@ const levelAboutRay = (
   return { forward: rotate(forward, axis, angle), up: rotate(up, axis, angle) };
 };
 
+const interpolateDirection = (
+  from: Vec3,
+  to: Vec3,
+  fraction: number,
+  across: Vec3,
+) => {
+  const axis = cross(from, to);
+  const magnitude = length(axis);
+  if (magnitude > 1e-10)
+    return rotate(
+      from,
+      scale(axis, 1 / magnitude),
+      angleBetween(from, to) * fraction,
+    );
+  return dot(from, to) > 0
+    ? from
+    : rotate(from, unit(without(across, from)), Math.PI * fraction);
+};
+
+const basisAt = (frame: SceneFrame, point: Geodetic) => {
+  const { east, north, up } = enuBasis(point.longitude, point.latitude);
+  return [
+    ecefDirectionToScene(frame, east),
+    ecefDirectionToScene(frame, north),
+    ecefDirectionToScene(frame, up),
+  ] as const;
+};
+
 export const createSceneNavigation = ({
   frame,
   pick,
@@ -185,7 +223,103 @@ export const createSceneNavigation = ({
     sceneToGeodetic(frame, point).height >=
     (groundHeight?.(point) ?? 0) + clearance;
 
+  const fitPosition = (camera: SceneCamera, target: SceneExtent): Geodetic => {
+    if (!Number.isFinite(target.radius) || target.radius < 0) {
+      throw new RangeError(
+        "scene extent radius must be finite and non-negative",
+      );
+    }
+    const {
+      viewport: [, , width, height],
+      fx,
+      fy,
+      cx,
+      cy,
+    } = camera.projection;
+    const tangent = Math.max(
+      0.01,
+      Math.min(cx / fx, (width - cx) / fx, cy / fy, (height - cy) / fy),
+    );
+    const center = sceneToGeodetic(frame, target.center);
+    const distance = (1.05 * target.radius) / Math.sin(Math.atan(tangent));
+    return {
+      ...center,
+      height: Math.max(
+        (groundHeight?.(target.center) ?? 0) + clearance,
+        center.height + Math.max(clearance, distance),
+      ),
+    };
+  };
+
+  const fitted = (camera: SceneCamera, place: Geodetic): SceneCamera => {
+    const [, north, up] = basisAt(frame, place);
+    return {
+      ...camera,
+      eye: geodeticToScene(frame, place),
+      forward: scale(up, -1),
+      up: north,
+    };
+  };
+
   return {
+    fit(camera, target) {
+      return fitted(camera, fitPosition(camera, target));
+    },
+    beginFlyTo(camera, target) {
+      const from = sceneToGeodetic(frame, camera.eye);
+      const to = fitPosition(camera, target);
+      const startBasis = basisAt(frame, from);
+      const longitudeDelta = signedAngle(to.longitude - from.longitude);
+      const altitudeOffset = 1 - Math.min(0, from.height, to.height);
+      const startHeight = Math.log(from.height + altitudeOffset);
+      const endHeight = Math.log(to.height + altitudeOffset);
+      return (fraction) => {
+        if (!Number.isFinite(fraction) || fraction <= 0) return camera;
+        if (fraction >= 1) return fitted(camera, to);
+        const t = fraction * fraction * (3 - 2 * fraction);
+        const place = {
+          longitude: from.longitude + longitudeDelta * t,
+          latitude: from.latitude + (to.latitude - from.latitude) * t,
+          height:
+            Math.exp(startHeight + (endHeight - startHeight) * t) -
+            altitudeOffset,
+        };
+        const middleBasis = basisAt(frame, place);
+        const carry = (v: Vec3): Vec3 =>
+          add(
+            add(
+              scale(middleBasis[0], dot(startBasis[0], v)),
+              scale(middleBasis[1], dot(startBasis[1], v)),
+            ),
+            scale(middleBasis[2], dot(startBasis[2], v)),
+          );
+        const startForward = carry(camera.forward);
+        const startUp = carry(camera.up);
+        const forward = interpolateDirection(
+          startForward,
+          scale(middleBasis[2], -1),
+          t,
+          startUp,
+        );
+        const north = middleBasis[1];
+        const interpolatedUp = interpolateDirection(
+          startUp,
+          north,
+          t,
+          middleBasis[2],
+        );
+        const projectedUp = without(interpolatedUp, forward);
+        const projectedNorth = without(north, forward);
+        const up = unit(
+          length(projectedUp) > 1e-8
+            ? projectedUp
+            : length(projectedNorth) > 1e-8
+              ? projectedNorth
+              : without(middleBasis[0], forward),
+        );
+        return { ...camera, eye: geodeticToScene(frame, place), forward, up };
+      };
+    },
     beginPan(camera, x, y) {
       const pivot = pivotAt(camera, x, y);
       const normal = sceneUp(frame, pivot);

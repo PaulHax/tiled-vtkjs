@@ -1,5 +1,8 @@
 import type { SceneCamera } from "../../../src/core/sceneCamera";
-import { createSceneNavigation } from "../../../src/core/sceneNavigation";
+import {
+  createSceneNavigation,
+  type SceneExtent,
+} from "../../../src/core/sceneNavigation";
 import type { SceneFrame } from "../../../src/core/sceneFrame";
 import type { SurfaceLayer } from "../../../src/webgpu/surfaceLayer";
 
@@ -16,6 +19,7 @@ type Options = {
 export const installGlobeNavigation = (options: Options) => {
   const { container, frame, layer } = options;
   let camera = options.camera;
+  let flight = 0;
   const controller = createSceneNavigation({
     frame,
     pick: (view, x, y) =>
@@ -54,6 +58,7 @@ export const installGlobeNavigation = (options: Options) => {
     const [x, y] = pointer(event);
     const begin =
       event.button === 0 ? controller.beginPan : controller.beginOrbit;
+    flight += 1;
     wheel = undefined;
     drag = { id: event.pointerId, move: begin(camera, x, y) };
     container.setPointerCapture(event.pointerId);
@@ -79,6 +84,7 @@ export const installGlobeNavigation = (options: Options) => {
     (event) => {
       event.preventDefault();
       if (drag) return;
+      flight += 1;
       const [x, y] = pointer(event);
       if (!wheel || wheel.x !== x || wheel.y !== y) {
         wheel = { x, y, move: controller.beginZoom(camera, x, y), ratio: 0 };
@@ -94,5 +100,26 @@ export const installGlobeNavigation = (options: Options) => {
     },
     { passive: false },
   );
-  return () => camera;
+  return {
+    camera: () => camera,
+    fit(target: SceneExtent) {
+      flight += 1;
+      wheel = undefined;
+      update(controller.fit(camera, target));
+    },
+    flyTo(target: SceneExtent) {
+      const generation = ++flight;
+      wheel = undefined;
+      const move = controller.beginFlyTo(camera, target);
+      let start: number | undefined;
+      const step = (now: number) => {
+        if (generation !== flight) return;
+        start ??= now;
+        const fraction = (now - start) / 400;
+        update(move(fraction));
+        if (fraction < 1) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    },
+  };
 };

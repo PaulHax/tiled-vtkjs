@@ -31,6 +31,10 @@
           1rem system-ui,
           sans-serif;
       }
+      #navigation-controls {
+        position: absolute;
+        inset: auto auto 1rem 1rem;
+      }
       #reset-device {
         position: absolute;
         inset: auto 1rem 1rem auto;
@@ -48,6 +52,10 @@
     <output id="surface-status" hidden></output>
     <output id="navigation-status" hidden></output>
     <button id="reset-device" hidden type="button">Recreate renderer</button>
+    <div id="navigation-controls" hidden>
+      <button id="fly-site" type="button">Fly to site</button>
+      <button id="fit-site" type="button">Fit site</button>
+    </div>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>
