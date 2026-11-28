@@ -552,6 +552,17 @@ const prepare = (): Prepared => {
   return { camera: navigationCamera(), entries: [], report: {} };
 };
 
+const resetDeviceButton =
+  document.querySelector<HTMLButtonElement>("#reset-device")!;
+if (showRaster && params.get("resetDevice") === "1") {
+  resetDeviceButton.hidden = false;
+  resetDeviceButton.addEventListener("click", () => {
+    resetDeviceButton.textContent = "Recreating renderer";
+    resetDeviceButton.disabled = true;
+    host.requestDeviceReset();
+  });
+}
+
 let painting = Promise.resolve();
 const paint = () => {
   painting = painting.then(async () => {
@@ -643,6 +654,10 @@ const paint = () => {
             ? "Surface overview"
             : "Loading surface";
         status.hidden = false;
+      }
+      if (resetDeviceButton.disabled && !result.uploadsPending) {
+        resetDeviceButton.disabled = false;
+        resetDeviceButton.textContent = "Renderer recreated";
       }
       document.body.dataset.frame = String(result.frame);
       document.body.dataset.hash = hash;

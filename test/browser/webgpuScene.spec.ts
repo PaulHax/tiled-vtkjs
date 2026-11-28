@@ -269,6 +269,40 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("restores draped imagery after recreating the device without refetching tiles", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const textures: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/webgpu-fixtures/imagery/"))
+        textures.push(request.url());
+    });
+    try {
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&overlay=1&resetDevice=1`,
+      );
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const before = await pixels(page);
+      const confirmed = textures.slice();
+      expect(confirmed).toHaveLength(2);
+      await page.getByRole("button", { name: "Recreate renderer" }).click();
+      await page.getByRole("button", { name: "Renderer recreated" }).waitFor();
+      const after = await pixels(page);
+      for (const [x, y] of [
+        [290, 210],
+        [350, 210],
+        [290, 270],
+        [350, 270],
+      ] as const) {
+        expect(rgb(after, x, y)).toEqual(rgb(before, x, y));
+      }
+      expect(textures).toEqual(confirmed);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("covers the antimeridian while sampling opposite source edges", async () => {
     const page = await open(
       "scenario=raster&lon=180&lat=0&alt=20000000&rasterZoom=0",
