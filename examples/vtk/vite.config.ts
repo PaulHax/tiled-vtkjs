@@ -174,6 +174,7 @@ export default defineConfig({
         mesh: resolve(exampleRoot, "mesh/index.html"),
         memory: resolve(exampleRoot, "memory/index.html"),
         combined: resolve(exampleRoot, "combined/index.html"),
+        webgpu: resolve(exampleRoot, "webgpu/index.html"),
       },
     },
   },

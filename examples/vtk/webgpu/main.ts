@@ -1,0 +1,208 @@
+import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
+import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
+import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
+
+import type { SceneCamera } from "../../../src/core/sceneCamera";
+import { geodeticToScene } from "../../../src/core/sceneFrame";
+import {
+  tessellatePatch,
+  type SurfacePatch,
+} from "../../../src/core/surfacePatch";
+import { selectSurfacePatches } from "../../../src/core/surfaceSelection";
+import {
+  mercatorYToLatitude,
+  tileRectangle,
+  type TileId,
+} from "../../../src/core/webMercator";
+import { createSceneHost } from "../../../src/webgpu/sceneHost";
+import {
+  createSurfaceLayer,
+  type SurfaceEntry,
+} from "../../../src/webgpu/surfaceLayer";
+import {
+  depthScene,
+  globeCamera,
+  precisionScene,
+  SEGMENTS,
+  sceneFrame,
+  tileColor,
+  tileKey,
+} from "./scenarios";
+
+const RED = [0.9, 0.1, 0.1, 1] as const;
+const BLUE = [0.1, 0.2, 0.9, 1] as const;
+
+const params = new URLSearchParams(window.location.search);
+const scenario = params.get("scenario") ?? "globe";
+const container = document.querySelector<HTMLElement>("#viewer")!;
+const host = createSceneHost({ container });
+const layer = createSurfaceLayer({
+  renderer: host.renderer,
+  device: host.device,
+  submissions: host.submissions,
+  segments: SEGMENTS,
+  capacity: 1024,
+  capMode: params.get("cap") === "flat" ? "flat" : "stretch",
+});
+host.addLayer(layer);
+
+const hashNumber = (name: string, fallback: number) => {
+  const value = Number(
+    new URLSearchParams(window.location.hash.slice(1)).get(name),
+  );
+  return Number.isFinite(value) && window.location.hash.includes(`${name}=`)
+    ? value
+    : fallback;
+};
+
+const split = (id: string, patch: SurfacePatch): SurfaceEntry => ({
+  id,
+  patch,
+  colorA: RED,
+  colorB: BLUE,
+  split: 0.5,
+  checks: 0,
+});
+
+let stockAdded = false;
+const addStockQuads = (tile: TileId) => {
+  if (stockAdded) return;
+  stockAdded = true;
+  const rect = tileRectangle(tile);
+  const middle = (rect.west + rect.east) / 2;
+  const latitude = mercatorYToLatitude((tile.y + 0.5) / 2 ** tile.z);
+  // A quad on each side of the middle meridian, built in doubles on the same
+  // ground the surface probe uses, and handed to a stock vtk.js mapper.
+  const g = (dLon: number, dLat: number) =>
+    geodeticToScene(frame, {
+      longitude: middle + dLon,
+      latitude: latitude + dLat,
+      height: 0,
+    });
+  const span = 5e-6;
+  for (const [west, east, color] of [
+    [-span, 0, RED],
+    [0, span, BLUE],
+  ] as const) {
+    const corners = [
+      g(west, -span),
+      g(east, -span),
+      g(east, span),
+      g(west, span),
+    ];
+    const poly = vtkPolyData.newInstance();
+    poly.getPoints().setData(Float64Array.from(corners.flat()), 3);
+    poly.getPolys().setData(Uint32Array.of(4, 0, 1, 2, 3));
+    const mapper = vtkMapper.newInstance();
+    mapper.setInputData(poly);
+    const actor = vtkActor.newInstance();
+    actor.setMapper(mapper);
+    actor.getProperty().setColor(color[0], color[1], color[2]);
+    actor.getProperty().setLighting(false);
+    host.renderer.addActor(actor);
+  }
+};
+
+const frame = sceneFrame();
+const cache = new Map<string, SurfacePatch>();
+const patchFor = (tile: TileId) => {
+  const key = tileKey(tile);
+  let patch = cache.get(key);
+  if (!patch)
+    cache.set(
+      key,
+      (patch = tessellatePatch(frame, tile, { segments: SEGMENTS })),
+    );
+  return patch;
+};
+
+type Prepared = {
+  camera: SceneCamera;
+  entries: SurfaceEntry[];
+  report: Record<string, unknown>;
+};
+
+const prepare = (): Prepared => {
+  if (scenario === "precision") {
+    const zoom = Number(params.get("z") ?? 19);
+    const { patch, camera, tile } = precisionScene(
+      zoom,
+      hashNumber("offset", 0),
+    );
+    if (params.get("stock") === "1") {
+      addStockQuads(tile);
+      return { camera, entries: [], report: {} };
+    }
+    return { camera, entries: [split("probe", patch)], report: {} };
+  }
+  if (scenario === "depth") {
+    const { ground, raised, camera } = depthScene();
+    return {
+      camera,
+      entries: [
+        { ...split("ground", ground), colorB: RED },
+        { ...split("raised", raised), colorA: BLUE },
+      ],
+      report: {},
+    };
+  }
+  const camera = globeCamera(
+    frame,
+    Number(params.get("lon") ?? -122.4194),
+    Number(params.get("lat") ?? 37.7749),
+    Number(params.get("alt") ?? 2e7),
+  );
+  const selection = selectSurfacePatches(frame, camera, { patch: patchFor });
+  return {
+    camera,
+    entries: selection.drawn.map((patch) => ({
+      id: tileKey(patch.tile),
+      patch,
+      colorA: tileColor(patch.tile),
+      colorB: tileColor(patch.tile),
+      split: 1,
+      checks: 4,
+    })),
+    report: {
+      drawn: selection.drawn.length,
+      visited: selection.visited,
+      frustumCulled: selection.frustumCulled,
+      horizonCulled: selection.horizonCulled,
+      deepestZoom: Math.max(...selection.drawn.map((p) => p.tile.z)),
+    },
+  };
+};
+
+let painting = Promise.resolve();
+const paint = () => {
+  painting = painting.then(async () => {
+    try {
+      const { camera, entries, report } = prepare();
+      host.setCamera(camera);
+      layer.setEntries(entries);
+      let result = await host.renderFrame();
+      // Draw until every queued upload has landed, bounded so a stuck queue
+      // shows up as a failure instead of a hang.
+      for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
+        result = await host.renderFrame();
+      }
+      result = await host.renderFrame();
+      document.body.dataset.report = JSON.stringify({
+        ...report,
+        drawnPatches: layer.drawnCount(),
+        residentBytes: result.residentBytes,
+        uploadsPending: result.uploadsPending,
+        adapter: await host.adapterInfo(),
+      });
+      document.body.dataset.frame = String(result.frame);
+      document.body.dataset.hash = window.location.hash;
+    } catch (error) {
+      document.body.dataset.error = String(
+        error instanceof Error ? error.stack : error,
+      );
+    }
+  });
+};
+
+window.addEventListener("hashchange", paint);
+paint();
