@@ -1,4 +1,10 @@
 {
   "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "tiled-vtkjs/core": ["../../src/core/index.ts"],
+      "tiled-vtkjs/webgpu": ["../../src/webgpu/index.ts"]
+    }
+  },
   "include": ["."]
 }

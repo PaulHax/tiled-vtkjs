@@ -35,6 +35,7 @@ const codecs = [
 const entrypoints = [
   ".",
   "./core",
+  "./webgpu",
   "./points",
   "./points/vtk",
   "./points/copc-worker",

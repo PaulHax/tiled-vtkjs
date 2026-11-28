@@ -2,41 +2,32 @@ import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
-import { WGS84_A } from "../../../src/core/ellipsoid";
-import type { Vec3 } from "../../../src/core/geometry";
-import { createMemoryPool } from "../../../src/core/memoryPool";
+import { createMemoryPool } from "tiled-vtkjs/core";
 import {
+  WGS84_A,
   cameraRight,
-  lookAt,
-  rayThroughCssPixel,
-  type SceneCamera,
-} from "../../../src/core/sceneCamera";
-import {
+  createSceneHost,
+  createSurfaceLayer,
+  createSurfaceMember,
+  createTerrainSurfaceSource,
   geodeticToScene,
+  lookAt,
+  mercatorYToLatitude,
+  rayThroughCssPixel,
   sceneToGeodetic,
   sceneUp,
-} from "../../../src/core/sceneFrame";
-import {
   tessellatePatch,
-  type SurfacePatch,
-} from "../../../src/core/surfacePatch";
-import {
-  createSurfaceMember,
-  type SurfaceGeometrySource,
-} from "../../../src/core/surfaceMember";
-import { createTerrainSurfaceSource } from "../../../src/core/terrainHeight";
-import {
-  mercatorYToLatitude,
   tileChildren,
   tileContaining,
   tileRectangle,
-  type TileId,
-} from "../../../src/core/webMercator";
-import { createSceneHost } from "../../../src/webgpu/sceneHost";
-import {
-  createSurfaceLayer,
+  type SceneCamera,
   type SurfaceEntry,
-} from "../../../src/webgpu/surfaceLayer";
+  type SurfaceGeometrySource,
+  type SurfacePatch,
+  type TileId,
+  type Vec3,
+} from "tiled-vtkjs/webgpu";
+
 import { installGlobeNavigation } from "./navigation";
 import {
   depthScene,
