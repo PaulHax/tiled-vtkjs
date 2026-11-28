@@ -230,6 +230,41 @@ describe("WebGPU surface coverage", () => {
     }
   });
 
+  it.each([4, 5])(
+    "shows the parent until every visible child can be drawn with %i slots",
+    async (slots) => {
+      const page = await open(`scenario=coverage-transition&slots=${slots}`);
+      try {
+        let frame = await settled(page);
+        for (let step = 0; step <= 4; step += 1) {
+          if (step > 0) {
+            await page.evaluate((index) => {
+              window.location.hash = `refined=1&step=${index}`;
+            }, step);
+            frame = await settled(page, frame);
+          }
+          const image = await pixels(page);
+          for (const [x, y] of [
+            [180, 100],
+            [420, 100],
+            [180, 360],
+            [420, 360],
+          ] as const) {
+            const color = rgb(image, x, y);
+            expect(isBackground(color), `frame ${step} at ${x}, ${y}`).toBe(
+              false,
+            );
+            expect(isBlue(color), `frame ${step} at ${x}, ${y}`).toBe(
+              step === 4 && slots === 5,
+            );
+          }
+        }
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it("admits a second layer after the first releases its GPU page", async () => {
     const page = await open("scenario=shared-memory");
     try {

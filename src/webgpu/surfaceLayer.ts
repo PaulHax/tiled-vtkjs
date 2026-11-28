@@ -9,6 +9,7 @@ import type {
   SubmissionScheduler,
 } from "../core/submissionScheduler";
 import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
+import { tileKey } from "../core/webMercator";
 import {
   newSurfaceMapper,
   PATCH_RECORD_BYTES,
@@ -57,6 +58,41 @@ type Resident = {
   pending?: { patch: SurfacePatch; submission: Submission };
 };
 
+type Refinement = {
+  parent: SurfaceEntry;
+  children: SurfaceEntry[];
+};
+
+/** Group incoming descendants under the parents they replace on screen. */
+const refinementsOf = (
+  presented: readonly SurfaceEntry[],
+  wanted: readonly SurfaceEntry[],
+  wantedIds: ReadonlySet<string>,
+): Map<string, Refinement> => {
+  const parents = new Map(
+    presented
+      .filter((entry) => !wantedIds.has(entry.id))
+      .map((entry) => [tileKey(entry.patch.tile), entry] as const),
+  );
+  const groups = new Map<string, Refinement>();
+  if (!parents.size) return groups;
+  for (const child of wanted) {
+    let { x, y, z } = child.patch.tile;
+    while (z > 0) {
+      x = Math.floor(x / 2);
+      y = Math.floor(y / 2);
+      z -= 1;
+      const parent = parents.get(tileKey({ x, y, z }));
+      if (!parent) continue;
+      const group = groups.get(parent.id);
+      if (group) group.children.push(child);
+      else groups.set(parent.id, { parent, children: [child] });
+      break;
+    }
+  }
+  return groups;
+};
+
 const POSITION_BYTES = 16;
 const UV_BYTES = 8;
 
@@ -85,6 +121,7 @@ export const createSurfaceLayer = (
   );
   let wanted: readonly SurfaceEntry[] = [];
   let presented: readonly SurfaceEntry[] = [];
+  let refinements: ReadonlyMap<string, Refinement> = new Map();
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
   const floats = new Float32Array(records);
   const words = new Uint32Array(records);
@@ -187,8 +224,9 @@ export const createSurfaceLayer = (
     prepare() {
       const device = options.device();
       const ids = new Set(wanted.map((entry) => entry.id));
+      refinements = refinementsOf(presented, wanted, ids);
       for (const [id, resident] of residents) {
-        if (ids.has(id)) continue;
+        if (ids.has(id) || refinements.has(id)) continue;
         resident.pending?.submission.cancel();
         residents.delete(id);
         free.push(resident.slot);
@@ -198,21 +236,51 @@ export const createSurfaceLayer = (
         return;
       }
       if (!device || !ensureBuffers(device)) return;
-      for (const entry of wanted) {
+      const stage = (entry: SurfaceEntry) => {
         let resident = residents.get(entry.id);
         if (!resident) {
           const slot = free.pop();
-          if (slot === undefined) continue;
+          if (slot === undefined) return;
           resident = { slot };
           residents.set(entry.id, resident);
         }
         updateGeometry(resident, entry.patch);
+      };
+      const groups = [...refinements.values()];
+      const children = new Set(
+        groups.flatMap(({ children }) => children.map(({ id }) => id)),
+      );
+      for (const entry of wanted) {
+        if (!children.has(entry.id)) stage(entry);
+      }
+      for (const group of groups) {
+        // A partial replacement cannot be shown. Only stage groups that can
+        // fit all of their children while the parent still holds its slot.
+        const missing = group.children.filter(({ id }) => !residents.has(id));
+        if (missing.length <= free.length) group.children.forEach(stage);
       }
     },
     commit({ camera }) {
       if (!buffers) return;
       const drawn: SurfaceEntry[] = [];
-      for (const entry of wanted) {
+      const pendingChildren = new Set<string>();
+      const parents: SurfaceEntry[] = [];
+      for (const { parent, children } of refinements.values()) {
+        if (
+          !residents.get(parent.id)?.uploaded ||
+          children.every(
+            (child) => residents.get(child.id)?.uploaded === child.patch,
+          )
+        ) {
+          continue;
+        }
+        parents.push(parent);
+        for (const child of children) pendingChildren.add(child.id);
+      }
+      for (const entry of [
+        ...wanted.filter((entry) => !pendingChildren.has(entry.id)),
+        ...parents,
+      ]) {
         const resident = residents.get(entry.id);
         if (!resident?.uploaded) continue;
         const base = (drawn.length * PATCH_RECORD_BYTES) / 4;
