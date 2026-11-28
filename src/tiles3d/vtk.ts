@@ -1,5 +1,6 @@
 export { createTiles3dMember, type Tiles3dMember } from "./member";
-export { createWebGpuMeshMember } from "./webgpuMesh";
+export { createWebGpuTiles3dMember } from "./webgpuTiles3d";
+export { createGaussianSortWorkerBackend } from "./gaussianSort";
 export { createMeshContentAdapter } from "./meshContentAdapter";
 export {
   createGaussianAlphaPass,

@@ -23,7 +23,7 @@ import {
   type Submission,
 } from "../core/submissionScheduler";
 import type { CameraView } from "../core/camera";
-import { cameraEye } from "../core/selectionCamera";
+import { cameraEye, isSceneCamera } from "../core/selectionCamera";
 import type {
   DecodedGaussianPrimitive,
   DecodedMeshTileContent,
@@ -41,8 +41,10 @@ import type {
 import {
   createMeshAdapter,
   type MeshAdapter,
+  type MeshAdapterOptions,
   type MeshAdapterStats,
 } from "./meshAdapter";
+import { pickGaussian } from "./gaussianPicking";
 import { collectContentBuffers } from "./decode/transfer";
 import {
   createGaussianSortController,
@@ -104,6 +106,7 @@ export type GaussianContentAdapterFactoryOptions = {
   createSortBackend?: (
     onIdleFailure: (error: GaussianSortWorkerError) => void,
   ) => GaussianSortBackend;
+  backend?: MeshAdapterOptions["backend"];
   maximumVisibleSplats?: number;
   resourceBudgetBytes?: number;
   getOpenGLRenderWindow?: TileContentAdapterOptions["getOpenGLRenderWindow"];
@@ -455,9 +458,7 @@ export const createGaussianContentAdapterFactory = (
         { ...options, renderer },
         maximum,
         budget,
-        configuration.createSortBackend,
-        configuration.getOpenGLRenderWindow,
-        configuration.trace,
+        configuration,
       );
       managers.set(renderer, manager);
     }
@@ -530,10 +531,9 @@ const createManager = (
   firstOptions: TileContentAdapterOptions,
   maximum: number,
   budget: number,
-  createBackend?: GaussianContentAdapterFactoryOptions["createSortBackend"],
-  getOpenGLRenderWindow?: TileContentAdapterOptions["getOpenGLRenderWindow"],
-  observer?: GaussianContentAdapterFactoryOptions["trace"],
+  configuration: GaussianContentAdapterFactoryOptions,
 ) => {
+  const observer = configuration.trace;
   const trace =
     observer &&
     ((stage: string, detail: Record<string, unknown>) =>
@@ -551,7 +551,9 @@ const createManager = (
     Math.max(1, Math.floor(Math.min(maxBytes, 1024 * 1024) / bytes));
   // 40 bytes of geometry plus two 16-byte color and 4-byte order textures.
   // Allocator and driver overhead are outside these logical byte estimates.
-  const gpuBytesPerTuple = getOpenGLRenderWindow ? 80 : 60;
+  const { backend: renderBackend, getOpenGLRenderWindow } = configuration;
+  const gpuBytesPerTuple =
+    renderBackend === "webgpu" ? 68 : getOpenGLRenderWindow ? 80 : 60;
   let arena = createGaussianStorage();
   let attached = true;
   let nextOwner = 0,
@@ -702,21 +704,22 @@ const createManager = (
     coordinateShiftAndScaleEnabled: false,
     boundScale: 6,
   });
-  mapper.setSplatShaderCode(
-    [
-      "//VTK::Color::Impl",
-      "float gaussianRadius2 = dot(offsetVCVSOutput, offsetVCVSOutput);",
-      "float sourceOpacity = max(opacity, 0.0);",
-      "float shape = sourceOpacity > 1.0 ? sqrt(1.0 + 2.718281828459045 * log(sourceOpacity)) : 1.0;",
-      "float supportRadius = 3.0 + 0.7 * (shape - 1.0);",
-      "if (gaussianRadius2 > supportRadius * supportRadius) { discard; }",
-      "float gaussian = exp(-0.5 * gaussianRadius2);",
-      "opacity = sourceOpacity > 1.0 ? 1.0 - pow(1.0 - gaussian, sourceOpacity) : sourceOpacity * gaussian;",
-      "opacity = clamp(opacity, 0.0, 1.0);",
-      "ambientColor *= opacity;",
-      "diffuseColor *= opacity;",
-    ].join("\n"),
-  );
+  if (renderBackend !== "webgpu")
+    mapper.setSplatShaderCode(
+      [
+        "//VTK::Color::Impl",
+        "float gaussianRadius2 = dot(offsetVCVSOutput, offsetVCVSOutput);",
+        "float sourceOpacity = max(opacity, 0.0);",
+        "float shape = sourceOpacity > 1.0 ? sqrt(1.0 + 2.718281828459045 * log(sourceOpacity)) : 1.0;",
+        "float supportRadius = 3.0 + 0.7 * (shape - 1.0);",
+        "if (gaussianRadius2 > supportRadius * supportRadius) { discard; }",
+        "float gaussian = exp(-0.5 * gaussianRadius2);",
+        "opacity = sourceOpacity > 1.0 ? 1.0 - pow(1.0 - gaussian, sourceOpacity) : sourceOpacity * gaussian;",
+        "opacity = clamp(opacity, 0.0, 1.0);",
+        "ambientColor *= opacity;",
+        "diffuseColor *= opacity;",
+      ].join("\n"),
+    );
   mapper.setPointOrder(orderArray);
   mapper.setInputData(polyData);
   const actor = vtkActor.newInstance();
@@ -947,7 +950,7 @@ const createManager = (
     }
   };
   const makeBackend =
-    createBackend ??
+    configuration.createSortBackend ??
     ((onIdleFailure: (error: GaussianSortWorkerError) => void) =>
       createGaussianSortWorkerBackend(
         new Worker(
@@ -2460,6 +2463,7 @@ const createManager = (
           ...options,
           memory,
           retainReplacements: true,
+          backend: renderBackend,
           onError(error) {
             queueMicrotask(() => {
               if (owner.disposed) return;
@@ -3115,6 +3119,27 @@ const createManager = (
         submissionRevision: () => owner.submissionRevision,
         presentedTileIds: () => [...owner.presented].map((tile) => tile.id),
         pickableMeshTiles: () => owner.mesh.submittedTiles(),
+        pickSplats(view, cssX, cssY) {
+          if (
+            renderBackend !== "webgpu" ||
+            !storage ||
+            !isSceneCamera(view) ||
+            !owner.visible
+          )
+            return null;
+          const ranges = storage.primitives.filter(
+            ({ tile }) => tile.owner === owner && displayed.has(tile),
+          );
+          return pickGaussian(
+            view,
+            cssX,
+            cssY,
+            storage,
+            ranges,
+            mapper.getLowpassMatrix(),
+            mapper.getBoundScale(),
+          );
+        },
         workState: () => ({
           workRevision: owner.workRevision + workRevision,
           pendingJobs:
