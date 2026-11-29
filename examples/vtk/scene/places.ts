@@ -84,6 +84,10 @@ export const PLACES: readonly Place[] = [
   },
 ];
 
+export const AMSTERDAM = PLACES.find(
+  (place) => place.label === PLACE_LABELS.amsterdam,
+)!;
+
 /**
  * ECEF to the place's ENU scene frame: the mesh member's placement, and the
  * frame tile content lands in. Content-axis correction is internal.
