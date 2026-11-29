@@ -34,6 +34,15 @@ export const renderExplorerShell = (preset: ExplorerPreset): void => {
       </header>
 
       <p class="description">${description}</p>
+      <nav class="map-scenes" aria-label="Map scenes">
+        <a href="?basemap=amsterdam">Amsterdam</a>
+        <a href="?basemap=jastrzebia-gora">Jastrzębia Góra</a>
+      </nav>
+      <section id="basemap-controls" class="map-scenes" aria-label="Basemap controls" hidden>
+        <label><input type="checkbox" id="show-basemap" checked /> Basemap</label>
+        <button id="globe-overview" type="button">Globe overview</button>
+        <output id="basemap-status" role="status" aria-busy="true"></output>
+      </section>
       <section id="frame-rate" class="frame-rate-card" aria-label="Frame rate"></section>
 
       <details class="dataset-card global-card" open>

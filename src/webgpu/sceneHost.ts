@@ -18,6 +18,7 @@ import type {
 } from "../core/streamedMember";
 import {
   createStreamedSceneCoordinator,
+  type AdaptiveQualityTargets,
   type StreamedMemberRegistrationOptions,
   type StreamedWorkRegistration,
 } from "../core/streamedSceneCoordinator";
@@ -69,6 +70,7 @@ export type SceneHost = {
   addLayer(layer: RenderLayer): void;
   removeLayer(layer: RenderLayer): void;
   setCamera(camera: SceneCamera): void;
+  setQualityTargets(targets: AdaptiveQualityTargets): void;
   beginInteraction(): void;
   endInteraction(): void;
   /** Replace this view's device at the next frame without resetting its members. */
@@ -294,6 +296,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       camera = next;
     },
     diagnostics: coordinator.stats,
+    setQualityTargets: coordinator.setQualityTargets,
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
     requestDeviceReset() {

@@ -404,7 +404,14 @@ more than one streamed dataset needs, and are the reference for it:
   diagnostics as meshes and point clouds. [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
   describe the source license and local proxy. [Gaussian integration](./docs/gaussian-splats.md)
   describes the supported content profile and resource accounting.
-  Choose **WebGPU globe** to open the same demo's integrated globe view.
+  Under **Map scenes**, choose **Amsterdam** for AHN4 lidar and 3DBAG
+  buildings over PDOK aerial imagery, or **Jastrzębia Góra** for the
+  Gaussian reconstruction over GUGiK orthophotos. Both use a WebGPU
+  canvas with the explorer's dataset controls and GPU diagnostics.
+  Use **Basemap** to toggle imagery and **Globe overview** and **Reset
+  view** to switch scales.
+
+  **WebGPU globe** opens the standalone validation view.
   It streams global USGS imagery below a mesh tileset, a point cloud, and a
   Gaussian splat tileset in one WebGPU scene. The three assets are synthetic,
   located at the Presidio, and bundled with the demo. Use **Globe overview**

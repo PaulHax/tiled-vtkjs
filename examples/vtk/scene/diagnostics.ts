@@ -26,6 +26,10 @@ export type DiagnosticsInput = {
   readonly coordinator: StreamedSceneCoordinatorStats;
   readonly rows: readonly MemberRow[];
   readonly gaussian?: GaussianRendererStats | null;
+  readonly basemap?: {
+    readonly residentBytes: number;
+    readonly drawnPatches: number;
+  };
   readonly frameMs: number;
   readonly rendererName: string;
   readonly textureFormat: string;
@@ -141,6 +145,12 @@ export const renderDiagnostics = (
                   ? "working"
                   : `${input.gaussian.sortMs.toFixed(1)} ms`,
               ],
+            ] as Field[])
+          : []),
+        ...(input.basemap
+          ? ([
+              ["basemap patches", count(input.basemap.drawnPatches)],
+              ["basemap GPU", megabytes(input.basemap.residentBytes)],
             ] as Field[])
           : []),
         ["submission queue", megabytes(coordinator.submissions.queuedBytes)],

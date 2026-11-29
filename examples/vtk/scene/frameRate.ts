@@ -20,7 +20,7 @@ export type FrameRateMonitor = {
 
 /** Frame cadence display shared by coordinator-backed scene examples. */
 export const createFrameRateMonitor = (
-  host: SceneHost,
+  host: Pick<SceneHost, "onPresentation">,
   container: HTMLElement,
 ): FrameRateMonitor => {
   container.innerHTML = `
