@@ -24,6 +24,8 @@ export type SurfaceSelectionOptions<Node extends SurfaceNode = SurfacePatch> = {
   /** Highest zoom that adds source samples. Beyond it, data error is irreducible. */
   readonly maximumDataZoom?: number;
   readonly maximumPatches?: number;
+  /** Additional subdivision required by a draped source. */
+  readonly refine?: (patch: Node) => boolean;
   /** Returns the patch for a tile, typically from a cache. */
   readonly patch: (tile: TileId) => Node;
 };
@@ -87,7 +89,10 @@ export const selectSurfacePatches = <Node extends SurfaceNode>(
       ),
       distanceToBox(patch.surfaceBounds, camera.eye),
     );
-    if (error > maximumError && patch.tile.z < maximumZoom) {
+    if (
+      patch.tile.z < maximumZoom &&
+      (error > maximumError || options.refine?.(patch))
+    ) {
       const children = visiblePatches(tileChildren(patch.tile));
       if (
         children.length > 0 &&

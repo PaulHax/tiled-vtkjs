@@ -34,6 +34,7 @@ import { gaussianGlb } from "../fixtures/gaussianGlb";
 import { spzGlb } from "../fixtures/spzGlb";
 import { EXAMPLE_DIST, FIXTURES } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
+import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
 /**
  * SwiftShader WebGPU. Canvas presentation needs the Vulkan backend; without it
@@ -1128,6 +1129,9 @@ describe("WebGPU decoded terrain", () => {
     const page = await browser.newPage({
       viewport: { width: 565, height: 850 },
     });
+    const readFrames = await captureWebGpuFramePixels(page, [
+      { x: 484, y: 300 },
+    ]);
     let holdOverview = false;
     let holdTerrain = false;
     let releaseTerrain!: () => void;
@@ -1265,6 +1269,7 @@ describe("WebGPU decoded terrain", () => {
       const zoomAnchor = 484;
       expect(rgb(stillDetailed, zoomAnchor, 300)[1]).toBeGreaterThan(120);
       holdTerrain = true;
+      const beforeReversal = (await readFrames()).length;
       await page.mouse.move(zoomAnchor, 300);
       let last = await settled(page);
       for (const step of [-475, -475, -475]) {
@@ -1279,6 +1284,15 @@ describe("WebGPU decoded terrain", () => {
         await page.mouse.wheel(0, step);
         last = await settled(page, last);
         expect(rgb(await pixels(page), zoomAnchor, 300)[2]).toBeLessThan(100);
+      }
+      const reversal = (await readFrames()).slice(beforeReversal);
+      expect(reversal.length).toBeGreaterThanOrEqual(6);
+      for (const {
+        pixels: [[red, green, blue]],
+      } of reversal as { pixels: [[number, number, number]] }[]) {
+        expect(green).toBeGreaterThan(120);
+        expect(red).toBeLessThan(50);
+        expect(blue).toBeLessThan(100);
       }
       holdTerrain = false;
       releaseTerrain();
@@ -2120,6 +2134,71 @@ describe("WebGPU XYZ imagery", () => {
   });
 });
 
+describe("Tiled VTK.js globe demo", () => {
+  it("opens from the explorer and keeps the globe under streamed meshes, points and splats", async () => {
+    const page = await browser.newPage({
+      viewport: { width: 800, height: 540 },
+    });
+    try {
+      const makeRaster = (r: number, g: number, b: number) =>
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer();
+      const [overview, imagery] = await Promise.all([
+        makeRaster(40, 82, 150),
+        makeRaster(32, 97, 54),
+      ]);
+      await page.route(
+        "https://basemap.nationalmap.gov/**/tile/**",
+        (route) => {
+          const z = Number(
+            new URL(route.request().url()).pathname.split("/").at(-3),
+          );
+          return route.fulfill({
+            body: z >= 16 ? imagery : overview,
+            contentType: "image/png",
+            headers: { "Access-Control-Allow-Origin": "*" },
+          });
+        },
+      );
+      await page.goto(server.origin);
+      await page.getByRole("link", { name: "WebGPU globe" }).click();
+      await page.getByText("Site ready", { exact: true }).waitFor();
+      await expect
+        .poll(async () => rgb(await pixels(page), 400, 270))
+        .toEqual([32, 97, 54]);
+      await page.getByRole("button", { name: "Globe overview" }).click();
+      await page.getByText(/Altitude [12][0-9]{7}\./).waitFor();
+      await page.getByRole("button", { name: "Fit site" }).click();
+      await page.getByText("Site ready", { exact: true }).waitFor();
+      const image = await pixels(page);
+      for (const hasColor of [
+        ([r, g, b]: Rgb) => r > 150 && g > 75 && b < 70,
+        ([r, g, b]: Rgb) => r > 180 && g < 100 && b > 100,
+        ([r, g, b]: Rgb) => r < 120 && g > 120 && b > 120,
+      ]) {
+        let found = false;
+        for (let i = 0; i < image.data.length && !found; i += 3)
+          found = hasColor([
+            image.data[i]!,
+            image.data[i + 1]!,
+            image.data[i + 2]!,
+          ]);
+        expect(found).toBe(true);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 describe("WebGPU globe navigation", () => {
   it("keeps a grabbed ground point under the cursor through a pan and off-center orbit", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=160000");
@@ -2303,6 +2382,51 @@ describe("WebGPU startup", () => {
 });
 
 describe("WebGPU surface coverage", () => {
+  it("preserves both visible regions when a full atlas receives an unrelated tile", async () => {
+    const page = await browser.newPage({
+      viewport: { width: 640, height: 480 },
+    });
+    const readFrames = await captureWebGpuFramePixels(page, [
+      { x: 150, y: 120 },
+      { x: 400, y: 120 },
+    ]);
+    const west = [24, 196, 68];
+    const east = [221, 172, 42];
+    const revisedWest = [170, 42, 206];
+    try {
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=coverage-transition&raster=1`,
+      );
+      await expect
+        .poll(async () => (await readFrames()).at(-1)?.pixels)
+        .toEqual([west, east]);
+      const start = (await readFrames()).length;
+      let frame = await settled(page);
+      await page.evaluate(() => {
+        location.hash = "step=1";
+      });
+      frame = await settled(page, frame);
+      const blocked = (await readFrames()).slice(start);
+      expect(blocked.length).toBeGreaterThan(0);
+      for (const { pixels } of blocked) expect(pixels).toEqual([west, east]);
+
+      const replacement = (await readFrames()).length;
+      await page.evaluate(() => {
+        location.hash = "step=2";
+      });
+      await settled(page, frame);
+      await expect
+        .poll(async () => (await readFrames()).at(-1)?.pixels)
+        .toEqual([revisedWest, east]);
+      for (const { pixels } of (await readFrames()).slice(replacement)) {
+        expect(pixels[1]).toEqual(east);
+        expect([west, revisedWest]).toContainEqual(pixels[0]);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
   it("keeps the visible globe covered with a four-patch budget", async () => {
     const page = await open("scenario=budget&lon=0&lat=0&alt=1000000");
     try {

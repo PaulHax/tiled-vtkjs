@@ -384,6 +384,10 @@ try {
       ? {
           alias: [
             {
+              find: "tiled-vtkjs/core",
+              replacement: resolve(repo, "dist/core.js"),
+            },
+            {
               find: "tiled-vtkjs/webgpu",
               replacement: resolve(repo, "dist/webgpu.js"),
             },
@@ -400,7 +404,7 @@ try {
       force: includeWebGPU,
       noDiscovery: true,
       include: [
-        ...(vtkJs ? ["tiled-vtkjs/webgpu"] : []),
+        ...(vtkJs ? ["tiled-vtkjs/core", "tiled-vtkjs/webgpu"] : []),
         "ol/Map.js",
         "ol/View.js",
         "ol/source/GeoTIFF.js",

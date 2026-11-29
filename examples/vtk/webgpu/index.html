@@ -66,7 +66,8 @@
         width: 100vw;
         height: 100dvh;
       }
-      #presidio-credits {
+      #presidio-credits,
+      #globe-assets-credits {
         position: absolute;
         left: 0.75rem;
         bottom: 0.75rem;
@@ -77,8 +78,31 @@
           0.75rem system-ui,
           sans-serif;
       }
-      #presidio-credits a {
+      #presidio-credits a,
+      #globe-assets-credits a {
         color: inherit;
+      }
+      .globe-assets-page #scene-controls {
+        inset: 0.75rem auto auto 0.75rem;
+        max-width: calc(100% - 1.5rem);
+      }
+      .globe-assets-page #navigation-controls:not([hidden]) {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+      }
+      .globe-assets-page #navigation-controls button,
+      .globe-assets-page #dataset-explorer {
+        background: #151b24ed;
+        color: #fafafa;
+        padding: 0.4rem 0.65rem;
+        border: 1px solid #ffffff52;
+        border-radius: 0.35rem;
+        text-decoration: none;
+        font:
+          0.8rem system-ui,
+          sans-serif;
+        pointer-events: auto;
       }
       #viewer {
         width: 640px;
@@ -105,12 +129,21 @@
         >NGA EGM96 via GeographicLib</a
       >.
     </aside>
+    <aside id="globe-assets-credits" aria-label="Data credits" hidden>
+      Imagery from
+      <a
+        href="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer"
+        >USGS The National Map</a
+      >. Mesh, point cloud, and splat samples are synthetic.
+    </aside>
     <button id="clip-terrain" hidden type="button">Clip terrain</button>
     <button id="reset-device" hidden type="button">Recreate renderer</button>
     <div id="scene-controls">
       <div id="navigation-controls" hidden>
         <button id="fly-site" type="button">Fly to site</button>
         <button id="fit-site" type="button">Fit site</button>
+        <button id="globe-overview" type="button" hidden>Globe overview</button>
+        <a id="dataset-explorer" href="../" hidden>Dataset explorer</a>
       </div>
       <label id="raster-source-controls" hidden>
         Imagery source
