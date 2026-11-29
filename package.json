@@ -92,6 +92,7 @@
     "test:perf": "npm run example:build && vitest run --config vitest.perf.config.ts",
     "telemetry:capture": "TILED_VTKJS_BROWSER_GPU=1 npm run test:perf -- test/browser/telemetry-capture.perf.spec.ts",
     "bench:replay": "npm run build && npm run example:build && TILED_VTKJS_BROWSER_GPU=1 vitest run --config vitest.perf.config.ts test/browser/replay.perf.spec.ts",
+    "test:presidio": "npm run test:browser -- test/browser/webgpuScene.spec.ts -t \"geographically aligned z14|full.atlas\"",
     "bench:analyze": "node scripts/analyzeReplay.mjs",
     "trace:analyze": "node scripts/analyzeTrace.mjs",
     "fixture:tiles3d": "node scripts/generateTiles3dFixture.mjs",

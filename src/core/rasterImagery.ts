@@ -100,7 +100,7 @@ export const decodeRasterImage = async (
 
 export const RASTER_GRID_SIDE = 4;
 const RASTER_GRID_DEPTH = Math.log2(RASTER_GRID_SIDE);
-const MAX_RASTER_ZOOM = 30;
+export const MAX_RASTER_ZOOM = 30;
 
 export type RasterSurface = Pick<SurfacePatch, "tile" | "surfaceBounds">;
 
