@@ -378,6 +378,9 @@ export const createExplorerBasemap = (
     if (next && next !== region) {
       region = next;
       member.setRasterSource(1, presets[region].source);
+      // Regional presets can jump to a disjoint footprint. Start the draw
+      // cut there while the member keeps its decoded global imagery.
+      layer.releaseGraphicsResources();
       updateCredit();
     }
     if (needsSync) {

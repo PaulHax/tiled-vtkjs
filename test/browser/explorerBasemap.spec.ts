@@ -45,10 +45,11 @@ const addMapRoutes = async (page: Page) => {
     })
       .png()
       .toBuffer();
-  const [north, south, regional] = await Promise.all([
+  const [north, south, regional, usgs] = await Promise.all([
     tile(35, 63, 186),
     tile(65, 28, 181),
     tile(41, 155, 53),
+    tile(36, 168, 179),
   ]);
   const root = await sharp(north)
     .composite([
@@ -92,7 +93,9 @@ const addMapRoutes = async (page: Page) => {
       route.fulfill({
         body: route.request().url().includes("geoportal.gov.pl")
           ? polish
-          : regional,
+          : route.request().url().includes("nationalmap.gov")
+            ? usgs
+            : regional,
         contentType: "image/png",
         headers: cors,
       }),
@@ -266,7 +269,7 @@ describe("the WebGPU demo with a basemap", () => {
         .poll(() => drawnPoints(page).textContent())
         .toMatch(/^[1-9]/);
       await expect
-        .poll(async () => (await coloredPixels(page)).green)
+        .poll(async () => (await coloredPixels(page)).cyan)
         .toBeGreaterThan(20_000);
     } finally {
       await page.close();
