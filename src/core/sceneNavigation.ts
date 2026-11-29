@@ -392,11 +392,7 @@ export const createSceneNavigation = ({
           ? camera
           : { ...next, eye: clearedEye(next.eye) };
       };
-      if (
-        eyeRadius <= radius ||
-        Math.abs(dot(initial.direction, normal)) < 0.05
-      )
-        return inPlane;
+      if (eyeRadius <= radius) return inPlane;
       const inward = scale(eye, -1 / eyeRadius);
       const horizon = Math.asin(radius / eyeRadius);
       const spherePoint = (ray: Ray) => {

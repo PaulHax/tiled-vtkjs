@@ -2392,6 +2392,38 @@ describe("WebGPU globe navigation", () => {
     }
   });
 
+  it("softens a one-pixel pan near the globe's limb", async () => {
+    const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
+    try {
+      const frame = await settled(page);
+      const image = await pixels(page);
+      let edge = 320;
+      for (let x = edge; x < image.width; x += 1) {
+        if (!isBackground(rgb(image, x, 240))) edge = x;
+      }
+      expect(edge).toBeGreaterThan(400);
+      const longitudeAtCenter = async () => {
+        await page
+          .locator("#viewer canvas")
+          .click({ position: { x: 320, y: 240 } });
+        const hit = await page.locator("#hit").textContent();
+        expect(hit).toMatch(/^Ground -?[0-9.]+, -?[0-9.]+$/);
+        return Number(hit!.split(",")[1]);
+      };
+      const before = await longitudeAtCenter();
+      await page.mouse.move(edge - 1, 240);
+      await page.mouse.down();
+      await page.mouse.move(edge, 240);
+      await page.mouse.up();
+      await settled(page, frame);
+      const movement = Math.abs((await longitudeAtCenter()) - before);
+      expect(movement).toBeGreaterThan(0.05);
+      expect(movement).toBeLessThan(2);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("preserves the image heading on the first drag pixel after an off-center zoom", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
