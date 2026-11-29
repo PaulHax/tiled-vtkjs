@@ -173,10 +173,10 @@ export const installGlobeNavigation = (options: Options) => {
       enabled = next;
       if (!next) cancelGestures();
     },
-    fit(target: SceneExtent, georeferenced = true) {
+    fit(target: SceneExtent, georeferenced = true, tilt = 0) {
       cancelGestures();
       mapped = georeferenced;
-      update(navigation().fit(camera, target));
+      update(navigation().fit(camera, target, tilt));
     },
     flyTo(target: SceneExtent) {
       const generation = ++flight;

@@ -139,6 +139,74 @@ const imageZoom = (
   return rule === "nearest" ? Math.round(zoom) : Math.ceil(zoom);
 };
 
+const atZoom = (tile: TileId, z: number): TileId => {
+  const span = 2 ** (tile.z - z);
+  return { z, x: Math.floor(tile.x / span), y: Math.floor(tile.y / span) };
+};
+
+const fitRasterTargets = (
+  tiles: readonly TileId[],
+  minimumZoom: number,
+  capacity: number,
+  isAvailable: (key: string) => boolean,
+): readonly TileId[] => {
+  if (!tiles.length) return tiles;
+  const anchors = new Map<string, TileId>();
+  for (const tile of tiles) {
+    const anchor = atZoom(tile, minimumZoom);
+    const key = tileKey(anchor);
+    if (isAvailable(key)) anchors.set(key, anchor);
+  }
+  const ideal = new Set(anchors.keys());
+  for (const tile of tiles) ideal.add(tileKey(tile));
+  if (ideal.size <= capacity || anchors.size >= capacity) return tiles;
+
+  // Keep the focus at full resolution. Spend the remaining slots on tiles
+  // that improve the most visible targets, including intermediate ancestors.
+  const first = tiles[0]!;
+  const selected = new Map(anchors).set(tileKey(first), first);
+  type Candidate = { tile: TileId; regions: number[] };
+  const candidates = new Map<string, Candidate>();
+  const zooms = tiles.map((tile) =>
+    tileContains(first, tile) ? first.z : minimumZoom,
+  );
+  for (const [region, tile] of tiles.entries()) {
+    for (
+      let candidate: TileId | undefined = tile;
+      candidate && candidate.z > minimumZoom;
+      candidate = tileParent(candidate)
+    ) {
+      const key = tileKey(candidate);
+      if (selected.has(key) || !isAvailable(key)) continue;
+      const group = candidates.get(key);
+      if (group) group.regions.push(region);
+      else candidates.set(key, { tile: candidate, regions: [region] });
+    }
+  }
+  while (selected.size < capacity) {
+    let choice: Candidate | undefined;
+    let benefit = 0;
+    for (const group of candidates.values()) {
+      const score = group.regions.reduce(
+        (total, region) => total + Math.max(0, group.tile.z - zooms[region]!),
+        0,
+      );
+      if (score > benefit) {
+        benefit = score;
+        choice = group;
+      }
+    }
+    if (!choice) break;
+    const { tile, regions } = choice;
+    const key = tileKey(tile);
+    selected.set(key, tile);
+    candidates.delete(key);
+    for (const region of regions)
+      zooms[region] = Math.max(zooms[region]!, tile.z);
+  }
+  return [...selected.values()];
+};
+
 export const createRasterImagery = (
   context: SceneStreamedMemberContext,
   source: RasterSource,
@@ -264,27 +332,25 @@ export const createRasterImagery = (
         if (!parent || parent.z < minZoom) break;
         tile = parent;
       }
-      usable.set(tileKey(tile), tile);
+      const key = tileKey(tile);
+      if (!unavailable.has(key)) usable.set(key, tile);
     }
+    const planned = fitRasterTargets(
+      [...usable.values()],
+      minZoom,
+      capacity,
+      (key) => !unavailable.has(key),
+    );
     demanded = new Map();
     const add = (tile: TileId) => {
       const key = tileKey(tile);
       if (demanded.size < capacity && !unavailable.has(key))
         demanded.set(key, tile);
     };
-    for (const tile of targets) {
-      const divisor = 2 ** (tile.z - minZoom);
-      add({
-        z: minZoom,
-        x: Math.floor(tile.x / divisor),
-        y: Math.floor(tile.y / divisor),
-      });
-    }
-    for (const tile of usable.values()) add(tile);
-    targetTiles = [...usable.values()].filter((tile) =>
-      demanded.has(tileKey(tile)),
-    );
-    for (const tile of usable.values()) {
+    for (const tile of targets) add(atZoom(tile, minZoom));
+    for (const tile of planned) add(tile);
+    targetTiles = planned.filter((tile) => demanded.has(tileKey(tile)));
+    for (const tile of planned) {
       if (demanded.size >= capacity) break;
       let parent = tileParent(tile);
       while (parent && parent.z > minZoom) {

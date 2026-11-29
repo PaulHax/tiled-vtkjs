@@ -394,11 +394,17 @@ Three more use the member API; `createStreamedSceneCoordinator` with
 `createTiles3dMember` and `createPointCloudMember`; which is what a scene of
 more than one streamed dataset needs, and are the reference for it:
 
-- **Dataset demo** (`/`) opens the Luxembourg City point cloud on WebGPU
-  over Luxembourg aerial imagery. The existing dataset picker and **Add
+- **Dataset demo** (`/`) opens the Luxembourg lidar in an oblique WebGPU view.
+  The globe drapes global satellite and regional aerial imagery over streamed
+  [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/). The demo
+  approximates mean-sea-level heights in the composite DEM using the
+  [EGM96 geoid](https://geographiclib.sourceforge.io/C++/doc/geoid.html).
+  Local surveys can supply higher-resolution elevations with their own vertical
+  reference, including the [Luxembourg bare-earth survey](./examples/vtk/scene/LUXEMBOURG_TERRAIN.md).
+  The dataset picker and **Add
   dataset** load the hosted point clouds, buildings, meshes, and Gaussian
-  splat tilesets. **Globe overview** shows global satellite imagery and
-  **Reset view** returns to the dataset. The diagnostics include GPU
+  splat tilesets. Zoom out to see global satellite imagery. The
+  **Reset view** button returns to the dataset. The diagnostics include GPU
   allocations for the basemap and each dataset. Local datasets without
   Earth coordinates can be framed on their own.
   The Jastrzębia Góra preset uses the existing hosted Gaussian dataset.

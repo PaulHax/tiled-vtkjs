@@ -431,6 +431,15 @@ const pointPresentation = (
   mode === "auto" ? { mode, userScale: value } : { mode, diameterCssPx: value };
 
 export const startSceneExplorer = (preset: ExplorerPreset): void => {
+  void openSceneExplorer(preset).catch((error: unknown) => {
+    const message = element<HTMLOutputElement>("#message");
+    message.hidden = false;
+    message.textContent =
+      error instanceof Error ? error.message : String(error);
+  });
+};
+
+const openSceneExplorer = async (preset: ExplorerPreset) => {
   renderExplorerShell(preset);
   const parameters = new URLSearchParams(window.location.search);
   const benchmarkParams = harnessRequested() ? parameters : null;
@@ -485,7 +494,7 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
   };
   const map = benchmarkParams
     ? null
-    : createExplorerBasemap(
+    : await createExplorerBasemap(
         mapScene ?? "luxembourg",
         viewer,
         memory,
@@ -707,7 +716,7 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
       built.body.innerHTML = `
         <div class="toggle-row">
           <label><input data-role="visible" type="checkbox" checked /> Visible</label>
-          <button data-role="frame" class="text-button" type="button">Frame</button>
+          <button data-role="frame" class="text-button" type="button">Zoom to fit</button>
           <button data-role="remove" class="text-button danger" type="button">Remove</button>
         </div>
         <div class="field-grid">
@@ -784,13 +793,16 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
       if (host) member.setCamera(host.cameraView());
       const view = boundsView(source);
       const mappedView =
-        placement && view && transform
+        map && placement && view && transform
           ? {
-              center: transformPoint(transform, [
-                view.center[0],
-                view.center[1],
-                placement.ground + 20 / placement.scale,
-              ]),
+              center: map.aboveGround(
+                transformPoint(transform, [
+                  view.center[0],
+                  view.center[1],
+                  placement.ground,
+                ]),
+                20,
+              ),
               distance:
                 Math.hypot(
                   view.bounds![1]! - view.bounds![0]!,
@@ -938,7 +950,7 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
       built.body.innerHTML = `
       <div class="toggle-row">
         <label><input data-role="visible" type="checkbox" checked /> Visible</label>
-        <button data-role="frame" class="text-button" type="button">Frame</button>
+        <button data-role="frame" class="text-button" type="button">Zoom to fit</button>
         <button data-role="remove" class="text-button danger" type="button">Remove</button>
       </div>
       <div>

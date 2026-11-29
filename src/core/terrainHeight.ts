@@ -17,7 +17,12 @@ import {
 } from "./surfacePatch";
 import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfaceNode } from "./surfaceSelection";
-import { latitudeToMercatorY, tileKey, type TileId } from "./webMercator";
+import {
+  latitudeToMercatorY,
+  tileKey,
+  tileRectangle,
+  type TileId,
+} from "./webMercator";
 
 export type ElevationTile = {
   readonly tile: TileId;
@@ -32,6 +37,11 @@ export type TerrainSource = Pick<
 > & {
   readonly encoding: "terrarium" | "terrain-rgb";
   readonly noDataAlpha?: number;
+  /** Regional ellipsoidal elevation in meters with blend weight in [0, 1]. */
+  readonly sampleOverlay?: (
+    longitude: number,
+    latitude: number,
+  ) => { readonly height: number; readonly weight: number } | undefined;
   readonly reference:
     | { readonly kind: "ellipsoidal" }
     | {
@@ -123,12 +133,16 @@ export const sampleElevation = (
   return height;
 };
 
-const pad = (box: OrientedBox, distance: number): OrientedBox => ({
+const pad = (
+  box: OrientedBox,
+  tangent: number,
+  vertical: number,
+): OrientedBox => ({
   ...box,
   halfExtents: [
-    box.halfExtents[0] + distance,
-    box.halfExtents[1] + distance,
-    box.halfExtents[2] + distance,
+    box.halfExtents[0] + tangent,
+    box.halfExtents[1] + tangent,
+    box.halfExtents[2] + vertical,
   ],
 });
 
@@ -202,12 +216,17 @@ export const createTerrainSurfaceSource = (
       exaggeration: source.exaggeration,
       horizonMinimumHeight: minimum,
       height(longitude, latitude) {
-        if (!dem) return undefined;
-        const height = sampleElevation(dem, longitude, latitude);
-        if (height === undefined || source.reference.kind === "ellipsoidal")
-          return height;
-        const offset = source.reference.geoidOffset(longitude, latitude);
-        return offset === undefined ? undefined : height + offset;
+        const local = source.sampleOverlay?.(longitude, latitude);
+        if (local?.weight === 1) return local.height;
+        const raw = dem && sampleElevation(dem, longitude, latitude);
+        if (raw === undefined) return local?.height;
+        const offset =
+          source.reference.kind === "orthometric"
+            ? source.reference.geoidOffset(longitude, latitude)
+            : 0;
+        if (offset === undefined) return local?.height;
+        const base = raw + offset;
+        return local ? base + local.weight * (local.height - base) : base;
       },
     });
   return {
@@ -220,11 +239,21 @@ export const createTerrainSurfaceSource = (
         segments,
         dataError: dataError(tile),
       });
-      const bounds = pad(patch.bounds, boundsPadding);
+      // Elevation displaces a point along its geodetic normal. Near a tile's
+      // center almost all that displacement lies on the box's vertical axis.
+      const rect = tileRectangle(tile);
+      const angle = (rect.east - rect.west) / 2 + rect.north - rect.south;
+      const tangent = boundsPadding * Math.sin(Math.min(Math.PI / 2, angle));
+      const cap = tile.y === 0 || tile.y === 2 ** tile.z - 1;
+      const bounds = pad(
+        patch.bounds,
+        cap ? boundsPadding : tangent,
+        boundsPadding,
+      );
       const description: SurfaceNode = {
         tile,
         bounds,
-        surfaceBounds: pad(patch.surfaceBounds, boundsPadding),
+        surfaceBounds: pad(patch.surfaceBounds, tangent, boundsPadding),
         occludee: boxOccludee(frame, bounds, minimum - patch.errors.chordSag),
         errors: patch.errors,
         geometricError: patch.geometricError,

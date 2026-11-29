@@ -33,7 +33,8 @@ export type SceneExtent = {
 };
 
 export type SceneNavigation = {
-  fit(camera: SceneCamera, target: SceneExtent): SceneCamera;
+  /** Tilt is measured from nadir toward north, in radians. */
+  fit(camera: SceneCamera, target: SceneExtent, tilt?: number): SceneCamera;
   beginFlyTo(
     camera: SceneCamera,
     target: SceneExtent,
@@ -313,8 +314,26 @@ export const createSceneNavigation = ({
   };
 
   return {
-    fit(camera, target) {
-      return fitted(camera, fitPosition(camera, target));
+    fit(camera, target, tilt = 0) {
+      const place = fitPosition(camera, target);
+      const overhead = fitted(camera, place);
+      if (tilt === 0) return overhead;
+      if (!Number.isFinite(tilt) || tilt < 0 || tilt >= Math.PI / 2)
+        throw new RangeError("fit tilt must be between nadir and the horizon");
+      const distance = length(sub(overhead.eye, target.center));
+      const forward = add(
+        scale(overhead.forward, Math.cos(tilt)),
+        scale(overhead.up, Math.sin(tilt)),
+      );
+      const eye = clearedEye(sub(target.center, scale(forward, distance)));
+      const direction = unit(sub(target.center, eye));
+      const right = cross(overhead.forward, overhead.up);
+      return {
+        ...camera,
+        eye,
+        forward: direction,
+        up: unit(cross(right, direction)),
+      };
     },
     beginFlyTo(camera, target) {
       const from = sceneToGeodetic(frame, camera.eye);

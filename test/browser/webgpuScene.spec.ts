@@ -1748,6 +1748,58 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it("keeps imagery detail across a grazing view with a full atlas", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const images = await Promise.all(
+        Array.from({ length: 19 }, (_, z) =>
+          presidioTilePng([20 + z * 10, 100, 170]),
+        ),
+      );
+      const terrain = await presidioTilePng([128, 64, 0]);
+      await page.route("**/presidio-data/imagery/**", (route) => {
+        const { z } = presidioTileFromUrl(route.request().url());
+        return route.fulfill({ body: images[z]!, contentType: "image/png" });
+      });
+      await page.route("**/presidio-data/terrain/**", (route) =>
+        route.fulfill({ body: terrain, contentType: "image/png" }),
+      );
+      const geoid = Buffer.concat([
+        Buffer.from("P5\n# Offset -32\n# Scale 1\n4 3\n65535\n"),
+        Buffer.alloc(24),
+      ]);
+      await page.route("**/presidio-data/egm96-15.pgm", (route) =>
+        route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/index.html?scenario=presidio&rasterZoom=18&rasterCapacity=8",
+      );
+      await page.getByText(/^Presidio imagery z\d+$/).waitFor();
+      await page.mouse.move(320, 240);
+      await page.mouse.down({ button: "right" });
+      await page.mouse.move(320, 132);
+      await page.mouse.up({ button: "right" });
+      await page.getByText(/^Altitude 7[0-9]{2}\./).waitFor();
+      await page.getByText(/^Presidio imagery z\d+$/).waitFor();
+      const image = await pixels(page);
+      expect(isBackground(rgb(image, 320, 100))).toBe(true);
+      const zoomAt = (x: number, y: number) => {
+        const [r, g, b] = rgb(image, x, y);
+        expect([g, b]).toEqual([100, 170]);
+        return (r - 20) / 10;
+      };
+      expect(zoomAt(35, 165)).toBeGreaterThanOrEqual(8);
+      expect(zoomAt(605, 165)).toBeGreaterThanOrEqual(8);
+      expect(zoomAt(320, 375)).toBeGreaterThanOrEqual(13);
+      expect(zoomAt(370, 255)).toBeGreaterThanOrEqual(14);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("converts orthometric DEM samples before drawing and picking terrain", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -2668,7 +2720,8 @@ describe("Tiled VTK.js globe demo", () => {
         .toMatch(/Renderer memory [1-9][0-9.]* MB · Budget [1-9][0-9.]* MB/);
       await page.getByRole("heading", { name: "Gaussian splats" }).waitFor();
       await diagnostics.click();
-      await page.getByRole("button", { name: "Globe overview" }).click();
+      await page.mouse.move(400, 270);
+      await page.mouse.wheel(0, 5_200);
       await page.getByText(/Altitude [12][0-9]{7}\./).waitFor();
       await expect
         .poll(async () => rgb(await pixels(page), 400, 373))

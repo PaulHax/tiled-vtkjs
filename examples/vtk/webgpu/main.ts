@@ -959,12 +959,6 @@ if ((showNavigation || showSite) && navigation) {
       document.querySelector<HTMLDetailsElement>("#globe-diagnostics")!;
     diagnostics.hidden = false;
     diagnostics.addEventListener("toggle", schedulePaint);
-    const overview =
-      document.querySelector<HTMLButtonElement>("#globe-overview")!;
-    overview.hidden = false;
-    overview.addEventListener("click", () =>
-      navigation.flyTo({ ...site, radius: 6_000_000 }),
-    );
     document.querySelector<HTMLAnchorElement>("#dataset-explorer")!.hidden =
       false;
   }
