@@ -7,12 +7,23 @@ import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
 import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfacePatch } from "./surfacePatch";
 import type { SceneStreamedMemberContext } from "./streamedMember";
-import { tileContains, tileKey, tileParent, type TileId } from "./webMercator";
+import {
+  tileContains,
+  tileKey,
+  tileParent,
+  tileRectangle,
+  type GeodeticRectangle,
+  type TileId,
+} from "./webMercator";
 
 export type RasterSource = {
   readonly template: string;
   readonly tileSize: number;
   readonly minZoom?: number;
+  /** Geographic coverage in radians. Uncovered regions use lower layers. */
+  readonly coverage?: GeodeticRectangle;
+  /** Exact RGB value advertised by a source for missing pixels. */
+  readonly noDataRgb?: readonly [number, number, number];
   readonly maxZoom: number;
   readonly scheme?: "xyz" | "tms";
   /** Optional prefix for WMTS matrix identifiers such as EPSG:3857:<zoom>. */
@@ -62,11 +73,18 @@ export const decodeRasterImage = async (
   blob: Blob,
   tile: TileId,
   size: number,
+  noDataRgb?: RasterSource["noDataRgb"],
 ): Promise<RasterImage> => {
   const data = await readRgbaTile(blob, size);
   const pixels = new Uint8Array(data.length);
   for (let i = 0; i < data.length; i += 4) {
-    const alpha = data[i + 3]!;
+    const alpha =
+      noDataRgb &&
+      data[i] === noDataRgb[0] &&
+      data[i + 1] === noDataRgb[1] &&
+      data[i + 2] === noDataRgb[2]
+        ? 0
+        : data[i + 3]!;
     for (let channel = 0; channel < 3; channel += 1) {
       pixels[i + channel] = Math.round((data[i + channel]! * alpha) / 255);
     }
@@ -117,27 +135,42 @@ export const createRasterImagery = (
     patch: RasterSurface,
     camera: SceneCamera,
     distance: number,
-  ) =>
-    Math.max(
-      minZoom,
-      Math.min(
-        maxZoom,
-        imageZoom(
-          patch,
-          camera,
-          distance,
-          size,
-          source.texelUnits === "device"
-            ? texelSize / camera.devicePixelRatio
-            : texelSize,
-          source.levelRule,
-        ),
+  ) => {
+    const zoom = Math.min(
+      maxZoom,
+      imageZoom(
+        patch,
+        camera,
+        distance,
+        size,
+        source.texelUnits === "device"
+          ? texelSize / camera.devicePixelRatio
+          : texelSize,
+        source.levelRule,
       ),
     );
+    // A regional layer begins at its native minimum scale. The global layer
+    // provides the overview when that regional imagery would be undersampled.
+    return source.coverage ? zoom : Math.max(minZoom, zoom);
+  };
+  const coverage = source.coverage;
+  const coversTile = (tile: TileId): boolean => {
+    if (!coverage) return true;
+    const { west, south, east, north } = tileRectangle(tile);
+    return (
+      north > coverage.south &&
+      south < coverage.north &&
+      (coverage.west <= coverage.east
+        ? east > coverage.west && west < coverage.east
+        : east > coverage.west || west < coverage.east)
+    );
+  };
   const warm = createLruCache<string, RasterImage>({
     maxBytes: 16 * 1024 * 1024,
   });
   const active = new Map<string, RasterImage>();
+  const unavailable = createLruCache<string, true>({ maxBytes: 4096 });
+  let requestedTargets: readonly TileId[] = [];
   let demanded = new Map<string, TileId>();
   let snapshot: readonly RasterImage[] = [];
   let retained = new Map<string, RasterImage>();
@@ -192,6 +225,67 @@ export const createRasterImagery = (
     );
   };
 
+  const rebuildDemand = () => {
+    const targets = requestedTargets;
+    const usable = new Map<string, TileId>();
+    for (let tile of targets) {
+      while (unavailable.has(tileKey(tile))) {
+        const parent = tileParent(tile);
+        if (!parent || parent.z < minZoom) break;
+        tile = parent;
+      }
+      usable.set(tileKey(tile), tile);
+    }
+    demanded = new Map();
+    const add = (tile: TileId) => {
+      const key = tileKey(tile);
+      if (demanded.size < capacity && !unavailable.has(key))
+        demanded.set(key, tile);
+    };
+    for (const tile of targets) {
+      const divisor = 2 ** (tile.z - minZoom);
+      add({
+        z: minZoom,
+        x: Math.floor(tile.x / divisor),
+        y: Math.floor(tile.y / divisor),
+      });
+    }
+    for (const tile of usable.values()) add(tile);
+    targetTiles = [...usable.values()].filter((tile) =>
+      demanded.has(tileKey(tile)),
+    );
+    for (const tile of usable.values()) {
+      if (demanded.size >= capacity) break;
+      let parent = tileParent(tile);
+      while (parent && parent.z > minZoom) {
+        const key = tileKey(parent);
+        if (active.has(key) || warm.has(key)) {
+          add(parent);
+          break;
+        }
+        parent = tileParent(parent);
+      }
+    }
+    for (const [key, image] of active) {
+      if (demanded.has(key)) continue;
+      active.delete(key);
+      warm.set(key, image, image.pixels.byteLength);
+    }
+    const missing: string[] = [];
+    for (const key of demanded.keys()) {
+      if (active.has(key)) continue;
+      const cached = retained.get(key) ?? warm.get(key);
+      if (cached) {
+        warm.delete(key);
+        active.set(key, cached);
+      } else {
+        missing.push(key);
+      }
+    }
+    requests.want(missing);
+    publish();
+  };
+
   const requests = context.memory.admission.createOwner({
     concurrency: context.memory.admission.capacity(),
     retryLimit: 2,
@@ -209,7 +303,14 @@ export const createRasterImagery = (
             next: {
               lane: "compute",
               async start() {
-                return { value: await decodeRasterImage(blob, tile, size) };
+                return {
+                  value: await decodeRasterImage(
+                    blob,
+                    tile,
+                    size,
+                    source.noDataRgb,
+                  ),
+                };
               },
             },
           };
@@ -222,7 +323,14 @@ export const createRasterImagery = (
       progress += 1;
       context.scheduleRender();
     },
-    onFailed() {
+    onFailed(key, error) {
+      if (
+        error instanceof TileResponseError &&
+        (error.status === 404 || error.status === 410)
+      ) {
+        unavailable.set(key, true, 1);
+        rebuildDemand();
+      }
       progress += 1;
       context.scheduleRender();
     },
@@ -244,9 +352,11 @@ export const createRasterImagery = (
           const tile = patch.tile;
           const distance = distanceToBox(patch.surfaceBounds, camera.eye);
           const upper = tile.z + RASTER_GRID_DEPTH;
-          if (minZoom > upper) continue;
+          if (minZoom > upper || !coversTile(tile)) continue;
           const zoom = Math.min(upper, zoomFor(patch, camera, distance));
+          if (zoom < minZoom) continue;
           const addTarget = (target: TileId) => {
+            if (!coversTile(target)) return;
             const key = tileKey(target);
             const previous = visible.get(key);
             if (!previous || distance < previous.distance) {
@@ -277,55 +387,8 @@ export const createRasterImagery = (
       const targets = [...visible.values()].sort(
         (a, b) => a.distance - b.distance,
       );
-      demanded = new Map();
-      const add = (tile: TileId) => {
-        if (demanded.size < capacity) demanded.set(tileKey(tile), tile);
-      };
-
-      // The lowest available tile is enough for covering each target. An
-      // intermediate tile only earns a slot as a ready fallback or a target.
-      for (const { tile } of targets) {
-        const divisor = 2 ** (tile.z - minZoom);
-        add({
-          z: minZoom,
-          x: Math.floor(tile.x / divisor),
-          y: Math.floor(tile.y / divisor),
-        });
-      }
-      for (const { tile } of targets) add(tile);
-      targetTiles = targets
-        .map(({ tile }) => tile)
-        .filter((tile) => demanded.has(tileKey(tile)));
-      for (const { tile } of targets) {
-        if (demanded.size >= capacity) break;
-        let parent = tileParent(tile);
-        while (parent && parent.z > minZoom) {
-          const key = tileKey(parent);
-          if (active.has(key) || warm.has(key)) {
-            add(parent);
-            break;
-          }
-          parent = tileParent(parent);
-        }
-      }
-      for (const [key, image] of active) {
-        if (demanded.has(key)) continue;
-        active.delete(key);
-        warm.set(key, image, image.pixels.byteLength);
-      }
-      const missing: string[] = [];
-      for (const key of demanded.keys()) {
-        if (active.has(key)) continue;
-        const cached = retained.get(key) ?? warm.get(key);
-        if (cached) {
-          warm.delete(key);
-          active.set(key, cached);
-        } else {
-          missing.push(key);
-        }
-      }
-      requests.want(missing);
-      publish();
+      requestedTargets = targets.map(({ tile }) => tile);
+      rebuildDemand();
     },
     finishTransition() {
       if (!retaining) return;
@@ -335,9 +398,15 @@ export const createRasterImagery = (
     images: () => snapshot,
     targets: () => targetTiles,
     needsSubdivision(patch: RasterSurface, camera: SceneCamera) {
+      const zoom = zoomFor(
+        patch,
+        camera,
+        distanceToBox(patch.surfaceBounds, camera.eye),
+      );
       return (
-        zoomFor(patch, camera, distanceToBox(patch.surfaceBounds, camera.eye)) >
-        patch.tile.z + RASTER_GRID_DEPTH
+        coversTile(patch.tile) &&
+        zoom >= minZoom &&
+        zoom > patch.tile.z + RASTER_GRID_DEPTH
       );
     },
     work() {
@@ -354,6 +423,8 @@ export const createRasterImagery = (
       retained.clear();
       targetTiles = [];
       demanded.clear();
+      unavailable.clear();
+      requestedTargets = [];
       active.clear();
       warm.clear();
     },

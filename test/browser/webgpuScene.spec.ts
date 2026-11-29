@@ -1571,7 +1571,9 @@ describe("WebGPU decoded terrain", () => {
       const canvas = page.locator("#viewer canvas");
       try {
         await page
-          .getByText(`Terrain z16 to z${16 + gap}`, { exact: true })
+          .getByText(gap ? `Terrain z16 to z${16 + gap}` : "Terrain z16", {
+            exact: true,
+          })
           .waitFor();
         const image = await pixels(page);
         for (const x of [318, 321]) {
@@ -1589,6 +1591,64 @@ describe("WebGPU decoded terrain", () => {
       }
     },
   );
+
+  it("joins adjacent DEM edges at a grazing angle", async () => {
+    const page = await open("scenario=terrain&dem=mixed&lodGap=0&angle=low");
+    try {
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const image = await pixels(page);
+      const canvas = page.locator("#viewer canvas");
+      for (const x of [318, 321]) {
+        expect(isBackground(rgb(image, x, 240))).toBe(false);
+        await canvas.click({ position: { x, y: 240 } });
+        const text = await page.locator("#hit").textContent();
+        const height = Number(text?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+        expect(Math.abs(height - 35)).toBeLessThan(4);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("draws elevation while surrounding DEM responses are held", async () => {
+    const page = await browser.newPage({
+      viewport: { width: 640, height: 480 },
+    });
+    const { longitude, latitude } = sceneFrame().origin;
+    const center = tileContaining(longitude, latitude, 16);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await page.route(
+        "**/webgpu-fixtures/terrain/flat.png?**",
+        async (route) => {
+          const q = new URL(route.request().url()).searchParams;
+          if (
+            q.get("z") === "16" &&
+            (Number(q.get("x")) !== center.x || Number(q.get("y")) !== center.y)
+          )
+            await held;
+          const response = await route.fetch({
+            url: `${server.origin}/webgpu-fixtures/terrain/ridge.png`,
+          });
+          await route.fulfill({ response });
+        },
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=terrain&dem=flat`,
+      );
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 320, y: 240 } });
+      expect(await page.locator("#hit").textContent()).toBe("Ground 50.00 m");
+    } finally {
+      release();
+      await page.close();
+    }
+  });
 
   it("stitches pixel-center heights from both sides of a tile edge", async () => {
     const page = await browser.newPage({
@@ -2129,6 +2189,47 @@ describe("WebGPU XYZ imagery", () => {
       expect(await page.locator("#hit").textContent()).toBe("Ground zoom 0");
     } finally {
       releaseHeld();
+      await page.close();
+    }
+  });
+});
+
+describe("WebGPU raster source availability", () => {
+  it("loads a regional ancestor when the service has no detailed tile", async () => {
+    const page = await browser.newPage({
+      viewport: { width: 640, height: 480 },
+    });
+    try {
+      const tile = (r: number, g: number, b: number) =>
+        sharp({
+          create: {
+            width: 128,
+            height: 128,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer();
+      const [world, regional] = await Promise.all([
+        tile(32, 90, 200),
+        tile(203, 76, 46),
+      ]);
+      await page.route("**/webgpu-fixtures/imagery/**", (route) => {
+        const name = new URL(route.request().url()).pathname.split("/").at(-1);
+        if (name === "2.png") return route.fulfill({ status: 404 });
+        return route.fulfill({
+          contentType: "image/png",
+          body: name === "1.png" ? regional : world,
+        });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=2&geometryZoom=0`,
+      );
+      await expect
+        .poll(async () => rgb(await pixels(page), 420, 340))
+        .toEqual([203, 76, 46]);
+    } finally {
       await page.close();
     }
   });

@@ -79,13 +79,17 @@ const fallbackCoverage = (
   limit: number,
   available: (key: string) => SurfacePatch | undefined,
   preview: (tile: TileId) => SurfacePatch,
+  pending?: ReadonlySet<string>,
 ): readonly SurfacePatch[] => {
   const old = new Map(previous.map((patch) => [tileKey(patch.tile), patch]));
   const cut = new Map<string, TileId>();
   for (const { tile } of desired) {
     let covering = tile;
     for (let parent = tileParent(tile); parent; parent = tileParent(parent))
-      if (old.has(tileKey(parent))) {
+      if (
+        old.has(tileKey(parent)) &&
+        (!pending || pending.has(tileKey(parent)))
+      ) {
         covering = parent;
         break;
       }
@@ -99,7 +103,7 @@ const fallbackCoverage = (
     for (const child of tileChildren(tile)) cut.set(tileKey(child), child);
   }
   return [...cut].map(
-    ([key, tile]) => old.get(key) ?? available(key) ?? preview(tile),
+    ([key, tile]) => available(key) ?? old.get(key) ?? preview(tile),
   );
 };
 
@@ -256,9 +260,7 @@ export const createSurfaceMember = (
     const key = tileKey(tile);
     return resident.get(key) ?? geometry.get(key) ?? source.describe(tile);
   };
-  const readSourceCut = (
-    desired: readonly SurfaceNode[],
-  ): readonly SurfacePatch[] | undefined => {
+  const readSourceCut = (desired: readonly SurfaceNode[]) => {
     demanded = new Map(desired.length ? [[rootKey, ROOT]] : []);
     for (const node of desired) demanded.set(tileKey(node.tile), node.tile);
     for (const [key, patch] of resident) {
@@ -278,10 +280,11 @@ export const createSurfaceMember = (
         missing.push(key);
       }
     }
-    requests?.want(missing);
-
-    const ready = desired.map(({ tile }) => resident.get(tileKey(tile)));
-    return ready.every((patch) => patch !== undefined) ? ready : undefined;
+    const patches = desired.map(({ tile }) => resident.get(tileKey(tile)));
+    const ready = patches.every((patch) => patch !== undefined)
+      ? patches
+      : undefined;
+    return { ready, missing };
   };
 
   return {
@@ -307,7 +310,7 @@ export const createSurfaceMember = (
         waitingForCoverage = false;
         rootError = 0;
         selectedFor = undefined;
-        if (requests) readSourceCut([]);
+        if (requests) requests.want(readSourceCut([]).missing);
         for (const layer of imagery) layer.update([]);
       }
     },
@@ -341,30 +344,56 @@ export const createSurfaceMember = (
           ...selectionOptions,
           patch: nodeFor,
         });
-        const ready = readSourceCut(desired.drawn);
-        const descendants = indexCoverageDescendants(complete, ({ tile }) =>
+        const { ready, missing } = readSourceCut(desired.drawn);
+        const previous = options.presentedPatches?.() ?? complete;
+        const partial =
+          imagery.length > 0 &&
+          !ready &&
+          desired.drawn.some(({ tile }) => resident.has(tileKey(tile)));
+        const preserved = partial
+          ? previous.filter(({ tile }) => tile.z > 0)
+          : previous;
+        const descendants = indexCoverageDescendants(preserved, ({ tile }) =>
           tileAncestorKeys(tile),
         );
         const keepFiner =
           imagery.length > 0 &&
           desired.drawn.some(({ tile }) => descendants.has(tileKey(tile)));
+        const pendingParents = partial
+          ? new Set(
+              desired.drawn.flatMap(({ tile }) =>
+                resident.has(tileKey(tile)) ? [] : [...tileAncestorKeys(tile)],
+              ),
+            )
+          : undefined;
         const retained =
-          complete.length && desired.drawn.length && (!ready || keepFiner)
+          (partial || preserved.length) &&
+          desired.drawn.length &&
+          (!ready || keepFiner)
             ? fallbackCoverage(
-                complete,
+                preserved,
                 desired.drawn,
                 descendants,
                 options.maximumPatches ?? 4096,
                 (key) => resident.get(key) ?? geometry.get(key),
                 preview,
+                pendingParents,
               )
             : undefined;
         for (const layer of imagery)
           layer.update(desired.drawn, camera, retained);
+        requests?.want(missing);
         const pending = rasterPending();
         waitingForImagery = keepFiner && pending;
+        const shown = new Set(previous.map(({ tile }) => tileKey(tile)));
+        const filling =
+          !!options.presentedPatches &&
+          keepFiner &&
+          (retained?.some(({ tile }) => !shown.has(tileKey(tile))) ?? false);
+        if (filling && !waitingForCoverage) context.scheduleRender();
+        waitingForCoverage = filling;
         let drawn: readonly SurfacePatch[];
-        if (retained && (!ready || waitingForImagery)) {
+        if (retained && (!ready || waitingForImagery || filling)) {
           drawn = retained;
           const usedPreviews = new Set(drawn.map(({ tile }) => tileKey(tile)));
           for (const key of previews.keys())
