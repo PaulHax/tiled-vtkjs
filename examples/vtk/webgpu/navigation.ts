@@ -33,10 +33,17 @@ export const installGlobeNavigation = (options: Options) => {
     groundHeight: options.terrainClearance
       ? (point) => layer.heightAt(frame, point)
       : undefined,
-    pick: (view, x, y) =>
-      layer.presentedFrame()?.camera === view
-        ? (options.pickAsset?.(view, x, y) ?? layer.pick(x, y)?.drawnPoint)
-        : undefined,
+    pick(view, x, y) {
+      if (layer.presentedFrame()?.camera !== view) return undefined;
+      const asset = options.pickAsset?.(view, x, y);
+      if (asset) return asset;
+      const hit = layer.pick(x, y);
+      const focal = Math.max(view.projection.fx, view.projection.fy);
+      // A coarse fallback can lie far below its curved surface.
+      if (hit && hit.patch.errors.chordSag * focal <= hit.rayDepth)
+        return hit.drawnPoint;
+      return undefined;
+    },
   });
   const pointer = (event: MouseEvent): readonly [number, number] => {
     const rect = container.getBoundingClientRect();
@@ -61,6 +68,17 @@ export const installGlobeNavigation = (options: Options) => {
         ratio: number;
       }
     | undefined;
+
+  const cancelGestures = () => {
+    flight += 1;
+    wheel = undefined;
+    if (drag) {
+      const { id } = drag;
+      drag = undefined;
+      container.releasePointerCapture(id);
+      options.endInteraction();
+    }
+  };
 
   container.style.touchAction = "none";
   container.addEventListener("contextmenu", (event) => event.preventDefault());
@@ -113,16 +131,38 @@ export const installGlobeNavigation = (options: Options) => {
   );
   return {
     camera: () => camera,
+    resizePerspective(
+      viewportCssPx: SceneCamera["viewportCssPx"],
+      devicePixelRatio: number,
+    ) {
+      const [width, height] = viewportCssPx;
+      const [oldWidth, oldHeight] = camera.viewportCssPx;
+      if (
+        width <= 0 ||
+        height <= 0 ||
+        (width === oldWidth &&
+          height === oldHeight &&
+          devicePixelRatio === camera.devicePixelRatio)
+      )
+        return;
+      cancelGestures();
+      const scale = height / oldHeight;
+      update({
+        ...camera,
+        viewportCssPx,
+        devicePixelRatio,
+        projection: {
+          viewport: [0, 0, width, height],
+          fx: camera.projection.fx * scale,
+          fy: camera.projection.fy * scale,
+          cx: width / 2,
+          cy: height / 2,
+        },
+      });
+    },
     setEnabled(next: boolean) {
       enabled = next;
-      if (next) return;
-      flight += 1;
-      wheel = undefined;
-      if (drag) {
-        container.releasePointerCapture(drag.id);
-        drag = undefined;
-        options.endInteraction();
-      }
+      if (!next) cancelGestures();
     },
     fit(target: SceneExtent) {
       flight += 1;

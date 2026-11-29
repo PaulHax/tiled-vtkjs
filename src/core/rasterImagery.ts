@@ -79,9 +79,11 @@ export const RASTER_GRID_SIDE = 4;
 const RASTER_GRID_DEPTH = Math.log2(RASTER_GRID_SIDE);
 const MAX_RASTER_ZOOM = 30;
 
+export type RasterSurface = Pick<SurfacePatch, "tile" | "surfaceBounds">;
+
 /** The imagery cut can run ahead of or behind the geometry cut. */
 const imageZoom = (
-  patch: SurfacePatch,
+  patch: RasterSurface,
   camera: SceneCamera,
   distance: number,
   size: number,
@@ -163,7 +165,7 @@ export const createRasterImagery = (
   });
 
   return {
-    update(patches: readonly SurfacePatch[], camera?: SceneCamera) {
+    update(patches: readonly RasterSurface[], camera?: SceneCamera) {
       const visible = new Map<string, { tile: TileId; distance: number }>();
       if (camera) {
         const cssTexelSize =
