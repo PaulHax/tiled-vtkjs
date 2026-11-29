@@ -48,17 +48,55 @@ const validSample = (patch: SurfacePatch, vertex: number): boolean => {
   return patch.validHeights[row * (patch.segments + 1) + col] === 1;
 };
 
+const neighborTile = (tile: TileId, side: Side): TileId | undefined => {
+  const width = 2 ** tile.z;
+  const y = tile.y + side.dy;
+  if (y < 0 || y >= width) return undefined;
+  return { x: (tile.x + side.dx + width) % width, y, z: tile.z };
+};
+
+const atVertex = (patch: SurfacePatch, vertex: number): Sample => {
+  const scene = patch.scenePositions;
+  const drawn = patch.renderedPositions ?? scene;
+  const i = vertex * 3;
+  return {
+    scene: [scene[i]!, scene[i + 1]!, scene[i + 2]!],
+    drawn: [drawn[i]!, drawn[i + 1]!, drawn[i + 2]!],
+    valid: validSample(patch, vertex),
+    sourceZoom: patch.tile.z,
+  };
+};
+
+const commonSample = (samples: readonly Sample[]): Sample => {
+  const hasMeasured = samples.some((sample) => sample.valid);
+  const scene: [number, number, number] = [0, 0, 0];
+  const drawn: [number, number, number] = [0, 0, 0];
+  let count = 0;
+  for (const sample of samples) {
+    if (hasMeasured && !sample.valid) continue;
+    for (const axis of [0, 1, 2] as const) {
+      scene[axis] += sample.scene[axis];
+      drawn[axis] += sample.drawn[axis];
+    }
+    count += 1;
+  }
+  return {
+    scene: [scene[0] / count, scene[1] / count, scene[2] / count],
+    drawn: [drawn[0] / count, drawn[1] / count, drawn[2] / count],
+    valid: hasMeasured,
+    sourceZoom: samples[0]!.sourceZoom,
+  };
+};
+
 const coarserNeighbor = (
   tile: TileId,
   side: Side,
   cut: ReadonlyMap<string, SurfacePatch>,
 ) => {
-  const width = 2 ** tile.z;
-  const y = tile.y + side.dy;
-  if (y < 0 || y >= width) return undefined;
-  const x = (tile.x + side.dx + width) % width;
+  const adjacent = neighborTile(tile, side);
+  if (!adjacent) return undefined;
   for (
-    let ancestor = tileParent({ x, y, z: tile.z });
+    let ancestor = tileParent(adjacent);
     ancestor;
     ancestor = tileParent(ancestor)
   ) {
@@ -99,11 +137,61 @@ const sampleCoarseEdge = (
 
 const cornerKey = (x: number, y: number, width: number) => `${x % width}/${y}`;
 
+const sameVertex = (patch: SurfacePatch, vertex: number, sample: Sample) => {
+  if (sample.valid !== validSample(patch, vertex)) return false;
+  const scene = patch.scenePositions;
+  const drawn = patch.renderedPositions ?? scene;
+  for (const axis of [0, 1, 2] as const) {
+    const i = vertex * 3 + axis;
+    if (
+      Math.abs(scene[i]! - sample.scene[axis]) >= 1e-8 ||
+      Math.abs(drawn[i]! - sample.drawn[axis]) >= 1e-8
+    )
+      return false;
+  }
+  return true;
+};
+
+const hasMatchingEdges = (
+  patch: SurfacePatch,
+  samples: ReadonlyMap<number, Sample>,
+): boolean => {
+  for (const [vertex, sample] of samples)
+    if (!sameVertex(patch, vertex, sample)) return false;
+  return true;
+};
+
+const matchesReleasedEdges = (
+  previous: SurfacePatch,
+  original: SurfacePatch,
+  samples: ReadonlyMap<number, Sample>,
+): boolean => {
+  const n = original.segments;
+  for (const [side] of sidePairs) {
+    for (let offset = 0; offset <= n; offset += 1) {
+      const vertex = side.indexAt(offset, n + 3);
+      if (
+        !samples.has(vertex) &&
+        !sameVertex(previous, vertex, atVertex(original, vertex))
+      )
+        return false;
+    }
+  }
+  return true;
+};
+
 const withStitchedEdges = (
   patch: SurfacePatch,
   samples: ReadonlyMap<number, Sample>,
+  previous?: SurfacePatch,
 ): SurfacePatch => {
-  if (!samples.size) return patch;
+  if (hasMatchingEdges(patch, samples)) return patch;
+  if (
+    previous &&
+    hasMatchingEdges(previous, samples) &&
+    matchesReleasedEdges(previous, patch, samples)
+  )
+    return previous;
   const n = patch.segments;
   const stride = n + 3;
   const originalDrawn = patch.renderedPositions ?? patch.scenePositions;
@@ -115,10 +203,9 @@ const withStitchedEdges = (
   for (const [vertex, sample] of samples) {
     const row = Math.floor(vertex / stride);
     const col = vertex % stride;
-    if (!sample.valid) {
-      validHeights ??= new Uint8Array((n + 1) ** 2).fill(1);
-      validHeights[(row - 1) * (n + 1) + col - 1] = 0;
-    }
+    if (!sample.valid) validHeights ??= new Uint8Array((n + 1) ** 2).fill(1);
+    if (validHeights)
+      validHeights[(row - 1) * (n + 1) + col - 1] = Number(sample.valid);
     const rows = row === 1 ? [0, 1] : row === n + 1 ? [n + 1, n + 2] : [row];
     const cols = col === 1 ? [0, 1] : col === n + 1 ? [n + 1, n + 2] : [col];
     for (const r of rows) {
@@ -164,6 +251,7 @@ const withStitchedEdges = (
 /** Reconcile the edges of the actual draw cut, beginning with its coarsest patches. */
 export const stitchSurfaceSeams = (
   input: readonly SurfacePatch[],
+  previous?: ReadonlyMap<SurfacePatch, SurfacePatch>,
 ): ReadonlyMap<SurfacePatch, SurfacePatch> => {
   const groups = new Map<number, SurfacePatch[]>();
   for (const patch of input) {
@@ -175,11 +263,42 @@ export const stitchSurfaceSeams = (
   const revised = new Map<SurfacePatch, SurfacePatch>();
   for (const [zoom, patches] of [...groups].sort(([a], [b]) => a - b)) {
     const width = 2 ** zoom;
+    const neighbors = new Map(
+      patches.map((patch) => [tileKey(patch.tile), patch]),
+    );
     const corners = new Map<string, Sample>();
+    const equalCorners = new Map<string, Sample[]>();
+    for (const patch of patches) {
+      const { tile, segments: n } = patch;
+      for (const row of [0, 1]) {
+        for (const col of [0, 1]) {
+          const key = cornerKey(tile.x + col, tile.y + row, width);
+          const sample = atVertex(patch, (row * n + 1) * (n + 3) + col * n + 1);
+          const existing = equalCorners.get(key);
+          if (existing) existing.push(sample);
+          else equalCorners.set(key, [sample]);
+        }
+      }
+    }
     const boundaries = patches.map((patch) => {
       const samples = new Map<number, Sample>();
       const { tile, segments: n } = patch;
       for (const [side, opposite] of sidePairs) {
+        const adjacent = neighborTile(tile, side);
+        const equal = adjacent && neighbors.get(tileKey(adjacent));
+        if (equal && equal !== patch && equal.segments === n) {
+          for (let offset = 1; offset < n; offset += 1) {
+            const vertex = side.indexAt(offset, n + 3);
+            samples.set(
+              vertex,
+              commonSample([
+                atVertex(patch, vertex),
+                atVertex(equal, opposite.indexAt(offset, n + 3)),
+              ]),
+            );
+          }
+          continue;
+        }
         const neighbor = coarserNeighbor(tile, side, cut);
         if (!neighbor) continue;
         for (let offset = 0; offset <= n; offset += 1) {
@@ -199,6 +318,10 @@ export const stitchSurfaceSeams = (
       }
       return samples;
     });
+    for (const [key, samples] of equalCorners) {
+      if (samples.length > 1 && !corners.has(key))
+        corners.set(key, commonSample(samples));
+    }
     for (const [index, patch] of patches.entries()) {
       const samples = boundaries[index]!;
       const { tile, segments: n } = patch;
@@ -211,7 +334,7 @@ export const stitchSurfaceSeams = (
             samples.set((row * n + 1) * (n + 3) + col * n + 1, corner);
         }
       }
-      const next = withStitchedEdges(patch, samples);
+      const next = withStitchedEdges(patch, samples, previous?.get(patch));
       cut.set(tileKey(tile), next);
       if (next !== patch) revised.set(patch, next);
     }

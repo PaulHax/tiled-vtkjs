@@ -796,7 +796,12 @@ const terrainCamera =
           height: 0,
         };
         if (showMixedTerrain) {
-          const gap = params.get("lodGap") === "2" ? 2 : 1;
+          const gap =
+            params.get("lodGap") === "0"
+              ? 0
+              : params.get("lodGap") === "2"
+                ? 2
+                : 1;
           const divisions = 2 ** gap;
           const fine = Array.from({ length: divisions }, (_, offset) => ({
             z: tile.z + gap,
@@ -852,6 +857,15 @@ const terrainCamera =
           [corner(-12, -12), corner(12, -12), corner(12, 12), corner(-12, 12)],
           BLUE,
         );
+        if (showMixedTerrain && params.get("angle") === "low") {
+          const eye = geodeticToScene(frame, {
+            ...center,
+            latitude: center.latitude - 120 / WGS84_A,
+            height: 60,
+          });
+          const target = geodeticToScene(frame, { ...center, height: 35 });
+          return lookAt(eye, target, [0, 0, 1], { viewportCssPx: VIEWPORT });
+        }
         return nadirCamera(frame, center, showMixedTerrain ? 75 : 100);
       })()
     : undefined;
@@ -1023,7 +1037,7 @@ const surface = manualSurface
       maximumPatches: surfaceLayerOptions.capacity,
       rendererBytes: layer.capacityBytes(),
       refineForImagery: showGlobeAssets,
-      presentedPatches: showGlobeAssets
+      presentedPatches: earthImagery
         ? () => layer.presentedFrame()?.entries.map(({ patch }) => patch) ?? []
         : undefined,
       ...(showRaster

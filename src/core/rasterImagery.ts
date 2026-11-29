@@ -138,6 +138,8 @@ export const createRasterImagery = (
     maxBytes: 16 * 1024 * 1024,
   });
   const active = new Map<string, RasterImage>();
+  const unavailable = createLruCache<string, true>({ maxBytes: 4096 });
+  let requestedTargets: readonly TileId[] = [];
   let demanded = new Map<string, TileId>();
   let snapshot: readonly RasterImage[] = [];
   let retained = new Map<string, RasterImage>();
@@ -192,6 +194,67 @@ export const createRasterImagery = (
     );
   };
 
+  const rebuildDemand = () => {
+    const targets = requestedTargets;
+    const usable = new Map<string, TileId>();
+    for (let tile of targets) {
+      while (unavailable.has(tileKey(tile))) {
+        const parent = tileParent(tile);
+        if (!parent || parent.z < minZoom) break;
+        tile = parent;
+      }
+      usable.set(tileKey(tile), tile);
+    }
+    demanded = new Map();
+    const add = (tile: TileId) => {
+      const key = tileKey(tile);
+      if (demanded.size < capacity && !unavailable.has(key))
+        demanded.set(key, tile);
+    };
+    for (const tile of targets) {
+      const divisor = 2 ** (tile.z - minZoom);
+      add({
+        z: minZoom,
+        x: Math.floor(tile.x / divisor),
+        y: Math.floor(tile.y / divisor),
+      });
+    }
+    for (const tile of usable.values()) add(tile);
+    targetTiles = [...usable.values()].filter((tile) =>
+      demanded.has(tileKey(tile)),
+    );
+    for (const tile of usable.values()) {
+      if (demanded.size >= capacity) break;
+      let parent = tileParent(tile);
+      while (parent && parent.z > minZoom) {
+        const key = tileKey(parent);
+        if (active.has(key) || warm.has(key)) {
+          add(parent);
+          break;
+        }
+        parent = tileParent(parent);
+      }
+    }
+    for (const [key, image] of active) {
+      if (demanded.has(key)) continue;
+      active.delete(key);
+      warm.set(key, image, image.pixels.byteLength);
+    }
+    const missing: string[] = [];
+    for (const key of demanded.keys()) {
+      if (active.has(key)) continue;
+      const cached = retained.get(key) ?? warm.get(key);
+      if (cached) {
+        warm.delete(key);
+        active.set(key, cached);
+      } else {
+        missing.push(key);
+      }
+    }
+    requests.want(missing);
+    publish();
+  };
+
   const requests = context.memory.admission.createOwner({
     concurrency: context.memory.admission.capacity(),
     retryLimit: 2,
@@ -222,7 +285,14 @@ export const createRasterImagery = (
       progress += 1;
       context.scheduleRender();
     },
-    onFailed() {
+    onFailed(key, error) {
+      if (
+        error instanceof TileResponseError &&
+        (error.status === 404 || error.status === 410)
+      ) {
+        unavailable.set(key, true, 1);
+        rebuildDemand();
+      }
       progress += 1;
       context.scheduleRender();
     },
@@ -277,55 +347,8 @@ export const createRasterImagery = (
       const targets = [...visible.values()].sort(
         (a, b) => a.distance - b.distance,
       );
-      demanded = new Map();
-      const add = (tile: TileId) => {
-        if (demanded.size < capacity) demanded.set(tileKey(tile), tile);
-      };
-
-      // The lowest available tile is enough for covering each target. An
-      // intermediate tile only earns a slot as a ready fallback or a target.
-      for (const { tile } of targets) {
-        const divisor = 2 ** (tile.z - minZoom);
-        add({
-          z: minZoom,
-          x: Math.floor(tile.x / divisor),
-          y: Math.floor(tile.y / divisor),
-        });
-      }
-      for (const { tile } of targets) add(tile);
-      targetTiles = targets
-        .map(({ tile }) => tile)
-        .filter((tile) => demanded.has(tileKey(tile)));
-      for (const { tile } of targets) {
-        if (demanded.size >= capacity) break;
-        let parent = tileParent(tile);
-        while (parent && parent.z > minZoom) {
-          const key = tileKey(parent);
-          if (active.has(key) || warm.has(key)) {
-            add(parent);
-            break;
-          }
-          parent = tileParent(parent);
-        }
-      }
-      for (const [key, image] of active) {
-        if (demanded.has(key)) continue;
-        active.delete(key);
-        warm.set(key, image, image.pixels.byteLength);
-      }
-      const missing: string[] = [];
-      for (const key of demanded.keys()) {
-        if (active.has(key)) continue;
-        const cached = retained.get(key) ?? warm.get(key);
-        if (cached) {
-          warm.delete(key);
-          active.set(key, cached);
-        } else {
-          missing.push(key);
-        }
-      }
-      requests.want(missing);
-      publish();
+      requestedTargets = targets.map(({ tile }) => tile);
+      rebuildDemand();
     },
     finishTransition() {
       if (!retaining) return;
@@ -354,6 +377,8 @@ export const createRasterImagery = (
       retained.clear();
       targetTiles = [];
       demanded.clear();
+      unavailable.clear();
+      requestedTargets = [];
       active.clear();
       warm.clear();
     },
