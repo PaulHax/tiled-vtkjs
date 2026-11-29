@@ -1182,6 +1182,10 @@ describe("WebGPU decoded terrain", () => {
         const elevation = Number(hit?.match(/^Ground (-?\d+\.\d+) m$/)?.[1]);
         return elevation > 31 && elevation < 33;
       });
+      const canvas = page.locator("#viewer canvas");
+      const bounds = await canvas.boundingBox();
+      expect(bounds?.width).toBe(960);
+      expect(bounds?.height).toBe(720);
       const [r, g, b] = rgb(await pixels(page), 480, 360);
       expect(g).toBeGreaterThan(120);
       expect(r).toBeLessThan(50);

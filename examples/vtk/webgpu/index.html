@@ -63,9 +63,8 @@
         inset: auto 1rem 1rem auto;
       }
       #viewer.presidio {
-        width: min(960px, 100vw, 133.33dvh);
-        height: auto;
-        aspect-ratio: 4 / 3;
+        width: min(960px, 100vw, calc(100dvh * 4 / 3));
+        height: min(720px, 75vw, 100dvh);
         margin: auto;
       }
       #presidio-credits {
@@ -99,10 +98,10 @@
       <a
         href="https://www.usgs.gov/programs/national-geospatial-program/national-map"
         >USGS National Geospatial Program</a
-      >, USDA NAIP, NASA Blue Marble and Landsat. Terrain:
+      >, USDA NAIP, NASA Blue Marble and Landsat. Terrain from
       <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md"
         >Mapzen Terrain Tiles</a
-      >, USGS and NOAA. Geoid:
+      >, USGS and NOAA. Geoid from
       <a href="https://geographiclib.sourceforge.io/html/GeoidEval.1.html"
         >NGA EGM96 via GeographicLib</a
       >.
