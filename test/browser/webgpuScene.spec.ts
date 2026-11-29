@@ -1502,7 +1502,7 @@ describe("WebGPU decoded terrain", () => {
       for (let column = 0; column < size; column += 1) {
         const offset = (row * size + column) * 3;
         texels[offset] = 128;
-        texels[offset + 1] = row < 28 ? 80 : 0;
+        texels[offset + 1] = row < 28 || row >= 36 ? 80 : 0;
       }
     }
     const dem = await sharp(texels, {
