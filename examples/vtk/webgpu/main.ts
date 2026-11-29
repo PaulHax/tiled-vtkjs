@@ -92,7 +92,7 @@ const showOverlay = showSite || (showRaster && params.get("overlay") === "1");
 const rasterZoom = Number(
   params.get("rasterZoom") ??
     (showGlobeAssets && params.get("imagery") !== "local"
-      ? 17
+      ? 16
       : earthImagery
         ? 14
         : 1),
