@@ -85,6 +85,8 @@
       .globe-assets-page #scene-controls {
         inset: 0.75rem auto auto 0.75rem;
         max-width: calc(100% - 1.5rem);
+        align-items: flex-start;
+        flex-direction: column;
       }
       .globe-assets-page #navigation-controls:not([hidden]) {
         display: flex;
@@ -103,6 +105,22 @@
           0.8rem system-ui,
           sans-serif;
         pointer-events: auto;
+      }
+      #globe-diagnostics {
+        max-width: min(28rem, 90vw);
+        max-height: min(60vh, 29rem);
+        overflow: auto;
+        padding: 0.45rem 0.7rem;
+        color: #fafafa;
+        background: #151b24ed;
+        border-radius: 0.35rem;
+        font:
+          0.8rem system-ui,
+          sans-serif;
+        pointer-events: auto;
+      }
+      #globe-diagnostics dd {
+        margin: 0 0 0.35rem 1rem;
       }
       #viewer {
         width: 640px;
@@ -145,6 +163,23 @@
         <button id="globe-overview" type="button" hidden>Globe overview</button>
         <a id="dataset-explorer" href="../" hidden>Dataset explorer</a>
       </div>
+      <details id="globe-diagnostics" hidden>
+        <summary>Memory and streaming</summary>
+        <output id="globe-memory-summary"></output>
+        <div id="globe-memory-stats"></div>
+        <section>
+          <h2>Mesh tiles</h2>
+          <div id="globe-mesh-stats"></div>
+        </section>
+        <section>
+          <h2>Point cloud</h2>
+          <div id="globe-points-stats"></div>
+        </section>
+        <section>
+          <h2>Gaussian splats</h2>
+          <div id="globe-splats-stats"></div>
+        </section>
+      </details>
       <label id="raster-source-controls" hidden>
         Imagery source
         <select>
