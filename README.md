@@ -547,7 +547,9 @@ TILED_VTKJS_PRESIDIO_DATA=/path/to/presidio-data npm run example
 ```
 
 Open `/webgpu/index.html?scenario=presidio`. The app displays the source
-credits. The dataset is supplied separately from the example.
+credits. The dataset is supplied separately from the example. When a tile is
+missing from the local corpus, the demo server requests it from USGS imagery
+or Mapzen Terrain Tiles.
 
 
 A `?place=` query parameter opens the mesh and combined examples on a named

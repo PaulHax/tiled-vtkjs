@@ -4,6 +4,7 @@ import {
   createRasterImagery,
   type RasterImage,
   type RasterSource,
+  type RasterSurface,
 } from "./rasterImagery";
 import type { RequestStage } from "./requestAdmission";
 import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
@@ -112,7 +113,7 @@ const createRasterSlot = (
       updated = false;
       return true;
     },
-    update(patches: readonly SurfacePatch[], camera?: SceneCamera) {
+    update(patches: readonly RasterSurface[], camera?: SceneCamera) {
       imagery.update(patches, camera);
       updated = true;
       if (!camera) fallback = undefined;
@@ -272,19 +273,23 @@ export const createSurfaceMember = (
         maximumDataZoom: options.maximumDataZoom,
         maximumErrorCssPx: cutoff / Math.max(0.05, qualityFraction),
       };
+      let rasterCut: readonly SurfaceNode[];
       if (source) {
         const desired = selectSurfacePatches(options.frame, camera, {
           ...selectionOptions,
           patch: nodeFor,
         });
         selection = { ...desired, drawn: readSourceCut(desired.drawn) };
+        rasterCut = desired.drawn;
       } else {
         selection = selectSurfacePatches(options.frame, camera, {
           ...selectionOptions,
           patch: patchFor,
         });
+        rasterCut = selection.drawn;
       }
-      for (const layer of imagery) layer.update(selection.drawn, camera);
+      // The next terrain cut and its imagery can stream together.
+      for (const layer of imagery) layer.update(rasterCut, camera);
       if (source ? demanded.size > 0 : selection.drawn.length > 0) {
         const root = nodeFor(ROOT);
         rootError = projectedErrorCssPx(
