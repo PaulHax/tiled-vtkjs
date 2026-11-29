@@ -38,7 +38,70 @@ afterAll(async () => {
   await server?.close();
 });
 
+const terrainDirectory =
+  "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
+const autzenLocation = [-123.06874946, 44.05625002] as const;
+
+const addTerrainRoutes = async (page: Page) => {
+  const encodeHeight = (height: number) => {
+    const value = Math.round((32768 + height) * 256);
+    return Buffer.from([value >> 16, value >> 8, value]);
+  };
+  const png = (pixels: Buffer) =>
+    sharp(pixels, { raw: { width: 256, height: 256, channels: 3 } })
+      .png()
+      .toBuffer();
+  const uniform = (height: number) =>
+    png(Buffer.alloc(256 * 256 * 3, encodeHeight(height)));
+  const [seaLevel, luxembourg] = await Promise.all([uniform(0), uniform(470)]);
+  const autzenTiles = new Map<string, Promise<Buffer>>();
+  await page.route(terrainDirectory + "/**", (route) => {
+    const [zoom, x, y] = new URL(route.request().url()).pathname
+      .split("/")
+      .slice(-3)
+      .map(parseFloat);
+    const world = 2 ** zoom!;
+    const longitude = ((x! + 0.5) / world) * 360 - 180;
+    const latitude =
+      (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y! + 0.5)) / world))) * 180) /
+      Math.PI;
+    let body: Buffer | Promise<Buffer> = seaLevel;
+    if (Math.abs(longitude - 6) < 1 && Math.abs(latitude - 49.8) < 1)
+      body = luxembourg;
+    if (
+      Math.abs(longitude - autzenLocation[0]) < 1 &&
+      Math.abs(latitude - autzenLocation[1]) < 1
+    ) {
+      const key = [zoom, x].join("/");
+      let tile = autzenTiles.get(key);
+      if (!tile) {
+        const pixelsPerWorld = world * 256;
+        const center = ((autzenLocation[0] + 180) / 360) * pixelsPerWorld;
+        const metersPerPixel =
+          (Math.cos((autzenLocation[1] * Math.PI) / 180) *
+            2 *
+            Math.PI *
+            6378137) /
+          pixelsPerWorld;
+        const row = Buffer.alloc(256 * 3);
+        for (let column = 0; column < 256; column++) {
+          const east = (x! * 256 + column + 0.5 - center) * metersPerPixel;
+          const height = 123 - 55 * Math.min(1, (east / 150) ** 2);
+          row.set(encodeHeight(height), column * 3);
+        }
+        tile = png(Buffer.alloc(256 * row.length, row));
+        autzenTiles.set(key, tile);
+      }
+      body = tile;
+    }
+    return Promise.resolve(body).then((png) =>
+      route.fulfill({ body: png, contentType: "image/png", headers: cors }),
+    );
+  });
+};
+
 const addMapRoutes = async (page: Page) => {
+  await addTerrainRoutes(page);
   const tile = (r: number, g: number, b: number) =>
     sharp({
       create: { width: 256, height: 256, channels: 3, background: { r, g, b } },
@@ -102,13 +165,14 @@ const addMapRoutes = async (page: Page) => {
   );
 };
 
-const coloredPixels = async (page: Page) => {
-  const { data: image, info } = await sharp(
-    await page.locator("#viewer canvas").screenshot(),
-  )
+const captureCanvas = async (page: Page) =>
+  sharp(await page.locator("#viewer canvas").screenshot())
     .removeAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
+
+const coloredPixels = async (page: Page) => {
+  const { data: image, info } = await captureCanvas(page);
   const counts = {
     green: 0,
     aerialGreen: 0,
@@ -204,23 +268,170 @@ const routeCopc = (page: Page, url: string, copc: Buffer) =>
     });
   });
 
-const drawnPoints = (page: Page) =>
+const imageryCredit = (page: Page) =>
+  page.getByRole("complementary", { name: "Imagery attribution" });
+
+const waitForBasemap = (page: Page) =>
+  page
+    .locator('#basemap-status[aria-busy="false"]')
+    .waitFor({ state: "attached" });
+
+const waitForDrawnPoints = (page: Page) =>
   page
     .locator("#dataset-list dt")
     .filter({ hasText: /^drawn points$/ })
-    .locator("+ dd");
+    .locator("+ dd")
+    .filter({ hasText: /^[1-9]/ })
+    .waitFor({ state: "attached" });
+
+const luxembourgCloud = () => projectedCopc([54750, 98250], 487);
+
+const markerColors = [
+  [235, 15, 175],
+  [245, 225, 16],
+  [230, 50, 25],
+] as const;
+
+const addReliefImagery = (page: Page, preset: "luxembourg" | "autzen") => {
+  const isLuxembourg = preset === "luxembourg";
+  const routePattern = isLuxembourg
+    ? "https://wmts1.geoportail.lu/**"
+    : "https://basemap.nationalmap.gov/**";
+  const markerLatitudes = isLuxembourg
+    ? [49.81745, 49.81814, 49.81883]
+    : [44.05545, 44.05625, 44.05705];
+  const background = isLuxembourg ? [41, 155, 53] : [36, 168, 179];
+  const mercatorY = (latitude: number) =>
+    (1 - Math.asinh(Math.tan((latitude * Math.PI) / 180)) / Math.PI) / 2;
+
+  return page.route(routePattern, async (route) => {
+    const [zoom, nationalMapY, luxembourgY] = new URL(
+      route.request().url(),
+    ).pathname
+      .split("/")
+      .slice(-3)
+      .map(parseFloat);
+    const y = isLuxembourg ? luxembourgY : nationalMapY;
+    const pixelsPerWorld = 256 * 2 ** zoom!;
+    const pixels = Buffer.alloc(256 * 256 * 3);
+    const markers = markerLatitudes.map((latitude, i) => ({
+      row: mercatorY(latitude) * pixelsPerWorld - y! * 256,
+      radius: Math.max(
+        1,
+        (mercatorY(latitude - 0.000045) - mercatorY(latitude)) * pixelsPerWorld,
+      ),
+      color: Buffer.from(markerColors[i]!),
+    }));
+    pixels.fill(Buffer.from(background));
+    for (const { row, radius, color } of markers) {
+      const start = Math.max(0, Math.ceil(row - radius - 0.5));
+      const end = Math.min(256, Math.floor(row + radius - 0.5) + 1);
+      if (start < end) pixels.fill(color, start * 256 * 3, end * 256 * 3);
+    }
+    await route.fulfill({
+      body: await sharp(pixels, {
+        raw: { width: 256, height: 256, channels: 3 },
+      })
+        .png()
+        .toBuffer(),
+      contentType: "image/png",
+      headers: cors,
+    });
+  });
+};
+
+const imageryReliefPx = ({
+  data,
+  info,
+}: Awaited<ReturnType<typeof captureCanvas>>) => {
+  // Each marker follows one parallel. A flat drape projects it to an almost
+  // straight line at this scale, even with the camera tilted.
+  const columns = [0.2, 0.35, 0.5, 0.65, 0.8].map((f) =>
+    Math.round(info.width * f),
+  );
+  return Math.max(
+    0,
+    ...markerColors.map((color) => {
+      const rows = columns.map((x) => {
+        let sum = 0;
+        let count = 0;
+        for (let y = 5; y < info.height - 5; y++) {
+          const i = (y * info.width + x) * 3;
+          if (
+            color.every(
+              (value, channel) => Math.abs(data[i + channel]! - value) < 10,
+            )
+          ) {
+            sum += y;
+            count++;
+          }
+        }
+        return count >= 2 ? sum / count : NaN;
+      });
+      if (!rows.every(Number.isFinite)) return 0;
+      return Math.max(
+        ...rows.map((y, i) =>
+          Math.abs(y - (rows[0]! + (rows[4]! - rows[0]!) * (i / 4))),
+        ),
+      );
+    }),
+  );
+};
 
 describe("the WebGPU demo with a basemap", () => {
-  it("opens the original Luxembourg preset on WebGPU and changes maps using the dataset picker", async () => {
+  it("drapes Luxembourg aerial imagery over relief while displaying the point cloud", async () => {
     const page = await browser.newPage({ viewport });
     try {
       await addMapRoutes(page);
+      await addReliefImagery(page, "luxembourg");
+      await routeCopc(
+        page,
+        HOSTED_POINT_CLOUDS[0]!.url,
+        await luxembourgCloud(),
+      );
+      await page.goto(server.origin);
+      await imageryCredit(page)
+        .getByRole("link", { name: "Luxembourg aerial imagery", exact: true })
+        .waitFor();
+      await waitForBasemap(page);
+      expect(await page.locator("#basemap-status").textContent()).toBe("");
+      await waitForDrawnPoints(page);
+
+      await page.locator("#viewer canvas").hover();
+      await page.mouse.wheel(0, 850);
+      await expect
+        .poll(async () => imageryReliefPx(await captureCanvas(page)))
+        .toBeGreaterThan(8);
+
+      const visible = page.getByRole("checkbox", {
+        name: "Visible",
+        exact: true,
+      });
+      const pointPixels = async () => {
+        // These colors are absent from the solid-color basemap fixtures.
+        const { data } = await captureCanvas(page);
+        let count = 0;
+        for (let i = 0; i < data.length; i += 3)
+          if (data[i]! < 100 && data[i + 1]! > 175 && data[i + 2]! > 185)
+            count++;
+        return count;
+      };
+      await expect.poll(pointPixels).toBeGreaterThan(10);
+      await visible.uncheck();
+      await expect.poll(pointPixels).toBe(0);
+      expect(imageryReliefPx(await captureCanvas(page))).toBeGreaterThan(8);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("switches from the original Luxembourg preset to Autzen and drapes imagery over streamed relief", async () => {
+    const page = await browser.newPage({ viewport });
+    try {
+      await addMapRoutes(page);
+      await addReliefImagery(page, "autzen");
       await Promise.all([
-        routeCopc(
-          page,
-          HOSTED_POINT_CLOUDS[0]!.url,
-          await projectedCopc([54750, 98250], 385),
-        ),
+        routeCopc(page, HOSTED_POINT_CLOUDS[0]!.url, await luxembourgCloud()),
         routeCopc(
           page,
           HOSTED_POINT_CLOUDS[1]!.url,
@@ -228,9 +439,7 @@ describe("the WebGPU demo with a basemap", () => {
         ),
       ]);
       await page.goto(server.origin);
-      const imageryAttribution = page.getByRole("complementary", {
-        name: "Imagery attribution",
-      });
+      const imageryAttribution = imageryCredit(page);
       const globalProvider = imageryAttribution.getByRole("link", {
         name: "EOX IT Services GmbH",
       });
@@ -250,39 +459,39 @@ describe("the WebGPU demo with a basemap", () => {
         .locator("#stats")
         .getByText(/^WebGPU/)
         .waitFor();
-      await expect
-        .poll(() => drawnPoints(page).textContent())
-        .toMatch(/^[1-9]/);
+      await waitForDrawnPoints(page);
       await expect
         .poll(async () => (await coloredPixels(page)).green)
         .toBeGreaterThan(20_000);
-      await page.getByRole("button", { name: "Globe overview" }).click();
-      await page
-        .locator("#basemap-status")
-        .getByText("Satellite overview")
-        .waitFor();
+      await page.locator("#viewer canvas").hover();
+      await page.mouse.wheel(0, 10_000);
       await expect
-        .poll(async () => (await coloredPixels(page)).backgroundCorners)
-        .toBe(4);
+        .poll(async () => {
+          const { backgroundCorners, blue } = await coloredPixels(page);
+          return backgroundCorners === 4 && blue > 50_000;
+        })
+        .toBe(true);
       await page.getByRole("button", { name: "Reset view" }).click();
-      await page
-        .locator("#basemap-status")
-        .getByText("Luxembourg aerial imagery")
-        .waitFor();
+      await expect
+        .poll(async () => (await coloredPixels(page)).green)
+        .toBeGreaterThan(20_000);
       await select.selectOption("points-url:" + HOSTED_POINT_CLOUDS[1]!.url);
       await expect
         .poll(() => select.locator("option:checked").textContent())
         .toContain("Autzen Stadium");
-      await page
-        .locator("#basemap-status")
-        .getByText("USGS aerial imagery")
+      await imageryAttribution
+        .getByRole("link", { name: "USGS aerial imagery", exact: true })
         .waitFor();
-      await expect
-        .poll(() => drawnPoints(page).textContent())
-        .toMatch(/^[1-9]/);
+      await waitForBasemap(page);
+      await waitForDrawnPoints(page);
       await expect
         .poll(async () => (await coloredPixels(page)).cyan)
         .toBeGreaterThan(20_000);
+      await page.locator("#viewer canvas").hover();
+      await page.mouse.wheel(0, 1050);
+      await expect
+        .poll(async () => imageryReliefPx(await captureCanvas(page)))
+        .toBeGreaterThan(8);
     } finally {
       await page.close();
     }
@@ -295,22 +504,17 @@ describe("the WebGPU demo with a basemap", () => {
       await page.goto(server.origin + "/?url=/fixtures/fixture.copc.laz");
       const status = page.locator("#basemap-status");
       await status.getByText("Local coordinates").waitFor();
-      await expect
-        .poll(() => drawnPoints(page).textContent())
-        .toMatch(/^[1-9]/);
+      await waitForDrawnPoints(page);
       const basemap = page.getByRole("checkbox", {
         name: "Basemap",
         exact: true,
       });
       expect(await basemap.isDisabled()).toBe(true);
-      await page.getByRole("button", { name: "Globe overview" }).click();
-      await status.getByText("Satellite overview").waitFor();
-      await expect.poll(() => drawnPoints(page).textContent()).toBe("0");
-      await page.getByRole("button", { name: "Frame", exact: true }).click();
+      await page
+        .getByRole("button", { name: "Zoom to fit", exact: true })
+        .click();
       await status.getByText("Local coordinates").waitFor();
-      await expect
-        .poll(() => drawnPoints(page).textContent())
-        .toMatch(/^[1-9]/);
+      await waitForDrawnPoints(page);
     } finally {
       await page.close();
     }
@@ -346,10 +550,10 @@ describe("the WebGPU demo with a basemap", () => {
       await page.goto(server.origin + "/combined/index.html?place=Amsterdam");
       const cards = page.locator("#dataset-list > details");
       await cards.nth(1).locator("summary small").click();
-      await page
-        .locator('#basemap-status[aria-busy="false"]')
-        .getByText("PDOK aerial imagery", { exact: true })
+      await imageryCredit(page)
+        .getByRole("link", { name: "PDOK aerial imagery", exact: true })
         .waitFor();
+      await waitForBasemap(page);
       await page.waitForFunction(() => {
         const fields = [...document.querySelectorAll("#dataset-list dt")];
         return ["drawn points", "drawn triangles"].every((name) => {
@@ -403,17 +607,18 @@ describe("the WebGPU demo with a basemap", () => {
       await page
         .locator(".dataset-source-select")
         .selectOption("tiles-url:" + GAUSSIAN_CITY.url);
-      await page
-        .locator("#basemap-status")
-        .getByText("GUGiK orthophotomap")
+      await imageryCredit(page)
+        .getByRole("link", { name: "GUGiK orthophotomap", exact: true })
         .waitFor();
+      await waitForBasemap(page);
       await page.getByRole("link", { name: "CC BY 4.0" }).waitFor();
       const rendered = async () => {
         const { green, cyan, blue } = await coloredPixels(page);
         return green > 20_000 && cyan > 200 && blue > 5_000;
       };
       await expect.poll(rendered).toBe(true);
-      await page.getByRole("button", { name: "Globe overview" }).click();
+      await page.locator("#viewer canvas").hover();
+      await page.mouse.wheel(0, 5_500);
       await expect
         .poll(async () => {
           const {

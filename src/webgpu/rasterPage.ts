@@ -274,6 +274,8 @@ export const createRasterLayer = (
     assignment.clear();
     fallbackPages.clear();
     drawnPatches = [];
+    sampledBindings.clear();
+    patchSamples = new WeakMap();
     coverageForFrame = () => noCoverage;
     pages = [];
     device = undefined;
@@ -296,6 +298,45 @@ export const createRasterLayer = (
       if (selected) return { tile, ...selected };
     }
     return undefined;
+  };
+
+  type AtlasBinding = { image: RasterImage; address: number };
+  type CellSample = ReturnType<ReturnType<typeof createCellSampler>>;
+  let sampledBindings = new Map<string, AtlasBinding>();
+  let patchSamples = new WeakMap<TileId, (CellSample | null)[]>();
+  const createCellSampler = () => {
+    type Selection = NonNullable<ReturnType<typeof sampleCell>>;
+    const ancestors = new Map<string, Selection | null>();
+    const nearestAncestor = (cell: TileId): Selection | null => {
+      const parent = tileParent(cell);
+      if (!parent) return null;
+      const key = tileKey(parent);
+      const cached = ancestors.get(key);
+      if (cached !== undefined) return cached;
+      const exact = lookup(key, true);
+      const selected = exact
+        ? { tile: parent, ...exact }
+        : nearestAncestor(parent);
+      ancestors.set(key, selected);
+      return selected;
+    };
+
+    return (tile: TileId, cell: TileId) => {
+      const exact = lookup(tileKey(cell), true);
+      const selected = exact ? { tile: cell, ...exact } : nearestAncestor(cell);
+      if (!selected) return undefined;
+      const { tile: ancestor, resident, page } = selected;
+      const scale = 2 ** (ancestor.z - tile.z);
+      return {
+        address: page * RASTER_PAGE_SLOT_STRIDE + resident.slot + 1,
+        tile: resident.image.tile,
+        image: resident.image,
+        cell,
+        scale,
+        u: tile.x * scale - ancestor.x,
+        v: tile.y * scale - ancestor.y,
+      };
+    };
   };
 
   return {
@@ -501,19 +542,43 @@ export const createRasterLayer = (
       }
       return byCell;
     },
-    sample(tile: TileId, cell: TileId) {
-      const selected = sampleCell(cell, true);
-      if (!selected) return undefined;
-      const { tile: ancestor, resident, page } = selected;
-      const scale = 2 ** (ancestor.z - tile.z);
-      return {
-        address: page * RASTER_PAGE_SLOT_STRIDE + resident.slot + 1,
-        tile: resident.image.tile,
-        image: resident.image,
-        cell,
-        scale,
-        u: tile.x * scale - ancestor.x,
-        v: tile.y * scale - ancestor.y,
+    sampler() {
+      // A cached UV transform remains valid only while its source image and
+      // encoded texture address are still available, including fallback pages.
+      const next = new Map<string, AtlasBinding>();
+      let changed = false;
+      for (const key of new Set([
+        ...assignment.keys(),
+        ...fallbackPages.keys(),
+      ])) {
+        const bound = lookup(key, true);
+        if (!bound) continue;
+        const image = bound.resident.image;
+        const address =
+          bound.page * RASTER_PAGE_SLOT_STRIDE + bound.resident.slot + 1;
+        const old = sampledBindings.get(key);
+        if (!old || old.image !== image || old.address !== address)
+          changed = true;
+        next.set(key, { image, address });
+      }
+      if (changed || next.size !== sampledBindings.size)
+        patchSamples = new WeakMap();
+      sampledBindings = next;
+      const resolve = createCellSampler();
+      return (tile: TileId, cell: TileId) => {
+        let grid = patchSamples.get(tile);
+        if (!grid) {
+          grid = [];
+          patchSamples.set(tile, grid);
+        }
+        const i =
+          (cell.y % RASTER_GRID_SIDE) * RASTER_GRID_SIDE +
+          (cell.x % RASTER_GRID_SIDE);
+        const cached = grid[i];
+        if (cached !== undefined) return cached ?? undefined;
+        const selected = resolve(tile, cell);
+        grid[i] = selected ?? null;
+        return selected;
       };
     },
     textures: () =>

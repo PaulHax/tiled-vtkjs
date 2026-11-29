@@ -10,13 +10,15 @@ import {
   type RasterSource,
   type Vec3,
 } from "../../../src/webgpu";
+import { decodeGeoidGrid } from "../../../src/core/geoidGrid";
+import { createTerrainSurfaceSource } from "../../../src/core/terrainHeight";
 import type { MemoryPool } from "../../../src/core/memoryPool";
 import { tileKey, type GeodeticRectangle } from "../../../src/core/webMercator";
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 import { installGlobeNavigation } from "../webgpu/navigation";
-import { FREEMAN_MAP_ORIGIN } from "./freeman";
-import { AMSTERDAM, PLACES } from "./places";
-import { AUTZEN, hostedPointPlaces, LUXEMBOURG_CITY } from "./pointPlaces";
+import { sampleLuxembourgTerrain } from "./luxembourgTerrain";
+import { AMSTERDAM } from "./places";
+import { AUTZEN, LUXEMBOURG_CITY } from "./pointPlaces";
 
 export type MapRegion =
   | "amsterdam"
@@ -135,48 +137,17 @@ const presets = {
   },
 } as const;
 
-// Place the drape below the local vertical datum at each sample site. The
-// transition to the surrounding ellipsoid lies outside the sample footprints.
-const siteHeights = [
-  {
-    longitude: FREEMAN_MAP_ORIGIN[0],
-    latitude: FREEMAN_MAP_ORIGIN[1],
-    height: FREEMAN_MAP_ORIGIN[2] - 6,
-  },
-  ...hostedPointPlaces.map(
-    ({ origin: [longitude, latitude, datum], ground, scale }) => ({
-      longitude,
-      latitude,
-      height: datum + ground * scale,
-    }),
-  ),
-  ...PLACES.map(({ longitude, latitude, napZeroHeight }) => ({
-    longitude,
-    latitude,
-    height: napZeroHeight - 3,
-  })),
-];
-const groundHeightAt = (longitude: number, latitude: number): number => {
-  const degrees = 180 / Math.PI;
-  let height = 0;
-  for (const site of siteHeights) {
-    const distance = Math.hypot(
-      (longitude * degrees - site.longitude) * Math.cos(latitude),
-      latitude * degrees - site.latitude,
-    );
-    if (distance < 0.06)
-      height += site.height * Math.min(1, (0.06 - distance) / 0.03);
-  }
-  return height;
-};
-
-export const createExplorerBasemap = (
+export const createExplorerBasemap = async (
   initialRegion: MapRegion,
   container: HTMLElement,
   memory: MemoryPool,
   onError: (error: unknown) => void,
   onCoordinateMode: (mapped: boolean) => void,
 ) => {
+  const response = await fetch(new URL("./egm96-15.pgm", import.meta.url));
+  if (!response.ok)
+    throw new Error(`Elevation datum grid returned HTTP ${response.status}`);
+  const geoid = decodeGeoidGrid(await response.arrayBuffer());
   const preset = presets[initialRegion];
   let region = initialRegion;
   let georeferenced = true;
@@ -213,16 +184,17 @@ export const createExplorerBasemap = (
             .filter(Boolean)
             .join(" · ");
           if (toggle.checked && georeferenced) {
-            const { rasterLayers: layers, rasterPending } = member.drawSet();
+            const { rasterLayers: layers } = member.drawSet();
             status.setAttribute(
               "aria-busy",
-              String(!!rasterPending || report.uploadsPending),
+              String(
+                member.governorInputs().work.operations > 0 ||
+                  report.uploadsPending,
+              ),
             );
-            const label = layers?.[1]?.length
-              ? presets[region].provider
-              : layers?.[0]?.length
-                ? "Satellite overview"
-                : "Loading basemap";
+            const label = layers?.some((images) => images.length)
+              ? ""
+              : "Loading basemap";
             if (status.value !== label) status.value = label;
           }
           const timestamp = performance.now();
@@ -263,7 +235,21 @@ export const createExplorerBasemap = (
   const member = createSurfaceMember(host.memberContext(), {
     frame,
     maximumPatches: capacity,
-    geometry: { segments, height: groundHeightAt },
+    geometry: { segments },
+    maximumDataZoom: 12,
+    source: createTerrainSurfaceSource(frame, {
+      template:
+        "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+      encoding: "terrarium",
+      tileSize: 256,
+      maxZoom: 12,
+      segments,
+      minimumHeight: -11_000 + geoid.minimumOffset,
+      maximumHeight: 8_850 + geoid.maximumOffset,
+      finestError: 3,
+      reference: { kind: "orthometric", geoidOffset: geoid.offsetAt },
+      sampleOverlay: sampleLuxembourgTerrain,
+    }),
     rendererBytes: layer.capacityBytes(),
     rasterLayers,
     maximumErrorCssPx: 1,
@@ -322,7 +308,7 @@ export const createExplorerBasemap = (
   const credit = document.createElement("aside");
   credit.className = "basemap-credit";
   credit.setAttribute("aria-label", "Imagery attribution");
-  credit.innerHTML = `<a href="https://cloudless.eox.at">EOxCloudless</a> by <a href="https://maps.eox.at/">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2016) · <a data-role="regional-credit"></a>`;
+  credit.innerHTML = `<a href="https://cloudless.eox.at">EOxCloudless</a> by <a href="https://maps.eox.at/">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2016) · <a data-role="regional-credit"></a> · <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md">Terrain Tiles</a>`;
   const regionalCredit = credit.querySelector<HTMLAnchorElement>(
     "[data-role=regional-credit]",
   )!;
@@ -346,21 +332,6 @@ export const createExplorerBasemap = (
     scheduleRender();
   };
   toggle.addEventListener("change", syncBasemap);
-  document.querySelector("#globe-overview")!.addEventListener("click", () => {
-    if (!georeferenced) {
-      georeferenced = true;
-      onCoordinateMode(true);
-      syncBasemap();
-      navigation.fit({ center: [0, 0, 0], radius: 6_000_000 });
-    } else {
-      const camera = navigation.camera();
-      const [width, height] = camera.viewportCssPx;
-      const hit = layer.pick(width / 2, height / 2);
-      const location = sceneToGeodetic(frame, hit?.scenePoint ?? camera.eye);
-      const center = geodeticToScene(frame, { ...location, height: 0 });
-      navigation.flyTo({ center, radius: 6_000_000 });
-    }
-  });
   const resize = new ResizeObserver(() => {
     navigation.resizePerspective(viewport(), window.devicePixelRatio);
     scheduleRender();
@@ -390,6 +361,7 @@ export const createExplorerBasemap = (
     navigation.fit(
       { center, radius: distance * Math.sin(verticalFov / 2) },
       georeferenced,
+      next === "luxembourg" ? Math.PI / 4 : 0,
     );
   };
   let lastFrameFit: { center: Vec3; distance: number } | null = null;
@@ -417,6 +389,16 @@ export const createExplorerBasemap = (
   return {
     host,
     ecefToScene,
+    aboveGround(point: Vec3, meters: number) {
+      const place = sceneToGeodetic(frame, point);
+      return geodeticToScene(frame, {
+        ...place,
+        height:
+          (layer.heightAt(frame, point) ??
+            sampleLuxembourgTerrain(place.longitude, place.latitude)?.height ??
+            place.height) + meters,
+      });
+    },
     scheduleRender,
     onPresentation: (listener: (timestamp: number) => void) =>
       presentation.add(listener),

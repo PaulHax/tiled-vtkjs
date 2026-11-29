@@ -1,0 +1,122 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { chromium, type Browser } from "playwright";
+import sharp from "sharp";
+import { build } from "vite";
+import { afterAll, beforeAll, expect, it } from "vitest";
+
+import { startStaticServer, type StaticServer } from "./server";
+
+let browser: Browser;
+let server: StaticServer;
+let directory: string;
+
+beforeAll(async () => {
+  directory = await mkdtemp(resolve(tmpdir(), "raster-terrain-history-"));
+  await build({
+    configFile: false,
+    logLevel: "silent",
+    build: {
+      outDir: directory,
+      lib: {
+        entry: resolve("test/browser/rasterTerrainHistoryPage.ts"),
+        fileName: "fixture",
+        formats: ["es"],
+      },
+    },
+  });
+  await writeFile(
+    resolve(directory, "index.html"),
+    `<!doctype html>
+<style>html,body,#view{margin:0;width:128px;height:128px}</style>
+<div id="view"></div><script type="module" src="fixture.js"></script>`,
+  );
+  server = await startStaticServer({ "/fixture": directory });
+  browser = await chromium.launch({
+    headless: true,
+    args: [
+      "--enable-unsafe-webgpu",
+      "--enable-features=Vulkan",
+      "--use-vulkan=swiftshader",
+      "--use-webgpu-adapter=swiftshader",
+      "--enable-unsafe-swiftshader",
+      "--use-angle=swiftshader",
+    ],
+  });
+});
+
+afterAll(async () => {
+  await browser?.close();
+  await server?.close();
+  if (directory) await rm(directory, { recursive: true, force: true });
+});
+
+const tile = (size: number, [r, g, b]: readonly [number, number, number]) =>
+  sharp({
+    create: { width: size, height: size, channels: 3, background: { r, g, b } },
+  })
+    .png()
+    .toBuffer();
+
+it("draws the same imagery detail after visiting finer terrain", async () => {
+  const detail = [35, 155, 220] as const;
+  const [coarseDem, fineDem, overview, detailed] = await Promise.all([
+    tile(32, [128, 0, 0]),
+    tile(32, [120, 248, 0]),
+    tile(128, [210, 50, 25]),
+    tile(128, detail),
+  ]);
+  const view = async (visitedDetail: boolean) => {
+    const page = await browser.newPage({
+      viewport: { width: 128, height: 128 },
+    });
+    const zoom = (url: string) => Number(new URL(url).pathname.split("/")[2]);
+    try {
+      await page.route("**/terrain/**", (route) =>
+        route.fulfill({
+          body: zoom(route.request().url()) === 14 ? fineDem : coarseDem,
+          contentType: "image/png",
+        }),
+      );
+      await page.route("**/seed/**", (route) =>
+        route.fulfill({ body: overview, contentType: "image/png" }),
+      );
+      await page.route("**/imagery/**", (route) =>
+        route.fulfill({
+          body: zoom(route.request().url()) === 14 ? detailed : overview,
+          contentType: "image/png",
+        }),
+      );
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(
+        `${server.origin}/fixture/index.html${visitedDetail ? "?visitedDetail" : ""}`,
+      );
+      await page
+        .locator("body:is([data-result],[data-error])")
+        .waitFor({ state: "attached" })
+        .catch((error: Error) => {
+          throw new Error(errors.join("\n") || error.message);
+        });
+      return await page.evaluate(() => {
+        if (document.body.dataset.error)
+          throw new Error(document.body.dataset.error);
+        return JSON.parse(document.body.dataset.result!);
+      });
+    } finally {
+      await page.close();
+    }
+  };
+
+  expect(await view(false)).toEqual({
+    initialElevation: 0,
+    elevation: 0,
+    color: detail,
+  });
+  expect(await view(true)).toEqual({
+    initialElevation: -1800,
+    elevation: 0,
+    color: detail,
+  });
+});

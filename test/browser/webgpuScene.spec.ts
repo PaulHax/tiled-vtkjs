@@ -1748,6 +1748,58 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it("keeps imagery detail across a grazing view with a full atlas", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const images = await Promise.all(
+        Array.from({ length: 19 }, (_, z) =>
+          presidioTilePng([20 + z * 10, 100, 170]),
+        ),
+      );
+      const terrain = await presidioTilePng([128, 64, 0]);
+      await page.route("**/presidio-data/imagery/**", (route) => {
+        const { z } = presidioTileFromUrl(route.request().url());
+        return route.fulfill({ body: images[z]!, contentType: "image/png" });
+      });
+      await page.route("**/presidio-data/terrain/**", (route) =>
+        route.fulfill({ body: terrain, contentType: "image/png" }),
+      );
+      const geoid = Buffer.concat([
+        Buffer.from("P5\n# Offset -32\n# Scale 1\n4 3\n65535\n"),
+        Buffer.alloc(24),
+      ]);
+      await page.route("**/presidio-data/egm96-15.pgm", (route) =>
+        route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/index.html?scenario=presidio&rasterZoom=18&rasterCapacity=8",
+      );
+      await page.getByText(/^Presidio imagery z\d+$/).waitFor();
+      await page.mouse.move(320, 240);
+      await page.mouse.down({ button: "right" });
+      await page.mouse.move(320, 132);
+      await page.mouse.up({ button: "right" });
+      await page.getByText(/^Altitude 7[0-9]{2}\./).waitFor();
+      await page.getByText(/^Presidio imagery z\d+$/).waitFor();
+      const image = await pixels(page);
+      expect(isBackground(rgb(image, 320, 100))).toBe(true);
+      const zoomAt = (x: number, y: number) => {
+        const [r, g, b] = rgb(image, x, y);
+        expect([g, b]).toEqual([100, 170]);
+        return (r - 20) / 10;
+      };
+      expect(zoomAt(35, 165)).toBeGreaterThanOrEqual(8);
+      expect(zoomAt(605, 165)).toBeGreaterThanOrEqual(8);
+      expect(zoomAt(320, 375)).toBeGreaterThanOrEqual(13);
+      expect(zoomAt(370, 255)).toBeGreaterThanOrEqual(14);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("converts orthometric DEM samples before drawing and picking terrain", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -1956,6 +2008,57 @@ describe("WebGPU decoded terrain", () => {
         expect(Math.abs(height - 35)).toBeLessThan(4);
       }
     } finally {
+      await page.close();
+    }
+  });
+
+  it("stops zoom above the known elevation while finer terrain is held", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ground = await sharp({
+      create: {
+        width: 64,
+        height: 64,
+        channels: 3,
+        background: { r: 128, g: 50, b: 0 },
+      },
+    })
+      .png()
+      .toBuffer();
+    try {
+      await page.route(
+        "**/webgpu-fixtures/terrain/flat.png?**",
+        async (route) => {
+          if (new URL(route.request().url()).searchParams.get("z") !== "0")
+            await held;
+          await route.fulfill({ contentType: "image/png", body: ground });
+        },
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/index.html?scenario=terrain&dem=flat&navigation=1",
+      );
+      await page.getByText("Terrain z0", { exact: true }).waitFor();
+      const status = page.locator("#navigation-status");
+      await status.filter({ hasText: "Altitude 100.000 m" }).waitFor();
+      await page.locator("#viewer canvas").click({
+        position: { x: VIEWPORT[0] / 2, y: VIEWPORT[1] / 2 },
+      });
+      const label = await page.locator("#hit").textContent();
+      const pickedHeight = Number(label?.match(/^Ground (-?[\d.]+) m$/)?.[1]);
+      expect(Math.abs(pickedHeight - 50)).toBeLessThan(1);
+      await page.mouse.move(VIEWPORT[0] / 2, VIEWPORT[1] / 2);
+      await page.mouse.wheel(0, -22500);
+      await status.filter({ hasNotText: "Altitude 100.000 m" }).waitFor();
+      expect(await status.textContent()).toContain("Altitude 50.010 m");
+      await page.getByText("Terrain z0", { exact: true }).waitFor();
+    } finally {
+      release();
       await page.close();
     }
   });
@@ -2456,6 +2559,7 @@ describe("WebGPU XYZ imagery", () => {
     { dpr: 2, rule: "nearest", texels: "css", zoom: 0 },
     { dpr: 2, rule: "nearest", texels: "device", zoom: 1 },
     { dpr: 1, rule: "at-most", texels: "css", zoom: 1 },
+    { dpr: 1, rule: undefined, texels: "css", zoom: 1 },
   ])(
     "uses imagery zoom $zoom at DPR $dpr with $rule $texels texels",
     async ({ dpr, rule, texels, zoom }) => {
@@ -2464,8 +2568,9 @@ describe("WebGPU XYZ imagery", () => {
         deviceScaleFactor: dpr,
       });
       try {
+        const choice = rule ? "&levelRule=" + rule : "";
         await page.goto(
-          `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&levelRule=${rule}&texels=${texels}`,
+          `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&texels=${texels}${choice}`,
         );
         await page.getByText(`Imagery z${zoom}`, { exact: true }).waitFor();
         const color = rgb(await pixels(page), 340 * dpr, 260 * dpr);
@@ -2668,7 +2773,8 @@ describe("Tiled VTK.js globe demo", () => {
         .toMatch(/Renderer memory [1-9][0-9.]* MB · Budget [1-9][0-9.]* MB/);
       await page.getByRole("heading", { name: "Gaussian splats" }).waitFor();
       await diagnostics.click();
-      await page.getByRole("button", { name: "Globe overview" }).click();
+      await page.mouse.move(400, 270);
+      await page.mouse.wheel(0, 5_200);
       await page.getByText(/Altitude [12][0-9]{7}\./).waitFor();
       await expect
         .poll(async () => rgb(await pixels(page), 400, 373))
