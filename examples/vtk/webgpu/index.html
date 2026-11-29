@@ -62,6 +62,26 @@
         position: absolute;
         inset: auto 1rem 1rem auto;
       }
+      #viewer.presidio {
+        width: min(960px, 100vw, 133.33dvh);
+        height: auto;
+        aspect-ratio: 4 / 3;
+        margin: auto;
+      }
+      #presidio-credits {
+        position: absolute;
+        left: 0.75rem;
+        bottom: 0.75rem;
+        padding: 0.35rem 0.5rem;
+        background: #111d;
+        color: white;
+        font:
+          0.75rem system-ui,
+          sans-serif;
+      }
+      #presidio-credits a {
+        color: inherit;
+      }
       #viewer {
         width: 640px;
         height: 480px;
@@ -74,6 +94,19 @@
     <output id="hit" hidden></output>
     <output id="surface-status" hidden></output>
     <output id="navigation-status" hidden></output>
+    <aside id="presidio-credits" aria-label="Data credits" hidden>
+      Imagery from
+      <a
+        href="https://www.usgs.gov/programs/national-geospatial-program/national-map"
+        >USGS National Geospatial Program</a
+      >, USDA NAIP, NASA Blue Marble and Landsat. Terrain:
+      <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md"
+        >Mapzen Terrain Tiles</a
+      >, USGS and NOAA. Geoid:
+      <a href="https://geographiclib.sourceforge.io/html/GeoidEval.1.html"
+        >NGA EGM96 via GeographicLib</a
+      >.
+    </aside>
     <button id="clip-terrain" hidden type="button">Clip terrain</button>
     <button id="reset-device" hidden type="button">Recreate renderer</button>
     <div id="scene-controls">
