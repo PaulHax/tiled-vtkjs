@@ -118,6 +118,17 @@ export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
   setRasterSource(layer: number, source: RasterSource): void;
 };
 
+const sourcesCanOverlap = (first: RasterSource, second: RasterSource) => {
+  const a = first.coverage;
+  const b = second.coverage;
+  if (!a || !b) return true;
+  if (a.north <= b.south || b.north <= a.south) return false;
+  // Wrapped bounds may overlap on either side of the antimeridian.
+  return (
+    a.east < a.west || b.east < b.west || (a.east > b.west && b.east > a.west)
+  );
+};
+
 const createRasterSlot = (
   context: SceneStreamedMemberContext,
   initial: RasterSource,
@@ -139,7 +150,9 @@ const createRasterSlot = (
         );
       }
       const replacement = createRasterImagery(context, next);
-      fallback ??= imagery.images();
+      fallback = sourcesCanOverlap(source, next)
+        ? (fallback ?? imagery.images())
+        : undefined;
       retiredProgress += imagery.work().progressSerial;
       imagery.dispose();
       source = next;

@@ -5,7 +5,7 @@ const copy = (
 ): { title: string; description: string } =>
   preset === "points"
     ? {
-        title: "tiled-vtkjs · explorer",
+        title: "tiled-vtkjs",
         description:
           "Stream point clouds and 3D Tiles into one governed vtk.js view. Each dataset keeps its own rendering controls.",
       }
@@ -24,20 +24,15 @@ const copy = (
 export const renderExplorerShell = (preset: ExplorerPreset): void => {
   const { title, description } = copy(preset);
   document.body.innerHTML = `
-    <section class="panel" aria-label="Dataset explorer controls">
+    <section class="panel" aria-label="Dataset controls">
       <header class="title-row">
         <h1>${title}</h1>
         <div class="title-actions">
-          <a href="${preset === "points" ? "./" : "../"}webgpu/index.html?scenario=globe-assets">WebGPU globe</a>
           <button id="reset-view" type="button" class="reset-view">Reset view</button>
         </div>
       </header>
 
       <p class="description">${description}</p>
-      <nav class="map-scenes" aria-label="Map scenes">
-        <a href="?basemap=amsterdam">Amsterdam</a>
-        <a href="?basemap=jastrzebia-gora">Jastrzębia Góra</a>
-      </nav>
       <section id="basemap-controls" class="map-scenes" aria-label="Basemap controls" hidden>
         <label><input type="checkbox" id="show-basemap" checked /> Basemap</label>
         <button id="globe-overview" type="button">Globe overview</button>

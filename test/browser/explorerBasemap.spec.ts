@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { chromium, type Browser, type Page } from "playwright";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { HOSTED_POINT_CLOUDS } from "../../examples/vtk/scene/sceneCatalog";
+import { GAUSSIAN_CITY } from "../../examples/vtk/scene/gaussian";
 import { AMSTERDAM } from "../../examples/vtk/scene/places";
 import { globeAssets } from "../../examples/vtk/webgpu/globeAssets";
 import { geodeticFromDegrees } from "../../src/core/ellipsoid";
@@ -15,8 +17,8 @@ const viewport = { width: 1060, height: 740 };
 
 beforeAll(async () => {
   server = await startStaticServer({
-    "/": resolve("examples/vtk/dist"),
     "/fixtures": resolve("test/fixtures"),
+    "/": resolve("examples/vtk/dist"),
   });
   browser = await chromium.launch({
     headless: true,
@@ -43,10 +45,11 @@ const addMapRoutes = async (page: Page) => {
     })
       .png()
       .toBuffer();
-  const [north, south, regional] = await Promise.all([
+  const [north, south, regional, usgs] = await Promise.all([
     tile(35, 63, 186),
     tile(65, 28, 181),
     tile(41, 155, 53),
+    tile(36, 168, 179),
   ]);
   const root = await sharp(north)
     .composite([
@@ -82,12 +85,17 @@ const addMapRoutes = async (page: Page) => {
     .png()
     .toBuffer();
   await page.route(
-    (url) => /service\.pdok\.nl|mapy\.geoportal\.gov\.pl/.test(url.hostname),
+    (url) =>
+      /service\.pdok\.nl|mapy\.geoportal\.gov\.pl|wmts1\.geoportail\.lu|basemap\.nationalmap\.gov/.test(
+        url.hostname,
+      ),
     (route) =>
       route.fulfill({
         body: route.request().url().includes("geoportal.gov.pl")
           ? polish
-          : regional,
+          : route.request().url().includes("nationalmap.gov")
+            ? usgs
+            : regional,
         contentType: "image/png",
         headers: cors,
       }),
@@ -103,6 +111,7 @@ const coloredPixels = async (page: Page) => {
     .toBuffer({ resolveWithObject: true });
   const counts = {
     green: 0,
+    aerialGreen: 0,
     orange: 0,
     cyan: 0,
     blue: 0,
@@ -114,6 +123,7 @@ const coloredPixels = async (page: Page) => {
     const r = image[i]!,
       g = image[i + 1]!,
       b = image[i + 2]!;
+    if (r === 41 && g === 155 && b === 53) counts.aerialGreen++;
     if (g > 110 && g > 1.8 * r && g > 1.8 * b) counts.green++;
     if (r > 135 && g > 50 && r > 1.3 * g && g > 1.6 * b) counts.orange++;
     if (g > 105 && b > 105 && b > r * 1.4 && g > r * 1.4) counts.cyan++;
@@ -149,10 +159,12 @@ const coloredPixels = async (page: Page) => {
   return counts;
 };
 
-const amsterdamCopc = async () => {
+const projectedCopc = async (
+  [east, north]: readonly [number, number],
+  z: number,
+) => {
   const data = await readFile(resolve("test/fixtures/fixture.copc.laz"));
-  const [east, north] = AMSTERDAM.rdOrigin;
-  const shift = [east - 260, north - 220, -40];
+  const shift = [east - 120, north - 220, z - 50];
   const info = data.readUInt16LE(94) + 54;
   for (let axis = 0; axis < 3; axis++) {
     for (const offset of [
@@ -167,7 +179,133 @@ const amsterdamCopc = async () => {
   return data;
 };
 
-describe("georeferenced datasets in the explorer", () => {
+const routeCopc = (page: Page, url: string, copc: Buffer) =>
+  page.context().route(url, (route) => {
+    const range = route
+      .request()
+      .headers()
+      .range?.match(/bytes=(\d+)-(\d+)/);
+    const start = range ? Number(range[1]) : 0;
+    const end = range
+      ? Math.min(Number(range[2]), copc.length - 1)
+      : copc.length - 1;
+    return route.fulfill({
+      body: copc.subarray(start, end + 1),
+      status: range ? 206 : 200,
+      headers: {
+        ...cors,
+        "content-type": "application/octet-stream",
+        "accept-ranges": "bytes",
+        "access-control-expose-headers": "Content-Range, Accept-Ranges",
+        ...(range
+          ? { "content-range": `bytes ${start}-${end}/${copc.length}` }
+          : {}),
+      },
+    });
+  });
+
+const drawnPoints = (page: Page) =>
+  page
+    .locator("#dataset-list dt")
+    .filter({ hasText: /^drawn points$/ })
+    .locator("+ dd");
+
+describe("the WebGPU demo with a basemap", () => {
+  it("opens the original Luxembourg preset on WebGPU and changes maps using the dataset picker", async () => {
+    const page = await browser.newPage({ viewport });
+    try {
+      await addMapRoutes(page);
+      await Promise.all([
+        routeCopc(
+          page,
+          HOSTED_POINT_CLOUDS[0]!.url,
+          await projectedCopc([54750, 98250], 385),
+        ),
+        routeCopc(
+          page,
+          HOSTED_POINT_CLOUDS[1]!.url,
+          await projectedCopc([637291, 851210], 409),
+        ),
+      ]);
+      await page.goto(server.origin);
+      const select = page.locator(".dataset-source-select");
+      await expect
+        .poll(() => select.locator("option:checked").textContent())
+        .toContain("Luxembourg city");
+      expect(
+        await page.getByRole("link", { name: "WebGPU globe" }).count(),
+      ).toBe(0);
+      await page.locator(".governor-diagnostics > summary").click();
+      await page
+        .locator("#stats")
+        .getByText(/^WebGPU/)
+        .waitFor();
+      await expect
+        .poll(() => drawnPoints(page).textContent())
+        .toMatch(/^[1-9]/);
+      await expect
+        .poll(async () => (await coloredPixels(page)).green)
+        .toBeGreaterThan(20_000);
+      await page.getByRole("button", { name: "Globe overview" }).click();
+      await page
+        .locator("#basemap-status")
+        .getByText("Satellite overview")
+        .waitFor();
+      await expect
+        .poll(async () => (await coloredPixels(page)).backgroundCorners)
+        .toBe(4);
+      await page.getByRole("button", { name: "Reset view" }).click();
+      await page
+        .locator("#basemap-status")
+        .getByText("Luxembourg aerial imagery")
+        .waitFor();
+      await select.selectOption("points-url:" + HOSTED_POINT_CLOUDS[1]!.url);
+      await expect
+        .poll(() => select.locator("option:checked").textContent())
+        .toContain("Autzen Stadium");
+      await page
+        .locator("#basemap-status")
+        .getByText("USGS aerial imagery")
+        .waitFor();
+      await expect
+        .poll(() => drawnPoints(page).textContent())
+        .toMatch(/^[1-9]/);
+      await expect
+        .poll(async () => (await coloredPixels(page)).cyan)
+        .toBeGreaterThan(20_000);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("keeps a local file usable without putting it at an invented map location", async () => {
+    const page = await browser.newPage({ viewport });
+    try {
+      await addMapRoutes(page);
+      await page.goto(server.origin + "/?url=/fixtures/fixture.copc.laz");
+      const status = page.locator("#basemap-status");
+      await status.getByText("Local coordinates").waitFor();
+      await expect
+        .poll(() => drawnPoints(page).textContent())
+        .toMatch(/^[1-9]/);
+      const basemap = page.getByRole("checkbox", {
+        name: "Basemap",
+        exact: true,
+      });
+      expect(await basemap.isDisabled()).toBe(true);
+      await page.getByRole("button", { name: "Globe overview" }).click();
+      await status.getByText("Satellite overview").waitFor();
+      await expect.poll(() => drawnPoints(page).textContent()).toBe("0");
+      await page.getByRole("button", { name: "Frame", exact: true }).click();
+      await status.getByText("Local coordinates").waitFor();
+      await expect
+        .poll(() => drawnPoints(page).textContent())
+        .toMatch(/^[1-9]/);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("draws the Amsterdam building and COPC presets over the aerial basemap", async () => {
     const page = await browser.newPage({ viewport });
     try {
@@ -189,49 +327,31 @@ describe("georeferenced datasets in the explorer", () => {
           headers: cors,
         });
       });
-      const copc = await amsterdamCopc();
-      await page.context().route("**/C_25GN1.copc.laz", (route) => {
-        const range = route
-          .request()
-          .headers()
-          .range?.match(/bytes=(\d+)-(\d+)/);
-        const start = range ? Number(range[1]) : 0;
-        const end = range
-          ? Math.min(Number(range[2]), copc.length - 1)
-          : copc.length - 1;
-        return route.fulfill({
-          body: copc.subarray(start, end + 1),
-          status: range ? 206 : 200,
-          headers: {
-            ...cors,
-            "content-type": "application/octet-stream",
-            "accept-ranges": "bytes",
-            "access-control-expose-headers": "Content-Range, Accept-Ranges",
-            ...(range
-              ? { "content-range": `bytes ${start}-${end}/${copc.length}` }
-              : {}),
-          },
+      const [east, north] = AMSTERDAM.rdOrigin;
+      await routeCopc(
+        page,
+        "**/C_25GN1.copc.laz",
+        await projectedCopc([east - 140, north], 10),
+      );
+      await page.goto(server.origin + "/combined/index.html?place=Amsterdam");
+      const cards = page.locator("#dataset-list > details");
+      await cards.nth(1).locator("summary small").click();
+      await page
+        .locator('#basemap-status[aria-busy="false"]')
+        .getByText("PDOK aerial imagery", { exact: true })
+        .waitFor();
+      await page.waitForFunction(() => {
+        const fields = [...document.querySelectorAll("#dataset-list dt")];
+        return ["drawn points", "drawn triangles"].every((name) => {
+          const value = fields.find((field) => field.textContent === name)
+            ?.nextElementSibling?.textContent;
+          return Number(value?.replaceAll(",", "")) > 0;
         });
       });
-      await page.goto(server.origin + "/?url=/fixtures/fixture.copc.laz");
-      await page
-        .getByRole("navigation", { name: "Map scenes" })
-        .getByRole("link", { name: "Amsterdam" })
-        .click();
-      const cards = page.locator("#dataset-list > details");
-      await expect.poll(() => cards.count()).toBe(2);
-      await cards.nth(1).locator("summary small").click();
-      const points = cards
-        .nth(1)
-        .locator("dt")
-        .filter({ hasText: /^drawn points$/ });
-      await expect
-        .poll(() => points.locator("+ dd").textContent())
-        .toMatch(/^[1-9]/);
       await expect
         .poll(async () => {
-          const { green, orange } = await coloredPixels(page);
-          return green > 20_000 && orange > 200;
+          const { aerialGreen, orange } = await coloredPixels(page);
+          return aerialGreen > 20_000 && orange > 200;
         })
         .toBe(true);
       await page
@@ -239,8 +359,8 @@ describe("georeferenced datasets in the explorer", () => {
         .uncheck();
       await expect
         .poll(async () => {
-          const { green, orange } = await coloredPixels(page);
-          return green < 100 && orange > 200;
+          const { aerialGreen, orange } = await coloredPixels(page);
+          return aerialGreen < 100 && orange > 200;
         })
         .toBe(true);
     } finally {
@@ -265,7 +385,18 @@ describe("georeferenced datasets in the explorer", () => {
               : "application/octet-stream",
         });
       });
-      await page.goto(server.origin + "/?basemap=jastrzebia-gora");
+      await page.goto(server.origin + "/?url=/fixtures/fixture.copc.laz");
+      await page
+        .locator("#basemap-status")
+        .getByText("Local coordinates")
+        .waitFor();
+      await page
+        .locator(".dataset-source-select")
+        .selectOption("tiles-url:" + GAUSSIAN_CITY.url);
+      await page
+        .locator("#basemap-status")
+        .getByText("GUGiK orthophotomap")
+        .waitFor();
       await page.getByRole("link", { name: "CC BY 4.0" }).waitFor();
       const rendered = async () => {
         const { green, cyan, blue } = await coloredPixels(page);
