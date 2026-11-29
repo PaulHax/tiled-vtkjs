@@ -394,29 +394,20 @@ Three more use the member API; `createStreamedSceneCoordinator` with
 `createTiles3dMember` and `createPointCloudMember`; which is what a scene of
 more than one streamed dataset needs, and are the reference for it:
 
-- **Explorer** (`/`) is the page a visitor lands on: add any number of point
-  clouds and 3D Tiles datasets to one scene, each with its own controls, over
-  one shared view governor. It is also the page the recorded-gesture benchmark
-  drives; `?record=1` adds the capture panel and nothing else loads it.
-  The 3D Tiles presets include Jastrzębia Góra, a geolocated Gaussian
-  reconstruction with 103.5 million retained splats, 8,784 tiles and 13 hierarchy
-  levels. Gaussian tiles share the same dataset controls, coordinator and
-  diagnostics as meshes and point clouds. [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
-  describe the source license and local proxy. [Gaussian integration](./docs/gaussian-splats.md)
-  describes the supported content profile and resource accounting.
-  Under **Map scenes**, choose **Amsterdam** for AHN4 lidar and 3DBAG
-  buildings over PDOK aerial imagery, or **Jastrzębia Góra** for the
-  Gaussian reconstruction over GUGiK orthophotos. Both use a WebGPU
-  canvas with the explorer's dataset controls and GPU diagnostics.
-  Use **Basemap** to toggle imagery and **Globe overview** and **Reset
-  view** to switch scales.
-
-  **WebGPU globe** opens the standalone validation view.
-  It streams global USGS imagery below a mesh tileset, a point cloud, and a
-  Gaussian splat tileset in one WebGPU scene. The three assets are synthetic,
-  located at the Presidio, and bundled with the demo. Use **Globe overview**
-  and **Fit site** to move between scales. Open **Memory and streaming**
-  for the explorer's diagnostics backed by the globe's live WebGPU scene.
+- **Dataset demo** (`/`) opens the Luxembourg City point cloud on WebGPU
+  over Luxembourg aerial imagery. The existing dataset picker and **Add
+  dataset** load the hosted point clouds, buildings, meshes, and Gaussian
+  splat tilesets. **Globe overview** shows global satellite imagery and
+  **Reset view** returns to the dataset. The diagnostics include GPU
+  allocations for the basemap and each dataset. Local datasets without
+  Earth coordinates can be framed on their own.
+  The Jastrzębia Góra preset uses the existing hosted Gaussian dataset.
+  [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
+  describes its source and local proxy.
+  [Gaussian integration](./docs/gaussian-splats.md) describes the content
+  profile and resource accounting.
+  The recorded benchmarks still use the instrumented WebGL host.
+  The synthetic WebGPU validation scenarios are under `/webgpu/`.
 
 - **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
   LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.
@@ -564,7 +555,6 @@ Open `/webgpu/index.html?scenario=presidio`. The app displays the source
 credits. The dataset is supplied separately from the example. When a tile is
 missing from the local corpus, the demo server requests it from USGS imagery
 or Mapzen Terrain Tiles.
-
 
 A `?place=` query parameter opens the mesh and combined examples on a named
 place. A `?url=` query parameter loads a cloud on startup in either point-cloud

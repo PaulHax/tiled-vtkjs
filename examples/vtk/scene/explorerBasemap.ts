@@ -4,6 +4,8 @@ import {
   createSurfaceLayer,
   createSurfaceMember,
   geodeticFromDegrees,
+  geodeticToScene,
+  sceneToGeodetic,
   lookAt,
   type RasterSource,
   type Vec3,
@@ -12,9 +14,15 @@ import type { MemoryPool } from "../../../src/core/memoryPool";
 import { tileKey, type GeodeticRectangle } from "../../../src/core/webMercator";
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 import { installGlobeNavigation } from "../webgpu/navigation";
-import { AMSTERDAM } from "./places";
+import { FREEMAN_MAP_ORIGIN } from "./freeman";
+import { AMSTERDAM, PLACES } from "./places";
+import { AUTZEN, hostedPointPlaces, LUXEMBOURG_CITY } from "./pointPlaces";
 
-export type MapScene = "amsterdam" | "jastrzebia-gora";
+export type MapRegion =
+  | "amsterdam"
+  | "jastrzebia-gora"
+  | "luxembourg"
+  | "united-states";
 
 const globalImagery: RasterSource = {
   template:
@@ -25,20 +33,19 @@ const globalImagery: RasterSource = {
   levelRule: "nearest",
 };
 
-const regionalImagery = (
-  endpoint: string,
-  layer: string,
-  [west, south, east, north]: readonly number[],
+const regionalRaster = (
+  template: string,
+  [west, south, east, north]: readonly [number, number, number, number],
 ): RasterSource => {
   const radians = (degrees: number) => (degrees * Math.PI) / 180;
   const coverage: GeodeticRectangle = {
-    west: radians(west!),
-    south: radians(south!),
-    east: radians(east!),
-    north: radians(north!),
+    west: radians(west),
+    south: radians(south),
+    east: radians(east),
+    north: radians(north),
   };
   return {
-    template: `${endpoint}?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${layer}&STYLES=&CRS=EPSG:3857&FORMAT=image/png&TRANSPARENT=TRUE&WIDTH=256&HEIGHT=256&BBOX={bbox-epsg-3857}`,
+    template,
     tileSize: 256,
     minZoom: 11,
     maxZoom: 19,
@@ -48,16 +55,61 @@ const regionalImagery = (
   };
 };
 
+const regionalWms = (
+  endpoint: string,
+  layer: string,
+  bounds: Parameters<typeof regionalRaster>[1],
+) =>
+  regionalRaster(
+    `${endpoint}?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${layer}&STYLES=&CRS=EPSG:3857&FORMAT=image/png&TRANSPARENT=TRUE&WIDTH=256&HEIGHT=256&BBOX={bbox-epsg-3857}`,
+    bounds,
+  );
+
 const presets = {
+  luxembourg: {
+    origin: LUXEMBOURG_CITY.origin,
+    distance: 1100,
+    source: {
+      ...regionalRaster(
+        "https://wmts1.geoportail.lu/opendata/wmts/ortho_latest/GLOBAL_WEBMERCATOR_4_V3/{z}/{x}/{y}.jpeg",
+        [5.72, 49.43, 6.54, 50.19],
+      ),
+      minZoom: 13,
+    },
+    provider: "Luxembourg aerial imagery",
+    credit:
+      "https://data.public.lu/en/datasets/bd-l-ortho-webservices-wms-et-wmts/",
+  },
+  "united-states": {
+    origin: AUTZEN.origin,
+    distance: 1100,
+    source: {
+      template:
+        "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
+      tileSize: 256,
+      minZoom: 11,
+      maxZoom: 16,
+      maximumTiles: 64,
+      levelRule: "nearest",
+      coverage: {
+        west: -Math.PI,
+        south: Math.PI / 12,
+        east: -Math.PI / 3,
+        north: Math.PI / 3,
+      },
+    } satisfies RasterSource,
+    provider: "USGS aerial imagery",
+    credit:
+      "https://www.usgs.gov/programs/national-geospatial-program/national-map",
+  },
   amsterdam: {
     origin: [
       AMSTERDAM.longitude,
       AMSTERDAM.latitude,
       AMSTERDAM.napZeroHeight,
     ] as const,
-    groundHeight: AMSTERDAM.napZeroHeight - 3,
     distance: AMSTERDAM.viewDistance,
-    source: regionalImagery(
+    source: regionalWms(
       "https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0",
       "Actueel_orthoHR",
       [3.17, 50.57, 7.49, 53.64],
@@ -68,10 +120,9 @@ const presets = {
   },
   "jastrzebia-gora": {
     origin: [18.31, 54.83, 0] as const,
-    groundHeight: 0,
     distance: 6000,
     source: {
-      ...regionalImagery(
+      ...regionalWms(
         "https://mapy.geoportal.gov.pl/wss/service/PZGIK/ORTO/WMS/StandardResolution",
         "Raster",
         [14.07, 49, 24.15, 54.85],
@@ -84,13 +135,51 @@ const presets = {
   },
 } as const;
 
+// Place the drape below the local vertical datum at each sample site. The
+// transition to the surrounding ellipsoid lies outside the sample footprints.
+const siteHeights = [
+  {
+    longitude: FREEMAN_MAP_ORIGIN[0],
+    latitude: FREEMAN_MAP_ORIGIN[1],
+    height: FREEMAN_MAP_ORIGIN[2] - 6,
+  },
+  ...hostedPointPlaces.map(
+    ({ origin: [longitude, latitude, datum], ground, scale }) => ({
+      longitude,
+      latitude,
+      height: datum + ground * scale,
+    }),
+  ),
+  ...PLACES.map(({ longitude, latitude, napZeroHeight }) => ({
+    longitude,
+    latitude,
+    height: napZeroHeight - 3,
+  })),
+];
+const groundHeightAt = (longitude: number, latitude: number): number => {
+  const degrees = 180 / Math.PI;
+  let height = 0;
+  for (const site of siteHeights) {
+    const distance = Math.hypot(
+      (longitude * degrees - site.longitude) * Math.cos(latitude),
+      latitude * degrees - site.latitude,
+    );
+    if (distance < 0.06)
+      height += site.height * Math.min(1, (0.06 - distance) / 0.03);
+  }
+  return height;
+};
+
 export const createExplorerBasemap = (
-  scene: MapScene,
+  initialRegion: MapRegion,
   container: HTMLElement,
   memory: MemoryPool,
   onError: (error: unknown) => void,
+  onCoordinateMode: (mapped: boolean) => void,
 ) => {
-  const preset = presets[scene];
+  const preset = presets[initialRegion];
+  let region = initialRegion;
+  let georeferenced = true;
   const [longitude, latitude, height] = preset.origin;
   const frame = createSceneFrame(
     geodeticFromDegrees(longitude, latitude, height),
@@ -123,14 +212,14 @@ export const createExplorerBasemap = (
           rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
             .filter(Boolean)
             .join(" · ");
-          if (toggle.checked) {
+          if (toggle.checked && georeferenced) {
             const { rasterLayers: layers, rasterPending } = member.drawSet();
             status.setAttribute(
               "aria-busy",
               String(!!rasterPending || report.uploadsPending),
             );
             const label = layers?.[1]?.length
-              ? preset.provider
+              ? presets[region].provider
               : layers?.[0]?.length
                 ? "Satellite overview"
                 : "Loading basemap";
@@ -153,7 +242,7 @@ export const createExplorerBasemap = (
     container,
     memory,
     scheduleRender,
-    translucency: scene === "jastrzebia-gora" ? "source-over" : undefined,
+    translucency: "source-over",
   });
   const capacity = 128;
   const segments = 32;
@@ -174,7 +263,7 @@ export const createExplorerBasemap = (
   const member = createSurfaceMember(host.memberContext(), {
     frame,
     maximumPatches: capacity,
-    geometry: { segments, height: () => preset.groundHeight },
+    geometry: { segments, height: groundHeightAt },
     rendererBytes: layer.capacityBytes(),
     rasterLayers,
     maximumErrorCssPx: 1,
@@ -214,6 +303,7 @@ export const createExplorerBasemap = (
     schedulePaint: scheduleRender,
     beginInteraction: host.beginInteraction,
     endInteraction: host.endInteraction,
+    terrainClearance: true,
     camera: lookAt(
       [0, -preset.distance * 0.25, preset.distance],
       [0, 0, 0],
@@ -232,17 +322,44 @@ export const createExplorerBasemap = (
   const credit = document.createElement("aside");
   credit.className = "basemap-credit";
   credit.setAttribute("aria-label", "Imagery attribution");
-  credit.innerHTML = `<a href="https://cloudless.eox.at">EOxCloudless</a> by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016) · <a href="${preset.credit}">${preset.provider}</a>`;
+  credit.innerHTML = `<a href="https://cloudless.eox.at">EOxCloudless</a> by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016) · <a data-role="regional-credit"></a>`;
+  const regionalCredit = credit.querySelector<HTMLAnchorElement>(
+    "[data-role=regional-credit]",
+  )!;
+  const updateCredit = () => {
+    const { credit: href, provider } = presets[region];
+    regionalCredit.href = href;
+    regionalCredit.textContent = provider;
+  };
+  updateCredit();
   container.append(credit);
-  toggle.addEventListener("change", () => {
-    registration.setActive(toggle.checked);
-    credit.hidden = !toggle.checked;
-    status.value = toggle.checked ? "Loading basemap" : "Basemap off";
-    status.setAttribute("aria-busy", String(toggle.checked));
+  const syncBasemap = () => {
+    registration.setActive(toggle.checked && georeferenced);
+    toggle.disabled = !georeferenced;
+    credit.hidden = !toggle.checked || !georeferenced;
+    status.value = !georeferenced
+      ? "Local coordinates"
+      : toggle.checked
+        ? "Loading basemap"
+        : "Basemap off";
+    status.setAttribute("aria-busy", String(toggle.checked && georeferenced));
     scheduleRender();
-  });
+  };
+  toggle.addEventListener("change", syncBasemap);
   document.querySelector("#globe-overview")!.addEventListener("click", () => {
-    navigation.flyTo({ center: [0, 0, 0], radius: 6_000_000 });
+    if (!georeferenced) {
+      georeferenced = true;
+      onCoordinateMode(true);
+      syncBasemap();
+      navigation.fit({ center: [0, 0, 0], radius: 6_000_000 });
+    } else {
+      const camera = navigation.camera();
+      const [width, height] = camera.viewportCssPx;
+      const hit = layer.pick(width / 2, height / 2);
+      const location = sceneToGeodetic(frame, hit?.scenePoint ?? camera.eye);
+      const center = geodeticToScene(frame, { ...location, height: 0 });
+      navigation.flyTo({ center, radius: 6_000_000 });
+    }
   });
   const resize = new ResizeObserver(() => {
     navigation.resizePerspective(viewport(), window.devicePixelRatio);
@@ -251,10 +368,34 @@ export const createExplorerBasemap = (
   resize.observe(container);
   scheduleRender();
 
-  const lookAtExtent = (center: Vec3, distance: number) => {
-    navigation.fit({ center, radius: distance * Math.sin(verticalFov / 2) });
+  const lookAtExtent = (
+    center: Vec3,
+    distance: number,
+    next: MapRegion | null,
+  ) => {
+    const needsSync = (next !== null) !== georeferenced;
+    georeferenced = next !== null;
+    if (next && next !== region) {
+      region = next;
+      member.setRasterSource(1, presets[region].source);
+      // Regional presets can jump to a disjoint footprint. Start the draw
+      // cut there while the member keeps its decoded global imagery.
+      layer.releaseGraphicsResources();
+      updateCredit();
+    }
+    if (needsSync) {
+      onCoordinateMode(georeferenced);
+      syncBasemap();
+    }
+    navigation.fit(
+      { center, radius: distance * Math.sin(verticalFov / 2) },
+      georeferenced,
+    );
   };
-  const frameVisible = () => {
+  let lastFrameFit: { center: Vec3; distance: number } | null = null;
+  const frameVisible = (
+    next: MapRegion | null = georeferenced ? region : null,
+  ) => {
     const bounds = host.renderer.computeVisiblePropBounds();
     if (!bounds || bounds[0] > bounds[1]) return false;
     const center: Vec3 = [
@@ -269,7 +410,8 @@ export const createExplorerBasemap = (
         bounds[5] - bounds[4],
       ) / 2;
     if (!Number.isFinite(radius) || radius <= 0) return false;
-    lookAtExtent(center, radius * 2.8);
+    lastFrameFit = { center, distance: radius * 2.8 };
+    lookAtExtent(center, lastFrameFit.distance, next);
     return true;
   };
   return {
@@ -286,6 +428,7 @@ export const createExplorerBasemap = (
     rendererName: () => rendererName,
     lookAt: lookAtExtent,
     frameVisible,
+    lastFrameFit: () => lastFrameFit,
     dispose() {
       disposed = true;
       cancelAnimationFrame(scheduled);

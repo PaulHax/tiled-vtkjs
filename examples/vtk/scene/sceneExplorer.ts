@@ -47,7 +47,7 @@ import { createFrameRateMonitor } from "./frameRate";
 import { harnessRequested } from "../harness/requested";
 import type { HarnessDatasetControls } from "../harness/sceneHandle";
 import { createSceneHost } from "./host";
-import { createExplorerBasemap, type MapScene } from "./explorerBasemap";
+import { createExplorerBasemap, type MapRegion } from "./explorerBasemap";
 import { createLocalTilesSource } from "./localTiles";
 import {
   AMSTERDAM,
@@ -58,6 +58,8 @@ import {
   type Place,
 } from "./places";
 import { HOSTED_POINT_CLOUDS } from "./sceneCatalog";
+import { hostedPointPlacement, projectedPointsToScene } from "./pointPlaces";
+import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 
 const element = <T extends Element>(selector: string): T => {
   const found = document.querySelector<T>(selector);
@@ -76,6 +78,8 @@ type Dataset = {
       Pick<StreamedMemberRegistration, "setCamera" | "setDevicePixelRatio">
     >;
   readonly source?: TileSource;
+  readonly region?: MapRegion;
+  visible: boolean;
   readonly location: DatasetLocation | null;
   readonly controls: HarnessDatasetControls;
   view: ViewTarget | null;
@@ -117,6 +121,7 @@ type TilesSource = {
   readonly label: string;
   readonly endpoint: string;
   readonly tilesetToScene?: Tiles3dMemberConfig["tilesetToScene"];
+  readonly mapOrigin?: readonly [number, number, number];
   readonly view?: ViewTarget;
   readonly place?: Place;
   readonly prepare?: (signal: AbortSignal) => Promise<TilesSource>;
@@ -447,14 +452,16 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
     throw new RangeError("The benchmark screen-space error must be positive");
   const memory = createMemoryPool({
     totalBytes: resourceBudgetBytes,
-    ...(benchmarkOperations == null
-      ? {}
-      : { maxConcurrentOperations: Number(benchmarkOperations) }),
+    ...(benchmarkOperations != null
+      ? { maxConcurrentOperations: Number(benchmarkOperations) }
+      : benchmarkParams
+        ? {}
+        : { maxConcurrentOperations: 8 }),
   });
   const viewer = element<HTMLElement>("#viewer");
   const requestedMap = parameters.get("basemap");
   const placeParam = parameters.get("place");
-  const mapScene: MapScene | null = benchmarkParams
+  const mapScene: MapRegion | null = benchmarkParams
     ? null
     : requestedMap === "amsterdam" || requestedMap === "jastrzebia-gora"
       ? requestedMap
@@ -466,9 +473,25 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
   const reportSceneError = (error: unknown) => {
     sceneError = error instanceof Error ? error.message : String(error);
   };
-  const map = mapScene
-    ? createExplorerBasemap(mapScene, viewer, memory, reportSceneError)
-    : null;
+  let mappedMode = true;
+  const applyVisibility = (dataset: Dataset) => {
+    dataset.registration.setActive(
+      dataset.visible && (!map || mappedMode === !!dataset.region),
+    );
+  };
+  const setCoordinateMode = (mapped: boolean) => {
+    mappedMode = mapped;
+    for (const dataset of datasets) applyVisibility(dataset);
+  };
+  const map = benchmarkParams
+    ? null
+    : createExplorerBasemap(
+        mapScene ?? "luxembourg",
+        viewer,
+        memory,
+        reportSceneError,
+        setCoordinateMode,
+      );
   const host = map ? null : createSceneHost(viewer, memory);
   const viewHost = map ?? host!;
   const renderer = map?.host.renderer ?? host!.renderer;
@@ -476,8 +499,13 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
   const registerMapped = (
     member: SceneWorkMember & { setConfig(config: object): void },
     id: string,
+    region: MapRegion | undefined,
   ) => ({
-    ...map!.host.addActorMember(member, { id, qualityManaged: true }),
+    ...map!.host.addActorMember(member, {
+      id,
+      qualityManaged: true,
+      active: mappedMode === !!region,
+    }),
     setConfig(config: object) {
       member.setConfig(config);
       viewHost.scheduleRender();
@@ -622,15 +650,15 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
     window.history.replaceState(null, "", url);
   };
 
-  const frameDataset = (dataset: Dataset): boolean =>
-    dataset.view
-      ? (viewHost.lookAt(
-          dataset.view.center,
-          dataset.view.distance,
-          dataset.view.bounds,
-        ),
-        true)
-      : viewHost.frameVisible();
+  const frameDataset = (dataset: Dataset): boolean => {
+    const region = dataset.region ?? null;
+    if (!dataset.view)
+      return map ? map.frameVisible(region) : host!.frameVisible();
+    const { center, distance, bounds } = dataset.view;
+    if (map) map.lookAt(center, distance, region);
+    else host!.lookAt(center, distance, bounds);
+    return true;
+  };
 
   const removeDataset = (dataset: Dataset, frameRemaining = true): void => {
     operations.cancel(dataset.card);
@@ -672,10 +700,14 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
       }
       const id = `dataset-${nextDatasetId++}`;
       const built = makeCard(id, displayName, "Point cloud · COPC");
-      built.card.open = preset !== "combined" && datasets.length === 0;
+      built.card.open =
+        before instanceof HTMLDetailsElement
+          ? before.open
+          : preset !== "combined" && datasets.length === 0;
       built.body.innerHTML = `
         <div class="toggle-row">
           <label><input data-role="visible" type="checkbox" checked /> Visible</label>
+          <button data-role="frame" class="text-button" type="button">Frame</button>
           <button data-role="remove" class="text-button danger" type="button">Remove</button>
         </div>
         <div class="field-grid">
@@ -734,17 +766,40 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
         : createPointCloudMember(host!.coordinator.context(renderer), config, {
             getOpenGLRenderWindow: () => host!.openGLRenderWindow,
           });
+      const placement = map ? hostedPointPlacement(input.source) : undefined;
+      const region =
+        placement?.region ?? (input.place ? "amsterdam" : undefined);
       const registration = map
-        ? registerMapped(member, id)
+        ? registerMapped(member, id, region)
         : host!.coordinator.register(member, { id, qualityManaged: true });
-      const pointTransform = input.place ? rdToScene(input.place) : undefined;
       const localToScene =
         input.place && map
           ? multiply(map.ecefToScene, invert(ecefToEnu(input.place))!)
           : IDENTITY;
-      if (pointTransform)
-        member.setModelMatrix(multiply(localToScene, pointTransform));
+      if (input.place)
+        member.setModelMatrix(multiply(localToScene, rdToScene(input.place)));
+      const transform =
+        placement && projectedPointsToScene(placement, map!.ecefToScene);
+      if (transform) member.setModelMatrix(transform);
       if (host) member.setCamera(host.cameraView());
+      const view = boundsView(source);
+      const mappedView =
+        placement && view && transform
+          ? {
+              center: transformPoint(transform, [
+                view.center[0],
+                view.center[1],
+                placement.ground + 20 / placement.scale,
+              ]),
+              distance:
+                Math.hypot(
+                  view.bounds![1]! - view.bounds![0]!,
+                  view.bounds![3]! - view.bounds![2]!,
+                ) *
+                placement.scale *
+                1.35,
+            }
+          : view;
       const dataset: Dataset = {
         id,
         kind: "points",
@@ -753,13 +808,15 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
         statsElement: built.stats,
         registration,
         source,
+        region,
+        visible: true,
         location: input.location,
         view: input.place
           ? {
               center: transformPoint(localToScene, [0, 0, 30]),
               distance: input.place.viewDistance,
             }
-          : boundsView(source),
+          : mappedView,
         controls: {
           setVisible: (next) => {
             visible.checked = next;
@@ -824,8 +881,12 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
           : `${Number(size.value).toFixed(2)} px`;
         updateConfig();
       };
-      visible.addEventListener("change", () =>
-        registration.setActive(visible.checked),
+      visible.addEventListener("change", () => {
+        dataset.visible = visible.checked;
+        applyVisibility(dataset);
+      });
+      query<HTMLButtonElement>("frame").addEventListener("click", () =>
+        frameDataset(dataset),
       );
       budgetMode.addEventListener("change", () => {
         const adaptive = budgetMode.value === "adaptive";
@@ -870,10 +931,14 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
       operation.check();
       const id = `dataset-${nextDatasetId++}`;
       const built = makeCard(id, displayName, "3D Tiles 1.1");
-      built.card.open = preset !== "combined" && datasets.length === 0;
+      built.card.open =
+        before instanceof HTMLDetailsElement
+          ? before.open
+          : preset !== "combined" && datasets.length === 0;
       built.body.innerHTML = `
       <div class="toggle-row">
         <label><input data-role="visible" type="checkbox" checked /> Visible</label>
+        <button data-role="frame" class="text-button" type="button">Frame</button>
         <button data-role="remove" class="text-button danger" type="button">Remove</button>
       </div>
       <div>
@@ -884,6 +949,12 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
         </div>
       </div>
     `;
+      if (input.mapOrigin && map) {
+        const note = document.createElement("p");
+        note.className = "field-note";
+        note.textContent = "Approximate map placement";
+        built.body.append(note);
+      }
       if (input.attribution) {
         const attribution = document.createElement("p");
         attribution.className = "field-note";
@@ -919,15 +990,33 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
       const localPlacement =
         input.tilesetToScene ??
         (input.place ? ecefToEnu(input.place) : IDENTITY);
-      const georeferenced = input.place || input.attribution;
+      const region = input.place
+        ? "amsterdam"
+        : input.attribution
+          ? "jastrzebia-gora"
+          : input.mapOrigin
+            ? "united-states"
+            : undefined;
       const localToScene =
-        map && georeferenced
-          ? multiply(map.ecefToScene, invert(localPlacement)!)
+        map && region
+          ? multiply(
+              map.ecefToScene,
+              invert(
+                input.mapOrigin
+                  ? createEcefToEnuTransform(...input.mapOrigin)
+                  : localPlacement,
+              )!,
+            )
           : IDENTITY;
       let config: Tiles3dMemberConfig = {
         endpoint: input.endpoint,
         revision: `${id}:${Date.now()}`,
-        tilesetToScene: map && georeferenced ? map.ecefToScene : localPlacement,
+        tilesetToScene:
+          map && region
+            ? input.mapOrigin
+              ? multiply(localToScene, localPlacement)
+              : map.ecefToScene
+            : localPlacement,
         maximumScreenSpaceErrorPx: Number(sse.value),
         wasm: decodeWasmUrls(),
         ...(input.fetchTileset ? { fetchTileset: input.fetchTileset } : {}),
@@ -946,7 +1035,7 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
             trace,
           });
       const registration = map
-        ? registerMapped(member, id)
+        ? registerMapped(member, id, region)
         : host!.coordinator.register(member, { id, qualityManaged: true });
       if (host) member.setCamera(host.cameraView());
       const sourceView =
@@ -958,7 +1047,7 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
             }
           : null);
       const view =
-        sourceView && map && georeferenced
+        sourceView && map && region
           ? {
               center: transformPoint(localToScene, sourceView.center),
               distance: sourceView.distance,
@@ -972,6 +1061,8 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
         statsElement: built.stats,
         registration,
         location: input.location,
+        region,
+        visible: true,
         view,
         controls: {
           setVisible: (next) => {
@@ -989,8 +1080,12 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
       datasets.push(dataset);
       installPresetSwitcher(dataset, built.title);
       syncUrl();
-      visible.addEventListener("change", () =>
-        registration.setActive(visible.checked),
+      visible.addEventListener("change", () => {
+        dataset.visible = visible.checked;
+        applyVisibility(dataset);
+      });
+      query<HTMLButtonElement>("frame").addEventListener("click", () =>
+        frameDataset(dataset),
       );
       sse.addEventListener("input", () => {
         sseValue.textContent = `${Number(sse.value)} px`;
@@ -1005,7 +1100,8 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
           frameDataset(dataset);
         } else {
           pendingTilesFrames.add(dataset);
-          viewHost.lookAt([0, 0, 0], 1_000);
+          if (map) map.lookAt([0, 0, 0], 1_000, region ?? null);
+          else host!.lookAt([0, 0, 0], 1_000);
         }
       }
       return dataset;
@@ -1146,10 +1242,13 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
     for (const dataset of pendingTilesFrames) {
       if (
         (dataset.stats() as Tiles3dMemberStats).renderer.drawnActors > 0 &&
-        viewHost.frameVisible()
+        (map ? map.frameVisible(dataset.region ?? null) : host!.frameVisible())
       ) {
         pendingTilesFrames.delete(dataset);
-        if (!host) continue;
+        if (!host) {
+          dataset.view = map!.lastFrameFit();
+          continue;
+        }
         const camera = host.camera;
         dataset.view = {
           center: [...camera.getFocalPoint()] as [number, number, number],
