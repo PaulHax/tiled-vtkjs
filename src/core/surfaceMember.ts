@@ -55,6 +55,8 @@ export type SurfaceMemberOptions = Omit<
   readonly cacheBytes?: number;
   /** Subdivide when the selected raster tiles need smaller sampling cells. */
   readonly refineForImagery?: boolean;
+  /** Geometry already submitted by the renderer, for covering a widening view. */
+  readonly presentedPatches?: () => readonly SurfacePatch[];
   /** Renderer demand for the layer's current page layout. */
   readonly rendererBytes: number;
 };
@@ -215,6 +217,7 @@ export const createSurfaceMember = (
   let publishedProgress = -1;
   let complete: readonly SurfacePatch[] = [];
   let waitingForImagery = false;
+  let waitingForCoverage = false;
   const previews = new Map<string, SurfacePatch>();
   const preview = (tile: TileId): SurfacePatch => {
     const key = tileKey(tile);
@@ -301,6 +304,7 @@ export const createSurfaceMember = (
         complete = [];
         previews.clear();
         waitingForImagery = false;
+        waitingForCoverage = false;
         rootError = 0;
         selectedFor = undefined;
         if (requests) readSourceCut([]);
@@ -314,6 +318,7 @@ export const createSurfaceMember = (
         (selectedFor === camera &&
           selectedFraction === qualityFraction &&
           publishedProgress === progress &&
+          !waitingForCoverage &&
           (!waitingForImagery || rasterPending()))
       )
         return;
@@ -377,11 +382,35 @@ export const createSurfaceMember = (
         }
         selection = { ...desired, drawn };
       } else {
-        selection = selectSurfacePatches(options.frame, camera, {
+        const desired = selectSurfacePatches(options.frame, camera, {
           ...selectionOptions,
           patch: patchFor,
         });
-        for (const layer of imagery) layer.update(selection.drawn, camera);
+        const previous = options.presentedPatches?.() ?? [];
+        const descendants = indexCoverageDescendants(previous, ({ tile }) =>
+          tileAncestorKeys(tile),
+        );
+        const coarsening = desired.drawn.some(({ tile }) =>
+          descendants.has(tileKey(tile)),
+        );
+        const fallback = coarsening
+          ? fallbackCoverage(
+              previous,
+              desired.drawn,
+              descendants,
+              options.maximumPatches ?? 4096,
+              (key) => geometry.get(key),
+              patchFor,
+            )
+          : undefined;
+        const shown = new Set(previous.map(({ tile }) => tileKey(tile)));
+        const filling =
+          fallback?.some(({ tile }) => !shown.has(tileKey(tile))) ?? false;
+        if (filling && !waitingForCoverage) context.scheduleRender();
+        waitingForCoverage = filling;
+        for (const layer of imagery)
+          layer.update(desired.drawn, camera, filling ? fallback : undefined);
+        selection = { ...desired, drawn: filling ? fallback! : desired.drawn };
       }
       if (source ? demanded.size > 0 : selection.drawn.length > 0) {
         const root = nodeFor(ROOT);
