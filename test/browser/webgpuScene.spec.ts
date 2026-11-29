@@ -2104,6 +2104,39 @@ describe("WebGPU globe navigation", () => {
     }
   });
 
+  it("keeps the horizon level throughout an off-center upward orbit", async () => {
+    const page = await open("scenario=navigation&lon=-30&lat=55&alt=1000000");
+    try {
+      await settled(page);
+      const status = page.locator("#navigation-status");
+      await page.mouse.move(500, 350);
+      await page.mouse.down({ button: "right" });
+      for (const [x, y] of [
+        [504, 322],
+        [510, 290],
+        [519, 251],
+        [530, 212],
+        [536, 180],
+        [540, 153],
+        [540, 100],
+        [540, 64],
+      ]) {
+        const before = await status.textContent();
+        await page.mouse.move(x!, y!);
+        await expect.poll(() => status.textContent()).not.toBe(before);
+        expect(await status.textContent()).toMatch(/Roll 0\.000 deg/);
+      }
+      await page.mouse.up({ button: "right" });
+      const altitude = (await status.textContent())?.match(
+        /Altitude ([0-9.]+) m/,
+      );
+      expect(Number(altitude?.[1])).toBeLessThan(200_000);
+      expect(isBackground(rgb(await pixels(page), 500, 350))).toBe(false);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("keeps the horizon level across successive orbits", async () => {
     const page = await open("scenario=navigation&lon=-30&lat=55&alt=1000000");
     try {
