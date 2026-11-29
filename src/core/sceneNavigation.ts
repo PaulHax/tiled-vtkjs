@@ -90,23 +90,40 @@ const nearestPositiveRoot = (
 const onRay = (ray: Ray, depth: number): Vec3 =>
   add(ray.origin, scale(ray.direction, depth));
 
-/** The first ray hit on WGS84, or the ellipsoid point nearest a ray that misses. */
-export const ellipsoidPivot = (frame: SceneFrame, ray: Ray): Vec3 => {
-  const origin = sceneToEcef(frame, ray.origin);
-  const direction = sceneDirectionToEcef(frame, ray.direction);
+const scaledEllipsoidRay = (frame: SceneFrame, ray: Ray) => {
   const scaled = ([x, y, z]: Vec3): Vec3 => [
     x / WGS84_A,
     y / WGS84_A,
     z / WGS84_B,
   ];
-  const o = scaled(origin);
-  const d = scaled(direction);
-  const a = dot(d, d);
-  const b = dot(o, d);
-  const radius = length(o);
-  const hit = nearestPositiveRoot(a, b, (radius - 1) * (radius + 1));
-  if (hit !== undefined) return onRay(ray, hit);
-  const nearest = unit(add(o, scale(d, Math.max(0, -b / a))));
+  const origin = scaled(sceneToEcef(frame, ray.origin));
+  const direction = scaled(sceneDirectionToEcef(frame, ray.direction));
+  return { origin, direction };
+};
+
+const ellipsoidDepth = (origin: Vec3, direction: Vec3) => {
+  const radius = length(origin);
+  return nearestPositiveRoot(
+    dot(direction, direction),
+    dot(origin, direction),
+    (radius - 1) * (radius + 1),
+  );
+};
+
+/** The first ray hit on WGS84, or the ellipsoid point nearest a ray that misses. */
+export const ellipsoidPivot = (frame: SceneFrame, ray: Ray): Vec3 => {
+  const { origin, direction } = scaledEllipsoidRay(frame, ray);
+  const depth = ellipsoidDepth(origin, direction);
+  if (depth !== undefined) return onRay(ray, depth);
+  const nearest = unit(
+    add(
+      origin,
+      scale(
+        direction,
+        Math.max(0, -dot(origin, direction) / dot(direction, direction)),
+      ),
+    ),
+  );
   return ecefToScene(frame, [
     nearest[0] * WGS84_A,
     nearest[1] * WGS84_A,
@@ -428,7 +445,13 @@ export const createSceneNavigation = ({
       };
     },
     beginOrbit(camera, x, y) {
-      const pivot = pivotAt(camera, x, y);
+      const pointerRay = rayThroughCssPixel(camera, x, y);
+      const { origin, direction } = scaledEllipsoidRay(frame, pointerRay);
+      const depth = ellipsoidDepth(origin, direction);
+      const pivot =
+        pick?.(camera, x, y) ??
+        (depth === undefined ? undefined : onRay(pointerRay, depth));
+      if (!pivot) return () => camera;
       const normal = sceneUp(frame, pivot);
       const offset = sub(camera.eye, pivot);
       const distance = length(offset);

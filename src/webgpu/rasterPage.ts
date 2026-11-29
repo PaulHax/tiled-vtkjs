@@ -6,7 +6,12 @@ import type {
   Submission,
   SubmissionScheduler,
 } from "../core/submissionScheduler";
-import { tileKey, tileParent, type TileId } from "../core/webMercator";
+import {
+  tileContains,
+  tileKey,
+  tileParent,
+  type TileId,
+} from "../core/webMercator";
 
 export type RasterPageOptions = {
   readonly tileSize: number;
@@ -38,7 +43,8 @@ const createRasterPage = (
         readonly device: GPUDevice;
         readonly texture: GPUTexture;
         readonly lease: MemoryLease;
-        readonly free: number[];
+        readonly free: Loaded[];
+        readonly uploaded: Map<string, Loaded>;
         readonly bytes: number;
         readonly slots: Map<string, Loaded>;
       }
@@ -78,7 +84,8 @@ const createRasterPage = (
         texture,
         lease,
         bytes,
-        free: Array.from({ length: layers }, (_, i) => layers - i - 1),
+        free: Array.from({ length: layers }, (_, slot) => ({ slot })),
+        uploaded: new Map(),
         slots: new Map(),
       };
     } catch (error) {
@@ -90,11 +97,7 @@ const createRasterPage = (
   return {
     prepare(device: GPUDevice, images: readonly RasterImage[]) {
       if (page?.device !== device) release();
-      if (!images.length) {
-        release();
-        return;
-      }
-      if (!page) allocate(device);
+      if (!page && images.length) allocate(device);
       if (!page) return;
       const current = page;
       const wanted = new Map(
@@ -104,16 +107,26 @@ const createRasterPage = (
         if (wanted.has(key)) continue;
         resident.pending?.upload.cancel();
         current.slots.delete(key);
-        current.free.push(resident.slot);
+        resident.pending = undefined;
+        current.free.push(resident);
       }
       for (const [key, image] of wanted) {
         if (image.size !== size)
           throw new RangeError("Raster tile does not match the page size");
         let resident = current.slots.get(key);
         if (!resident) {
-          const slot = current.free.pop();
-          if (slot === undefined) break;
-          resident = { slot };
+          // Prefer an empty slot, then replace old detail with an image
+          // that covers it. The old slot stays readable until the write runs.
+          let index = current.free.findIndex((slot) => slot.image === image);
+          if (index < 0) index = current.free.findIndex((slot) => !slot.image);
+          if (index < 0)
+            index = current.free.findIndex(
+              (slot) => slot.image && tileContains(image.tile, slot.image.tile),
+            );
+          if (index < 0) index = current.free.length - 1;
+          if (index < 0) break;
+          [resident] = current.free.splice(index, 1);
+          if (!resident) break;
           current.slots.set(key, resident);
         }
         if (resident.pending?.image === image) continue;
@@ -123,6 +136,7 @@ const createRasterPage = (
         const target = resident;
         const upload = submissions.enqueue({
           bytes: image.pixels.byteLength,
+          requiresPaint: !!target.image,
           run() {
             device.queue.writeTexture(
               {
@@ -133,18 +147,42 @@ const createRasterPage = (
               { bytesPerRow: size * 4, rowsPerImage: size },
               { width: size, height: size, depthOrArrayLayers: 1 },
             );
+            if (target.image) {
+              const key = tileKey(target.image.tile);
+              if (current.uploaded.get(key) === target)
+                current.uploaded.delete(key);
+            }
+            current.uploaded.set(key, target);
             target.image = image;
+            target.pending = undefined;
+          },
+          onError() {
             target.pending = undefined;
           },
         });
         resident.pending = { image, upload };
       }
     },
+    hasImage(key: string, image: RasterImage) {
+      return page?.slots.get(key)?.image === image;
+    },
     lookup(key: string) {
-      const resident = page?.slots.get(key);
+      const resident = page?.uploaded.get(key);
       return resident?.image
         ? { image: resident.image, slot: resident.slot }
         : undefined;
+    },
+    retireUnused() {
+      if (!page) return;
+      if (!page.slots.size) {
+        release();
+        return;
+      }
+      for (const [key, slot] of page.uploaded) {
+        if (page.slots.get(key) === slot) continue;
+        page.uploaded.delete(key);
+        slot.image = undefined;
+      }
     },
     texture: () => page?.texture,
     residentBytes: () => page?.bytes ?? 0,
@@ -180,9 +218,13 @@ export const createRasterLayer = (
   let device: GPUDevice | undefined;
   let pages: ReturnType<typeof createRasterPage>[] = [];
   const assignment = new Map<string, number>();
+  let wanted = new Map<string, RasterImage>();
+  let hasRetained = false;
   const release = () => {
     pages.forEach((page) => page.dispose());
     assignment.clear();
+    wanted.clear();
+    hasRetained = false;
     pages = [];
     device = undefined;
   };
@@ -190,10 +232,7 @@ export const createRasterLayer = (
   return {
     arrayCount,
     prepare(nextDevice: GPUDevice, images: readonly RasterImage[]) {
-      if (!images.length) {
-        release();
-        return;
-      }
+      if (!images.length && !device) return;
       if (device !== nextDevice) {
         release();
         device = nextDevice;
@@ -208,14 +247,17 @@ export const createRasterLayer = (
         );
       }
       const slots = pageSlots(device);
-      const wanted = new Map(
+      wanted = new Map(
         images.slice(0, capacity).map((image) => [tileKey(image.tile), image]),
       );
       const bins: RasterImage[][] = pages.map(() => []);
       for (const [key, page] of assignment) {
         const image = wanted.get(key);
         if (image) bins[page]!.push(image);
-        else assignment.delete(key);
+        else {
+          assignment.delete(key);
+          hasRetained = true;
+        }
       }
       let page = 0;
       for (const [key, image] of wanted) {
@@ -226,6 +268,19 @@ export const createRasterLayer = (
         assignment.set(key, page);
       }
       pages.forEach((page, index) => page.prepare(nextDevice, bins[index]!));
+    },
+    ready() {
+      for (const [key, image] of wanted) {
+        const page = assignment.get(key);
+        if (page === undefined || !pages[page]?.hasImage(key, image))
+          return false;
+      }
+      return true;
+    },
+    retireUnused() {
+      if (!hasRetained) return;
+      hasRetained = false;
+      for (const page of pages) page.retireUnused();
     },
     sample(tile: TileId, column: number, row: number) {
       const cell = {
@@ -239,9 +294,13 @@ export const createRasterLayer = (
         ancestor = tileParent(ancestor)
       ) {
         const key = tileKey(ancestor);
-        const page = assignment.get(key);
-        if (page === undefined) continue;
-        const resident = pages[page]?.lookup(key);
+        const assigned = assignment.get(key);
+        let page = assigned ?? -1;
+        let resident = pages[page]?.lookup(key);
+        if (!resident && hasRetained) {
+          page = pages.findIndex((candidate) => !!candidate.lookup(key));
+          resident = pages[page]?.lookup(key);
+        }
         if (!resident) continue;
         const scale = 2 ** (ancestor.z - tile.z);
         return {

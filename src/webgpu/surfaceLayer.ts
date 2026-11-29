@@ -1,5 +1,6 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
+import { indexCoverageDescendants } from "../core/coverage";
 import type { Vec3 } from "../core/geometry";
 import type { SceneFrame } from "../core/sceneFrame";
 import type { MemoryPool } from "../core/memoryPool";
@@ -24,7 +25,7 @@ import type {
 } from "../core/submissionScheduler";
 import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
 import { packSurfaceSeam, stitchSurfaceSeams } from "../core/surfaceSeams";
-import { tileKey, type TileId } from "../core/webMercator";
+import { tileAncestorKeys, tileKey, type TileId } from "../core/webMercator";
 import {
   createRasterLayer,
   MAX_ENCODED_RASTER_PAGES,
@@ -108,37 +109,35 @@ type SurfacePage = {
   free: number[];
 };
 
-type Refinement = {
-  parent: SurfaceEntry;
-  children: SurfaceEntry[];
+type CoverageSwap = {
+  readonly before: readonly SurfaceEntry[];
+  readonly after: readonly SurfaceEntry[];
+  readonly coarsening: boolean;
 };
 
-/** Group incoming descendants under the parents they replace on screen. */
-const refinementsOf = (
+const coverageSwaps = (
   presented: readonly SurfaceEntry[],
   wanted: readonly SurfaceEntry[],
   wantedIds: ReadonlySet<string>,
-): Map<string, Refinement> => {
-  const parents = new Map(
-    presented
-      .filter((entry) => !wantedIds.has(entry.id))
-      .map((entry) => [tileKey(entry.patch.tile), entry] as const),
-  );
-  const groups = new Map<string, Refinement>();
-  if (!parents.size) return groups;
-  for (const child of wanted) {
-    let { x, y, z } = child.patch.tile;
-    while (z > 0) {
-      x = Math.floor(x / 2);
-      y = Math.floor(y / 2);
-      z -= 1;
-      const parent = parents.get(tileKey({ x, y, z }));
-      if (!parent) continue;
-      const group = groups.get(parent.id);
-      if (group) group.children.push(child);
-      else groups.set(parent.id, { parent, children: [child] });
-      break;
-    }
+): CoverageSwap[] => {
+  const beforeIds = new Set(presented.map(({ id }) => id));
+  const departing = presented.filter(({ id }) => !wantedIds.has(id));
+  const arriving = wanted.filter(({ id }) => !beforeIds.has(id));
+  if (!departing.length || !arriving.length) return [];
+  const byAncestor = (cut: readonly SurfaceEntry[]) =>
+    indexCoverageDescendants(cut, ({ patch }) => tileAncestorKeys(patch.tile));
+  const previousDescendants = byAncestor(departing);
+  const nextDescendants = byAncestor(arriving);
+  const groups: CoverageSwap[] = [];
+  for (const entry of departing) {
+    const descendants = nextDescendants.get(tileKey(entry.patch.tile));
+    if (descendants)
+      groups.push({ before: [entry], after: descendants, coarsening: false });
+  }
+  for (const entry of arriving) {
+    const descendants = previousDescendants.get(tileKey(entry.patch.tile));
+    if (descendants)
+      groups.push({ before: descendants, after: [entry], coarsening: true });
   }
   return groups;
 };
@@ -189,7 +188,7 @@ export const createSurfaceLayer = (
       }
     | undefined;
   let uploadedClips: SurfaceClipLayout | undefined;
-  let refinements: ReadonlyMap<string, Refinement> = new Map();
+  let swaps: readonly CoverageSwap[] = [];
   const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
   const floats = new Float32Array(records);
   const words = new Uint32Array(records);
@@ -266,7 +265,7 @@ export const createSurfaceLayer = (
     clipStorage.release();
     seamStorage.release();
     uploadedClips = undefined;
-    refinements = new Map();
+    swaps = [];
     for (const raster of rasterPages) raster.release();
     releasePage(replacementPage);
     releasePage(activePage);
@@ -441,11 +440,14 @@ export const createSurfaceLayer = (
       );
 
       const ids = new Set(wanted.map((entry) => entry.id));
-      refinements = refinementsOf(presented?.entries ?? [], wanted, ids);
+      swaps = coverageSwaps(presented?.entries ?? [], wanted, ids);
+      const protectedIds = new Set(
+        swaps.flatMap(({ before }) => before.map(({ id }) => id)),
+      );
       const needsReplacementPage =
-        refinements.size > 0 &&
+        protectedIds.size > 0 &&
         ids.size <= options.capacity &&
-        ids.size + refinements.size > options.capacity;
+        ids.size + protectedIds.size > options.capacity;
       if (needsReplacementPage) {
         replacementPage ??= allocatePage(device, activePage.lease);
         if (replacementPage) {
@@ -459,35 +461,39 @@ export const createSurfaceLayer = (
       }
 
       const page = activePage;
-      evictUnwanted(page, (id) => ids.has(id) || refinements.has(id));
-      const groups = [...refinements.values()];
-      const children = new Set(
-        groups.flatMap(({ children }) => children.map(({ id }) => id)),
+      evictUnwanted(page, (id) => ids.has(id) || protectedIds.has(id));
+      const replacements = new Set(
+        swaps.flatMap(({ after }) => after.map(({ id }) => id)),
       );
       for (const entry of wanted) {
-        if (!children.has(entry.id)) stage(page, entry);
+        if (!replacements.has(entry.id)) stage(page, entry);
       }
-      for (const group of groups) {
-        // In-page replacements keep the parent slot live until all children fit.
-        const missing = group.children.filter(
-          ({ id }) => !page.residents.has(id),
-        );
+      for (const { after } of swaps) {
+        const missing = after.filter(({ id }) => !page.residents.has(id));
         if (missing.length <= page.free.length) {
-          for (const child of group.children) stage(page, child);
+          for (const entry of after) stage(page, entry);
         }
       }
     },
     commit(context) {
       if (!activePage) return;
       const { camera } = context;
+      const rasterReady = rasterPages.every((raster) => raster.ready());
+      if (rasterReady) {
+        for (const raster of rasterPages) raster.retireUnused();
+      }
+      const replacingFineCoverage = swaps.some(({ coarsening }) => coarsening);
       let drawEntries = wanted;
       if (replacementPage) {
         const next = replacementPage;
-        if (wanted.every((entry) => geometryReady(next, entry))) {
+        if (
+          (!replacingFineCoverage || rasterReady) &&
+          wanted.every((entry) => geometryReady(next, entry))
+        ) {
           const previous = activePage;
           activePage = next;
           replacementPage = undefined;
-          refinements = new Map();
+          swaps = [];
           releasePage(previous);
         } else {
           drawEntries = presented?.entries ?? [];
@@ -495,23 +501,23 @@ export const createSurfaceLayer = (
       }
       const page = activePage;
       const drawn: PresentedSurfaceEntry[] = [];
-      const pendingChildren = new Set<string>();
-      const parents: SurfaceEntry[] = [];
-      for (const { parent, children } of replacementPage
+      const pendingReplacement = new Set<string>();
+      const stillVisible: SurfaceEntry[] = [];
+      for (const { before, after, coarsening } of replacementPage
         ? []
-        : refinements.values()) {
+        : swaps) {
         if (
-          !page.residents.get(parent.id)?.uploaded ||
-          children.every((child) => geometryReady(page, child))
-        ) {
+          !before.every(({ id }) => page.residents.get(id)?.uploaded) ||
+          ((rasterReady || !coarsening) &&
+            after.every((entry) => geometryReady(page, entry)))
+        )
           continue;
-        }
-        parents.push(parent);
-        for (const child of children) pendingChildren.add(child.id);
+        stillVisible.push(...before);
+        for (const { id } of after) pendingReplacement.add(id);
       }
       for (const entry of [
-        ...drawEntries.filter((entry) => !pendingChildren.has(entry.id)),
-        ...parents,
+        ...drawEntries.filter(({ id }) => !pendingReplacement.has(id)),
+        ...stillVisible,
       ]) {
         const resident = page.residents.get(entry.id);
         if (!resident?.uploaded) continue;

@@ -119,12 +119,48 @@ export const createRasterImagery = (
   const active = new Map<string, RasterImage>();
   let demanded = new Map<string, TileId>();
   let snapshot: readonly RasterImage[] = [];
+  let retained = new Map<string, RasterImage>();
+  let retaining = false;
   let progress = 0;
   const publish = () => {
-    snapshot = [...demanded.keys()].flatMap((key) => {
-      const image = active.get(key);
-      return image ? [image] : [];
-    });
+    const images = new Map<string, RasterImage>();
+    const add = (key: string, image: RasterImage | undefined) => {
+      if (image && images.size < capacity) images.set(key, image);
+    };
+    if (retaining) {
+      // Preserve a base image for the surrounding terrain and the old detail
+      // above it before spending the remaining slots on incoming tiles.
+      for (const [key, tile] of demanded)
+        if (tile.z === minZoom) add(key, active.get(key));
+      for (const [key, image] of retained) add(key, image);
+    }
+    for (const key of demanded.keys()) add(key, active.get(key));
+    for (const [key, image] of retained) add(key, image);
+    snapshot = [...images.values()];
+  };
+
+  const retainVisible = (patches: readonly RasterSurface[]) => {
+    const oldTiles = new Set(patches.map(({ tile }) => tileKey(tile)));
+    const coverage = new Set<string>();
+    for (const { tile } of patches)
+      for (
+        let cursor: TileId | undefined = tile;
+        cursor;
+        cursor = tileParent(cursor)
+      )
+        coverage.add(tileKey(cursor));
+    retained = new Map(
+      snapshot.flatMap((image) => {
+        const key = tileKey(image.tile);
+        if (coverage.has(key)) return [[key, image]];
+        let parent = tileParent(image.tile);
+        while (parent && image.tile.z - parent.z <= RASTER_GRID_DEPTH) {
+          if (oldTiles.has(tileKey(parent))) return [[key, image]];
+          parent = tileParent(parent);
+        }
+        return [];
+      }),
+    );
   };
 
   const requests = context.memory.admission.createOwner({
@@ -165,7 +201,18 @@ export const createRasterImagery = (
   });
 
   return {
-    update(patches: readonly RasterSurface[], camera?: SceneCamera) {
+    update(
+      patches: readonly RasterSurface[],
+      camera?: SceneCamera,
+      finer: readonly RasterSurface[] = [],
+    ) {
+      if (finer.length) {
+        retainVisible(finer);
+        retaining = true;
+      } else {
+        retaining = false;
+        retained.clear();
+      }
       const visible = new Map<string, { tile: TileId; distance: number }>();
       if (camera) {
         const cssTexelSize =
@@ -258,7 +305,7 @@ export const createRasterImagery = (
       const missing: string[] = [];
       for (const key of demanded.keys()) {
         if (active.has(key)) continue;
-        const cached = warm.get(key);
+        const cached = retained.get(key) ?? warm.get(key);
         if (cached) {
           warm.delete(key);
           active.set(key, cached);
@@ -267,6 +314,12 @@ export const createRasterImagery = (
         }
       }
       requests.want(missing);
+      publish();
+    },
+    finishTransition() {
+      if (!retaining) return;
+      retaining = false;
+      retained.clear();
       publish();
     },
     images: () => snapshot,
@@ -281,6 +334,7 @@ export const createRasterImagery = (
     dispose() {
       requests.dispose();
       snapshot = [];
+      retained.clear();
       demanded.clear();
       active.clear();
       warm.clear();

@@ -57,3 +57,17 @@ export const tileParent = ({ z, x, y }: TileId): TileId | undefined =>
   z > 0 ? { z: z - 1, x: Math.floor(x / 2), y: Math.floor(y / 2) } : undefined;
 
 export const tileKey = ({ z, x, y }: TileId): string => `${z}/${x}/${y}`;
+
+export function* tileAncestorKeys(tile: TileId): Iterable<string> {
+  for (let parent = tileParent(tile); parent; parent = tileParent(parent))
+    yield tileKey(parent);
+}
+
+export const tileContains = (parent: TileId, tile: TileId): boolean => {
+  const scale = 2 ** (tile.z - parent.z);
+  return (
+    scale >= 1 &&
+    Math.floor(tile.x / scale) === parent.x &&
+    Math.floor(tile.y / scale) === parent.y
+  );
+};
