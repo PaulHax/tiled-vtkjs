@@ -7,7 +7,7 @@ import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
 import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfacePatch } from "./surfacePatch";
 import type { SceneStreamedMemberContext } from "./streamedMember";
-import { tileKey, tileParent, type TileId } from "./webMercator";
+import { tileContains, tileKey, tileParent, type TileId } from "./webMercator";
 
 export type RasterSource = {
   readonly template: string;
@@ -119,12 +119,56 @@ export const createRasterImagery = (
   const active = new Map<string, RasterImage>();
   let demanded = new Map<string, TileId>();
   let snapshot: readonly RasterImage[] = [];
+  let retained = new Map<string, RasterImage>();
+  let targetTiles: readonly TileId[] = [];
+  let retaining = false;
   let progress = 0;
   const publish = () => {
-    snapshot = [...demanded.keys()].flatMap((key) => {
-      const image = active.get(key);
-      return image ? [image] : [];
-    });
+    const images = new Map<string, RasterImage>();
+    const add = (key: string, image: RasterImage | undefined) => {
+      if (image && images.size < capacity) images.set(key, image);
+    };
+    for (const [key, tile] of demanded)
+      if (tile.z === minZoom) add(key, active.get(key));
+
+    const missing = targetTiles.filter((tile) => !active.has(tileKey(tile)));
+    for (const [key, image] of retained) {
+      // A ready target in another part of the view cannot replace this image.
+      if (
+        retaining ||
+        missing.some(
+          (tile) =>
+            tileContains(tile, image.tile) || tileContains(image.tile, tile),
+        )
+      )
+        add(key, image);
+    }
+    for (const key of demanded.keys()) add(key, active.get(key));
+    snapshot = [...images.values()];
+  };
+
+  const retainVisible = (patches: readonly RasterSurface[]) => {
+    const oldTiles = new Set(patches.map(({ tile }) => tileKey(tile)));
+    const coverage = new Set<string>();
+    for (const { tile } of patches)
+      for (
+        let cursor: TileId | undefined = tile;
+        cursor;
+        cursor = tileParent(cursor)
+      )
+        coverage.add(tileKey(cursor));
+    retained = new Map(
+      snapshot.flatMap((image) => {
+        const key = tileKey(image.tile);
+        if (coverage.has(key)) return [[key, image]];
+        let parent = tileParent(image.tile);
+        while (parent && image.tile.z - parent.z <= RASTER_GRID_DEPTH) {
+          if (oldTiles.has(tileKey(parent))) return [[key, image]];
+          parent = tileParent(parent);
+        }
+        return [];
+      }),
+    );
   };
 
   const requests = context.memory.admission.createOwner({
@@ -165,7 +209,14 @@ export const createRasterImagery = (
   });
 
   return {
-    update(patches: readonly RasterSurface[], camera?: SceneCamera) {
+    update(
+      patches: readonly RasterSurface[],
+      camera?: SceneCamera,
+      finer: readonly RasterSurface[] = [],
+    ) {
+      retaining = finer.length > 0;
+      if (camera) retainVisible(retaining ? finer : patches);
+      else retained.clear();
       const visible = new Map<string, { tile: TileId; distance: number }>();
       if (camera) {
         const cssTexelSize =
@@ -238,12 +289,15 @@ export const createRasterImagery = (
         });
       }
       for (const { tile } of targets) add(tile);
+      targetTiles = targets
+        .map(({ tile }) => tile)
+        .filter((tile) => demanded.has(tileKey(tile)));
       for (const { tile } of targets) {
         if (demanded.size >= capacity) break;
         let parent = tileParent(tile);
         while (parent && parent.z > minZoom) {
           const key = tileKey(parent);
-          if (active.has(key)) {
+          if (active.has(key) || warm.has(key)) {
             add(parent);
             break;
           }
@@ -258,7 +312,7 @@ export const createRasterImagery = (
       const missing: string[] = [];
       for (const key of demanded.keys()) {
         if (active.has(key)) continue;
-        const cached = warm.get(key);
+        const cached = retained.get(key) ?? warm.get(key);
         if (cached) {
           warm.delete(key);
           active.set(key, cached);
@@ -267,6 +321,11 @@ export const createRasterImagery = (
         }
       }
       requests.want(missing);
+      publish();
+    },
+    finishTransition() {
+      if (!retaining) return;
+      retaining = false;
       publish();
     },
     images: () => snapshot,
@@ -281,6 +340,8 @@ export const createRasterImagery = (
     dispose() {
       requests.dispose();
       snapshot = [];
+      retained.clear();
+      targetTiles = [];
       demanded.clear();
       active.clear();
       warm.clear();
