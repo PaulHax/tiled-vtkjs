@@ -111,6 +111,7 @@ const coloredPixels = async (page: Page) => {
     .toBuffer({ resolveWithObject: true });
   const counts = {
     green: 0,
+    aerialGreen: 0,
     orange: 0,
     cyan: 0,
     blue: 0,
@@ -122,6 +123,7 @@ const coloredPixels = async (page: Page) => {
     const r = image[i]!,
       g = image[i + 1]!,
       b = image[i + 2]!;
+    if (r === 41 && g === 155 && b === 53) counts.aerialGreen++;
     if (g > 110 && g > 1.8 * r && g > 1.8 * b) counts.green++;
     if (r > 135 && g > 50 && r > 1.3 * g && g > 1.6 * b) counts.orange++;
     if (g > 105 && b > 105 && b > r * 1.4 && g > r * 1.4) counts.cyan++;
@@ -333,19 +335,23 @@ describe("the WebGPU demo with a basemap", () => {
       );
       await page.goto(server.origin + "/combined/index.html?place=Amsterdam");
       const cards = page.locator("#dataset-list > details");
-      await expect.poll(() => cards.count()).toBe(2);
       await cards.nth(1).locator("summary small").click();
-      const points = cards
-        .nth(1)
-        .locator("dt")
-        .filter({ hasText: /^drawn points$/ });
-      await expect
-        .poll(() => points.locator("+ dd").textContent())
-        .toMatch(/^[1-9]/);
+      await page
+        .locator('#basemap-status[aria-busy="false"]')
+        .getByText("PDOK aerial imagery", { exact: true })
+        .waitFor();
+      await page.waitForFunction(() => {
+        const fields = [...document.querySelectorAll("#dataset-list dt")];
+        return ["drawn points", "drawn triangles"].every((name) => {
+          const value = fields.find((field) => field.textContent === name)
+            ?.nextElementSibling?.textContent;
+          return Number(value?.replaceAll(",", "")) > 0;
+        });
+      });
       await expect
         .poll(async () => {
-          const { green, orange } = await coloredPixels(page);
-          return green > 20_000 && orange > 200;
+          const { aerialGreen, orange } = await coloredPixels(page);
+          return aerialGreen > 20_000 && orange > 200;
         })
         .toBe(true);
       await page
@@ -353,8 +359,8 @@ describe("the WebGPU demo with a basemap", () => {
         .uncheck();
       await expect
         .poll(async () => {
-          const { green, orange } = await coloredPixels(page);
-          return green < 100 && orange > 200;
+          const { aerialGreen, orange } = await coloredPixels(page);
+          return aerialGreen < 100 && orange > 200;
         })
         .toBe(true);
     } finally {
