@@ -5,19 +5,6 @@ import {
 } from "../../../src/core/ellipsoid";
 import { gaussianGlb } from "../../../test/fixtures/gaussianGlb";
 
-const site = geodeticFromDegrees(-122.473, 37.803, 32.39);
-const { east, north, up } = enuBasis(site.longitude, site.latitude);
-const transform = [
-  ...east,
-  0,
-  ...north,
-  0,
-  ...up,
-  0,
-  ...geodeticToEcef(site),
-  1,
-];
-
 const mesh = (height: number) => {
   const roof = new Float32Array([
     25,
@@ -74,7 +61,20 @@ const mesh = (height: number) => {
   };
 };
 
-export const globeAssets = (): ReadonlyMap<string, Buffer> => {
+export const globeAssets = (
+  site = geodeticFromDegrees(-122.473, 37.803, 32.39),
+): ReadonlyMap<string, Buffer> => {
+  const { east, north, up } = enuBasis(site.longitude, site.latitude);
+  const transform = [
+    ...east,
+    0,
+    ...north,
+    0,
+    ...up,
+    0,
+    ...geodeticToEcef(site),
+    1,
+  ];
   const files = new Map<string, Buffer>();
   const json = (path: string, data: unknown) => {
     files.set(path, Buffer.from(JSON.stringify(data)));

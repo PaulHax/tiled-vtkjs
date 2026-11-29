@@ -566,6 +566,10 @@ dialog form {
   margin-top: 12px;
 }
 
+#message[hidden] {
+  display: none;
+}
+
 #stats {
   margin-top: 8px;
 }
@@ -622,4 +626,48 @@ dialog form {
   .title-actions .example-link {
     display: none;
   }
+}
+
+.map-scenes a {
+  color: #8dcdf4;
+}
+
+.map-scenes:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+#basemap-status {
+  font-size: 0.85em;
+}
+
+.basemap-credit {
+  position: absolute;
+  z-index: 1;
+  right: 8px;
+  bottom: 8px;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.basemap-credit a {
+  color: inherit;
+}
+
+#basemap-controls label {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+#show-basemap {
+  width: auto;
+  height: auto;
+  margin: 0;
 }
