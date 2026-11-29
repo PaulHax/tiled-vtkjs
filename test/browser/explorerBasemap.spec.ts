@@ -228,6 +228,16 @@ describe("the WebGPU demo with a basemap", () => {
         ),
       ]);
       await page.goto(server.origin);
+      const imageryAttribution = page.getByRole("complementary", {
+        name: "Imagery attribution",
+      });
+      const globalProvider = imageryAttribution.getByRole("link", {
+        name: "EOX IT Services GmbH",
+      });
+      await globalProvider.waitFor();
+      expect(await globalProvider.getAttribute("href")).toBe(
+        "https://maps.eox.at/",
+      );
       const select = page.locator(".dataset-source-select");
       await expect
         .poll(() => select.locator("option:checked").textContent())

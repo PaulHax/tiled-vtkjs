@@ -19,53 +19,58 @@ export const createSurfaceStorage = (memory: MemoryOwner, label: string) => {
     active?.lease.release();
     active = undefined;
   };
+  const reserve = (device: GPUDevice, bytes: number) => {
+    if (
+      bytes >
+      Math.min(
+        device.limits.maxStorageBufferBindingSize,
+        device.limits.maxBufferSize,
+      )
+    ) {
+      throw new RangeError(
+        `${label} exceeds the device's storage buffer limit`,
+      );
+    }
+    if (active?.device === device && active.buffer.size >= bytes) return active;
+    release();
+    let lease: MemoryLease;
+    try {
+      lease = memory.reserveRenderer(bytes);
+    } catch (error) {
+      if (resourcePolicyError(error)) return;
+      throw error;
+    }
+    try {
+      active = {
+        device,
+        lease,
+        buffer: device.createBuffer({
+          label,
+          size: bytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        }),
+      };
+      return active;
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
+  };
   return {
     release,
+    reserve: (device: GPUDevice, bytes: number) =>
+      reserve(device, bytes)?.buffer,
     residentBytes: () => active?.buffer.size ?? 0,
     write(
       device: GPUDevice,
       data: Float32Array<ArrayBuffer> | undefined,
     ): GPUBuffer | undefined {
-      const bytes = data?.byteLength ?? 0;
-      if (!data || !bytes) {
+      if (!data?.length) {
         release();
         return;
       }
-      if (
-        bytes >
-        Math.min(
-          device.limits.maxStorageBufferBindingSize,
-          device.limits.maxBufferSize,
-        )
-      ) {
-        throw new RangeError(
-          `${label} exceeds the device's storage buffer limit`,
-        );
-      }
-      if (!active || active.device !== device || active.buffer.size < bytes) {
-        release();
-        let lease: MemoryLease;
-        try {
-          lease = memory.reserveRenderer(bytes);
-        } catch (error) {
-          if (resourcePolicyError(error)) return;
-          throw error;
-        }
-        try {
-          active = {
-            device,
-            lease,
-            buffer: device.createBuffer({
-              label,
-              size: bytes,
-              usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-            }),
-          };
-        } catch (error) {
-          lease.release();
-          throw error;
-        }
-      }
+      const active = reserve(device, data.byteLength);
+      if (!active) return;
       if (active.data !== data) {
         device.queue.writeBuffer(active.buffer, 0, data);
         active.data = data;

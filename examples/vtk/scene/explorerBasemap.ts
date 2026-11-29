@@ -322,7 +322,7 @@ export const createExplorerBasemap = (
   const credit = document.createElement("aside");
   credit.className = "basemap-credit";
   credit.setAttribute("aria-label", "Imagery attribution");
-  credit.innerHTML = `<a href="https://cloudless.eox.at">EOxCloudless</a> by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016) · <a data-role="regional-credit"></a>`;
+  credit.innerHTML = `<a href="https://cloudless.eox.at">EOxCloudless</a> by <a href="https://maps.eox.at/">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2016) · <a data-role="regional-credit"></a>`;
   const regionalCredit = credit.querySelector<HTMLAnchorElement>(
     "[data-role=regional-credit]",
   )!;

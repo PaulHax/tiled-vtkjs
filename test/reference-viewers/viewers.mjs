@@ -513,7 +513,7 @@ export async function webGpuRasterViewer(config) {
   const rasterCapacity = 64;
   const tileSize = 256;
   let dirty = true;
-  let rendering = false;
+  let rendering;
   let error;
   let report;
   let cumulativeManagedUploadBytes = 0;
@@ -522,10 +522,13 @@ export async function webGpuRasterViewer(config) {
     dirty = true;
   };
   const memory =
-    config.memoryMiB === undefined
+    config.memoryMiB === undefined &&
+    config.maxConcurrentOperations === undefined
       ? undefined
       : (await import("tiled-vtkjs/core")).createMemoryPool({
-          totalBytes: config.memoryMiB * mib,
+          totalBytes:
+            config.memoryMiB === undefined ? undefined : config.memoryMiB * mib,
+          maxConcurrentOperations: config.maxConcurrentOperations,
         });
   const host = createSceneHost({
     container: element,
@@ -613,16 +616,49 @@ export async function webGpuRasterViewer(config) {
     );
   });
   const canvas = () => element.querySelector("canvas");
-  const captured = config.coverage
-    ? new OffscreenCanvas(
-        innerWidth * devicePixelRatio,
-        innerHeight * devicePixelRatio,
-      )
-    : undefined;
+  const captured =
+    config.coverage && !config.checkpoints
+      ? new OffscreenCanvas(
+          innerWidth * devicePixelRatio,
+          innerHeight * devicePixelRatio,
+        )
+      : undefined;
   const copy = captured?.getContext("2d");
+  const draw = () => {
+    if (rendering || !dirty) return;
+    dirty = false;
+    rendering = host
+      .renderFrame()
+      .then(async (result) => {
+        if (copy) copy.putImageData(await host.readColorPixels(), 0, 0);
+        report = result;
+        cumulativeManagedUploadBytes += result.managedUploadBytes;
+      })
+      .catch((reason) => {
+        error = reason;
+      })
+      .finally(() => {
+        rendering = undefined;
+      });
+  };
+  const captureCheckpoint = async () => {
+    const camera = targetCamera;
+    await rendering;
+    if (layer.presentedFrame()?.camera !== camera) {
+      draw();
+      await rendering;
+    }
+    if (error) throw error;
+    if (layer.presentedFrame()?.camera !== camera)
+      throw new Error("WebGPU checkpoint did not present its requested camera");
+    return {
+      image: host.readColorPixels().then((pixels) => createImageBitmap(pixels)),
+    };
+  };
   return {
     canvas,
     captureSource: captured ? () => captured : undefined,
+    captureCheckpoint: config.checkpoints ? captureCheckpoint : undefined,
     graphicsInfo: () => host.adapterInfo(),
     pose({ center, zoom, pitch }) {
       const ground = geodeticFromDegrees(
@@ -658,24 +694,7 @@ export async function webGpuRasterViewer(config) {
       host.setCamera(targetCamera);
       scheduleRender();
     },
-    draw() {
-      if (rendering || !dirty) return;
-      dirty = false;
-      rendering = true;
-      void host
-        .renderFrame()
-        .then(async (result) => {
-          if (copy) copy.putImageData(await host.readColorPixels(), 0, 0);
-          report = result;
-          cumulativeManagedUploadBytes += result.managedUploadBytes;
-        })
-        .catch((reason) => {
-          error = reason;
-        })
-        .finally(() => {
-          rendering = false;
-        });
-    },
+    draw,
     stats() {
       if (error) throw error;
       const presented = layer.presentedFrame();

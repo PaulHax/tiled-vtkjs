@@ -1,6 +1,7 @@
 import { indexCoverageDescendants } from "./coverage";
+import { isBelowHorizon } from "./horizon";
 import { createLruCache } from "./lru";
-import { distanceToBox } from "./orientedBox";
+import { boxIntersectsPlanes, distanceToBox } from "./orientedBox";
 import {
   createRasterImagery,
   type RasterImage,
@@ -8,8 +9,12 @@ import {
   type RasterSurface,
 } from "./rasterImagery";
 import type { RequestStage } from "./requestAdmission";
-import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
-import type { SceneFrame } from "./sceneFrame";
+import {
+  cullingPlanes,
+  projectedErrorCssPx,
+  type SceneCamera,
+} from "./sceneCamera";
+import { sceneToEcef, type SceneFrame } from "./sceneFrame";
 import {
   CULLED,
   importanceFromRootSseCssPx,
@@ -61,7 +66,7 @@ export type SurfaceMemberOptions = Omit<
   readonly rendererBytes: number;
 };
 
-const EMPTY: SurfaceSelection = {
+const EMPTY: SurfaceDrawSet = {
   drawn: [],
   visited: 0,
   frustumCulled: 0,
@@ -107,7 +112,7 @@ const fallbackCoverage = (
   );
 };
 
-export type SurfaceDrawSet = SurfaceSelection & {
+export type SurfaceDrawSet = Omit<SurfaceSelection, "visible"> & {
   readonly rasterLayers?: readonly (readonly RasterImage[])[];
   readonly rasterTargets?: readonly (readonly TileId[])[];
   readonly rasterPending?: boolean;
@@ -164,8 +169,9 @@ const createRasterSlot = (
       patches: readonly RasterSurface[],
       camera?: SceneCamera,
       finer?: readonly RasterSurface[],
+      acceptsTile?: (tile: TileId) => boolean,
     ) {
-      imagery.update(patches, camera, finer);
+      imagery.update(patches, camera, finer, acceptsTile);
       updated = true;
       if (!camera) fallback = undefined;
     },
@@ -220,7 +226,7 @@ export const createSurfaceMember = (
   const cutoff = options.maximumErrorCssPx ?? 1;
   let camera: SceneCamera | undefined;
   let selectedFor: SceneCamera | undefined;
-  let selection = EMPTY;
+  let selection: SurfaceDrawSet = EMPTY;
   let rootError = 0;
   let qualityFraction = 1;
   let selectedFraction = -1;
@@ -293,11 +299,10 @@ export const createSurfaceMember = (
         missing.push(key);
       }
     }
-    const patches = desired.map(({ tile }) => resident.get(tileKey(tile)));
-    const ready = patches.every((patch) => patch !== undefined)
-      ? patches
-      : undefined;
-    return { ready, missing };
+    return {
+      ready: desired.every(({ tile }) => resident.has(tileKey(tile))),
+      missing,
+    };
   };
 
   return {
@@ -352,17 +357,32 @@ export const createSurfaceMember = (
               imagery.some((layer) => layer.needsSubdivision(patch, view))
           : undefined,
       };
+      const planes = cullingPlanes(camera);
+      const eye = sceneToEcef(options.frame, camera.eye);
+      const visibility = new Map<string, boolean>();
+      const acceptsTile = (tile: TileId) => {
+        const key = tileKey(tile);
+        const cached = visibility.get(key);
+        if (cached !== undefined) return cached;
+        const node = nodeFor(tile);
+        const visible =
+          boxIntersectsPlanes(node.bounds, planes) &&
+          (!node.occludee || !isBelowHorizon(eye, node.occludee));
+        visibility.set(key, visible);
+        return visible;
+      };
       if (source) {
         const desired = selectSurfacePatches(options.frame, camera, {
           ...selectionOptions,
           patch: nodeFor,
         });
-        const { ready, missing } = readSourceCut(desired.drawn);
+        const terrainTargets = imagery.length ? desired.visible : desired.drawn;
+        const { ready, missing } = readSourceCut(terrainTargets);
         const previous = options.presentedPatches?.() ?? complete;
         const partial =
           imagery.length > 0 &&
           !ready &&
-          desired.drawn.some(({ tile }) => resident.has(tileKey(tile)));
+          desired.visible.some(({ tile }) => resident.has(tileKey(tile)));
         const preserved = partial
           ? previous.filter(({ tile }) => tile.z > 0)
           : previous;
@@ -394,7 +414,7 @@ export const createSurfaceMember = (
               )
             : undefined;
         for (const layer of imagery)
-          layer.update(desired.drawn, camera, retained);
+          layer.update(desired.visible, camera, retained, acceptsTile);
         requests?.want(missing);
         const pending = rasterPending();
         waitingForImagery = keepFiner && pending;
@@ -408,21 +428,26 @@ export const createSurfaceMember = (
         let drawn: readonly SurfacePatch[];
         if (retained && (!ready || waitingForImagery || filling)) {
           drawn = retained;
-          const usedPreviews = new Set(drawn.map(({ tile }) => tileKey(tile)));
-          for (const key of previews.keys())
-            if (!usedPreviews.has(key)) previews.delete(key);
+        } else if (ready) {
+          complete = desired.drawn.map(({ tile }) => {
+            const key = tileKey(tile);
+            return resident.get(key) ?? geometry.get(key) ?? preview(tile);
+          });
+          drawn = complete;
+          for (const layer of imagery) layer.finishTransition();
         } else {
-          previews.clear();
-          if (ready) {
-            complete = ready;
-            drawn = ready;
-            for (const layer of imagery) layer.finishTransition();
-          } else {
-            const root = resident.get(rootKey);
-            drawn = root ? [root] : [];
-          }
+          const root = resident.get(rootKey);
+          drawn = root ? [root] : [];
         }
-        selection = { ...desired, drawn };
+        const usedPreviews = new Set(drawn.map(({ tile }) => tileKey(tile)));
+        for (const key of previews.keys())
+          if (!usedPreviews.has(key)) previews.delete(key);
+        selection = {
+          drawn,
+          visited: desired.visited,
+          frustumCulled: desired.frustumCulled,
+          horizonCulled: desired.horizonCulled,
+        };
       } else {
         const desired = selectSurfacePatches(options.frame, camera, {
           ...selectionOptions,
@@ -451,8 +476,18 @@ export const createSurfaceMember = (
         if (filling && !waitingForCoverage) context.scheduleRender();
         waitingForCoverage = filling;
         for (const layer of imagery)
-          layer.update(desired.drawn, camera, filling ? fallback : undefined);
-        selection = { ...desired, drawn: filling ? fallback! : desired.drawn };
+          layer.update(
+            desired.visible,
+            camera,
+            filling ? fallback : undefined,
+            acceptsTile,
+          );
+        selection = {
+          drawn: filling ? fallback! : desired.drawn,
+          visited: desired.visited,
+          frustumCulled: desired.frustumCulled,
+          horizonCulled: desired.horizonCulled,
+        };
       }
       if (source ? demanded.size > 0 : selection.drawn.length > 0) {
         const root = nodeFor(ROOT);

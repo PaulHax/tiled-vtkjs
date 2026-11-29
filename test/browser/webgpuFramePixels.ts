@@ -2,6 +2,10 @@ import type { Page } from "playwright";
 
 type Probe = { readonly x: number; readonly y: number };
 type Frame = { readonly pixels: readonly (readonly number[])[] };
+type Captures = {
+  readonly frames: Promise<Frame>[];
+  latest?: { readonly index: number; readonly frame: Frame };
+};
 
 /** Copy probes in the same queue submission as each canvas draw. */
 export const captureWebGpuFramePixels = async (
@@ -16,8 +20,8 @@ export const captureWebGpuFramePixels = async (
         GPUQueue,
         { configuration: GPUCanvasConfiguration; texture: GPUTexture }
       >();
-      const frames: Promise<Frame>[] = [];
-      Object.defineProperty(window, key, { value: frames });
+      const captures: Captures = { frames: [] };
+      Object.defineProperty(window, key, { value: captures });
 
       const configure = GPUCanvasContext.prototype.configure;
       GPUCanvasContext.prototype.configure = function (configuration) {
@@ -59,7 +63,8 @@ export const captureWebGpuFramePixels = async (
           );
         });
         submit.call(this, [...commands, encoder.finish()]);
-        frames.push(
+        const index = captures.frames.length;
+        captures.frames.push(
           buffer.mapAsync(GPUMapMode.READ).then(() => {
             const bytes = new Uint8Array(buffer.getMappedRange());
             const pixels = probes.map((_, index) => {
@@ -72,19 +77,35 @@ export const captureWebGpuFramePixels = async (
               ];
             });
             buffer.destroy();
-            return { pixels };
+            const frame = { pixels };
+            if (!captures.latest || index > captures.latest.index) {
+              captures.latest = { index, frame };
+            }
+            return frame;
           }),
         );
       };
     },
     { key, probes },
   );
-  return () =>
-    page.evaluate(
-      (name) =>
-        Promise.all(
-          (window as unknown as Record<string, Promise<Frame>[]>)[name]!,
-        ),
-      key,
-    );
+  return {
+    read: () =>
+      page.evaluate(
+        (name) =>
+          Promise.all(
+            (window as unknown as Record<string, Captures>)[name]!.frames,
+          ),
+        key,
+      ),
+    async waitFor(pixels: Frame["pixels"]) {
+      await page.waitForFunction(
+        ({ key, pixels }) => {
+          const latest = (window as unknown as Record<string, Captures>)[key]
+            ?.latest?.frame;
+          return JSON.stringify(latest?.pixels) === JSON.stringify(pixels);
+        },
+        { key, pixels },
+      );
+    },
+  };
 };

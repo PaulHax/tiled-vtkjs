@@ -23,11 +23,22 @@ export type RasterPageOptions = {
   readonly slotsPerPage?: number;
 };
 
-type RasterCell = { readonly image: RasterImage; readonly cell: TileId };
+export type RasterCell = { readonly image: RasterImage; readonly cell: TileId };
+
+export type FineRasterSample = {
+  readonly image: RasterImage;
+  readonly address: number;
+};
+
+export type RasterPatchCells = {
+  readonly patch: string;
+  readonly cells: readonly RasterCell[];
+};
 type ProtectedCell = {
   readonly tile: TileId;
-  readonly samplingCell: TileId;
   readonly minimumZoom: number;
+  readonly baseCell: TileId;
+  readonly previousBaseCell: TileId;
 };
 type Coverage = {
   readonly byRegion: ReadonlyMap<string, readonly ProtectedCell[]>;
@@ -35,8 +46,19 @@ type Coverage = {
 };
 const noCoverage: Coverage = { byRegion: new Map(), byImage: new Map() };
 
-const rasterCell = (tile: TileId, column: number, row: number): TileId => ({
-  z: tile.z + Math.log2(RASTER_GRID_SIDE),
+const GRID_DEPTH = Math.log2(RASTER_GRID_SIDE);
+const atMostZoom = (tile: TileId, z: number): TileId => {
+  if (tile.z <= z) return tile;
+  const ratio = 2 ** (tile.z - z);
+  return { z, x: Math.floor(tile.x / ratio), y: Math.floor(tile.y / ratio) };
+};
+
+export const rasterCell = (
+  tile: TileId,
+  column: number,
+  row: number,
+): TileId => ({
+  z: tile.z + GRID_DEPTH,
   x: tile.x * RASTER_GRID_SIDE + column,
   y: tile.y * RASTER_GRID_SIDE + row,
 });
@@ -245,28 +267,33 @@ export const createRasterLayer = (
   let pages: ReturnType<typeof createRasterPage>[] = [];
   const assignment = new Map<string, number>();
   const fallbackPages = new Map<string, number>();
-  let drawnCells: readonly RasterCell[] = [];
+  let drawnPatches: readonly RasterPatchCells[] = [];
   let coverageForFrame = () => noCoverage;
   const release = () => {
     pages.forEach((page) => page.dispose());
     assignment.clear();
     fallbackPages.clear();
-    drawnCells = [];
+    drawnPatches = [];
     coverageForFrame = () => noCoverage;
     pages = [];
     device = undefined;
   };
 
+  const lookup = (key: string, useFallback: boolean) => {
+    let page = assignment.get(key) ?? -1;
+    let resident = pages[page]?.lookup(key);
+    if (!resident && useFallback) {
+      page = fallbackPages.get(key) ?? -1;
+      resident = pages[page]?.lookup(key);
+    }
+    return resident && { resident, page };
+  };
+
   const sampleCell = (cell: TileId, useFallback: boolean) => {
     for (let tile: TileId | undefined = cell; tile; tile = tileParent(tile)) {
       const key = tileKey(tile);
-      let page = assignment.get(key) ?? -1;
-      let resident = pages[page]?.lookup(key);
-      if (!resident && useFallback) {
-        page = fallbackPages.get(key) ?? -1;
-        resident = pages[page]?.lookup(key);
-      }
-      if (resident) return { tile, resident, page };
+      const selected = lookup(key, useFallback);
+      if (selected) return { tile, ...selected };
     }
     return undefined;
   };
@@ -278,6 +305,8 @@ export const createRasterLayer = (
       images: readonly RasterImage[],
       patches: readonly TileId[],
       targets: readonly TileId[],
+      visiblePrevious: (patch: string, cell: TileId) => boolean,
+      fineAlreadyAdmitted: boolean,
     ) {
       if (!images.length && !device) return;
       if (device !== nextDevice) {
@@ -304,39 +333,36 @@ export const createRasterLayer = (
         const ideal = new Map(targets.map((tile) => [tileKey(tile), tile.z]));
         const byRegion = new Map<string, ProtectedCell[]>();
         const byImage = new Map<RasterImage, ProtectedCell[]>();
-        for (const { image, cell: tile } of drawnCells) {
-          const key = tileKey(tile);
-          let region = visible.has(key) ? key : undefined;
-          let goal = ideal.get(key);
-          for (const ancestor of tileAncestorKeys(tile)) {
-            if (!region && visible.has(ancestor)) region = ancestor;
-            goal ??= ideal.get(ancestor);
-            if (region && goal !== undefined) break;
+        for (const { patch, cells } of drawnPatches) {
+          const oldZoom = Number(patch.split("/", 1)[0]);
+          for (const { image, cell: tile } of cells) {
+            if (!visiblePrevious(patch, tile)) continue;
+            const key = tileKey(tile);
+            let region = visible.has(key) ? key : undefined;
+            let goal = ideal.get(key);
+            for (const ancestor of tileAncestorKeys(tile)) {
+              if (!region && visible.has(ancestor)) region = ancestor;
+              goal ??= ideal.get(ancestor);
+              if (region && goal !== undefined) break;
+            }
+            if (!region && !descendants.has(key)) continue;
+            const cell = {
+              tile,
+              minimumZoom: Math.min(image.tile.z, goal ?? image.tile.z),
+              baseCell: region
+                ? atMostZoom(tile, visible.get(region)! + GRID_DEPTH)
+                : tile,
+              previousBaseCell: atMostZoom(tile, oldZoom + GRID_DEPTH),
+            };
+            if (region) {
+              const cells = byRegion.get(region);
+              if (cells) cells.push(cell);
+              else byRegion.set(region, [cell]);
+            }
+            const group = byImage.get(image);
+            if (group) group.push(cell);
+            else byImage.set(image, [cell]);
           }
-          if (!region && !descendants.has(key)) continue;
-          const zoom = Math.min(
-            tile.z,
-            (region ? visible.get(region)! : tile.z) +
-              Math.log2(RASTER_GRID_SIDE),
-          );
-          const ratio = 2 ** (tile.z - zoom);
-          const cell = {
-            tile,
-            samplingCell: {
-              z: zoom,
-              x: Math.floor(tile.x / ratio),
-              y: Math.floor(tile.y / ratio),
-            },
-            minimumZoom: Math.min(image.tile.z, goal ?? image.tile.z),
-          };
-          if (region) {
-            const cells = byRegion.get(region);
-            if (cells) cells.push(cell);
-            else byRegion.set(region, [cell]);
-          }
-          const group = byImage.get(image);
-          if (group) group.push(cell);
-          else byImage.set(image, [cell]);
         }
         protection = { byRegion, byImage };
         return protection;
@@ -344,16 +370,22 @@ export const createRasterLayer = (
       coverageForFrame = coverage;
       const canReplace = (oldImage: RasterImage, next: RasterImage) =>
         tileKey(oldImage.tile) === tileKey(next.tile) ||
-        (coverage().byImage.get(oldImage)?.every(({ tile, minimumZoom }) => {
-          if (next.tile.z >= minimumZoom && tileContains(next.tile, tile))
-            return true;
-          const covering = sampleCell(tile, false);
-          return (
-            covering !== undefined &&
-            covering.resident.image !== oldImage &&
-            covering.tile.z >= minimumZoom
-          );
-        }) ?? true);
+        (coverage()
+          .byImage.get(oldImage)
+          ?.every(({ tile, previousBaseCell, minimumZoom }) => {
+            if (next.tile.z >= minimumZoom && tileContains(next.tile, tile))
+              return true;
+            const covering = sampleCell(
+              fineAlreadyAdmitted ? tile : previousBaseCell,
+              false,
+            );
+            return (
+              covering !== undefined &&
+              covering.resident.image !== oldImage &&
+              covering.tile.z >= minimumZoom
+            );
+          }) ??
+          true);
 
       for (const [key, page] of fallbackPages)
         if (!pages[page]?.lookup(key)) fallbackPages.delete(key);
@@ -392,27 +424,31 @@ export const createRasterLayer = (
         }
       }
     },
-    presented(cells: readonly RasterCell[]) {
-      drawnCells = cells;
+    presented(patches: readonly RasterPatchCells[]) {
+      drawnPatches = patches;
     },
-    preserves(tile: TileId) {
+    preserves(tile: TileId, allowFine: () => boolean) {
       return (
         coverageForFrame()
           .byRegion.get(tileKey(tile))
           ?.every(
-            ({ samplingCell, minimumZoom }) =>
-              (sampleCell(samplingCell, true)?.tile.z ?? -1) >= minimumZoom,
+            ({ tile: cell, baseCell, minimumZoom }) =>
+              (sampleCell(baseCell, true)?.tile.z ?? -1) >= minimumZoom ||
+              ((sampleCell(cell, true)?.tile.z ?? -1) >= minimumZoom &&
+                allowFine()),
           ) ?? true
       );
     },
-    retireUnused() {
+    retireUnused(allowFine: () => boolean) {
       for (const [key, page] of fallbackPages) {
         const image = pages[page]?.lookup(key)?.image;
         const cells = image && coverageForFrame().byImage.get(image);
         const covered =
           cells?.every(
-            ({ samplingCell, minimumZoom }) =>
-              (sampleCell(samplingCell, false)?.tile.z ?? -1) >= minimumZoom,
+            ({ tile: cell, baseCell, minimumZoom }) =>
+              (sampleCell(baseCell, false)?.tile.z ?? -1) >= minimumZoom ||
+              ((sampleCell(cell, false)?.tile.z ?? -1) >= minimumZoom &&
+                allowFine()),
           ) ?? true;
         if (covered) fallbackPages.delete(key);
       }
@@ -421,8 +457,51 @@ export const createRasterLayer = (
         if (!usedPages.has(index)) page.releaseEmpty();
       });
     },
-    sample(tile: TileId, column: number, row: number) {
-      const cell = rasterCell(tile, column, row);
+    fineSamples(patches: readonly TileId[]) {
+      let regions: Set<string> | undefined;
+      const minimumZoom =
+        patches.reduce((zoom, tile) => Math.min(zoom, tile.z), Infinity) +
+        GRID_DEPTH;
+      let byCell: Map<string, FineRasterSample[]> | undefined;
+      if (!patches.length) return;
+      function* keys() {
+        yield* assignment.keys();
+        for (const key of fallbackPages.keys())
+          if (!assignment.has(key)) yield key;
+      }
+      for (const key of keys()) {
+        const selected = lookup(key, true);
+        if (!selected) continue;
+        const { resident, page } = selected;
+        const { tile } = resident.image;
+        if (tile.z <= minimumZoom) continue;
+        regions ??= new Set(patches.map(tileKey));
+        // A drawn cut partitions the surface, so a finer image belongs to at
+        // most one base cell across the displayed patches.
+        let region = tileParent(tile);
+        let parent = region && tileParent(region);
+        let patch = parent && tileParent(parent);
+        while (patch && region && parent) {
+          if (regions.has(tileKey(patch))) {
+            const cell = tileKey(region);
+            const sample = {
+              image: resident.image,
+              address: page * RASTER_PAGE_SLOT_STRIDE + resident.slot + 1,
+            };
+            byCell ??= new Map();
+            const samples = byCell.get(cell);
+            if (samples) samples.push(sample);
+            else byCell.set(cell, [sample]);
+            break;
+          }
+          region = parent;
+          parent = patch;
+          patch = tileParent(patch);
+        }
+      }
+      return byCell;
+    },
+    sample(tile: TileId, cell: TileId) {
       const selected = sampleCell(cell, true);
       if (!selected) return undefined;
       const { tile: ancestor, resident, page } = selected;

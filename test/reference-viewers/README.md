@@ -239,6 +239,15 @@ node test/reference-viewers/recorded-route.mjs artifacts/city/city-full.json art
 Capture candidate checkpoints with `--coverage --checkpoints`. For the
 reference, use the same route and viewer with tighter detail settings and
 enough residency to let the selected LOD settle, and add `--settled-reference`.
+For a visible-detail comparison with discrete camera moves, set
+`route.sampleHolds: true` on a checkpoint case. Each checkpoint is a jump to
+the given pose followed by a stationary interval from its named phase start
+to the checkpoint time. Record actual capture times and keep skipped sample
+offsets missing. Include the same detail pose before and after an overview
+to measure a cold and warm approach. Use the continuous route in a separate
+hardware timing pass. The WebGPU raster case accepts `maxConcurrentOperations`
+so both the library default and the demo's operation budget can be measured.
+
 The two passes default to separate output directories under
 `artifacts/reference-viewers/`. Settled-reference filenames include
 `-settled-reference` so they can also share an explicit `--out` directory.

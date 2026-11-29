@@ -25,11 +25,17 @@ import {
   type SceneCamera,
 } from "../../src/core/sceneCamera";
 import {
+  createSceneFrame,
   geodeticToScene,
   sceneDirectionToEcef,
   sceneToEcef,
 } from "../../src/core/sceneFrame";
-import { tileContaining } from "../../src/core/webMercator";
+import {
+  mercatorYToLatitude,
+  tileContaining,
+  tileRectangle,
+  type TileId,
+} from "../../src/core/webMercator";
 import { gaussianGlb } from "../fixtures/gaussianGlb";
 import { spzGlb } from "../fixtures/spzGlb";
 import { EXAMPLE_DIST, FIXTURES } from "./browserSession";
@@ -137,6 +143,28 @@ const rgb = ({ data, width }: Pixels, x: number, y: number) => {
 type Rgb = readonly [number, number, number];
 const isBlue = ([r, , b]: Rgb) => b > 128 && r < 100;
 const isBackground = ([r, g, b]: Rgb) => r + g + b < 30;
+
+const presidioTilePng = (top: Rgb, bottom: Rgb = top) => {
+  const size = 256;
+  const contents = Buffer.alloc(size * size * 3);
+  contents.fill(Buffer.from(top), 0, contents.length / 2);
+  contents.fill(Buffer.from(bottom), contents.length / 2);
+  return sharp(contents, {
+    raw: { width: size, height: size, channels: 3 },
+  })
+    .png()
+    .toBuffer();
+};
+const presidioTileFromUrl = (url: string): TileId => {
+  const [z, x, y] = new URL(url).pathname
+    .replace(/\.[^.]+$/, "")
+    .split("/")
+    .slice(-3)
+    .map(Number) as [number, number, number];
+  return { z, x, y };
+};
+const sameTile = (wanted: TileId, actual: TileId) =>
+  actual.z === wanted.z && actual.x === wanted.x && actual.y === wanted.y;
 
 const open = async (query: string) => {
   const page = await browser.newPage({
@@ -1129,9 +1157,12 @@ describe("WebGPU decoded terrain", () => {
     const page = await browser.newPage({
       viewport: { width: 565, height: 850 },
     });
-    const readFrames = await captureWebGpuFramePixels(page, [
+    const { read: readFrames } = await captureWebGpuFramePixels(page, [
       { x: 484, y: 300 },
     ]);
+    const outsideBayArea = new Set<string>();
+    const northwest = geodeticFromDegrees(-126, 41, 0);
+    const southeast = geodeticFromDegrees(-119, 34, 0);
     let holdOverview = false;
     let holdTerrain = false;
     let releaseTerrain!: () => void;
@@ -1194,9 +1225,24 @@ describe("WebGPU decoded terrain", () => {
         Buffer.alloc(24),
       ]);
       await page.route("**/presidio-data/imagery/**", async (route) => {
-        const zoom = Number(
-          new URL(route.request().url()).pathname.split("/")[3],
+        const path = new URL(route.request().url()).pathname;
+        const [zoom, x, y] = path
+          .slice("/presidio-data/imagery/".length)
+          .replace(/\.[^.]+$/, "")
+          .split("/")
+          .map(Number) as [number, number, number];
+        const nw = tileContaining(
+          northwest.longitude,
+          northwest.latitude,
+          zoom,
         );
+        const se = tileContaining(
+          southeast.longitude,
+          southeast.latitude,
+          zoom,
+        );
+        if (x < nw.x || x > se.x || y < nw.y || y > se.y)
+          outsideBayArea.add(path);
         if (zoom >= 12)
           return route.fulfill({ body: imagery, contentType: "image/jpeg" });
         if (zoom >= 9) {
@@ -1302,9 +1348,313 @@ describe("WebGPU decoded terrain", () => {
       expect(farBlue).toBeGreaterThan(150);
       expect(farGreen).toBeLessThan(130);
       expect(farRed).toBeLessThan(60);
+      expect([...outsideBayArea]).toEqual([]);
     } finally {
       releaseTerrain();
       releaseOverview();
+      await page.close();
+    }
+  });
+
+  it("draws geographically aligned z14 imagery over existing elevation while a finer DEM is held", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const origin = geodeticFromDegrees(-122.473, 37.803, 32.39);
+    const frame = createSceneFrame(origin);
+    const imageZoom = 14;
+    const target = tileContaining(origin.longitude, origin.latitude, imageZoom);
+    const neighbor = { ...target, x: target.x - 1 };
+    const focalPixels = VIEWPORT[1] * 1.5;
+    const distance =
+      (focalPixels * 2 * Math.PI * WGS84_A * Math.cos(origin.latitude)) /
+      (512 * 2 ** 13.25);
+    const pitch = (40 * Math.PI) / 180;
+    const camera = lookAt(
+      [0, -distance * Math.sin(pitch), distance * Math.cos(pitch)],
+      [0, 0, 0],
+      [0, 1, 0],
+      { viewportCssPx: VIEWPORT, verticalFov: 2 * Math.atan(1 / 3) },
+    );
+    const probe = ({ z, x, y }: TileId, u: number, v: number) => {
+      const { west, east } = tileRectangle({ z, x, y });
+      const point = geodeticToScene(frame, {
+        longitude: west + (east - west) * u,
+        latitude: mercatorYToLatitude((y + v) / 2 ** z),
+        height: origin.height,
+      });
+      const [px, py] = projectToCssPx(camera, point)!;
+      return { x: Math.floor(px), y: Math.floor(py) };
+    };
+    const probes = [
+      probe(neighbor, 0.93, 0.35),
+      probe(target, 0.07, 0.35),
+      probe(target, 0.38, 0.75),
+    ];
+    const { read, waitFor } = await captureWebGpuFramePixels(page, probes);
+    const coarse = [29, 66, 126] as const;
+    const west = [43, 176, 103] as const;
+    const north = [208, 126, 51] as const;
+    const south = [189, 45, 164] as const;
+    const expected = [west, north, south];
+    let stage: "startup" | "overview" | "approach" = "startup";
+    let releaseStartup!: () => void;
+    const startup = new Promise<void>((resolve) => (releaseStartup = resolve));
+    let releaseDem!: () => void;
+    const dem = new Promise<void>((resolve) => (releaseDem = resolve));
+    let releaseImagery!: () => void;
+    const imagery = new Promise<void>((resolve) => (releaseImagery = resolve));
+    const matchingElevations = (
+      picks: readonly {
+        position: { x: number; y: number };
+        elevation: number;
+      }[],
+    ) => {
+      const viewer = document.querySelector("#viewer")!;
+      const bounds = viewer.getBoundingClientRect();
+      return picks.every(({ position: { x, y }, elevation }) => {
+        viewer.dispatchEvent(
+          new MouseEvent("click", {
+            clientX: bounds.left + x,
+            clientY: bounds.top + y,
+          }),
+        );
+        const actual = Number(
+          document
+            .querySelector("#hit")
+            ?.textContent?.match(/^Ground (-?[0-9]+\.[0-9]+) m$/)?.[1],
+        );
+        return Math.abs(actual - elevation) < 0.5;
+      });
+    };
+    const coarsePicks = probes.map((position) => ({
+      position,
+      elevation: origin.height,
+    }));
+    try {
+      const [coarseImage, westImage, targetImage, baseDem, fineDem] =
+        await Promise.all([
+          presidioTilePng(coarse),
+          presidioTilePng(west),
+          presidioTilePng(north, south),
+          presidioTilePng([128, 32, 100]),
+          presidioTilePng([128, 92, 100]),
+        ]);
+      await page.route("**/presidio-data/egm96-15.pgm", (route) =>
+        route.fulfill({
+          body: Buffer.concat([
+            Buffer.from("P5\n# Offset 0\n# Scale 1\n4 3\n65535\n"),
+            Buffer.alloc(24),
+          ]),
+          contentType: "application/octet-stream",
+        }),
+      );
+      await page.route("**/presidio-data/terrain/**", async (route) => {
+        const tile = presidioTileFromUrl(route.request().url());
+        if (stage === "startup" && tile.z >= 12) {
+          await startup;
+          return route.abort();
+        }
+        if (stage === "approach" && sameTile(target, tile)) {
+          await dem;
+          return route.fulfill({ body: fineDem, contentType: "image/png" });
+        }
+        await route.fulfill({ body: baseDem, contentType: "image/png" });
+      });
+      await page.route("**/presidio-data/imagery/**", async (route) => {
+        const tile = presidioTileFromUrl(route.request().url());
+        let body = coarseImage;
+        if (tile.z === imageZoom) {
+          const shouldPublish = stage === "approach";
+          await imagery;
+          if (!shouldPublish) return route.abort();
+          if (sameTile(target, tile)) body = targetImage;
+          if (sameTile(neighbor, tile)) body = westImage;
+        }
+        await route.fulfill({ body, contentType: "image/png" });
+      });
+      await page.goto(`${server.origin}/webgpu/index.html?scenario=presidio`);
+      await settled(page);
+      // Establish a coarse terrain cut without warming the fine DEM or imagery.
+      await page.mouse.move(320, 240);
+      await page.mouse.wheel(0, 1200);
+      await page.getByText(/^Altitude [2-9][0-9]{4}\./).waitFor();
+      stage = "overview";
+      releaseStartup();
+      await page.getByText(/^Presidio imagery z(?:9|10|11)$/).waitFor();
+      await page.waitForFunction(matchingElevations, [
+        { position: { x: 320, y: 240 }, elevation: origin.height },
+      ]);
+
+      stage = "approach";
+      const requested = page.waitForRequest((request) => {
+        const url = request.url();
+        return (
+          url.includes("/presidio-data/terrain/") &&
+          sameTile(target, presidioTileFromUrl(url))
+        );
+      });
+      await page.mouse.wheel(0, -1200);
+      await page.getByText(/^Altitude [0-9]{4}\./).waitFor();
+      await waitFor(probes.map(() => coarse));
+      expect(await page.evaluate(matchingElevations, coarsePicks)).toBe(true);
+      const start = (await read()).length;
+      const received = page.waitForResponse((response) => {
+        const url = response.url();
+        if (!url.includes("/presidio-data/imagery/") || !response.ok())
+          return false;
+        return sameTile(target, presidioTileFromUrl(url));
+      });
+      releaseImagery();
+      expect(await (await received).finished()).toBeNull();
+      await requested;
+      await waitFor(expected);
+      expect(await page.evaluate(matchingElevations, coarsePicks)).toBe(true);
+
+      const beforeDem = (await read()).length;
+      releaseDem();
+      await page.waitForFunction(matchingElevations, [
+        coarsePicks[0]!,
+        { position: probes[2]!, elevation: origin.height + 60 },
+      ]);
+      const submitted = await read();
+      expect(submitted.length).toBeGreaterThan(beforeDem);
+      expect(submitted.at(-1)?.pixels).toEqual(expected);
+      const detailed = probes.map(() => false);
+      for (const { pixels } of submitted.slice(start)) {
+        pixels.forEach((color, i) => {
+          const detail = expected[i]!;
+          detailed[i] ||= color.every(
+            (channel, index) => channel === detail[index],
+          );
+          expect(color).toEqual(detailed[i] ? detail : coarse);
+        });
+      }
+    } finally {
+      releaseStartup();
+      releaseImagery();
+      releaseDem();
+      await page.close();
+    }
+  });
+
+  it("draws newly visible detail when panning within the same held terrain ancestor and a full atlas", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const center = { x: 320, y: 240 };
+    const { read, waitFor } = await captureWebGpuFramePixels(page, [
+      { x: center.x, y: 145 },
+      center,
+    ]);
+    const overview = [29, 66, 126] as const;
+    const first = [208, 126, 51] as const;
+    const second = [43, 176, 103] as const;
+    const [coarse, west, east, terrain] = await Promise.all([
+      presidioTilePng(overview),
+      presidioTilePng(first),
+      presidioTilePng(second),
+      presidioTilePng([128, 32, 100]),
+    ]);
+    let approaching = false;
+    let releaseStartup!: () => void;
+    const startup = new Promise<void>((resolve) => (releaseStartup = resolve));
+    let releaseDem!: () => void;
+    const dem = new Promise<void>((resolve) => (releaseDem = resolve));
+    let releaseEast!: () => void;
+    const eastHeld = new Promise<void>((resolve) => (releaseEast = resolve));
+    const isEast = (tile: TileId) => tile.z === 14 && tile.x >= 2621;
+    try {
+      await page.route("**/presidio-data/egm96-15.pgm", (route) =>
+        route.fulfill({
+          body: Buffer.concat([
+            Buffer.from("P5\n# Offset 0\n# Scale 1\n4 3\n65535\n"),
+            Buffer.alloc(24),
+          ]),
+          contentType: "application/octet-stream",
+        }),
+      );
+      await page.route("**/presidio-data/terrain/**", async (route) => {
+        const tile = presidioTileFromUrl(route.request().url());
+        if (!approaching && tile.z >= 12) {
+          await startup;
+          return route.abort();
+        }
+        if (
+          approaching &&
+          tile.z === 14 &&
+          tile.y === 6331 &&
+          (tile.x === 2618 || tile.x >= 2621)
+        )
+          await dem;
+        await route.fulfill({ body: terrain, contentType: "image/png" });
+      });
+      await page.route("**/presidio-data/imagery/**", async (route) => {
+        const tile = presidioTileFromUrl(route.request().url());
+        if (!approaching && tile.z === 14) {
+          await startup;
+          return route.abort();
+        }
+        if (tile.z > 0 && tile.z < 14) return route.fulfill({ status: 404 });
+        if (isEast(tile)) await eastHeld;
+        const body =
+          approaching && tile.z === 14 ? (isEast(tile) ? east : west) : coarse;
+        await route.fulfill({ body, contentType: "image/png" });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=presidio&rasterCapacity=2`,
+      );
+      await settled(page);
+      await page.mouse.move(center.x, center.y);
+      await page.mouse.wheel(0, 1200);
+      await page.getByText(/^Altitude [2-9][0-9]{4}\./).waitFor();
+      releaseStartup();
+      await page.getByText("Presidio imagery z0", { exact: true }).waitFor();
+
+      approaching = true;
+      await page.mouse.wheel(0, -1200);
+      await waitFor([first, overview]);
+
+      const destination = page.waitForRequest(
+        (request) =>
+          request.url().includes("/presidio-data/terrain/") &&
+          sameTile(presidioTileFromUrl(request.url()), {
+            z: 14,
+            x: 2621,
+            y: 6331,
+          }),
+      );
+      const received = page.waitForResponse(
+        (response) =>
+          response.url().includes("/presidio-data/imagery/") &&
+          response.ok() &&
+          isEast(presidioTileFromUrl(response.url())),
+      );
+      const pan = (await read()).length;
+      // After two drags, the first fine tile is offscreen, but its z10
+      // terrain ancestor still covers the new center.
+      for (let step = 0; step < 2; step += 1) {
+        const frame = await settled(page);
+        await page.mouse.move(570, center.y);
+        await page.mouse.down();
+        await page.mouse.move(70, center.y);
+        await page.mouse.up();
+        await settled(page, frame);
+      }
+      await waitFor([overview, overview]);
+      await destination;
+      releaseEast();
+      expect(await (await received).finished()).toBeNull();
+      await waitFor([overview, second]);
+      for (const {
+        pixels: [color],
+      } of (await read()).slice(pan)) {
+        expect([first, overview, second]).toContainEqual(color);
+      }
+    } finally {
+      releaseStartup();
+      releaseDem();
+      releaseEast();
       await page.close();
     }
   });
@@ -2683,7 +3033,7 @@ describe("WebGPU surface coverage", () => {
     const page = await browser.newPage({
       viewport: { width: 640, height: 480 },
     });
-    const readFrames = await captureWebGpuFramePixels(page, [
+    const { read: readFrames } = await captureWebGpuFramePixels(page, [
       { x: 150, y: 120 },
       { x: 400, y: 120 },
     ]);
@@ -2720,6 +3070,139 @@ describe("WebGPU surface coverage", () => {
         expect([west, revisedWest]).toContainEqual(pixels[0]);
       }
     } finally {
+      await page.close();
+    }
+  });
+
+  it("keeps overlapping imagery through a full-atlas pan and reversal", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const { read, waitFor } = await captureWebGpuFramePixels(page, [
+      { x: 160, y: 120 },
+      { x: 480, y: 120 },
+      { x: 160, y: 360 },
+      { x: 480, y: 360 },
+    ]);
+    const coarse = [24, 54, 91] as const;
+    const initial = [
+      [184, 46, 56],
+      [200, 113, 29],
+      [125, 46, 171],
+      [29, 165, 64],
+    ] as const;
+    const ready = [216, 174, 26] as const;
+    const delayed = [41, 140, 211] as const;
+    const ancestor = [187, 67, 134] as const;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    try {
+      const makeTile = ([r, g, b]: Rgb) =>
+        sharp({
+          create: {
+            width: 128,
+            height: 128,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer();
+      const [world, nw, ne, sw, se, nextReady, nextDelayed, parent] =
+        await Promise.all(
+          [coarse, ...initial, ready, delayed, ancestor].map(makeTile),
+        );
+      const north = 8191;
+      const south = 8192;
+      const west = 8191;
+      const east = 8192;
+      const before = new Map([
+        [`${west}/${north}`, nw!],
+        [`${east}/${north}`, ne!],
+        [`${west}/${south}`, sw!],
+        [`${east}/${south}`, se!],
+      ]);
+      let missingRequested = false;
+      await page.route("**/webgpu-fixtures/imagery/*.png?**", async (route) => {
+        const url = new URL(route.request().url());
+        const z = Number(url.pathname.split("/").at(-1)?.split(".")[0]);
+        const x = Number(url.searchParams.get("x"));
+        const y = Number(url.searchParams.get("y"));
+        let body = world!;
+        if (z === 14) {
+          if (x === east + 1 && y === south + 1) {
+            missingRequested = true;
+            await route.fulfill({ status: 404 });
+            return;
+          }
+          if (x === east && y === south + 1) {
+            await held;
+            body = nextDelayed!;
+          } else if (x === east + 1 && y === south) {
+            body = nextReady!;
+          } else {
+            body = before.get(`${x}/${y}`) ?? world!;
+          }
+        } else if (z === 13 && x === east / 2 && y === south / 2) {
+          body = parent!;
+        }
+        await route.fulfill({ body, contentType: "image/png" });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&navigation=1&lon=0&lat=0&alt=2400&rasterZoom=14&geometryZoom=14&rasterCapacity=5&dataError=10&uploadSlice=65536`,
+      );
+      await page.getByText("Imagery z14", { exact: true }).waitFor();
+      await waitFor(initial);
+
+      const after = async (start: number, previous: readonly Rgb[]) => {
+        const captures = (await read()).slice(start);
+        const firstChange = captures.findIndex(
+          ({ pixels }) => JSON.stringify(pixels) !== JSON.stringify(previous),
+        );
+        expect(firstChange).toBeGreaterThanOrEqual(0);
+        return captures.slice(firstChange);
+      };
+
+      const panStart = (await read()).length;
+      await page.mouse.move(555, 450);
+      await page.mouse.down();
+      // Move by one z14 tile diagonally. Only the original southeast tile
+      // remains on screen, now at the upper left.
+      await page.mouse.move(131, 26);
+      const withFallback = [initial[3], ready, ancestor, ancestor];
+      await waitFor(withFallback);
+      expect(missingRequested).toBe(true);
+
+      for (const { pixels } of await after(panStart, initial)) {
+        expect(pixels[0]).toEqual(initial[3]);
+        expect([coarse, ancestor, ready]).toContainEqual(pixels[1]);
+        expect([coarse, ancestor]).toContainEqual(pixels[2]);
+        expect([coarse, ancestor]).toContainEqual(pixels[3]);
+      }
+
+      const releaseStart = (await read()).length;
+      const complete = [initial[3], ready, delayed, ancestor];
+      release();
+      await waitFor(complete);
+      for (const { pixels } of (await read()).slice(releaseStart)) {
+        expect(pixels[0]).toEqual(initial[3]);
+        expect(pixels[1]).toEqual(ready);
+        expect([ancestor, delayed]).toContainEqual(pixels[2]);
+        expect(pixels[3]).toEqual(ancestor);
+      }
+
+      const reverse = (await read()).length;
+      await page.mouse.move(555, 450);
+      await waitFor(initial);
+      await page.mouse.up();
+      for (const { pixels } of await after(reverse, complete)) {
+        expect(pixels[3]).toEqual(initial[3]);
+        for (let i = 0; i < 3; i++) {
+          expect([coarse, initial[i]]).toContainEqual(pixels[i]);
+        }
+      }
+    } finally {
+      release();
       await page.close();
     }
   });
