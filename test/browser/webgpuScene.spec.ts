@@ -1932,7 +1932,7 @@ describe("WebGPU XYZ imagery", () => {
 });
 
 describe("WebGPU globe navigation", () => {
-  it("keeps the grabbed point under the cursor during a pan", async () => {
+  it("keeps a grabbed ground point under the cursor through a pan and off-center orbit", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=160000");
     try {
       const frame = await settled(page);
@@ -1950,10 +1950,19 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.down();
       await page.mouse.move(463, 291, { steps: 4 });
       await page.mouse.up();
-      await settled(page, frame);
+      const pannedFrame = await settled(page, frame);
       const moved = await readGround(463, 291);
       expect(Math.abs(moved[0] - origin[0])).toBeLessThan(0.0002);
       expect(Math.abs(moved[1] - origin[1])).toBeLessThan(0.0002);
+
+      await page.mouse.move(463, 291);
+      await page.mouse.down({ button: "right" });
+      await page.mouse.move(511, 234, { steps: 4 });
+      await page.mouse.up({ button: "right" });
+      await settled(page, pannedFrame);
+      const rotated = await readGround(463, 291);
+      expect(Math.abs(rotated[0] - moved[0])).toBeLessThan(0.0002);
+      expect(Math.abs(rotated[1] - moved[1])).toBeLessThan(0.0002);
     } finally {
       await page.close();
     }

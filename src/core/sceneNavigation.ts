@@ -1,11 +1,6 @@
 import { enuBasis, type Geodetic, WGS84_A, WGS84_B } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
-import {
-  cameraRight,
-  rayThroughCssPixel,
-  type Ray,
-  type SceneCamera,
-} from "./sceneCamera";
+import { rayThroughCssPixel, type Ray, type SceneCamera } from "./sceneCamera";
 import {
   ecefDirectionToScene,
   ecefToScene,
@@ -454,25 +449,47 @@ export const createSceneNavigation = ({
           Math.PI / 2 - 0.01,
         );
         const tangent = rotate(start, normal, azimuth);
-        const eye = clearedEye(
-          add(
-            pivot,
-            scale(
-              add(
-                scale(tangent, Math.cos(elevation)),
-                scale(normal, Math.sin(elevation)),
-              ),
-              distance,
+        const requestedEye = add(
+          pivot,
+          scale(
+            add(
+              scale(tangent, Math.cos(elevation)),
+              scale(normal, Math.sin(elevation)),
             ),
+            distance,
           ),
         );
-        const forward = unit(sub(pivot, eye));
-        const right = cross(forward, sceneUp(frame, eye));
-        const up =
-          length(right) > 1e-9
-            ? cross(unit(right), forward)
-            : cross(cameraRight(camera), forward);
-        return { ...camera, eye, forward, up };
+        const eye = clearedEye(requestedEye);
+        const movedRay = unit(sub(pivot, requestedEye));
+        const ray = unit(sub(pivot, eye));
+        const correction = cross(movedRay, ray);
+        const correctionLength = length(correction);
+        const elevationAxis = cross(tangent, normal);
+        const carry = (v: Vec3) => {
+          const moved = rotate(
+            rotate(v, normal, azimuth),
+            elevationAxis,
+            elevation - pitch,
+          );
+          return correctionLength > 1e-12
+            ? rotate(
+                moved,
+                scale(correction, 1 / correctionLength),
+                angleBetween(movedRay, ray),
+              )
+            : moved;
+        };
+        // Rotate the camera with the eye so the pivot retains its screen offset.
+        return {
+          ...camera,
+          eye,
+          ...levelAboutRay(
+            carry(camera.forward),
+            carry(camera.up),
+            sceneUp(frame, eye),
+            ray,
+          ),
+        };
       };
     },
   };
