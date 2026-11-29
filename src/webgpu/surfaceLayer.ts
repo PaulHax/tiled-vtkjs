@@ -77,6 +77,7 @@ export type SurfaceLayer = RenderLayer & {
   setEntries(
     entries: readonly SurfaceEntry[],
     images?: readonly (readonly RasterImage[])[],
+    targets?: readonly (readonly TileId[])[],
   ): void;
   /** Replace the terrain exclusions with the footprints of the meshes being drawn. */
   setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
@@ -170,6 +171,7 @@ export const createSurfaceLayer = (
   let replacementPage: SurfacePage | undefined;
   let wanted: readonly SurfaceEntry[] = [];
   let images: readonly (readonly RasterImage[])[] = [];
+  let targets: readonly (readonly TileId[])[] = [];
   let presented: SurfacePresentation | null = null;
   let footprints = prepareFootprints([]);
   let clipLayout:
@@ -381,9 +383,10 @@ export const createSurfaceLayer = (
 
   return {
     pass: "ground",
-    setEntries(entries, rasterImages = []) {
+    setEntries(entries, rasterImages = [], rasterTargets = []) {
       wanted = entries;
       images = rasterImages;
+      targets = rasterTargets;
     },
     setClipFootprints(next) {
       footprints = prepareFootprints(next);
@@ -435,8 +438,14 @@ export const createSurfaceLayer = (
       }
       activePage ??= allocatePage(device);
       if (!activePage) return;
+      const patches = wanted.map(({ patch }) => patch.tile);
       rasterPages.forEach((raster, index) =>
-        raster.prepare(device, images[index] ?? []),
+        raster.prepare(
+          device,
+          images[index] ?? [],
+          patches,
+          targets[index] ?? [],
+        ),
       );
 
       const ids = new Set(wanted.map((entry) => entry.id));
@@ -478,13 +487,16 @@ export const createSurfaceLayer = (
     commit(context) {
       if (!activePage) return;
       const { camera } = context;
-      const rasterReady = rasterPages.every((raster) => raster.ready());
-      const replacingFineCoverage = swaps.some(({ coarsening }) => coarsening);
+      const canPresent = (swap: CoverageSwap) =>
+        !swap.coarsening ||
+        swap.after.every(({ patch }) =>
+          rasterPages.every((raster) => raster.preserves(patch.tile)),
+        );
       let drawEntries = wanted;
       if (replacementPage) {
         const next = replacementPage;
         if (
-          (!replacingFineCoverage || rasterReady) &&
+          swaps.every(canPresent) &&
           wanted.every((entry) => geometryReady(next, entry))
         ) {
           const previous = activePage;
@@ -500,12 +512,11 @@ export const createSurfaceLayer = (
       const drawn: PresentedSurfaceEntry[] = [];
       const pendingReplacement = new Set<string>();
       const stillVisible: SurfaceEntry[] = [];
-      for (const { before, after, coarsening } of replacementPage
-        ? []
-        : swaps) {
+      for (const swap of replacementPage ? [] : swaps) {
+        const { before, after } = swap;
         if (
           !before.every(({ id }) => page.residents.get(id)?.uploaded) ||
-          ((rasterReady || !coarsening) &&
+          (canPresent(swap) &&
             after.every((entry) => geometryReady(page, entry)))
         )
           continue;
@@ -515,13 +526,15 @@ export const createSurfaceLayer = (
       // Old geometry may still sample a coarser image that the new cut
       // can dispense with. Retire that image only with the geometry handoff.
       if (
-        rasterReady &&
         !replacementPage &&
         !pendingReplacement.size &&
         wanted.every((entry) => geometryReady(page, entry))
       ) {
         for (const raster of rasterPages) raster.retireUnused();
       }
+      const bindings = rasterPages.map(
+        () => [] as { image: RasterImage; cell: TileId }[],
+      );
       for (const entry of [
         ...drawEntries.filter(({ id }) => !pendingReplacement.has(id)),
         ...stillVisible,
@@ -544,6 +557,7 @@ export const createSurfaceLayer = (
               const sample = raster.sample(patch.tile, column, row);
               const cell = rasterOffset + (row * RASTER_GRID_SIDE + column) * 4;
               if (sample) {
+                bindings[index]!.push(sample);
                 floats[cell] = sample.u;
                 floats[cell + 1] = sample.v;
                 floats[cell + 2] = sample.scale;
@@ -562,6 +576,9 @@ export const createSurfaceLayer = (
           rasterTile: coarsest,
         });
       }
+      rasterPages.forEach((raster, index) =>
+        raster.presented(bindings[index]!),
+      );
       const layout = clipsFor(drawn);
       const clipping = clipStorage.write(page.device, layout?.records);
       uploadedClips = clipping ? layout : undefined;

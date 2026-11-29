@@ -377,7 +377,7 @@ removed.
 
 ### vtk.js examples
 
-The runnable app in [`examples/vtk`](./examples/vtk/) contains five examples.
+The runnable app in [`examples/vtk`](./examples/vtk/) includes WebGL and WebGPU examples.
 Two use `createLodController` directly, which is all a single point cloud
 needs:
 
@@ -404,6 +404,12 @@ more than one streamed dataset needs, and are the reference for it:
   diagnostics as meshes and point clouds. [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
   describe the source license and local proxy. [Gaussian integration](./docs/gaussian-splats.md)
   describes the supported content profile and resource accounting.
+  Choose **WebGPU globe** to open the same demo's integrated globe view.
+  It streams global USGS imagery below a mesh tileset, a point cloud, and a
+  Gaussian splat tileset in one WebGPU scene. The three assets are synthetic,
+  located at the Presidio, and bundled with the demo. Use **Globe overview**
+  and **Fit site** to move between scales.
+
 - **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
   LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.
 - **Combined** (`/combined/`) puts AHN4 lidar and 3DBAG buildings in one scene
