@@ -1124,12 +1124,12 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
-  it("opens the Presidio preset with imagery, corrected terrain, and data credits", async () => {
+  it("fills the Presidio viewport and refreshes visible imagery after resizing and zooming", async () => {
     const page = await browser.newPage({
-      viewport: { width: 960, height: 720 },
+      viewport: { width: 565, height: 850 },
     });
     try {
-      const [imagery, terrain] = await Promise.all([
+      const [imagery, overview, masked, terrain] = await Promise.all([
         sharp({
           create: {
             width: 256,
@@ -1139,6 +1139,26 @@ describe("WebGPU decoded terrain", () => {
           },
         })
           .jpeg()
+          .toBuffer(),
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: { r: 32, g: 90, b: 200 },
+          },
+        })
+          .jpeg()
+          .toBuffer(),
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 4,
+            background: { r: 0, g: 0, b: 0, alpha: 0 },
+          },
+        })
+          .png()
           .toBuffer(),
         sharp({
           create: {
@@ -1155,9 +1175,16 @@ describe("WebGPU decoded terrain", () => {
         Buffer.from("P5\n# Offset -32\n# Scale 1\n4 3\n65535\n"),
         Buffer.alloc(24),
       ]);
-      await page.route("**/presidio-data/imagery/**", (route) =>
-        route.fulfill({ body: imagery, contentType: "image/jpeg" }),
-      );
+      await page.route("**/presidio-data/imagery/**", (route) => {
+        const zoom = Number(
+          new URL(route.request().url()).pathname.split("/")[3],
+        );
+        if (zoom >= 12)
+          return route.fulfill({ body: imagery, contentType: "image/jpeg" });
+        if (zoom >= 9)
+          return route.fulfill({ body: masked, contentType: "image/png" });
+        return route.fulfill({ body: overview, contentType: "image/jpeg" });
+      });
       await page.route("**/presidio-data/terrain/**", (route) =>
         route.fulfill({ body: terrain, contentType: "image/png" }),
       );
@@ -1184,12 +1211,28 @@ describe("WebGPU decoded terrain", () => {
       });
       const canvas = page.locator("#viewer canvas");
       const bounds = await canvas.boundingBox();
-      expect(bounds?.width).toBe(960);
-      expect(bounds?.height).toBe(720);
-      const [r, g, b] = rgb(await pixels(page), 480, 360);
+      expect(bounds?.width).toBe(565);
+      expect(bounds?.height).toBe(850);
+      const [r, g, b] = rgb(await pixels(page), 282, 425);
       expect(g).toBeGreaterThan(120);
       expect(r).toBeLessThan(50);
       expect(b).toBeLessThan(100);
+
+      const frame = await settled(page);
+      await page.setViewportSize({ width: 920, height: 600 });
+      await settled(page, frame);
+      expect(await canvas.boundingBox()).toMatchObject({
+        width: 920,
+        height: 600,
+      });
+      await page.mouse.move(460, 300);
+      await page.mouse.wheel(0, 1200);
+      await page.getByText(/Altitude [6-8][0-9]{4}\./).waitFor();
+      await page.getByText(/^Presidio imagery z(?:9|10|11)$/).waitFor();
+      const [farRed, farGreen, farBlue] = rgb(await pixels(page), 460, 300);
+      expect(farBlue).toBeGreaterThan(150);
+      expect(farGreen).toBeLessThan(130);
+      expect(farRed).toBeLessThan(60);
     } finally {
       await page.close();
     }
@@ -1932,7 +1975,7 @@ describe("WebGPU XYZ imagery", () => {
 });
 
 describe("WebGPU globe navigation", () => {
-  it("keeps the grabbed point under the cursor during a pan", async () => {
+  it("keeps a grabbed ground point under the cursor through a pan and off-center orbit", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=160000");
     try {
       const frame = await settled(page);
@@ -1950,10 +1993,19 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.down();
       await page.mouse.move(463, 291, { steps: 4 });
       await page.mouse.up();
-      await settled(page, frame);
+      const pannedFrame = await settled(page, frame);
       const moved = await readGround(463, 291);
       expect(Math.abs(moved[0] - origin[0])).toBeLessThan(0.0002);
       expect(Math.abs(moved[1] - origin[1])).toBeLessThan(0.0002);
+
+      await page.mouse.move(463, 291);
+      await page.mouse.down({ button: "right" });
+      await page.mouse.move(511, 234, { steps: 4 });
+      await page.mouse.up({ button: "right" });
+      await settled(page, pannedFrame);
+      const rotated = await readGround(463, 291);
+      expect(Math.abs(rotated[0] - moved[0])).toBeLessThan(0.0002);
+      expect(Math.abs(rotated[1] - moved[1])).toBeLessThan(0.0002);
     } finally {
       await page.close();
     }

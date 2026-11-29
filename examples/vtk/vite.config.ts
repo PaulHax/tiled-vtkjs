@@ -107,34 +107,88 @@ const cityProxyRequests: Connect.NextHandleFunction = (
 };
 
 const presidioData = process.env.TILED_VTKJS_PRESIDIO_DATA;
-const servePresidio: Connect.NextHandleFunction = (request, response, next) => {
-  if (!presidioData || (request.method !== "GET" && request.method !== "HEAD"))
-    return next();
-  const path = request.url?.split("?")[0] ?? "";
+const presidioTile = /^\/(imagery|terrain)\/(\d+)\/(\d+)\/(\d+)\.(jpg|png)$/;
+const presidioTileUrl = (path: string): string | undefined => {
+  const tile = presidioTile.exec(path);
+  if (!tile) return undefined;
+  const [, kind, z, x, y, extension] = tile;
+  const width = 2 ** Number(z);
   if (
-    !/^\/(?:egm96-15\.pgm|imagery\/\d+\/\d+\/\d+\.jpg|terrain\/\d+\/\d+\/\d+\.png)$/.test(
-      path,
-    )
+    Number(z) > 14 ||
+    Number(x) >= width ||
+    Number(y) >= width ||
+    extension !== (kind === "imagery" ? "jpg" : "png")
   )
-    return next();
-  void readFile(resolve(presidioData, "." + path)).then(
-    (data) => {
-      response.setHeader(
-        "Content-Type",
-        path.endsWith(".jpg")
+    return undefined;
+  return kind === "imagery"
+    ? `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`
+    : `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+};
+
+const servePresidio: Connect.NextHandleFunction = async (
+  request,
+  response,
+  next,
+) => {
+  const method = request.method;
+  if (!presidioData || (method !== "GET" && method !== "HEAD")) return next();
+  const path = request.url?.split("?")[0] ?? "";
+  const source = presidioTileUrl(path);
+  const geoid = path === "/egm96-15.pgm";
+  if (!source && !geoid) {
+    response.statusCode = 404;
+    response.end();
+    return;
+  }
+
+  try {
+    const data = await readFile(resolve(presidioData, "." + path));
+    response.setHeader(
+      "Content-Type",
+      geoid
+        ? "application/octet-stream"
+        : path.endsWith(".jpg")
           ? "image/jpeg"
-          : path.endsWith(".png")
-            ? "image/png"
-            : "application/octet-stream",
-      );
-      response.end(request.method === "HEAD" ? undefined : data);
-    },
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") return next(error);
-      response.statusCode = 404;
+          : "image/png",
+    );
+    response.end(method === "HEAD" ? undefined : data);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return next(error);
+  }
+  if (!source) {
+    response.statusCode = 404;
+    response.end();
+    return;
+  }
+
+  // The frozen replay only contains the tiles used on its recorded route.
+  const connection = new AbortController();
+  response.once("close", () => connection.abort());
+  try {
+    const tile = await fetch(source, {
+      method,
+      signal: AbortSignal.any([connection.signal, AbortSignal.timeout(10_000)]),
+    });
+    const type = tile.headers.get("content-type") ?? "";
+    if (!tile.ok || !/^image\/(?:jpeg|png)\b/.test(type)) {
+      await tile.body?.cancel();
+      response.statusCode =
+        tile.status === 404 || tile.status === 403 ? 404 : 502;
       response.end();
-    },
-  );
+      return;
+    }
+    const data =
+      method === "GET" ? Buffer.from(await tile.arrayBuffer()) : undefined;
+    response.setHeader("Content-Type", type);
+    response.setHeader("Cache-Control", "public, max-age=900");
+    response.end(data);
+  } catch {
+    if (!response.destroyed) {
+      response.statusCode = 502;
+      response.end();
+    }
+  }
 };
 
 export default defineConfig({

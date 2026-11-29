@@ -116,6 +116,14 @@ const baseImagery: RasterSource = showPresidio
         : {}),
       ...(rasterProtocol === "tms" ? { scheme: "tms" } : {}),
     };
+const rasterSources: readonly RasterSource[] = showPresidio
+  ? [
+      { ...baseImagery, maxZoom: Math.min(8, rasterZoom), maximumTiles: 24 },
+      baseImagery,
+    ]
+  : showOverlay
+    ? [baseImagery, rasterSource("overlay.png")]
+    : [baseImagery];
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
@@ -198,9 +206,9 @@ const surfaceLayerOptions = {
   stitchLodEdges: showTerrain,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
   rasterLayers: showRaster
-    ? Array.from({ length: showOverlay ? 2 : 1 }, () => ({
-        tileSize: rasterTileSize,
-        capacity: rasterCapacity,
+    ? rasterSources.map(({ tileSize, maximumTiles }) => ({
+        tileSize,
+        capacity: maximumTiles,
         slotsPerPage: params.has("rasterPageSlots")
           ? Number(params.get("rasterPageSlots"))
           : undefined,
@@ -955,9 +963,7 @@ const surface = manualSurface
                   maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
                   maximumErrorCssPx: 0.01,
                 }),
-            rasterLayers: showOverlay
-              ? [baseImagery, rasterSource("overlay.png")]
-              : [baseImagery],
+            rasterLayers: rasterSources,
           }
         : {}),
       ...(streamedSurface
@@ -1168,169 +1174,200 @@ if (showRaster && params.get("resetDevice") === "1") {
   });
 }
 
-let painting = Promise.resolve();
-const paint = () => {
-  painting = painting.then(async () => {
-    try {
-      const hash = window.location.hash;
-      const { camera, entries, report } = prepare();
-      host.setCamera(camera);
-      if (!surface) layer.setEntries(entries);
-      let result = await host.renderFrame();
-      // Draw until every queued upload has landed, bounded so a stuck queue
-      // shows up as a failure instead of a hang.
-      if (!coverageTransition) {
-        for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
-          await new Promise(requestAnimationFrame);
-          result = await host.renderFrame();
-        }
+let painting = false;
+let repaint = false;
+const paint = async () => {
+  if (painting) {
+    repaint = true;
+    return;
+  }
+  painting = true;
+  try {
+    const hash = window.location.hash;
+    const { camera, entries, report } = prepare();
+    host.setCamera(camera);
+    if (!surface) layer.setEntries(entries);
+    let result = await host.renderFrame();
+    // Draw until every queued upload has landed, bounded so a stuck queue
+    // shows up as a failure instead of a hang.
+    if (showPresidio) {
+      if (result.uploadsPending) schedulePaint();
+    } else if (!coverageTransition) {
+      for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
+        await new Promise(requestAnimationFrame);
         result = await host.renderFrame();
       }
-      const selection = surface?.drawSet();
-      document.body.dataset.report = JSON.stringify({
-        ...report,
-        ...(selection
-          ? {
-              drawn: selection.drawn.length,
-              visited: selection.visited,
-              frustumCulled: selection.frustumCulled,
-              horizonCulled: selection.horizonCulled,
-              deepestZoom: Math.max(
-                ...selection.drawn.map((patch) => patch.tile.z),
-              ),
-            }
-          : {}),
-        drawnPatches: layer.presentedFrame()?.entries.length ?? 0,
-        residentBytes: result.residentBytes,
-        uploadsPending: result.uploadsPending,
-        adapter: await host.adapterInfo(),
-      });
-      if (terrainSensorCamera) {
-        const calibrated = camera === terrainSensorCamera;
-        const status =
-          document.querySelector<HTMLOutputElement>("#camera-mode")!;
-        status.value = calibrated ? "Calibrated camera" : "Free navigation";
-        status.hidden = false;
-        cameraModeToggle.textContent = calibrated
-          ? "Resume free navigation"
-          : "Use calibrated camera";
-      }
-      if (showNavigation || terrainNavigation || rasterNavigation) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#navigation-status")!;
-        const view = layer.presentedFrame()?.camera ?? camera;
-        const { height } = sceneToGeodetic(frame, view.eye);
-        const normal = sceneUp(frame, view.eye);
-        const right = cameraRight(view);
-        const roll = Math.asin(
-          Math.min(
-            1,
-            Math.abs(
-              right[0] * normal[0] +
-                right[1] * normal[1] +
-                right[2] * normal[2],
-            ),
-          ),
-        );
-        if (terrainNavigation || rasterNavigation) status.style.top = "1.75rem";
-        status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
-        status.hidden = false;
-      }
-      if (showSite) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#surface-status")!;
-        const drawn = layer.presentedFrame()?.entries ?? [];
-        const ready =
-          drawn.some(({ rasterTile }) => rasterTile) &&
-          (mesh?.stats().renderer.drawnTiles ?? 0) > 0 &&
-          (pointCloud?.stats().renderer.drawnPoints ?? 0) > 0 &&
-          (!showSplats || (splats?.stats().renderer.drawnTiles ?? 0) > 0);
-        status.value = ready ? "Site ready" : "Loading site";
-        status.hidden = false;
-      }
-      if (mesh && !showSite) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#surface-status")!;
-        const count = mesh.stats().renderer.drawnTiles;
-        status.value = count
-          ? `Mesh ready (${count} ${count === 1 ? "tile" : "tiles"})`
-          : "Loading mesh";
-        status.hidden = false;
-      }
-      if (splats && !showSite) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#surface-status")!;
-        status.value = splats.stats().renderer.drawnTiles
-          ? "Splats ready"
-          : "Loading splats";
-        status.hidden = false;
-      }
-      if (pointCloud && !showSite) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#surface-status")!;
-        const count = pointCloud.stats().renderer.drawnPoints;
-        status.value = count ? `${count} points` : "Loading points";
-        status.hidden = false;
-      }
-      if (showTerrainClip) {
-        clipTerrainButton.textContent = clipTerrain
-          ? "Restore terrain"
-          : "Clip terrain";
-      }
-      if (showTerrain && !showSite) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#surface-status")!;
-        const drawn = layer.presentedFrame()?.entries ?? [];
-        const levels = drawn.map(({ patch }) => patch.tile.z);
-        const maximum = Math.max(...levels);
-        const minimum = Math.min(...levels);
-        status.value = !levels.length
-          ? "Loading terrain"
-          : showMixedTerrain && minimum < maximum
-            ? `Terrain z${minimum} to z${maximum}`
-            : `Terrain z${maximum}`;
-        status.hidden = false;
-      }
-      if (showRaster && !showSite) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#surface-status")!;
-        const entries = layer.presentedFrame()?.entries ?? [];
-        const zooms = entries.flatMap(({ rasterTile }) =>
-          rasterTile ? [rasterTile.z] : [],
-        );
-        if (showPresidio) {
-          status.value = zooms.length
-            ? `Presidio imagery z${Math.max(...zooms)}`
-            : "Loading Presidio";
-          status.hidden = false;
-        } else if (zooms.length) {
-          const loading = selection?.rasterPending || result.uploadsPending;
-          status.value = `Imagery z${Math.min(...zooms)}${loading ? " loading" : ""}`;
-          status.hidden = false;
-        }
-      }
-      if (streamedSurface) {
-        const status =
-          document.querySelector<HTMLOutputElement>("#surface-status")!;
-        const entries = layer.presentedFrame()?.entries;
-        status.value = entries?.some(({ patch }) => patch.tile.z > 0)
-          ? "Detailed surface"
-          : entries?.length
-            ? "Surface overview"
-            : "Loading surface";
-        status.hidden = false;
-      }
-      if (resetDeviceButton.disabled && !result.uploadsPending) {
-        resetDeviceButton.disabled = false;
-        resetDeviceButton.textContent = "Renderer recreated";
-      }
-      document.body.dataset.frame = String(result.frame);
-      document.body.dataset.hash = hash;
-    } catch (error) {
-      reportError(error);
+      result = await host.renderFrame();
     }
-  });
+    const selection = surface?.drawSet();
+    document.body.dataset.report = JSON.stringify({
+      ...report,
+      ...(selection
+        ? {
+            drawn: selection.drawn.length,
+            visited: selection.visited,
+            frustumCulled: selection.frustumCulled,
+            horizonCulled: selection.horizonCulled,
+            deepestZoom: Math.max(
+              ...selection.drawn.map((patch) => patch.tile.z),
+            ),
+          }
+        : {}),
+      drawnPatches: layer.presentedFrame()?.entries.length ?? 0,
+      residentBytes: result.residentBytes,
+      uploadsPending: result.uploadsPending,
+      adapter: await host.adapterInfo(),
+    });
+    if (terrainSensorCamera) {
+      const calibrated = camera === terrainSensorCamera;
+      const status = document.querySelector<HTMLOutputElement>("#camera-mode")!;
+      status.value = calibrated ? "Calibrated camera" : "Free navigation";
+      status.hidden = false;
+      cameraModeToggle.textContent = calibrated
+        ? "Resume free navigation"
+        : "Use calibrated camera";
+    }
+    if (showNavigation || terrainNavigation || rasterNavigation) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#navigation-status")!;
+      const view = layer.presentedFrame()?.camera ?? camera;
+      const { height } = sceneToGeodetic(frame, view.eye);
+      const normal = sceneUp(frame, view.eye);
+      const right = cameraRight(view);
+      const roll = Math.asin(
+        Math.min(
+          1,
+          Math.abs(
+            right[0] * normal[0] + right[1] * normal[1] + right[2] * normal[2],
+          ),
+        ),
+      );
+      if (terrainNavigation || rasterNavigation) status.style.top = "1.75rem";
+      status.value = `Altitude ${height.toFixed(3)} m | Roll ${((roll * 180) / Math.PI).toFixed(3)} deg`;
+      status.hidden = false;
+    }
+    if (showSite) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#surface-status")!;
+      const drawn = layer.presentedFrame()?.entries ?? [];
+      const ready =
+        drawn.some(({ rasterTile }) => rasterTile) &&
+        (mesh?.stats().renderer.drawnTiles ?? 0) > 0 &&
+        (pointCloud?.stats().renderer.drawnPoints ?? 0) > 0 &&
+        (!showSplats || (splats?.stats().renderer.drawnTiles ?? 0) > 0);
+      status.value = ready ? "Site ready" : "Loading site";
+      status.hidden = false;
+    }
+    if (mesh && !showSite) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#surface-status")!;
+      const count = mesh.stats().renderer.drawnTiles;
+      status.value = count
+        ? `Mesh ready (${count} ${count === 1 ? "tile" : "tiles"})`
+        : "Loading mesh";
+      status.hidden = false;
+    }
+    if (splats && !showSite) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#surface-status")!;
+      status.value = splats.stats().renderer.drawnTiles
+        ? "Splats ready"
+        : "Loading splats";
+      status.hidden = false;
+    }
+    if (pointCloud && !showSite) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#surface-status")!;
+      const count = pointCloud.stats().renderer.drawnPoints;
+      status.value = count ? `${count} points` : "Loading points";
+      status.hidden = false;
+    }
+    if (showTerrainClip) {
+      clipTerrainButton.textContent = clipTerrain
+        ? "Restore terrain"
+        : "Clip terrain";
+    }
+    if (showTerrain && !showSite) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#surface-status")!;
+      const drawn = layer.presentedFrame()?.entries ?? [];
+      const levels = drawn.map(({ patch }) => patch.tile.z);
+      const maximum = Math.max(...levels);
+      const minimum = Math.min(...levels);
+      status.value = !levels.length
+        ? "Loading terrain"
+        : showMixedTerrain && minimum < maximum
+          ? `Terrain z${minimum} to z${maximum}`
+          : `Terrain z${maximum}`;
+      status.hidden = false;
+    }
+    if (showRaster && !showSite) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#surface-status")!;
+      const entries = layer.presentedFrame()?.entries ?? [];
+      const zooms = entries.flatMap(({ rasterTile }) =>
+        rasterTile ? [rasterTile.z] : [],
+      );
+      if (showPresidio) {
+        const loading =
+          result.uploadsPending ||
+          (surface?.governorInputs().work.operations ?? 0) > 0;
+        const detail = selection?.rasterLayers?.[1] ?? [];
+        status.value = detail.length
+          ? `Presidio imagery z${Math.max(...detail.map(({ tile }) => tile.z))}${loading ? " loading" : ""}`
+          : "Loading Presidio";
+        status.hidden = false;
+      } else if (zooms.length) {
+        const loading = selection?.rasterPending || result.uploadsPending;
+        status.value = `Imagery z${Math.min(...zooms)}${loading ? " loading" : ""}`;
+        status.hidden = false;
+      }
+    }
+    if (streamedSurface) {
+      const status =
+        document.querySelector<HTMLOutputElement>("#surface-status")!;
+      const entries = layer.presentedFrame()?.entries;
+      status.value = entries?.some(({ patch }) => patch.tile.z > 0)
+        ? "Detailed surface"
+        : entries?.length
+          ? "Surface overview"
+          : "Loading surface";
+      status.hidden = false;
+    }
+    if (resetDeviceButton.disabled && !result.uploadsPending) {
+      resetDeviceButton.disabled = false;
+      resetDeviceButton.textContent = "Renderer recreated";
+    }
+    document.body.dataset.frame = String(result.frame);
+    document.body.dataset.hash = hash;
+  } catch (error) {
+    reportError(error);
+  } finally {
+    painting = false;
+    if (repaint) {
+      repaint = false;
+      schedulePaint();
+    }
+  }
 };
 
+if (showPresidio && navigation) {
+  const resize = () =>
+    navigation.resizePerspective(
+      [container.clientWidth, container.clientHeight],
+      window.devicePixelRatio,
+    );
+  const observer = new ResizeObserver(resize);
+  observer.observe(container);
+  window.addEventListener("resize", resize);
+  window.addEventListener(
+    "pagehide",
+    () => {
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+    },
+    { once: true },
+  );
+}
 window.addEventListener("hashchange", paint);
 paint();

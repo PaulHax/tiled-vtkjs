@@ -47,7 +47,7 @@ for (const module of modules) {
           // The WebGPU backend is VTK-specific throughout.
           assert(
             module === "webgpu" ||
-              /\/(rendererAdapter|meshAdapter|gaussianAdapter|gaussianPresentation)\.ts$/.test(
+              /\/(rendererAdapter|meshAdapter|gaussianAdapter|gaussianPresentation|webgpuGaussianPages)\.ts$/.test(
                 path,
               ),
             `${location} imports VTK outside its adapter`,
