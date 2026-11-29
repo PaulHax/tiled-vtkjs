@@ -1132,6 +1132,9 @@ describe("WebGPU decoded terrain", () => {
     const { read: readFrames } = await captureWebGpuFramePixels(page, [
       { x: 484, y: 300 },
     ]);
+    const outsideBayArea = new Set<string>();
+    const northwest = geodeticFromDegrees(-126, 41, 0);
+    const southeast = geodeticFromDegrees(-119, 34, 0);
     let holdOverview = false;
     let holdTerrain = false;
     let releaseTerrain!: () => void;
@@ -1194,9 +1197,24 @@ describe("WebGPU decoded terrain", () => {
         Buffer.alloc(24),
       ]);
       await page.route("**/presidio-data/imagery/**", async (route) => {
-        const zoom = Number(
-          new URL(route.request().url()).pathname.split("/")[3],
+        const path = new URL(route.request().url()).pathname;
+        const [zoom, x, y] = path
+          .slice("/presidio-data/imagery/".length)
+          .replace(/\.[^.]+$/, "")
+          .split("/")
+          .map(Number) as [number, number, number];
+        const nw = tileContaining(
+          northwest.longitude,
+          northwest.latitude,
+          zoom,
         );
+        const se = tileContaining(
+          southeast.longitude,
+          southeast.latitude,
+          zoom,
+        );
+        if (x < nw.x || x > se.x || y < nw.y || y > se.y)
+          outsideBayArea.add(path);
         if (zoom >= 12)
           return route.fulfill({ body: imagery, contentType: "image/jpeg" });
         if (zoom >= 9) {
@@ -1302,6 +1320,7 @@ describe("WebGPU decoded terrain", () => {
       expect(farBlue).toBeGreaterThan(150);
       expect(farGreen).toBeLessThan(130);
       expect(farRed).toBeLessThan(60);
+      expect([...outsideBayArea]).toEqual([]);
     } finally {
       releaseTerrain();
       releaseOverview();
