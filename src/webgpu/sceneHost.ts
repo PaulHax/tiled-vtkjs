@@ -52,6 +52,9 @@ export type SceneHost = {
   device(): GPUDevice | null;
   webGpuDevice(): vtkWebGPUDevice | null;
   memberContext(): StreamedMemberContext;
+  diagnostics(): ReturnType<
+    ReturnType<typeof createStreamedSceneCoordinator>["stats"]
+  >;
   /** Register source work whose actors are drawn by the underlying renderer. */
   addActorMember(
     member: SceneWorkMember,
@@ -290,6 +293,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     setCamera(next) {
       camera = next;
     },
+    diagnostics: coordinator.stats,
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
     requestDeviceReset() {

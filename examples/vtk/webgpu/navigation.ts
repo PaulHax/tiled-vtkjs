@@ -125,7 +125,7 @@ export const installGlobeNavigation = (options: Options) => {
         wheel = {
           x,
           y,
-          move: controller.beginZoom(visibleCamera(), x, y),
+          move: controller.beginZoom(camera, x, y),
           ratio: 0,
         };
       }

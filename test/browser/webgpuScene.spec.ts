@@ -2151,18 +2151,51 @@ describe("Tiled VTK.js globe demo", () => {
         })
           .png()
           .toBuffer();
-      const [overview, imagery] = await Promise.all([
+      const [overview, southern, imagery, world] = await Promise.all([
         makeRaster(40, 82, 150),
+        makeRaster(242, 242, 242),
         makeRaster(32, 97, 54),
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: { r: 40, g: 82, b: 150 },
+          },
+        })
+          .composite([
+            {
+              input: {
+                create: {
+                  width: 256,
+                  height: 128,
+                  channels: 3,
+                  background: { r: 242, g: 242, b: 242 },
+                },
+              },
+              top: 128,
+              left: 0,
+            },
+          ])
+          .png()
+          .toBuffer(),
       ]);
       await page.route(
         "https://basemap.nationalmap.gov/**/tile/**",
         (route) => {
-          const z = Number(
-            new URL(route.request().url()).pathname.split("/").at(-3),
-          );
+          const [z, y] = new URL(route.request().url()).pathname
+            .split("/")
+            .slice(-3)
+            .map(Number) as [number, number, number];
           return route.fulfill({
-            body: z >= 16 ? imagery : overview,
+            body:
+              z >= 16
+                ? imagery
+                : z === 0
+                  ? world
+                  : y >= 2 ** (z - 1)
+                    ? southern
+                    : overview,
             contentType: "image/png",
             headers: { "Access-Control-Allow-Origin": "*" },
           });
@@ -2174,8 +2207,20 @@ describe("Tiled VTK.js globe demo", () => {
       await expect
         .poll(async () => rgb(await pixels(page), 400, 270))
         .toEqual([32, 97, 54]);
+      const diagnostics = page.getByText("Memory and streaming", {
+        exact: true,
+      });
+      await diagnostics.click();
+      await expect
+        .poll(() => page.locator("#globe-memory-summary").textContent())
+        .toMatch(/Renderer memory [1-9][0-9.]* MB · Budget [1-9][0-9.]* MB/);
+      await page.getByRole("heading", { name: "Gaussian splats" }).waitFor();
+      await diagnostics.click();
       await page.getByRole("button", { name: "Globe overview" }).click();
       await page.getByText(/Altitude [12][0-9]{7}\./).waitFor();
+      await expect
+        .poll(async () => rgb(await pixels(page), 400, 373))
+        .toEqual([40, 82, 150]);
       await page.getByRole("button", { name: "Fit site" }).click();
       await page.getByText("Site ready", { exact: true }).waitFor();
       const image = await pixels(page);
@@ -2253,6 +2298,38 @@ describe("WebGPU globe navigation", () => {
           centerAfterOrbit[1] - centerBeforeOrbit[1],
         ),
       ).toBeGreaterThan(10 * Math.hypot(rightLat, rightLon));
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("keeps the local image heading through an off-center globe zoom", async () => {
+    const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
+    try {
+      const frame = await settled(page);
+      const canvas = page.locator("#viewer canvas");
+      const ground = async (x: number) => {
+        await canvas.click({ position: { x, y: 278 } });
+        const text = await page.locator("#hit").textContent();
+        const match = text?.match(/^Ground (-?[0-9.]+), (-?[0-9.]+)/);
+        expect(match).toBeTruthy();
+        return [Number(match![1]), Number(match![2])] as const;
+      };
+      const heading = async () => {
+        const left = await ground(391);
+        const right = await ground(399);
+        return Math.atan2(
+          right[0] - left[0],
+          (right[1] - left[1]) *
+            Math.cos(((right[0] + left[0]) * Math.PI) / 360),
+        );
+      };
+      const before = await heading();
+      await page.mouse.move(395, 278);
+      await page.mouse.wheel(0, -850);
+      await settled(page, frame);
+      const after = await heading();
+      expect(Math.abs(((after - before) * 180) / Math.PI)).toBeLessThan(1.5);
     } finally {
       await page.close();
     }

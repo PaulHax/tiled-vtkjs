@@ -408,7 +408,8 @@ more than one streamed dataset needs, and are the reference for it:
   It streams global USGS imagery below a mesh tileset, a point cloud, and a
   Gaussian splat tileset in one WebGPU scene. The three assets are synthetic,
   located at the Presidio, and bundled with the demo. Use **Globe overview**
-  and **Fit site** to move between scales.
+  and **Fit site** to move between scales. Open **Memory and streaming**
+  for the explorer's diagnostics backed by the globe's live WebGPU scene.
 
 - **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
   LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.

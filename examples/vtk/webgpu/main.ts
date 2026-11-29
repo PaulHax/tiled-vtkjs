@@ -38,6 +38,7 @@ import {
 } from "tiled-vtkjs/webgpu";
 
 import { createDecodeWorkers, decodeWasmUrls } from "../scene/decodeAssets";
+import { renderDiagnostics } from "../scene/diagnostics";
 import { installGlobeNavigation } from "./navigation";
 import {
   depthScene,
@@ -92,7 +93,7 @@ const showOverlay = showSite || (showRaster && params.get("overlay") === "1");
 const rasterZoom = Number(
   params.get("rasterZoom") ??
     (showGlobeAssets && params.get("imagery") !== "local"
-      ? 17
+      ? 16
       : earthImagery
         ? 14
         : 1),
@@ -940,6 +941,10 @@ if ((showNavigation || showSite) && navigation) {
     radius: showGlobeAssets ? 130 : 50,
   };
   if (showGlobeAssets) {
+    const diagnostics =
+      document.querySelector<HTMLDetailsElement>("#globe-diagnostics")!;
+    diagnostics.hidden = false;
+    diagnostics.addEventListener("toggle", schedulePaint);
     const overview =
       document.querySelector<HTMLButtonElement>("#globe-overview")!;
     overview.hidden = false;
@@ -1018,6 +1023,9 @@ const surface = manualSurface
       maximumPatches: surfaceLayerOptions.capacity,
       rendererBytes: layer.capacityBytes(),
       refineForImagery: showGlobeAssets,
+      presentedPatches: showGlobeAssets
+        ? () => layer.presentedFrame()?.entries.map(({ patch }) => patch) ?? []
+        : undefined,
       ...(showRaster
         ? {
             ...(earthImagery
@@ -1353,6 +1361,44 @@ const paint = async () => {
         (!showSplats || (splats?.stats().renderer.drawnTiles ?? 0) > 0);
       status.value = ready ? "Site ready" : "Loading site";
       status.hidden = false;
+    }
+    if (showGlobeAssets) {
+      const diagnostics =
+        document.querySelector<HTMLDetailsElement>("#globe-diagnostics")!;
+      const details = document.querySelector<HTMLElement>(
+        "#globe-memory-stats",
+      )!;
+      if (diagnostics.open) {
+        const datasets = [
+          ["mesh", "Mesh tiles", mesh],
+          ["points", "Point cloud", pointCloud],
+          ["splats", "Gaussian splats", splats],
+        ] as const;
+        const totals = host.memory.stats();
+        document.querySelector<HTMLOutputElement>(
+          "#globe-memory-summary",
+        )!.value =
+          `Renderer memory ${(totals.rendererBytes / 1048576).toFixed(1)} MB · Budget ${(totals.totalBytes / 1048576).toFixed(1)} MB`;
+        renderDiagnostics(
+          details,
+          {
+            coordinator: host.diagnostics(),
+            rows: datasets.flatMap(([id, label, member]) =>
+              member ? [{ id, label, stats: member.stats() }] : [],
+            ),
+            frameMs:
+              result.cpuPrepareMs + result.cpuSubmitMs + result.queueWaitMs,
+            rendererName: "WebGPU",
+            textureFormat: "rgba8unorm",
+          },
+          Object.fromEntries(
+            datasets.map(([id]) => [
+              id,
+              document.querySelector<HTMLElement>(`#globe-${id}-stats`)!,
+            ]),
+          ),
+        );
+      }
     }
     if (mesh && !showSite) {
       const status =
