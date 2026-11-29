@@ -1,3 +1,4 @@
+import { indexCoverageDescendants } from "./coverage";
 import { createLruCache } from "./lru";
 import { distanceToBox } from "./orientedBox";
 import {
@@ -26,7 +27,13 @@ import {
   type SurfaceSelection,
   type SurfaceSelectionOptions,
 } from "./surfaceSelection";
-import { tileKey, tileParent, type TileId } from "./webMercator";
+import {
+  tileAncestorKeys,
+  tileChildren,
+  tileKey,
+  tileParent,
+  type TileId,
+} from "./webMercator";
 
 export type SurfaceGeometrySource = {
   /** A conservative description available synchronously for traversal. */
@@ -57,21 +64,36 @@ const EMPTY: SurfaceSelection = {
 const ROOT = { z: 0, x: 0, y: 0 } as const;
 const rootKey = tileKey(ROOT);
 
-const covers = (
-  drawn: readonly SurfacePatch[],
+/** Keep overlapping terrain and fill only the newly exposed regions. */
+const fallbackCoverage = (
+  previous: readonly SurfacePatch[],
   desired: readonly SurfaceNode[],
-) => {
-  const previous = new Set(drawn.map(({ tile }) => tileKey(tile)));
-  return desired.every(({ tile }) => {
-    for (
-      let ancestor: TileId | undefined = tile;
-      ancestor;
-      ancestor = tileParent(ancestor)
-    ) {
-      if (previous.has(tileKey(ancestor))) return true;
-    }
-    return false;
-  });
+  descendants: ReadonlyMap<string, readonly SurfacePatch[]>,
+  limit: number,
+  available: (key: string) => SurfacePatch | undefined,
+  preview: (tile: TileId) => SurfacePatch,
+): readonly SurfacePatch[] => {
+  const old = new Map(previous.map((patch) => [tileKey(patch.tile), patch]));
+  const cut = new Map<string, TileId>();
+  for (const { tile } of desired) {
+    let covering = tile;
+    for (let parent = tileParent(tile); parent; parent = tileParent(parent))
+      if (old.has(tileKey(parent))) {
+        covering = parent;
+        break;
+      }
+    cut.set(tileKey(covering), covering);
+  }
+  // Split within available slots so newly exposed regions always keep a fill.
+  for (const [key, tile] of cut) {
+    if (cut.size + 3 > limit) break;
+    if (!descendants.has(key)) continue;
+    cut.delete(key);
+    for (const child of tileChildren(tile)) cut.set(tileKey(child), child);
+  }
+  return [...cut].map(
+    ([key, tile]) => old.get(key) ?? available(key) ?? preview(tile),
+  );
 };
 
 export type SurfaceDrawSet = SurfaceSelection & {
@@ -113,11 +135,16 @@ const createRasterSlot = (
       updated = false;
       return true;
     },
-    update(patches: readonly RasterSurface[], camera?: SceneCamera) {
-      imagery.update(patches, camera);
+    update(
+      patches: readonly RasterSurface[],
+      camera?: SceneCamera,
+      finer?: readonly RasterSurface[],
+    ) {
+      imagery.update(patches, camera, finer);
       updated = true;
       if (!camera) fallback = undefined;
     },
+    finishTransition: () => imagery.finishTransition(),
     images() {
       if (fallback && updated && imagery.work().operations === 0)
         fallback = undefined;
@@ -177,6 +204,23 @@ export const createSurfaceMember = (
   let demanded = new Map<string, TileId>();
   let progress = 0;
   let publishedProgress = -1;
+  let complete: readonly SurfacePatch[] = [];
+  let waitingForImagery = false;
+  const previews = new Map<string, SurfacePatch>();
+  const preview = (tile: TileId): SurfacePatch => {
+    const key = tileKey(tile);
+    const existing = previews.get(key);
+    if (existing) return existing;
+    const patch = tessellatePatch(options.frame, tile, {
+      segments: complete[0]?.segments ?? options.geometry?.segments,
+      // The interim mesh provides coverage without reporting invented terrain heights.
+      height: () => undefined,
+    });
+    previews.set(key, patch);
+    return patch;
+  };
+  const rasterPending = () =>
+    imagery.some((layer) => layer.work().operations > 0);
   const requests =
     source &&
     context.memory.admission.createOwner({
@@ -202,7 +246,7 @@ export const createSurfaceMember = (
   };
   const readSourceCut = (
     desired: readonly SurfaceNode[],
-  ): readonly SurfacePatch[] => {
+  ): readonly SurfacePatch[] | undefined => {
     demanded = new Map(desired.length ? [[rootKey, ROOT]] : []);
     for (const node of desired) demanded.set(tileKey(node.tile), node.tile);
     for (const [key, patch] of resident) {
@@ -225,11 +269,7 @@ export const createSurfaceMember = (
     requests?.want(missing);
 
     const ready = desired.map(({ tile }) => resident.get(tileKey(tile)));
-    if (ready.every((patch) => patch !== undefined)) return ready;
-    if (selection.drawn.length && covers(selection.drawn, desired))
-      return selection.drawn;
-    const root = resident.get(rootKey);
-    return root ? [root] : [];
+    return ready.every((patch) => patch !== undefined) ? ready : undefined;
   };
 
   return {
@@ -249,6 +289,9 @@ export const createSurfaceMember = (
       active = next;
       if (!active) {
         selection = EMPTY;
+        complete = [];
+        previews.clear();
+        waitingForImagery = false;
         rootError = 0;
         selectedFor = undefined;
         if (requests) readSourceCut([]);
@@ -261,7 +304,8 @@ export const createSurfaceMember = (
         !active ||
         (selectedFor === camera &&
           selectedFraction === qualityFraction &&
-          publishedProgress === progress)
+          publishedProgress === progress &&
+          (!waitingForImagery || rasterPending()))
       )
         return;
       selectedFor = camera;
@@ -273,23 +317,58 @@ export const createSurfaceMember = (
         maximumDataZoom: options.maximumDataZoom,
         maximumErrorCssPx: cutoff / Math.max(0.05, qualityFraction),
       };
-      let rasterCut: readonly SurfaceNode[];
       if (source) {
         const desired = selectSurfacePatches(options.frame, camera, {
           ...selectionOptions,
           patch: nodeFor,
         });
-        selection = { ...desired, drawn: readSourceCut(desired.drawn) };
-        rasterCut = desired.drawn;
+        const ready = readSourceCut(desired.drawn);
+        const descendants = indexCoverageDescendants(complete, ({ tile }) =>
+          tileAncestorKeys(tile),
+        );
+        const keepFiner =
+          imagery.length > 0 &&
+          desired.drawn.some(({ tile }) => descendants.has(tileKey(tile)));
+        const retained =
+          complete.length && desired.drawn.length && (!ready || keepFiner)
+            ? fallbackCoverage(
+                complete,
+                desired.drawn,
+                descendants,
+                options.maximumPatches ?? 4096,
+                (key) => resident.get(key) ?? geometry.get(key),
+                preview,
+              )
+            : undefined;
+        for (const layer of imagery)
+          layer.update(desired.drawn, camera, retained);
+        const pending = rasterPending();
+        waitingForImagery = keepFiner && pending;
+        let drawn: readonly SurfacePatch[];
+        if (retained && (!ready || waitingForImagery)) {
+          drawn = retained;
+          const usedPreviews = new Set(drawn.map(({ tile }) => tileKey(tile)));
+          for (const key of previews.keys())
+            if (!usedPreviews.has(key)) previews.delete(key);
+        } else {
+          previews.clear();
+          if (ready) {
+            complete = ready;
+            drawn = ready;
+            for (const layer of imagery) layer.finishTransition();
+          } else {
+            const root = resident.get(rootKey);
+            drawn = root ? [root] : [];
+          }
+        }
+        selection = { ...desired, drawn };
       } else {
         selection = selectSurfacePatches(options.frame, camera, {
           ...selectionOptions,
           patch: patchFor,
         });
-        rasterCut = selection.drawn;
+        for (const layer of imagery) layer.update(selection.drawn, camera);
       }
-      // The next terrain cut and its imagery can stream together.
-      for (const layer of imagery) layer.update(rasterCut, camera);
       if (source ? demanded.size > 0 : selection.drawn.length > 0) {
         const root = nodeFor(ROOT);
         rootError = projectedErrorCssPx(
@@ -306,7 +385,7 @@ export const createSurfaceMember = (
         ? {
             ...selection,
             rasterLayers: imagery.map((layer) => layer.images()),
-            rasterPending: imagery.some((layer) => layer.work().operations > 0),
+            rasterPending: rasterPending(),
           }
         : selection,
     governorInputs() {
@@ -352,6 +431,8 @@ export const createSurfaceMember = (
       active = false;
       camera = selectedFor = undefined;
       selection = EMPTY;
+      complete = [];
+      previews.clear();
       requests?.dispose();
       for (const layer of imagery) layer.dispose();
       resident.clear();

@@ -45,6 +45,10 @@ export const installGlobeNavigation = (options: Options) => {
       return undefined;
     },
   });
+  const visibleCamera = () => {
+    const presented = layer.presentedFrame()?.camera;
+    return presented?.projection === camera.projection ? presented : camera;
+  };
   const pointer = (event: MouseEvent): readonly [number, number] => {
     const rect = container.getBoundingClientRect();
     return [event.clientX - rect.left, event.clientY - rect.top];
@@ -89,7 +93,9 @@ export const installGlobeNavigation = (options: Options) => {
       event.button === 0 ? controller.beginPan : controller.beginOrbit;
     flight += 1;
     wheel = undefined;
-    drag = { id: event.pointerId, move: begin(camera, x, y) };
+    const start = visibleCamera();
+    update(start);
+    drag = { id: event.pointerId, move: begin(start, x, y) };
     container.setPointerCapture(event.pointerId);
     options.beginInteraction();
   });
@@ -116,7 +122,12 @@ export const installGlobeNavigation = (options: Options) => {
       flight += 1;
       const [x, y] = pointer(event);
       if (!wheel || wheel.x !== x || wheel.y !== y) {
-        wheel = { x, y, move: controller.beginZoom(camera, x, y), ratio: 0 };
+        wheel = {
+          x,
+          y,
+          move: controller.beginZoom(visibleCamera(), x, y),
+          ratio: 0,
+        };
       }
       const step =
         event.deltaMode === 1

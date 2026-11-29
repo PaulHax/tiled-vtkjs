@@ -1,6 +1,7 @@
 /** StreamedMember implementation for the constrained 3D Tiles profile. */
 
 import { copyCameraView, sameCameraView } from "../core/camera";
+import { indexCoverageDescendants } from "../core/coverage";
 import { scenePoint } from "../core/frames";
 import {
   cameraEye,
@@ -506,27 +507,8 @@ export const createTiles3dMember = (
     return result;
   };
 
-  /**
-   * Ids grouped under every ancestor prefix, so "the subtree under x" is one
-   * lookup instead of a prefix scan of the whole list.
-   */
-  const indexByAncestor = (ids: readonly string[]): Map<string, string[]> => {
-    const index = new Map<string, string[]>();
-    for (const id of ids) {
-      for (const ancestor of ancestorIds(id)) {
-        const bucket = index.get(ancestor);
-        if (bucket) bucket.push(id);
-        else index.set(ancestor, [id]);
-      }
-    }
-    return index;
-  };
-
-  // The desired set changes only with the selection that produced it, and the
-  // admitted set only when the adapter says so, so each index is rebuilt once
-  // per change rather than once per admission. Both are read many times per
-  // admission and once per blocked tile across a whole selection refresh, so
-  // scanning instead would cost O(tiles^2).
+  // Rebuild each index only when its cut changes. Admissions query both
+  // repeatedly while a parent and its ready descendants compete for space.
   let desiredIndex = new Map<string, string[]>();
   let desiredIndexOf: TilesetTraversalResult | null = null;
   let submittedIndex = new Map<string, string[]>();
@@ -535,7 +517,10 @@ export const createTiles3dMember = (
   const desiredDescendants = (id: string): readonly string[] => {
     if (!traversal) return [];
     if (desiredIndexOf !== traversal) {
-      desiredIndex = indexByAncestor(traversal.desiredTileIds);
+      desiredIndex = indexCoverageDescendants(
+        traversal.desiredTileIds,
+        ancestorIds,
+      );
       desiredIndexOf = traversal;
     }
     return desiredIndex.get(id) ?? [];
@@ -545,7 +530,10 @@ export const createTiles3dMember = (
   const replacedDescendants = (id: string): string[] => {
     const revision = adapter.submissionRevision();
     if (submittedIndexRevision !== revision) {
-      submittedIndex = indexByAncestor(adapter.submittedTileIds());
+      submittedIndex = indexCoverageDescendants(
+        adapter.submittedTileIds(),
+        ancestorIds,
+      );
       submittedIndexRevision = revision;
     }
     return [...(submittedIndex.get(id) ?? [])];
