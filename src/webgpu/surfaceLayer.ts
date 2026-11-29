@@ -2,9 +2,9 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
 import { indexCoverageDescendants } from "../core/coverage";
 import type { Vec3 } from "../core/geometry";
-import type { SceneFrame } from "../core/sceneFrame";
 import type { MemoryPool } from "../core/memoryPool";
 import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
+import { boxIntersectsPlanes } from "../core/orientedBox";
 import { RASTER_GRID_SIDE, type RasterImage } from "../core/rasterImagery";
 import type { FrameContext, RenderLayer } from "../core/renderLayer";
 import {
@@ -18,7 +18,12 @@ import {
   surfaceHeightAt,
   type SurfaceHit,
 } from "../core/surfacePicking";
-import { cameraRelativeOffset, viewRotationMatrix } from "../core/sceneCamera";
+import {
+  cameraRelativeOffset,
+  cullingPlanes,
+  viewRotationMatrix,
+} from "../core/sceneCamera";
+import type { SceneFrame } from "../core/sceneFrame";
 import type {
   Submission,
   SubmissionScheduler,
@@ -30,6 +35,7 @@ import {
   createRasterLayer,
   MAX_ENCODED_RASTER_PAGES,
   type RasterPageOptions,
+  type RasterPatchCells,
 } from "./rasterPage";
 import {
   MAX_RASTER_LAYERS,
@@ -173,6 +179,7 @@ export const createSurfaceLayer = (
   let images: readonly (readonly RasterImage[])[] = [];
   let targets: readonly (readonly TileId[])[] = [];
   let presented: SurfacePresentation | null = null;
+  let visiblePrevious: readonly SurfaceEntry[] = [];
   let footprints = prepareFootprints([]);
   let clipLayout:
     | {
@@ -264,6 +271,7 @@ export const createSurfaceLayer = (
   const release = () => {
     mapper.setDrawState(null);
     presented = null;
+    visiblePrevious = [];
     clipStorage.release();
     seamStorage.release();
     uploadedClips = undefined;
@@ -412,7 +420,7 @@ export const createSurfaceLayer = (
         uploadedClips,
       );
     },
-    prepare() {
+    prepare({ camera }) {
       const device = options.device();
       if (!wanted.length) {
         release();
@@ -438,18 +446,19 @@ export const createSurfaceLayer = (
       }
       activePage ??= allocatePage(device);
       if (!activePage) return;
-      const patches = wanted.map(({ patch }) => patch.tile);
-      rasterPages.forEach((raster, index) =>
-        raster.prepare(
-          device,
-          images[index] ?? [],
-          patches,
-          targets[index] ?? [],
-        ),
+      const previous = presented?.entries ?? [];
+      const planes =
+        presented?.camera === camera ? undefined : cullingPlanes(camera);
+      visiblePrevious = planes
+        ? previous.filter(({ patch }) =>
+            boxIntersectsPlanes(patch.bounds, planes),
+          )
+        : previous;
+      const visibleTiles = new Set(
+        visiblePrevious.map(({ patch }) => tileKey(patch.tile)),
       );
-
       const ids = new Set(wanted.map((entry) => entry.id));
-      swaps = coverageSwaps(presented?.entries ?? [], wanted, ids);
+      swaps = coverageSwaps(visiblePrevious, wanted, ids);
       const protectedIds = new Set(
         swaps.flatMap(({ before }) => before.map(({ id }) => id)),
       );
@@ -459,30 +468,42 @@ export const createSurfaceLayer = (
         ids.size + protectedIds.size > options.capacity;
       if (needsReplacementPage) {
         replacementPage ??= allocatePage(device, activePage.lease);
-        if (replacementPage) {
-          evictUnwanted(replacementPage, (id) => ids.has(id));
-          for (const entry of wanted) stage(replacementPage, entry);
-          return;
-        }
       } else if (replacementPage) {
         releasePage(replacementPage);
         replacementPage = undefined;
       }
-
-      const page = activePage;
-      evictUnwanted(page, (id) => ids.has(id) || protectedIds.has(id));
-      const replacements = new Set(
-        swaps.flatMap(({ after }) => after.map(({ id }) => id)),
-      );
-      for (const entry of wanted) {
-        if (!replacements.has(entry.id)) stage(page, entry);
-      }
-      for (const { after } of swaps) {
-        const missing = after.filter(({ id }) => !page.residents.has(id));
-        if (missing.length <= page.free.length) {
-          for (const entry of after) stage(page, entry);
+      if (replacementPage) {
+        evictUnwanted(replacementPage, (id) => ids.has(id));
+        for (const entry of wanted) stage(replacementPage, entry);
+      } else {
+        const page = activePage;
+        evictUnwanted(page, (id) => ids.has(id) || protectedIds.has(id));
+        const replacements = new Set(
+          swaps.flatMap(({ after }) => after.map(({ id }) => id)),
+        );
+        for (const { after } of swaps) {
+          const missing = after.filter(({ id }) => !page.residents.has(id));
+          if (missing.length <= page.free.length) {
+            for (const entry of after) stage(page, entry);
+          }
+        }
+        for (const entry of wanted) {
+          if (!replacements.has(entry.id)) stage(page, entry);
         }
       }
+
+      // Admit geometry coverage before imagery so the next view can use
+      // its resident textures even when new raster uploads need another frame.
+      const patches = wanted.map(({ patch }) => patch.tile);
+      rasterPages.forEach((raster, index) =>
+        raster.prepare(
+          device,
+          images[index] ?? [],
+          patches,
+          targets[index] ?? [],
+          visibleTiles,
+        ),
+      );
     },
     commit(context) {
       if (!activePage) return;
@@ -505,7 +526,7 @@ export const createSurfaceLayer = (
           swaps = [];
           releasePage(previous);
         } else {
-          drawEntries = presented?.entries ?? [];
+          drawEntries = visiblePrevious;
         }
       }
       const page = activePage;
@@ -532,9 +553,7 @@ export const createSurfaceLayer = (
       ) {
         for (const raster of rasterPages) raster.retireUnused();
       }
-      const bindings = rasterPages.map(
-        () => [] as { image: RasterImage; cell: TileId }[],
-      );
+      const bindings = rasterPages.map(() => [] as RasterPatchCells[]);
       for (const entry of [
         ...drawEntries.filter(({ id }) => !pendingReplacement.has(id)),
         ...stillVisible,
@@ -542,6 +561,7 @@ export const createSurfaceLayer = (
         const resident = page.residents.get(entry.id);
         if (!resident?.uploaded) continue;
         const patch = resident.uploaded;
+        const patchKey = tileKey(patch.tile);
         const base = (drawn.length * PATCH_RECORD_BYTES) / 4;
         floats.set(cameraRelativeOffset(patch.origin, camera.eye), base);
         floats.set(entry.colorA, base + 4);
@@ -551,13 +571,14 @@ export const createSurfaceLayer = (
         words[base + 16] = resident.slot * vertices;
         let coarsest: TileId | undefined;
         rasterPages.forEach((raster, index) => {
+          const cells: RasterPatchCells["cells"][number][] = [];
           const rasterOffset = base + 20 + index * RASTER_GRID_SIDE ** 2 * 4;
           for (let row = 0; row < RASTER_GRID_SIDE; row += 1) {
             for (let column = 0; column < RASTER_GRID_SIDE; column += 1) {
               const sample = raster.sample(patch.tile, column, row);
               const cell = rasterOffset + (row * RASTER_GRID_SIDE + column) * 4;
               if (sample) {
-                bindings[index]!.push(sample);
+                cells.push(sample);
                 floats[cell] = sample.u;
                 floats[cell + 1] = sample.v;
                 floats[cell + 2] = sample.scale;
@@ -569,6 +590,7 @@ export const createSurfaceLayer = (
               }
             }
           }
+          if (cells.length) bindings[index]!.push({ patch: patchKey, cells });
         });
         drawn.push({
           ...entry,

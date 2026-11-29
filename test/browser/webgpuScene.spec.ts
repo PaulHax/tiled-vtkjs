@@ -1129,7 +1129,7 @@ describe("WebGPU decoded terrain", () => {
     const page = await browser.newPage({
       viewport: { width: 565, height: 850 },
     });
-    const readFrames = await captureWebGpuFramePixels(page, [
+    const { read: readFrames } = await captureWebGpuFramePixels(page, [
       { x: 484, y: 300 },
     ]);
     let holdOverview = false;
@@ -2683,7 +2683,7 @@ describe("WebGPU surface coverage", () => {
     const page = await browser.newPage({
       viewport: { width: 640, height: 480 },
     });
-    const readFrames = await captureWebGpuFramePixels(page, [
+    const { read: readFrames } = await captureWebGpuFramePixels(page, [
       { x: 150, y: 120 },
       { x: 400, y: 120 },
     ]);
@@ -2720,6 +2720,139 @@ describe("WebGPU surface coverage", () => {
         expect([west, revisedWest]).toContainEqual(pixels[0]);
       }
     } finally {
+      await page.close();
+    }
+  });
+
+  it("keeps overlapping imagery through a full-atlas pan and reversal", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const { read, waitFor } = await captureWebGpuFramePixels(page, [
+      { x: 160, y: 120 },
+      { x: 480, y: 120 },
+      { x: 160, y: 360 },
+      { x: 480, y: 360 },
+    ]);
+    const coarse = [24, 54, 91] as const;
+    const initial = [
+      [184, 46, 56],
+      [200, 113, 29],
+      [125, 46, 171],
+      [29, 165, 64],
+    ] as const;
+    const ready = [216, 174, 26] as const;
+    const delayed = [41, 140, 211] as const;
+    const ancestor = [187, 67, 134] as const;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    try {
+      const makeTile = ([r, g, b]: Rgb) =>
+        sharp({
+          create: {
+            width: 128,
+            height: 128,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer();
+      const [world, nw, ne, sw, se, nextReady, nextDelayed, parent] =
+        await Promise.all(
+          [coarse, ...initial, ready, delayed, ancestor].map(makeTile),
+        );
+      const north = 8191;
+      const south = 8192;
+      const west = 8191;
+      const east = 8192;
+      const before = new Map([
+        [`${west}/${north}`, nw!],
+        [`${east}/${north}`, ne!],
+        [`${west}/${south}`, sw!],
+        [`${east}/${south}`, se!],
+      ]);
+      let missingRequested = false;
+      await page.route("**/webgpu-fixtures/imagery/*.png?**", async (route) => {
+        const url = new URL(route.request().url());
+        const z = Number(url.pathname.split("/").at(-1)?.split(".")[0]);
+        const x = Number(url.searchParams.get("x"));
+        const y = Number(url.searchParams.get("y"));
+        let body = world!;
+        if (z === 14) {
+          if (x === east + 1 && y === south + 1) {
+            missingRequested = true;
+            await route.fulfill({ status: 404 });
+            return;
+          }
+          if (x === east && y === south + 1) {
+            await held;
+            body = nextDelayed!;
+          } else if (x === east + 1 && y === south) {
+            body = nextReady!;
+          } else {
+            body = before.get(`${x}/${y}`) ?? world!;
+          }
+        } else if (z === 13 && x === east / 2 && y === south / 2) {
+          body = parent!;
+        }
+        await route.fulfill({ body, contentType: "image/png" });
+      });
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=raster&navigation=1&lon=0&lat=0&alt=2400&rasterZoom=14&geometryZoom=14&rasterCapacity=5&dataError=10&uploadSlice=65536`,
+      );
+      await page.getByText("Imagery z14", { exact: true }).waitFor();
+      await waitFor(initial);
+
+      const after = async (start: number, previous: readonly Rgb[]) => {
+        const captures = (await read()).slice(start);
+        const firstChange = captures.findIndex(
+          ({ pixels }) => JSON.stringify(pixels) !== JSON.stringify(previous),
+        );
+        expect(firstChange).toBeGreaterThanOrEqual(0);
+        return captures.slice(firstChange);
+      };
+
+      const panStart = (await read()).length;
+      await page.mouse.move(555, 450);
+      await page.mouse.down();
+      // Move by one z14 tile diagonally. Only the original southeast tile
+      // remains on screen, now at the upper left.
+      await page.mouse.move(131, 26);
+      const withFallback = [initial[3], ready, ancestor, ancestor];
+      await waitFor(withFallback);
+      expect(missingRequested).toBe(true);
+
+      for (const { pixels } of await after(panStart, initial)) {
+        expect(pixels[0]).toEqual(initial[3]);
+        expect([coarse, ancestor, ready]).toContainEqual(pixels[1]);
+        expect([coarse, ancestor]).toContainEqual(pixels[2]);
+        expect([coarse, ancestor]).toContainEqual(pixels[3]);
+      }
+
+      const releaseStart = (await read()).length;
+      const complete = [initial[3], ready, delayed, ancestor];
+      release();
+      await waitFor(complete);
+      for (const { pixels } of (await read()).slice(releaseStart)) {
+        expect(pixels[0]).toEqual(initial[3]);
+        expect(pixels[1]).toEqual(ready);
+        expect([ancestor, delayed]).toContainEqual(pixels[2]);
+        expect(pixels[3]).toEqual(ancestor);
+      }
+
+      const reverse = (await read()).length;
+      await page.mouse.move(555, 450);
+      await waitFor(initial);
+      await page.mouse.up();
+      for (const { pixels } of await after(reverse, complete)) {
+        expect(pixels[3]).toEqual(initial[3]);
+        for (let i = 0; i < 3; i++) {
+          expect([coarse, initial[i]]).toContainEqual(pixels[i]);
+        }
+      }
+    } finally {
+      release();
       await page.close();
     }
   });
