@@ -9,6 +9,7 @@ import type { TileContentAdapterFactory } from "tiled-vtkjs/tiles3d/vtk";
 import {
   WGS84_A,
   cameraRight,
+  createSceneFrame,
   createSceneHost,
   createSurfaceLayer,
   createSurfaceMember,
@@ -61,14 +62,16 @@ const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
 const showSite = scenario === "site";
-const showRaster = scenario === "raster" || showSite;
-const rasterNavigation = showRaster && params.get("navigation") === "1";
+const showPresidio = scenario === "presidio";
+const showRaster = scenario === "raster" || showSite || showPresidio;
+const rasterNavigation =
+  showPresidio || (showRaster && params.get("navigation") === "1");
 const showMesh = scenario === "mesh" || showSite;
 const showPoints = scenario === "points" || showSite;
 const showSourceOver = scenario === "source-over";
 const showSplats =
   scenario === "splats" || (showSite && params.get("splats") === "1");
-const showTerrain = scenario === "terrain" || showSite;
+const showTerrain = scenario === "terrain" || showSite || showPresidio;
 const showClearance = showTerrain && params.get("dem") === "clearance";
 const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
 const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
@@ -76,9 +79,12 @@ const showTerrainClip = showTerrain && params.get("clip") === "1";
 const terrainNavigation =
   showSite || (showTerrain && params.get("navigation") === "1");
 const showOverlay = showSite || (showRaster && params.get("overlay") === "1");
-const rasterZoom = Number(params.get("rasterZoom") ?? 1);
-const rasterTileSize = 128;
-const rasterCapacity = Number(params.get("rasterCapacity") ?? 16);
+const rasterZoom = Number(params.get("rasterZoom") ?? (showPresidio ? 14 : 1));
+const rasterTileSize = showPresidio ? 256 : 128;
+const rasterCapacity = Number(
+  params.get("rasterCapacity") ?? (showPresidio ? 64 : 16),
+);
+const presidioData = "/presidio-data";
 const rasterFixture = "../webgpu-fixtures/imagery";
 const rasterSource = (path: string): RasterSource => ({
   template: `${rasterFixture}/${path}`,
@@ -89,17 +95,27 @@ const rasterSource = (path: string): RasterSource => ({
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
 const rasterProtocol = params.get("rasterProtocol");
-const baseImagery: RasterSource = {
-  ...rasterSource(
-    rasterProtocol === "wms"
-      ? "wms?SERVICE=WMS&REQUEST=GetMap&CRS=EPSG:3857&LAYERS=base&WIDTH=128&HEIGHT=128&FORMAT=image/png&BBOX={bbox-epsg-3857}"
-      : rasterProtocol === "wmts"
-        ? "wmts?SERVICE=WMTS&REQUEST=GetTile&TileMatrix={TileMatrix}&TileCol={TileCol}&TileRow={TileRow}"
-        : "{z}.png?x={x}&y={y}",
-  ),
-  ...(rasterProtocol === "wmts" ? { matrixPrefix: "WebMercatorQuad:" } : {}),
-  ...(rasterProtocol === "tms" ? { scheme: "tms" } : {}),
-};
+const baseImagery: RasterSource = showPresidio
+  ? {
+      template: `${presidioData}/imagery/{z}/{x}/{y}.jpg`,
+      tileSize: rasterTileSize,
+      maxZoom: rasterZoom,
+      maximumTiles: rasterCapacity,
+      levelRule: "nearest",
+    }
+  : {
+      ...rasterSource(
+        rasterProtocol === "wms"
+          ? "wms?SERVICE=WMS&REQUEST=GetMap&CRS=EPSG:3857&LAYERS=base&WIDTH=128&HEIGHT=128&FORMAT=image/png&BBOX={bbox-epsg-3857}"
+          : rasterProtocol === "wmts"
+            ? "wmts?SERVICE=WMTS&REQUEST=GetTile&TileMatrix={TileMatrix}&TileCol={TileCol}&TileRow={TileRow}"
+            : "{z}.png?x={x}&y={y}",
+      ),
+      ...(rasterProtocol === "wmts"
+        ? { matrixPrefix: "WebMercatorQuad:" }
+        : {}),
+      ...(rasterProtocol === "tms" ? { scheme: "tms" } : {}),
+    };
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
@@ -125,7 +141,11 @@ const fetchGeoid = async (url: string) => {
     throw new Error(`Geoid grid returned HTTP ${response.status}`);
   return decodeGeoidGrid(await response.arrayBuffer());
 };
-const geoidUrl = showTerrain ? params.get("geoid") : null;
+const geoidUrl = showPresidio
+  ? `${presidioData}/egm96-15.pgm`
+  : showTerrain
+    ? params.get("geoid")
+    : null;
 const geoid = geoidUrl
   ? await fetchGeoid(geoidUrl).catch((error: unknown) => {
       reportError(error);
@@ -166,13 +186,15 @@ const surfaceLayerOptions = {
   segments: SEGMENTS,
   capacity: coverageTransition
     ? Number(params.get("slots") ?? 5)
-    : scenario === "budget" || sharedMemory
-      ? 4
-      : streamedSurface || showRaster
-        ? 5
-        : showTerrain
-          ? 16
-          : 1024,
+    : showPresidio
+      ? 256
+      : scenario === "budget" || sharedMemory
+        ? 4
+        : streamedSurface || showRaster
+          ? 5
+          : showTerrain
+            ? 16
+            : 1024,
   stitchLodEdges: showTerrain,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
   rasterLayers: showRaster
@@ -412,7 +434,12 @@ if (
   });
 }
 
-const frame = sceneFrame();
+const presidio = geodeticFromDegrees(-122.473, 37.803, 32.39);
+const frame = showPresidio ? createSceneFrame(presidio) : sceneFrame();
+if (showPresidio) {
+  container.classList.add("presidio");
+  document.querySelector<HTMLElement>("#presidio-credits")!.hidden = false;
+}
 const sourceOver = showSourceOver ? setupSourceOver() : undefined;
 const assetSite =
   showMesh && params.has("meshLon") && params.has("meshLat")
@@ -665,13 +692,13 @@ if (assetCamera) {
     output.hidden = false;
   });
 }
-const terrainZoom = showBathymetry ? 10 : 16;
+const terrainZoom = showPresidio ? 14 : showBathymetry ? 10 : 16;
 let mixedTerrainEntries: SurfaceEntry[] = [];
 const clipTerrainButton =
   document.querySelector<HTMLButtonElement>("#clip-terrain")!;
 let clipTerrain = false;
 const terrainCamera =
-  showTerrain && !showSite
+  showTerrain && !showSite && !showPresidio
     ? (() => {
         if (showBathymetry) {
           const { longitude, latitude } = frame.origin;
@@ -784,9 +811,36 @@ const globe = () =>
     Number(params.get("lat") ?? 37.7749),
     Number(params.get("alt") ?? 2e7),
   );
-const rasterCamera = showRaster
-  ? { ...globe(), devicePixelRatio: window.devicePixelRatio }
-  : undefined;
+const presidioCamera = (): SceneCamera => {
+  const viewportCssPx = [
+    container.clientWidth,
+    container.clientHeight,
+  ] as const;
+  const distance =
+    (viewportCssPx[1] *
+      1.5 *
+      2 *
+      Math.PI *
+      WGS84_A *
+      Math.cos(presidio.latitude)) /
+    (512 * 2 ** 13.25);
+  const pitch = (40 * Math.PI) / 180;
+  return lookAt(
+    [0, -distance * Math.sin(pitch), distance * Math.cos(pitch)],
+    [0, 0, 0],
+    [0, 1, 0],
+    {
+      viewportCssPx,
+      verticalFov: 2 * Math.atan(1 / 3),
+      devicePixelRatio: window.devicePixelRatio,
+    },
+  );
+};
+const rasterCamera = showPresidio
+  ? presidioCamera()
+  : showRaster
+    ? { ...globe(), devicePixelRatio: window.devicePixelRatio }
+    : undefined;
 const navigation =
   showNavigation ||
   rasterNavigation ||
@@ -895,8 +949,12 @@ const surface = manualSurface
       rendererBytes: layer.capacityBytes(),
       ...(showRaster
         ? {
-            maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
-            maximumErrorCssPx: 0.01,
+            ...(showPresidio
+              ? {}
+              : {
+                  maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
+                  maximumErrorCssPx: 0.01,
+                }),
             rasterLayers: showOverlay
               ? [baseImagery, rasterSource("overlay.png")]
               : [baseImagery],
@@ -907,20 +965,24 @@ const surface = manualSurface
         : {}),
       ...(showTerrain
         ? {
-            maximumZoom: terrainZoom,
+            maximumZoom: showPresidio ? terrainZoom + 2 : terrainZoom,
             maximumDataZoom: terrainZoom,
             ...(showBathymetry ? { maximumErrorCssPx: 0.01 } : {}),
             source: createTerrainSurfaceSource(frame, {
-              template: `../webgpu-fixtures/terrain/${params.get("dem") ?? "ridge"}.png?z={z}&x={x}&y={y}`,
-              tileSize: 64,
+              template: showPresidio
+                ? `${presidioData}/terrain/{z}/{x}/{y}.png`
+                : `../webgpu-fixtures/terrain/${params.get("dem") ?? "ridge"}.png?z={z}&x={x}&y={y}`,
+              tileSize: showPresidio ? 256 : 64,
               encoding:
                 params.get("dem") === "rgb" ? "terrain-rgb" : "terrarium",
               maxZoom: terrainZoom,
               minimumHeight:
-                (showBathymetry ? -300 : 0) + (geoid?.minimumOffset ?? 0),
+                (showPresidio ? -350 : showBathymetry ? -300 : 0) +
+                (geoid?.minimumOffset ?? 0),
               maximumHeight:
-                (showClearance ? 80 : 50) + (geoid?.maximumOffset ?? 0),
-              finestError: 2,
+                (showPresidio ? 400 : showClearance ? 80 : 50) +
+                (geoid?.maximumOffset ?? 0),
+              finestError: showPresidio ? 3 : 2,
               exaggeration: {
                 scale: Number(params.get("exaggeration") ?? 1),
                 relativeHeight: 0,
@@ -1236,7 +1298,12 @@ const paint = () => {
         const zooms = entries.flatMap(({ rasterTile }) =>
           rasterTile ? [rasterTile.z] : [],
         );
-        if (zooms.length) {
+        if (showPresidio) {
+          status.value = zooms.length
+            ? `Presidio imagery z${Math.max(...zooms)}`
+            : "Loading Presidio";
+          status.hidden = false;
+        } else if (zooms.length) {
           const loading = selection?.rasterPending || result.uploadsPending;
           status.value = `Imagery z${Math.min(...zooms)}${loading ? " loading" : ""}`;
           status.hidden = false;

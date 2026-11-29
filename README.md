@@ -537,6 +537,19 @@ at its ESM package directory:
 VTK_JS_DIR=/path/to/vtk-js/dist/esm npm run example
 ```
 
+To run the Presidio WebGPU example with a local tile corpus, set
+`TILED_VTKJS_PRESIDIO_DATA` to a directory containing 256-pixel XYZ imagery
+at `imagery/{z}/{x}/{y}.jpg`, Terrarium elevation at
+`terrain/{z}/{x}/{y}.png`, and the GeographicLib grid `egm96-15.pgm`.
+
+```sh
+TILED_VTKJS_PRESIDIO_DATA=/path/to/presidio-data npm run example
+```
+
+Open `/webgpu/index.html?scenario=presidio`. The app displays the source
+credits. The dataset is supplied separately from the example.
+
+
 A `?place=` query parameter opens the mesh and combined examples on a named
 place. A `?url=` query parameter loads a cloud on startup in either point-cloud
 example. On the

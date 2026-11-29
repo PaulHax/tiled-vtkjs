@@ -1124,6 +1124,77 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it("opens the Presidio preset with imagery, corrected terrain, and data credits", async () => {
+    const page = await browser.newPage({
+      viewport: { width: 960, height: 720 },
+    });
+    try {
+      const [imagery, terrain] = await Promise.all([
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: { r: 32, g: 160, b: 70 },
+          },
+        })
+          .jpeg()
+          .toBuffer(),
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: { r: 128, g: 64, b: 0 },
+          },
+        })
+          .png()
+          .toBuffer(),
+      ]);
+      const geoid = Buffer.concat([
+        Buffer.from("P5\n# Offset -32\n# Scale 1\n4 3\n65535\n"),
+        Buffer.alloc(24),
+      ]);
+      await page.route("**/presidio-data/imagery/**", (route) =>
+        route.fulfill({ body: imagery, contentType: "image/jpeg" }),
+      );
+      await page.route("**/presidio-data/terrain/**", (route) =>
+        route.fulfill({ body: terrain, contentType: "image/png" }),
+      );
+      await page.route("**/presidio-data/egm96-15.pgm", (route) =>
+        route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
+      );
+      await page.goto(`${server.origin}/webgpu/index.html?scenario=presidio`);
+      await page.getByText(/^Presidio imagery z1[34]$/).waitFor();
+      await page
+        .getByRole("link", { name: "USGS National Geospatial Program" })
+        .waitFor();
+      await page.waitForFunction(() => {
+        const viewer = document.querySelector("#viewer")!;
+        const { x, y, width, height } = viewer.getBoundingClientRect();
+        viewer.dispatchEvent(
+          new MouseEvent("click", {
+            clientX: x + width / 2,
+            clientY: y + height / 2,
+          }),
+        );
+        const hit = document.querySelector("#hit")!.textContent;
+        const elevation = Number(hit?.match(/^Ground (-?\d+\.\d+) m$/)?.[1]);
+        return elevation > 31 && elevation < 33;
+      });
+      const canvas = page.locator("#viewer canvas");
+      const bounds = await canvas.boundingBox();
+      expect(bounds?.width).toBe(960);
+      expect(bounds?.height).toBe(720);
+      const [r, g, b] = rgb(await pixels(page), 480, 360);
+      expect(g).toBeGreaterThan(120);
+      expect(r).toBeLessThan(50);
+      expect(b).toBeLessThan(100);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("converts orthometric DEM samples before drawing and picking terrain", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

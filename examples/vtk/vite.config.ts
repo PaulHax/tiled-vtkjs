@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,11 +106,51 @@ const cityProxyRequests: Connect.NextHandleFunction = (
   next();
 };
 
+const presidioData = process.env.TILED_VTKJS_PRESIDIO_DATA;
+const servePresidio: Connect.NextHandleFunction = (request, response, next) => {
+  if (!presidioData || (request.method !== "GET" && request.method !== "HEAD"))
+    return next();
+  const path = request.url?.split("?")[0] ?? "";
+  if (
+    !/^\/(?:egm96-15\.pgm|imagery\/\d+\/\d+\/\d+\.jpg|terrain\/\d+\/\d+\/\d+\.png)$/.test(
+      path,
+    )
+  )
+    return next();
+  void readFile(resolve(presidioData, "." + path)).then(
+    (data) => {
+      response.setHeader(
+        "Content-Type",
+        path.endsWith(".jpg")
+          ? "image/jpeg"
+          : path.endsWith(".png")
+            ? "image/png"
+            : "application/octet-stream",
+      );
+      response.end(request.method === "HEAD" ? undefined : data);
+    },
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") return next(error);
+      response.statusCode = 404;
+      response.end();
+    },
+  );
+};
+
 export default defineConfig({
   root: exampleRoot,
   server: { proxy: cityProxy },
   preview: { proxy: cityProxy },
   plugins: [
+    {
+      name: "presidio-demo-data",
+      configureServer(server) {
+        server.middlewares.use("/presidio-data", servePresidio);
+      },
+      configurePreviewServer(server) {
+        server.middlewares.use("/presidio-data", servePresidio);
+      },
+    },
     {
       name: "gaussian-city-read-only-proxy",
       configureServer(server) {
