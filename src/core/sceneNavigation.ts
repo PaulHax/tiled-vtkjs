@@ -463,16 +463,9 @@ export const createSceneNavigation = ({
       const approach = Math.max(0.001, dot(axis, sceneUp(frame, pivot)));
       const minimumDistance = Math.min(distance, clearance / approach);
       const at = (d: number) => add(pivot, scale(axis, d));
-      const pose = (eye: Vec3): SceneCamera => ({
-        ...camera,
-        eye,
-        ...levelAboutRay(
-          camera.forward,
-          camera.up,
-          sceneUp(frame, eye),
-          scale(axis, -1),
-        ),
-      });
+      // Dolly along the frozen grab ray. Re-levelling at each eye
+      // position twists the image around an off-centre ray at globe scale.
+      const pose = (eye: Vec3): SceneCamera => ({ ...camera, eye });
       return (logDistanceRatio) => {
         if (!Number.isFinite(logDistanceRatio) || logDistanceRatio === 0)
           return camera;

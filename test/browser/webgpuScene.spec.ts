@@ -2303,6 +2303,38 @@ describe("WebGPU globe navigation", () => {
     }
   });
 
+  it("keeps the local image heading through an off-center globe zoom", async () => {
+    const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
+    try {
+      const frame = await settled(page);
+      const canvas = page.locator("#viewer canvas");
+      const ground = async (x: number) => {
+        await canvas.click({ position: { x, y: 278 } });
+        const text = await page.locator("#hit").textContent();
+        const match = text?.match(/^Ground (-?[0-9.]+), (-?[0-9.]+)/);
+        expect(match).toBeTruthy();
+        return [Number(match![1]), Number(match![2])] as const;
+      };
+      const heading = async () => {
+        const left = await ground(391);
+        const right = await ground(399);
+        return Math.atan2(
+          right[0] - left[0],
+          (right[1] - left[1]) *
+            Math.cos(((right[0] + left[0]) * Math.PI) / 360),
+        );
+      };
+      const before = await heading();
+      await page.mouse.move(395, 278);
+      await page.mouse.wheel(0, -850);
+      await settled(page, frame);
+      const after = await heading();
+      expect(Math.abs(((after - before) * 180) / Math.PI)).toBeLessThan(1.5);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("zooms from orbit to a centimeter above ground and back", async () => {
     const page = await open("scenario=navigation&lon=0&lat=0&alt=20000000");
     try {
