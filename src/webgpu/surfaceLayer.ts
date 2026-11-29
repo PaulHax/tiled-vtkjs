@@ -479,9 +479,6 @@ export const createSurfaceLayer = (
       if (!activePage) return;
       const { camera } = context;
       const rasterReady = rasterPages.every((raster) => raster.ready());
-      if (rasterReady) {
-        for (const raster of rasterPages) raster.retireUnused();
-      }
       const replacingFineCoverage = swaps.some(({ coarsening }) => coarsening);
       let drawEntries = wanted;
       if (replacementPage) {
@@ -514,6 +511,16 @@ export const createSurfaceLayer = (
           continue;
         stillVisible.push(...before);
         for (const { id } of after) pendingReplacement.add(id);
+      }
+      // Old geometry may still sample a coarser image that the new cut
+      // can dispense with. Retire that image only with the geometry handoff.
+      if (
+        rasterReady &&
+        !replacementPage &&
+        !pendingReplacement.size &&
+        wanted.every((entry) => geometryReady(page, entry))
+      ) {
+        for (const raster of rasterPages) raster.retireUnused();
       }
       for (const entry of [
         ...drawEntries.filter(({ id }) => !pendingReplacement.has(id)),

@@ -7,7 +7,7 @@ import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
 import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfacePatch } from "./surfacePatch";
 import type { SceneStreamedMemberContext } from "./streamedMember";
-import { tileKey, tileParent, type TileId } from "./webMercator";
+import { tileContains, tileKey, tileParent, type TileId } from "./webMercator";
 
 export type RasterSource = {
   readonly template: string;
@@ -120,6 +120,7 @@ export const createRasterImagery = (
   let demanded = new Map<string, TileId>();
   let snapshot: readonly RasterImage[] = [];
   let retained = new Map<string, RasterImage>();
+  let targetTiles: readonly TileId[] = [];
   let retaining = false;
   let progress = 0;
   const publish = () => {
@@ -127,15 +128,22 @@ export const createRasterImagery = (
     const add = (key: string, image: RasterImage | undefined) => {
       if (image && images.size < capacity) images.set(key, image);
     };
-    if (retaining) {
-      // Preserve a base image for the surrounding terrain and the old detail
-      // above it before spending the remaining slots on incoming tiles.
-      for (const [key, tile] of demanded)
-        if (tile.z === minZoom) add(key, active.get(key));
-      for (const [key, image] of retained) add(key, image);
+    for (const [key, tile] of demanded)
+      if (tile.z === minZoom) add(key, active.get(key));
+
+    const missing = targetTiles.filter((tile) => !active.has(tileKey(tile)));
+    for (const [key, image] of retained) {
+      // A ready target in another part of the view cannot replace this image.
+      if (
+        retaining ||
+        missing.some(
+          (tile) =>
+            tileContains(tile, image.tile) || tileContains(image.tile, tile),
+        )
+      )
+        add(key, image);
     }
     for (const key of demanded.keys()) add(key, active.get(key));
-    for (const [key, image] of retained) add(key, image);
     snapshot = [...images.values()];
   };
 
@@ -206,13 +214,9 @@ export const createRasterImagery = (
       camera?: SceneCamera,
       finer: readonly RasterSurface[] = [],
     ) {
-      if (finer.length) {
-        retainVisible(finer);
-        retaining = true;
-      } else {
-        retaining = false;
-        retained.clear();
-      }
+      retaining = finer.length > 0;
+      if (camera) retainVisible(retaining ? finer : patches);
+      else retained.clear();
       const visible = new Map<string, { tile: TileId; distance: number }>();
       if (camera) {
         const cssTexelSize =
@@ -285,12 +289,15 @@ export const createRasterImagery = (
         });
       }
       for (const { tile } of targets) add(tile);
+      targetTiles = targets
+        .map(({ tile }) => tile)
+        .filter((tile) => demanded.has(tileKey(tile)));
       for (const { tile } of targets) {
         if (demanded.size >= capacity) break;
         let parent = tileParent(tile);
         while (parent && parent.z > minZoom) {
           const key = tileKey(parent);
-          if (active.has(key)) {
+          if (active.has(key) || warm.has(key)) {
             add(parent);
             break;
           }
@@ -319,7 +326,6 @@ export const createRasterImagery = (
     finishTransition() {
       if (!retaining) return;
       retaining = false;
-      retained.clear();
       publish();
     },
     images: () => snapshot,
@@ -335,6 +341,7 @@ export const createRasterImagery = (
       requests.dispose();
       snapshot = [];
       retained.clear();
+      targetTiles = [];
       demanded.clear();
       active.clear();
       warm.clear();

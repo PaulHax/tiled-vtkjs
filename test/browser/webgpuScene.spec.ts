@@ -1129,6 +1129,11 @@ describe("WebGPU decoded terrain", () => {
       viewport: { width: 565, height: 850 },
     });
     let holdOverview = false;
+    let holdTerrain = false;
+    let releaseTerrain!: () => void;
+    const terrainHeld = new Promise<void>((resolve) => {
+      releaseTerrain = resolve;
+    });
     let releaseOverview!: () => void;
     let overviewRequested!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -1199,9 +1204,10 @@ describe("WebGPU decoded terrain", () => {
         }
         return route.fulfill({ body: overview, contentType: "image/jpeg" });
       });
-      await page.route("**/presidio-data/terrain/**", (route) =>
-        route.fulfill({ body: terrain, contentType: "image/png" }),
-      );
+      await page.route("**/presidio-data/terrain/**", async (route) => {
+        if (holdTerrain) await terrainHeld;
+        await route.fulfill({ body: terrain, contentType: "image/png" });
+      });
       await page.route("**/presidio-data/egm96-15.pgm", (route) =>
         route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
       );
@@ -1254,6 +1260,28 @@ describe("WebGPU decoded terrain", () => {
       expect(oldRed).toBeLessThan(50);
       expect(oldBlue).toBeLessThan(100);
       expect(rgb(stillDetailed, 40, 430)[2]).toBeGreaterThan(150);
+      // Reverse around an anchor close to the edge of the overlap. Some of
+      // the newly selected patches need data, but the anchor is already drawn.
+      const zoomAnchor = 484;
+      expect(rgb(stillDetailed, zoomAnchor, 300)[1]).toBeGreaterThan(120);
+      holdTerrain = true;
+      await page.mouse.move(zoomAnchor, 300);
+      let last = await settled(page);
+      for (const step of [-475, -475, -475]) {
+        await page.mouse.wheel(0, step);
+        last = await settled(page, last);
+        const [red, green, blue] = rgb(await pixels(page), zoomAnchor, 300);
+        expect(green).toBeGreaterThan(120);
+        expect(red).toBeLessThan(50);
+        expect(blue).toBeLessThan(100);
+      }
+      for (const step of [475, 475, 475]) {
+        await page.mouse.wheel(0, step);
+        last = await settled(page, last);
+        expect(rgb(await pixels(page), zoomAnchor, 300)[2]).toBeLessThan(100);
+      }
+      holdTerrain = false;
+      releaseTerrain();
       releaseOverview();
       await page.getByText(/^Presidio imagery z(?:9|10|11)$/).waitFor();
       const [farRed, farGreen, farBlue] = rgb(await pixels(page), 460, 300);
@@ -1261,7 +1289,97 @@ describe("WebGPU decoded terrain", () => {
       expect(farGreen).toBeLessThan(130);
       expect(farRed).toBeLessThan(60);
     } finally {
+      releaseTerrain();
       releaseOverview();
+      await page.close();
+    }
+  });
+
+  it("keeps regional imagery while finer requests fill the raster budget", async () => {
+    const page = await browser.newPage({
+      viewport: { width: 920, height: 600 },
+    });
+    let releaseFine!: () => void;
+    let requestFine!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseFine = resolve;
+    });
+    const requested = new Promise<void>((resolve) => {
+      requestFine = resolve;
+    });
+    let returning = false;
+    try {
+      const [world, regional, terrain] = await Promise.all(
+        [
+          { r: 32, g: 90, b: 200 },
+          { r: 203, g: 76, b: 46 },
+          { r: 128, g: 64, b: 0 },
+        ].map((background) =>
+          sharp({
+            create: { width: 256, height: 256, channels: 3, background },
+          })
+            .png()
+            .toBuffer(),
+        ),
+      );
+      await page.route("**/presidio-data/imagery/**", async (route) => {
+        const zoom = Number(
+          new URL(route.request().url()).pathname.split("/")[3],
+        );
+        if (zoom >= 12) {
+          if (returning) requestFine();
+          await held;
+        }
+        await route.fulfill({
+          body: zoom < 9 ? world! : regional!,
+          contentType: "image/png",
+        });
+      });
+      await page.route("**/presidio-data/terrain/**", (route) =>
+        route.fulfill({ body: terrain!, contentType: "image/png" }),
+      );
+      const geoid = Buffer.concat([
+        Buffer.from("P5\n# Offset -32\n# Scale 1\n4 3\n65535\n"),
+        Buffer.alloc(24),
+      ]);
+      await page.route("**/presidio-data/egm96-15.pgm", (route) =>
+        route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
+      );
+      await page.goto(
+        `${server.origin}/webgpu/index.html?scenario=presidio&rasterCapacity=2&uploadSlice=262144`,
+      );
+      await page.getByText(/^Presidio imagery z0 loading$/).waitFor();
+      await page.mouse.move(460, 300);
+      await page.mouse.wheel(0, 1200);
+      await page.getByText(/^Presidio imagery z(?:9|10|11)$/).waitFor();
+      const far = await pixels(page);
+      const red: Rgb = [203, 76, 46];
+      const isRegional = (x: number, y: number) =>
+        rgb(far, x, y).every((channel, i) => channel === red[i]);
+      const anchors = [];
+      for (let y = 80; y < 520; y += 8) {
+        for (let x = 80; x < 840; x += 8) {
+          if (
+            isRegional(x - 6, y) &&
+            isRegional(x + 6, y) &&
+            isRegional(x, y - 6) &&
+            isRegional(x, y + 6)
+          ) {
+            anchors.push({ x, y, distance: Math.hypot(x - 460, y - 300) });
+          }
+        }
+      }
+      const anchor = anchors.sort((a, b) => a.distance - b.distance)[0];
+      expect(anchor).toBeDefined();
+      const { x, y } = anchor!;
+      returning = true;
+      await page.mouse.move(x, y);
+      await page.mouse.wheel(0, -1200);
+      await requested;
+      await page.getByText(/Altitude [0-9]{3,4}\./).waitFor();
+      expect(rgb(await pixels(page), x, y)).toEqual(red);
+    } finally {
+      releaseFine();
       await page.close();
     }
   });

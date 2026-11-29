@@ -64,37 +64,16 @@ const EMPTY: SurfaceSelection = {
 const ROOT = { z: 0, x: 0, y: 0 } as const;
 const rootKey = tileKey(ROOT);
 
-const covers = (
-  drawn: readonly SurfacePatch[],
-  desired: readonly SurfaceNode[],
-) => {
-  const previous = new Set(drawn.map(({ tile }) => tileKey(tile)));
-  return desired.every(({ tile }) => {
-    for (
-      let ancestor: TileId | undefined = tile;
-      ancestor;
-      ancestor = tileParent(ancestor)
-    ) {
-      if (previous.has(tileKey(ancestor))) return true;
-    }
-    return false;
-  });
-};
-
-/** A nonoverlapping cut that carries the old detail into the wider view. */
-const coarseningCoverage = (
+/** Keep overlapping terrain and fill only the newly exposed regions. */
+const fallbackCoverage = (
   previous: readonly SurfacePatch[],
   desired: readonly SurfaceNode[],
+  descendants: ReadonlyMap<string, readonly SurfacePatch[]>,
   limit: number,
   available: (key: string) => SurfacePatch | undefined,
   preview: (tile: TileId) => SurfacePatch,
-): readonly SurfacePatch[] | undefined => {
+): readonly SurfacePatch[] => {
   const old = new Map(previous.map((patch) => [tileKey(patch.tile), patch]));
-  const split = indexCoverageDescendants(previous, ({ tile }) =>
-    tileAncestorKeys(tile),
-  );
-  if (!desired.some(({ tile }) => split.has(tileKey(tile)))) return undefined;
-
   const cut = new Map<string, TileId>();
   for (const { tile } of desired) {
     let covering = tile;
@@ -103,14 +82,14 @@ const coarseningCoverage = (
         covering = parent;
         break;
       }
-    const pending = [covering];
-    while (pending.length) {
-      const next = pending.pop()!;
-      const key = tileKey(next);
-      if (split.has(key)) pending.push(...tileChildren(next));
-      else cut.set(key, next);
-      if (cut.size + pending.length > limit) return previous;
-    }
+    cut.set(tileKey(covering), covering);
+  }
+  // Split within available slots so newly exposed regions always keep a fill.
+  for (const [key, tile] of cut) {
+    if (cut.size + 3 > limit) break;
+    if (!descendants.has(key)) continue;
+    cut.delete(key);
+    for (const child of tileChildren(tile)) cut.set(tileKey(child), child);
   }
   return [...cut].map(
     ([key, tile]) => old.get(key) ?? available(key) ?? preview(tile),
@@ -344,24 +323,29 @@ export const createSurfaceMember = (
           patch: nodeFor,
         });
         const ready = readSourceCut(desired.drawn);
+        const descendants = indexCoverageDescendants(complete, ({ tile }) =>
+          tileAncestorKeys(tile),
+        );
+        const keepFiner =
+          imagery.length > 0 &&
+          desired.drawn.some(({ tile }) => descendants.has(tileKey(tile)));
         const retained =
-          imagery.length && complete.length && desired.drawn.length
-            ? coarseningCoverage(
+          complete.length && desired.drawn.length && (!ready || keepFiner)
+            ? fallbackCoverage(
                 complete,
                 desired.drawn,
+                descendants,
                 options.maximumPatches ?? 4096,
                 (key) => resident.get(key) ?? geometry.get(key),
                 preview,
               )
             : undefined;
-        // Request the next imagery while the drawn terrain still carries the
-        // last complete view.
         for (const layer of imagery)
-          layer.update(desired.drawn, camera, retained ? complete : undefined);
+          layer.update(desired.drawn, camera, retained);
         const pending = rasterPending();
-        waitingForImagery = !!retained && pending;
+        waitingForImagery = keepFiner && pending;
         let drawn: readonly SurfacePatch[];
-        if (retained && (!ready || pending)) {
+        if (retained && (!ready || waitingForImagery)) {
           drawn = retained;
           const usedPreviews = new Set(drawn.map(({ tile }) => tileKey(tile)));
           for (const key of previews.keys())
@@ -372,8 +356,6 @@ export const createSurfaceMember = (
             complete = ready;
             drawn = ready;
             for (const layer of imagery) layer.finishTransition();
-          } else if (complete.length && covers(complete, desired.drawn)) {
-            drawn = complete;
           } else {
             const root = resident.get(rootKey);
             drawn = root ? [root] : [];
