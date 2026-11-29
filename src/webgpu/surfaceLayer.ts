@@ -243,7 +243,7 @@ export const createSurfaceLayer = (
     ) {
       return cached;
     }
-    const stitched = stitchSurfaceSeams(source);
+    const stitched = stitchSurfaceSeams(source, cached?.stitched);
     const bands = [...stitched].map(
       ([patch, next]) => [patch, packSurfaceSeam(next)] as const,
     );
