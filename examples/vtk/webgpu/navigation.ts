@@ -1,5 +1,6 @@
 import {
   createSceneNavigation,
+  createLocalSceneNavigation,
   type SceneCamera,
   type SceneExtent,
   type SceneFrame,
@@ -45,10 +46,9 @@ export const installGlobeNavigation = (options: Options) => {
       return undefined;
     },
   });
-  const visibleCamera = () => {
-    const presented = layer.presentedFrame()?.camera;
-    return presented?.projection === camera.projection ? presented : camera;
-  };
+  const local = createLocalSceneNavigation();
+  let mapped = true;
+  const navigation = () => (mapped ? controller : local);
   const pointer = (event: MouseEvent): readonly [number, number] => {
     const rect = container.getBoundingClientRect();
     return [event.clientX - rect.left, event.clientY - rect.top];
@@ -90,12 +90,10 @@ export const installGlobeNavigation = (options: Options) => {
     if (!enabled || drag || (event.button !== 0 && event.button !== 2)) return;
     const [x, y] = pointer(event);
     const begin =
-      event.button === 0 ? controller.beginPan : controller.beginOrbit;
+      event.button === 0 ? navigation().beginPan : navigation().beginOrbit;
     flight += 1;
     wheel = undefined;
-    const start = visibleCamera();
-    update(start);
-    drag = { id: event.pointerId, move: begin(start, x, y) };
+    drag = { id: event.pointerId, move: begin(camera, x, y) };
     container.setPointerCapture(event.pointerId);
     options.beginInteraction();
   });
@@ -125,7 +123,7 @@ export const installGlobeNavigation = (options: Options) => {
         wheel = {
           x,
           y,
-          move: controller.beginZoom(camera, x, y),
+          move: navigation().beginZoom(camera, x, y),
           ratio: 0,
         };
       }
@@ -175,10 +173,10 @@ export const installGlobeNavigation = (options: Options) => {
       enabled = next;
       if (!next) cancelGestures();
     },
-    fit(target: SceneExtent) {
-      flight += 1;
-      wheel = undefined;
-      update(controller.fit(camera, target));
+    fit(target: SceneExtent, georeferenced = true) {
+      cancelGestures();
+      mapped = georeferenced;
+      update(navigation().fit(camera, target));
     },
     flyTo(target: SceneExtent) {
       const generation = ++flight;
