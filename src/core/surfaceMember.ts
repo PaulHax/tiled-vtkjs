@@ -2,11 +2,13 @@ import { indexCoverageDescendants } from "./coverage";
 import { isBelowHorizon } from "./horizon";
 import { createLruCache } from "./lru";
 import { boxIntersectsPlanes, distanceToBox } from "./orientedBox";
+import { rasterFootprint } from "./rasterFootprint";
 import {
   createRasterImagery,
   type RasterImage,
   type RasterSource,
   type RasterSurface,
+  type VisibleRasterTile,
 } from "./rasterImagery";
 import type { RequestStage } from "./requestAdmission";
 import {
@@ -26,6 +28,7 @@ import {
   type PatchOptions,
   type SurfacePatch,
 } from "./surfacePatch";
+import { seamSource } from "./surfaceSeams";
 import {
   selectSurfacePatches,
   type SurfaceNode,
@@ -35,6 +38,7 @@ import {
 import {
   tileAncestorKeys,
   tileChildren,
+  tileContains,
   tileKey,
   tileParent,
   type TileId,
@@ -43,6 +47,8 @@ import {
 export type SurfaceGeometrySource = {
   /** A conservative description available synchronously for traversal. */
   describe(tile: TileId): SurfaceNode;
+  /** Subdivide a resident height field without requesting additional elevation. */
+  upsample?(tile: TileId, ancestor: SurfacePatch): SurfacePatch;
   /** Return the first stage for this tile, such as network followed by compute. */
   request(tile: TileId): RequestStage<SurfacePatch>;
   /** Retry a transient source failure once while the tile is needed. */
@@ -169,9 +175,9 @@ const createRasterSlot = (
       patches: readonly RasterSurface[],
       camera?: SceneCamera,
       finer?: readonly RasterSurface[],
-      acceptsTile?: (tile: TileId) => boolean,
+      visibleRasterTile?: VisibleRasterTile,
     ) {
-      imagery.update(patches, camera, finer, acceptsTile);
+      imagery.update(patches, camera, finer, visibleRasterTile);
       updated = true;
       if (!camera) fallback = undefined;
     },
@@ -212,6 +218,7 @@ export const createSurfaceMember = (
       patch.offsets.byteLength +
         patch.uvs.byteLength +
         patch.scenePositions.byteLength +
+        patch.heights.byteLength +
         (patch.validHeights?.byteLength ?? 0) +
         (patch.renderedPositions?.byteLength ?? 0),
     );
@@ -234,6 +241,10 @@ export const createSurfaceMember = (
   let disposed = false;
 
   const source = options.source;
+  const footprints = new WeakMap<
+    SurfacePatch,
+    Map<string, ReturnType<typeof rasterFootprint>>
+  >();
   const resident = new Map<string, SurfacePatch>();
   let demanded = new Map<string, TileId>();
   let progress = 0;
@@ -253,6 +264,77 @@ export const createSurfaceMember = (
     });
     previews.set(key, patch);
     return patch;
+  };
+  const derived = new Map<string, SurfacePatch>();
+  const sampledAncestor = new WeakMap<SurfacePatch, SurfacePatch>();
+  const upsample = (
+    tile: TileId,
+    base: SurfacePatch,
+    subdivide: NonNullable<SurfaceGeometrySource["upsample"]>,
+  ) => {
+    const ancestor = sampledAncestor.get(base) ?? base;
+    const key = tileKey(tile);
+    const cached = derived.get(key);
+    if (cached && sampledAncestor.get(cached) === ancestor) return cached;
+    const patch = subdivide(tile, ancestor);
+    sampledAncestor.set(patch, ancestor);
+    derived.set(key, patch);
+    return patch;
+  };
+  // The globe's planar triangle error is independent of DEM resolution.
+  const refineFallbackCurvature = (
+    drawn: readonly SurfacePatch[],
+    desired: readonly SurfaceNode[],
+    terrain: SurfaceGeometrySource,
+    view: SceneCamera,
+    maximumErrorCssPx: number,
+  ): readonly SurfacePatch[] => {
+    const subdivide = terrain.upsample?.bind(terrain);
+    if (!subdivide || !drawn.length) return drawn;
+    const needsCurvature = (node: SurfaceNode) =>
+      projectedErrorCssPx(
+        view,
+        node.errors.chordSag,
+        distanceToBox(node.surfaceBounds, view.eye),
+      ) > maximumErrorCssPx;
+    if (!drawn.some(needsCurvature)) return drawn;
+    const descendants = indexCoverageDescendants(desired, ({ tile }) =>
+      tileAncestorKeys(tile),
+    );
+    const targets = new Set(desired.map(({ tile }) => tileKey(tile)));
+    const pending = drawn
+      .map((patch) => ({ tile: patch.tile, base: patch }))
+      .reverse();
+    const curved: SurfacePatch[] = [];
+    while (pending.length) {
+      const { tile, base } = pending.pop()!;
+      const key = tileKey(tile);
+      const exact = resident.get(key) ?? geometry.get(key);
+      const ancestor = exact ?? base;
+      if (
+        descendants.has(key) &&
+        needsCurvature(exact ?? terrain.describe(tile))
+      ) {
+        const children = tileChildren(tile).filter((child) => {
+          const id = tileKey(child);
+          return targets.has(id) || descendants.has(id);
+        });
+        if (
+          children.length &&
+          curved.length + pending.length + children.length <=
+            (options.maximumPatches ?? 4096)
+        ) {
+          for (const child of children.reverse())
+            pending.push({ tile: child, base: ancestor });
+          continue;
+        }
+      }
+      curved.push(
+        exact ??
+          (base.tile === tile ? base : upsample(tile, ancestor, subdivide)),
+      );
+    }
+    return curved;
   };
   const rasterPending = () =>
     imagery.some((layer) => layer.work().operations > 0);
@@ -324,6 +406,7 @@ export const createSurfaceMember = (
         selection = EMPTY;
         complete = [];
         previews.clear();
+        derived.clear();
         waitingForImagery = false;
         waitingForCoverage = false;
         rootError = 0;
@@ -359,17 +442,43 @@ export const createSurfaceMember = (
       };
       const planes = cullingPlanes(camera);
       const eye = sceneToEcef(options.frame, camera.eye);
-      const visibility = new Map<string, boolean>();
-      const acceptsTile = (tile: TileId) => {
+      const presented = options.presentedPatches?.();
+      const presentedBySource = new Map(
+        presented?.map((patch) => [seamSource(patch), patch] as const),
+      );
+      const metadataVisibility = new Map<string, RasterSurface | null>();
+      const visibleRasterTile: VisibleRasterTile = (tile, parent) => {
         const key = tileKey(tile);
-        const cached = visibility.get(key);
-        if (cached !== undefined) return cached;
+        if (
+          source &&
+          "scenePositions" in parent &&
+          "uvs" in parent &&
+          "segments" in parent
+        ) {
+          const mesh = parent as SurfacePatch;
+          // This part of an ancestral image already has visible geometry.
+          if (tileContains(tile, parent.tile)) return parent;
+          const drawn = presentedBySource.get(mesh) ?? mesh;
+          let regions = footprints.get(drawn);
+          if (!regions) footprints.set(drawn, (regions = new Map()));
+          if (!regions.has(key))
+            regions.set(key, rasterFootprint(options.frame, drawn, tile));
+          const footprint = regions.get(key);
+          if (footprint) {
+            const visible =
+              boxIntersectsPlanes(footprint.bounds, planes) &&
+              (!footprint.occludee || !isBelowHorizon(eye, footprint.occludee));
+            return visible ? footprint : undefined;
+          }
+        }
+        const cached = metadataVisibility.get(key);
+        if (cached !== undefined) return cached ?? undefined;
         const node = nodeFor(tile);
         const visible =
           boxIntersectsPlanes(node.bounds, planes) &&
           (!node.occludee || !isBelowHorizon(eye, node.occludee));
-        visibility.set(key, visible);
-        return visible;
+        metadataVisibility.set(key, visible ? node : null);
+        return visible ? node : undefined;
       };
       if (source) {
         const desired = selectSurfacePatches(options.frame, camera, {
@@ -378,7 +487,7 @@ export const createSurfaceMember = (
         });
         const terrainTargets = imagery.length ? desired.visible : desired.drawn;
         const { ready, missing } = readSourceCut(terrainTargets);
-        const previous = options.presentedPatches?.() ?? complete;
+        const previous = presented ?? complete;
         const partial =
           imagery.length > 0 &&
           !ready &&
@@ -414,7 +523,7 @@ export const createSurfaceMember = (
               )
             : undefined;
         for (const layer of imagery)
-          layer.update(desired.visible, camera, retained, acceptsTile);
+          layer.update(desired.visible, camera, retained, visibleRasterTile);
         requests?.want(missing);
         const pending = rasterPending();
         waitingForImagery = keepFiner && pending;
@@ -439,7 +548,18 @@ export const createSurfaceMember = (
           const root = resident.get(rootKey);
           drawn = root ? [root] : [];
         }
+        if (!ready) {
+          drawn = refineFallbackCurvature(
+            drawn,
+            desired.drawn,
+            source,
+            view,
+            selectionOptions.maximumErrorCssPx,
+          );
+        }
         const usedPreviews = new Set(drawn.map(({ tile }) => tileKey(tile)));
+        for (const key of derived.keys())
+          if (!usedPreviews.has(key)) derived.delete(key);
         for (const key of previews.keys())
           if (!usedPreviews.has(key)) previews.delete(key);
         selection = {
@@ -453,7 +573,7 @@ export const createSurfaceMember = (
           ...selectionOptions,
           patch: patchFor,
         });
-        const previous = options.presentedPatches?.() ?? [];
+        const previous = presented ?? [];
         const descendants = indexCoverageDescendants(previous, ({ tile }) =>
           tileAncestorKeys(tile),
         );
@@ -480,7 +600,7 @@ export const createSurfaceMember = (
             desired.visible,
             camera,
             filling ? fallback : undefined,
-            acceptsTile,
+            visibleRasterTile,
           );
         selection = {
           drawn: filling ? fallback! : desired.drawn,
@@ -554,6 +674,7 @@ export const createSurfaceMember = (
       selection = EMPTY;
       complete = [];
       previews.clear();
+      derived.clear();
       requests?.dispose();
       for (const layer of imagery) layer.dispose();
       resident.clear();

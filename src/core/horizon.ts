@@ -1,5 +1,7 @@
 import { WGS84_A, WGS84_B } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
+import type { OrientedBox } from "./orientedBox";
+import { sceneToEcef, type SceneFrame } from "./sceneFrame";
 
 /**
  * Horizon culling against the WGS84 ellipsoid, after CesiumJS's
@@ -75,6 +77,34 @@ export const occludeeFromPositions = (
     point: [d[0] * magnitude, d[1] * magnitude, d[2] * magnitude],
     minimumHeight,
   };
+};
+
+/** Build a conservative occludee around an oriented scene-space box. */
+export const boxOccludee = (
+  frame: SceneFrame,
+  box: OrientedBox,
+  minimumHeight: number,
+) => {
+  const corners: number[] = [];
+  for (const x of [-1, 1]) {
+    for (const y of [-1, 1]) {
+      for (const z of [-1, 1]) {
+        const corner = box.center.map(
+          (p, i) =>
+            p +
+            box.axes[0][i]! * box.halfExtents[0] * x +
+            box.axes[1][i]! * box.halfExtents[1] * y +
+            box.axes[2][i]! * box.halfExtents[2] * z,
+        ) as unknown as Vec3;
+        corners.push(...sceneToEcef(frame, corner));
+      }
+    }
+  }
+  return occludeeFromPositions(
+    corners,
+    sceneToEcef(frame, box.center),
+    minimumHeight,
+  );
 };
 
 /**

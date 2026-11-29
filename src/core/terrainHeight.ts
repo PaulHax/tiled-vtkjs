@@ -1,23 +1,29 @@
-import type { Vec3 } from "./geometry";
-import { occludeeFromPositions } from "./horizon";
+import { boxOccludee } from "./horizon";
 import { readRgbaTile } from "./imagePixels";
 import { createLruCache } from "./lru";
 import { finiteAtLeast, integerAtLeast } from "./numeric";
 import type { OrientedBox } from "./orientedBox";
 import type { RequestStage } from "./requestAdmission";
 import { rasterTileUrl, type RasterSource } from "./rasterImagery";
-import { sceneToEcef, type SceneFrame } from "./sceneFrame";
+import type { SceneFrame } from "./sceneFrame";
 import type { SurfaceGeometrySource } from "./surfaceMember";
 import {
   DEFAULT_SEGMENTS,
+  describeFlatPatch,
   exaggerateHeight,
   tessellatePatch,
+  patchSampleHeight,
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
 import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfaceNode } from "./surfaceSelection";
-import { latitudeToMercatorY, tileKey, type TileId } from "./webMercator";
+import {
+  latitudeToMercatorY,
+  tileKey,
+  tileRectangle,
+  type TileId,
+} from "./webMercator";
 
 export type ElevationTile = {
   readonly tile: TileId;
@@ -32,6 +38,11 @@ export type TerrainSource = Pick<
 > & {
   readonly encoding: "terrarium" | "terrain-rgb";
   readonly noDataAlpha?: number;
+  /** Regional ellipsoidal elevation in meters with blend weight in [0, 1]. */
+  readonly sampleOverlay?: (
+    longitude: number,
+    latitude: number,
+  ) => { readonly height: number; readonly weight: number } | undefined;
   readonly reference:
     | { readonly kind: "ellipsoidal" }
     | {
@@ -123,46 +134,29 @@ export const sampleElevation = (
   return height;
 };
 
-const pad = (box: OrientedBox, distance: number): OrientedBox => ({
+const pad = (
+  box: OrientedBox,
+  tangent: number,
+  vertical: number,
+): OrientedBox => ({
   ...box,
   halfExtents: [
-    box.halfExtents[0] + distance,
-    box.halfExtents[1] + distance,
-    box.halfExtents[2] + distance,
+    box.halfExtents[0] + tangent,
+    box.halfExtents[1] + tangent,
+    box.halfExtents[2] + vertical,
   ],
 });
-
-const boxOccludee = (
-  frame: SceneFrame,
-  box: OrientedBox,
-  minimumHeight: number,
-) => {
-  const corners: number[] = [];
-  for (const x of [-1, 1]) {
-    for (const y of [-1, 1]) {
-      for (const z of [-1, 1]) {
-        const corner = box.center.map(
-          (p, i) =>
-            p +
-            box.axes[0][i]! * box.halfExtents[0] * x +
-            box.axes[1][i]! * box.halfExtents[1] * y +
-            box.axes[2][i]! * box.halfExtents[2] * z,
-        ) as unknown as Vec3;
-        corners.push(...sceneToEcef(frame, corner));
-      }
-    }
-  }
-  return occludeeFromPositions(
-    corners,
-    sceneToEcef(frame, box.center),
-    minimumHeight,
-  );
-};
 
 export const createTerrainSurfaceSource = (
   frame: SceneFrame,
   source: TerrainSource,
-): SurfaceGeometrySource => {
+): SurfaceGeometrySource & {
+  referenceHeight(
+    longitude: number,
+    latitude: number,
+    patchHeight: number | undefined,
+  ): number | undefined;
+} => {
   const size = integerAtLeast("tileSize", source.tileSize, 1);
   const maxZoom = integerAtLeast("maxZoom", source.maxZoom, 0);
   if (
@@ -202,29 +196,79 @@ export const createTerrainSurfaceSource = (
       exaggeration: source.exaggeration,
       horizonMinimumHeight: minimum,
       height(longitude, latitude) {
-        if (!dem) return undefined;
-        const height = sampleElevation(dem, longitude, latitude);
-        if (height === undefined || source.reference.kind === "ellipsoidal")
-          return height;
-        const offset = source.reference.geoidOffset(longitude, latitude);
-        return offset === undefined ? undefined : height + offset;
+        const local = source.sampleOverlay?.(longitude, latitude);
+        if (local?.weight === 1) return local.height;
+        const raw = dem && sampleElevation(dem, longitude, latitude);
+        if (raw === undefined) return local?.height;
+        const offset =
+          source.reference.kind === "orthometric"
+            ? source.reference.geoidOffset(longitude, latitude)
+            : 0;
+        if (offset === undefined) return local?.height;
+        const base = raw + offset;
+        return local ? base + local.weight * (local.height - base) : base;
       },
     });
   return {
+    upsample(tile, ancestor) {
+      const count = 2 ** ancestor.tile.z;
+      const west = ancestor.tile.x / count;
+      const east = (ancestor.tile.x + 1) / count;
+      const north = ancestor.tile.y / count;
+      const south = (ancestor.tile.y + 1) / count;
+      const patch = tessellatePatch(frame, tile, {
+        segments: ancestor.segments,
+        dataError: ancestor.errors.data,
+        exaggeration: ancestor.exaggeration,
+        horizonMinimumHeight: minimum,
+        height(longitude, latitude) {
+          const overlay = source.sampleOverlay?.(longitude, latitude);
+          if (overlay?.weight === 1) return overlay.height;
+          // A descendant includes its ancestor's shared boundary despite projection roundoff.
+          const x = Math.max(
+            west,
+            Math.min(east, (longitude + Math.PI) / (2 * Math.PI)),
+          );
+          const y = Math.max(
+            north,
+            Math.min(south, latitudeToMercatorY(latitude)),
+          );
+          return patchSampleHeight(ancestor, x, y) ?? overlay?.height;
+        },
+      });
+      return {
+        ...patch,
+        elevationAncestor: ancestor.elevationAncestor ?? ancestor.tile,
+      };
+    },
+    referenceHeight(longitude, latitude, patchHeight) {
+      const overlay = source.sampleOverlay?.(longitude, latitude);
+      // A feathered patch height already includes the blended overlay.
+      return overlay && (overlay.weight === 1 || patchHeight === undefined)
+        ? exaggerateHeight(overlay.height, source.exaggeration)
+        : patchHeight;
+    },
     shouldRetry: retryTileResponse,
     describe(tile) {
       const key = tileKey(tile);
       const saved = metadata.get(key);
       if (saved) return saved;
-      const patch = tessellatePatch(frame, tile, {
-        segments,
-        dataError: dataError(tile),
-      });
-      const bounds = pad(patch.bounds, boundsPadding);
+      const patch = describeFlatPatch(frame, tile, segments, dataError(tile));
+      // Elevation displaces a point along its geodetic normal. Near a tile's
+      // center almost all that displacement lies on the box's vertical axis.
+      const rect = tileRectangle(tile);
+      const angle = (rect.east - rect.west) / 2 + rect.north - rect.south;
+      const tangent = boundsPadding * Math.sin(Math.min(Math.PI / 2, angle));
+      const cap = tile.y === 0 || tile.y === 2 ** tile.z - 1;
+      const bounds = pad(
+        patch.bounds,
+        cap ? boundsPadding : tangent,
+        boundsPadding,
+      );
       const description: SurfaceNode = {
         tile,
         bounds,
-        surfaceBounds: pad(patch.surfaceBounds, boundsPadding),
+        surfaceBounds: pad(patch.surfaceBounds, tangent, boundsPadding),
         occludee: boxOccludee(frame, bounds, minimum - patch.errors.chordSag),
         errors: patch.errors,
         geometricError: patch.geometricError,

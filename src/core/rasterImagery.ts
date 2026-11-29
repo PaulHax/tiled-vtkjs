@@ -104,6 +104,11 @@ export const MAX_RASTER_ZOOM = 30;
 
 export type RasterSurface = Pick<SurfacePatch, "tile" | "surfaceBounds">;
 
+export type VisibleRasterTile = (
+  tile: TileId,
+  patch: RasterSurface,
+) => RasterSurface | undefined;
+
 const targetCenter = (patch: RasterSurface, target: TileId): Vec3 => {
   const {
     center,
@@ -139,6 +144,74 @@ const imageZoom = (
   return rule === "nearest" ? Math.round(zoom) : Math.ceil(zoom);
 };
 
+const atZoom = (tile: TileId, z: number): TileId => {
+  const span = 2 ** (tile.z - z);
+  return { z, x: Math.floor(tile.x / span), y: Math.floor(tile.y / span) };
+};
+
+const fitRasterTargets = (
+  tiles: readonly TileId[],
+  minimumZoom: number,
+  capacity: number,
+  isAvailable: (key: string) => boolean,
+): readonly TileId[] => {
+  if (!tiles.length) return tiles;
+  const anchors = new Map<string, TileId>();
+  for (const tile of tiles) {
+    const anchor = atZoom(tile, minimumZoom);
+    const key = tileKey(anchor);
+    if (isAvailable(key)) anchors.set(key, anchor);
+  }
+  const ideal = new Set(anchors.keys());
+  for (const tile of tiles) ideal.add(tileKey(tile));
+  if (ideal.size <= capacity || anchors.size >= capacity) return tiles;
+
+  // Keep the focus at full resolution. Spend the remaining slots on tiles
+  // that improve the most visible targets, including intermediate ancestors.
+  const first = tiles[0]!;
+  const selected = new Map(anchors).set(tileKey(first), first);
+  type Candidate = { tile: TileId; regions: number[] };
+  const candidates = new Map<string, Candidate>();
+  const zooms = tiles.map((tile) =>
+    tileContains(first, tile) ? first.z : minimumZoom,
+  );
+  for (const [region, tile] of tiles.entries()) {
+    for (
+      let candidate: TileId | undefined = tile;
+      candidate && candidate.z > minimumZoom;
+      candidate = tileParent(candidate)
+    ) {
+      const key = tileKey(candidate);
+      if (selected.has(key) || !isAvailable(key)) continue;
+      const group = candidates.get(key);
+      if (group) group.regions.push(region);
+      else candidates.set(key, { tile: candidate, regions: [region] });
+    }
+  }
+  while (selected.size < capacity) {
+    let choice: Candidate | undefined;
+    let benefit = 0;
+    for (const group of candidates.values()) {
+      const score = group.regions.reduce(
+        (total, region) => total + Math.max(0, group.tile.z - zooms[region]!),
+        0,
+      );
+      if (score > benefit) {
+        benefit = score;
+        choice = group;
+      }
+    }
+    if (!choice) break;
+    const { tile, regions } = choice;
+    const key = tileKey(tile);
+    selected.set(key, tile);
+    candidates.delete(key);
+    for (const region of regions)
+      zooms[region] = Math.max(zooms[region]!, tile.z);
+  }
+  return [...selected.values()];
+};
+
 export const createRasterImagery = (
   context: SceneStreamedMemberContext,
   source: RasterSource,
@@ -147,6 +220,7 @@ export const createRasterImagery = (
   const capacity = integerAtLeast("maximumTiles", source.maximumTiles, 1);
   const maxZoom = integerAtLeast("maxZoom", source.maxZoom, 0);
   const minZoom = integerAtLeast("minZoom", source.minZoom ?? 0, 0);
+  const levelRule = source.levelRule ?? "at-most";
   const texelSize = finiteAbove(
     "targetTexelSize",
     source.targetTexelSize ?? 1,
@@ -170,7 +244,7 @@ export const createRasterImagery = (
         source.texelUnits === "device"
           ? texelSize / camera.devicePixelRatio
           : texelSize,
-        source.levelRule,
+        levelRule,
       ),
     );
     // A regional layer begins at its native minimum scale. The global layer
@@ -264,27 +338,25 @@ export const createRasterImagery = (
         if (!parent || parent.z < minZoom) break;
         tile = parent;
       }
-      usable.set(tileKey(tile), tile);
+      const key = tileKey(tile);
+      if (!unavailable.has(key)) usable.set(key, tile);
     }
+    const planned = fitRasterTargets(
+      [...usable.values()],
+      minZoom,
+      capacity,
+      (key) => !unavailable.has(key),
+    );
     demanded = new Map();
     const add = (tile: TileId) => {
       const key = tileKey(tile);
       if (demanded.size < capacity && !unavailable.has(key))
         demanded.set(key, tile);
     };
-    for (const tile of targets) {
-      const divisor = 2 ** (tile.z - minZoom);
-      add({
-        z: minZoom,
-        x: Math.floor(tile.x / divisor),
-        y: Math.floor(tile.y / divisor),
-      });
-    }
-    for (const tile of usable.values()) add(tile);
-    targetTiles = [...usable.values()].filter((tile) =>
-      demanded.has(tileKey(tile)),
-    );
-    for (const tile of usable.values()) {
+    for (const tile of targets) add(atZoom(tile, minZoom));
+    for (const tile of planned) add(tile);
+    targetTiles = planned.filter((tile) => demanded.has(tileKey(tile)));
+    for (const tile of planned) {
       if (demanded.size >= capacity) break;
       let parent = tileParent(tile);
       while (parent && parent.z > minZoom) {
@@ -372,7 +444,7 @@ export const createRasterImagery = (
       patches: readonly RasterSurface[],
       camera?: SceneCamera,
       finer: readonly RasterSurface[] = [],
-      acceptsTile?: (tile: TileId) => boolean,
+      visibleRasterTile?: VisibleRasterTile,
     ) {
       retaining = finer.length > 0;
       if (camera) retainVisible(retaining ? finer : patches);
@@ -393,7 +465,12 @@ export const createRasterImagery = (
           const zoom = Math.min(upper, zoomFor(patch, camera, distance));
           if (zoom < minZoom) continue;
           const addTarget = (target: TileId) => {
-            if (!coversTile(target) || acceptsTile?.(target) === false) return;
+            if (
+              !coversTile(target) ||
+              (visibleRasterTile && !visibleRasterTile(target, patch))
+            ) {
+              return;
+            }
             const key = tileKey(target);
             const point = projectToCssPx(camera, targetCenter(patch, target));
             const offset = point
@@ -419,11 +496,27 @@ export const createRasterImagery = (
             const side = 2 ** (zoom - tile.z);
             for (let y = 0; y < side; y += 1) {
               for (let x = 0; x < side; x += 1) {
-                addTarget({
+                const child = {
                   z: zoom,
                   x: tile.x * side + x,
                   y: tile.y * side + y,
-                });
+                };
+                if (levelRule === "nearest" || !visibleRasterTile) {
+                  addTarget(child);
+                  continue;
+                }
+                if (!coversTile(child)) continue;
+                const footprint = visibleRasterTile(child, patch);
+                if (!footprint) continue;
+                // Perspective can put different parts of one patch at different
+                // source scales. Request the level needed by each visible part.
+                const localZoom = zoomFor(
+                  footprint,
+                  camera,
+                  distanceToBox(footprint.surfaceBounds, camera.eye),
+                );
+                if (localZoom >= minZoom)
+                  addTarget(atZoom(child, Math.min(zoom, localZoom)));
               }
             }
           }
