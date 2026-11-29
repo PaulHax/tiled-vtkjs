@@ -113,6 +113,27 @@ export const createRasterImagery = (
   if (maxZoom > MAX_RASTER_ZOOM || minZoom > maxZoom) {
     throw new RangeError("Invalid raster zoom range");
   }
+  const zoomFor = (
+    patch: RasterSurface,
+    camera: SceneCamera,
+    distance: number,
+  ) =>
+    Math.max(
+      minZoom,
+      Math.min(
+        maxZoom,
+        imageZoom(
+          patch,
+          camera,
+          distance,
+          size,
+          source.texelUnits === "device"
+            ? texelSize / camera.devicePixelRatio
+            : texelSize,
+          source.levelRule,
+        ),
+      ),
+    );
   const warm = createLruCache<string, RasterImage>({
     maxBytes: 16 * 1024 * 1024,
   });
@@ -219,29 +240,12 @@ export const createRasterImagery = (
       else retained.clear();
       const visible = new Map<string, { tile: TileId; distance: number }>();
       if (camera) {
-        const cssTexelSize =
-          source.texelUnits === "device"
-            ? texelSize / camera.devicePixelRatio
-            : texelSize;
         for (const patch of patches) {
           const tile = patch.tile;
           const distance = distanceToBox(patch.surfaceBounds, camera.eye);
-          const upper = Math.min(maxZoom, tile.z + RASTER_GRID_DEPTH);
+          const upper = tile.z + RASTER_GRID_DEPTH;
           if (minZoom > upper) continue;
-          const zoom = Math.max(
-            minZoom,
-            Math.min(
-              upper,
-              imageZoom(
-                patch,
-                camera,
-                distance,
-                size,
-                cssTexelSize,
-                source.levelRule,
-              ),
-            ),
-          );
+          const zoom = Math.min(upper, zoomFor(patch, camera, distance));
           const addTarget = (target: TileId) => {
             const key = tileKey(target);
             const previous = visible.get(key);
@@ -329,6 +333,13 @@ export const createRasterImagery = (
       publish();
     },
     images: () => snapshot,
+    targets: () => targetTiles,
+    needsSubdivision(patch: RasterSurface, camera: SceneCamera) {
+      return (
+        zoomFor(patch, camera, distanceToBox(patch.surfaceBounds, camera.eye)) >
+        patch.tile.z + RASTER_GRID_DEPTH
+      );
+    },
     work() {
       const counts = requests.counts();
       return {

@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Connect, type ProxyOptions } from "vite";
+import { globeAssets } from "./webgpu/globeAssets";
 
 const require = createRequire(import.meta.url);
 const exampleRoot = dirname(fileURLToPath(import.meta.url));
@@ -56,9 +57,15 @@ const readDecodeWorker = (): Buffer => {
   }
 };
 
+const samples = globeAssets();
+
 const servedAssets = (): Map<string, () => Buffer> =>
   new Map([
     ["/laz-perf.wasm", () => readFileSync(lazPerfWasm)],
+    ...[...samples].map(([path, data]): [string, () => Buffer] => [
+      path,
+      () => data,
+    ]),
     ["/tiles3d-decode-worker.js", readDecodeWorker],
     ...[...codecs].map(
       ([name, source]) =>
@@ -66,8 +73,15 @@ const servedAssets = (): Map<string, () => Buffer> =>
     ),
   ]);
 
+const contentTypes: Readonly<Record<string, string>> = {
+  wasm: "application/wasm",
+  json: "application/json",
+  gltf: "model/gltf+json",
+  glb: "model/gltf-binary",
+  bin: "application/octet-stream",
+};
 const contentType = (path: string): string =>
-  path.endsWith(".wasm") ? "application/wasm" : "text/javascript";
+  contentTypes[path.split(".").at(-1) ?? ""] ?? "text/javascript";
 
 const cityProxy: Record<string, ProxyOptions> = {
   "/gaussian-city/": {

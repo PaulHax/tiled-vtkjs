@@ -28,6 +28,7 @@ export const renderExplorerShell = (preset: ExplorerPreset): void => {
       <header class="title-row">
         <h1>${title}</h1>
         <div class="title-actions">
+          <a href="${preset === "points" ? "./" : "../"}webgpu/index.html?scenario=globe-assets">WebGPU globe</a>
           <button id="reset-view" type="button" class="reset-view">Reset view</button>
         </div>
       </header>

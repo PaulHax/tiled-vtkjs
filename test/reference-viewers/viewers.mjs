@@ -407,6 +407,11 @@ export async function threeRasterViewer(config) {
     1e8,
   );
   const tiles = new TilesRenderer();
+  if (config.memoryMiB !== undefined) {
+    tiles.lruCache.maxBytesSize = config.memoryMiB * mib;
+    tiles.lruCache.minBytesSize =
+      (config.retentionFraction ?? 0.75) * tiles.lruCache.maxBytesSize;
+  }
   const imagery = new XYZTilesOverlay({
     url: decodeURI(config.url),
     levels: (config.maxZoom ?? 4) + 1,
@@ -516,8 +521,15 @@ export async function webGpuRasterViewer(config) {
   const scheduleRender = () => {
     dirty = true;
   };
+  const memory =
+    config.memoryMiB === undefined
+      ? undefined
+      : (await import("tiled-vtkjs/core")).createMemoryPool({
+          totalBytes: config.memoryMiB * mib,
+        });
   const host = createSceneHost({
     container: element,
+    memory,
     background: config.background.map((channel) => channel / 255),
     scheduleRender,
   });
@@ -586,7 +598,7 @@ export async function webGpuRasterViewer(config) {
     ],
   });
   const color = [...config.background.map((channel) => channel / 255), 1];
-  host.addMember(surface, layer, ({ drawn, rasterLayers }) => {
+  host.addMember(surface, layer, ({ drawn, rasterLayers, rasterTargets }) => {
     layer.setEntries(
       drawn.map((patch) => ({
         id: `${patch.tile.z}/${patch.tile.x}/${patch.tile.y}`,
@@ -597,6 +609,7 @@ export async function webGpuRasterViewer(config) {
         checks: 0,
       })),
       rasterLayers,
+      rasterTargets,
     );
   });
   const canvas = () => element.querySelector("canvas");

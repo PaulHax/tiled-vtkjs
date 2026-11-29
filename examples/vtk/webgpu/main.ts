@@ -5,6 +5,7 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
 import { createMemoryPool, type MemberPickResult } from "tiled-vtkjs/core";
+import type { RasterImage } from "../../../src/core/rasterImagery";
 import type { TileContentAdapterFactory } from "tiled-vtkjs/tiles3d/vtk";
 import {
   WGS84_A,
@@ -60,18 +61,27 @@ const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
+const rasterCoverage = coverageTransition && params.get("raster") === "1";
 const streamedSurface = scenario === "streamed-surface";
-const showSite = scenario === "site";
+const showGlobeAssets = scenario === "globe-assets";
+const showSite = scenario === "site" || showGlobeAssets;
 const showPresidio = scenario === "presidio";
+const earthImagery = showGlobeAssets || showPresidio;
 const showRaster = scenario === "raster" || showSite || showPresidio;
 const rasterNavigation =
-  showPresidio || (showRaster && params.get("navigation") === "1");
+  earthImagery || (showRaster && params.get("navigation") === "1");
 const showMesh = scenario === "mesh" || showSite;
 const showPoints = scenario === "points" || showSite;
 const showSourceOver = scenario === "source-over";
 const showSplats =
-  scenario === "splats" || (showSite && params.get("splats") === "1");
-const showTerrain = scenario === "terrain" || showSite || showPresidio;
+  scenario === "splats" ||
+  showGlobeAssets ||
+  (showSite && params.get("splats") === "1");
+const showTerrain =
+  scenario === "terrain" ||
+  scenario === "site" ||
+  showPresidio ||
+  (showGlobeAssets && params.get("terrain") === "1");
 const showClearance = showTerrain && params.get("dem") === "clearance";
 const showBathymetry = showTerrain && params.get("dem") === "bathymetry";
 const showMixedTerrain = showTerrain && params.get("dem") === "mixed";
@@ -79,12 +89,22 @@ const showTerrainClip = showTerrain && params.get("clip") === "1";
 const terrainNavigation =
   showSite || (showTerrain && params.get("navigation") === "1");
 const showOverlay = showSite || (showRaster && params.get("overlay") === "1");
-const rasterZoom = Number(params.get("rasterZoom") ?? (showPresidio ? 14 : 1));
-const rasterTileSize = showPresidio ? 256 : 128;
+const rasterZoom = Number(
+  params.get("rasterZoom") ??
+    (showGlobeAssets && params.get("imagery") !== "local"
+      ? 17
+      : earthImagery
+        ? 14
+        : 1),
+);
+const rasterTileSize = earthImagery ? 256 : 128;
 const rasterCapacity = Number(
-  params.get("rasterCapacity") ?? (showPresidio ? 64 : 16),
+  params.get("rasterCapacity") ?? (earthImagery ? 64 : 16),
 );
 const presidioData = "/presidio-data";
+const sampleAssets = new URL("../globe-assets/", window.location.href);
+const georeferencedImagery =
+  "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}";
 const rasterFixture = "../webgpu-fixtures/imagery";
 const rasterSource = (path: string): RasterSource => ({
   template: `${rasterFixture}/${path}`,
@@ -95,9 +115,12 @@ const rasterSource = (path: string): RasterSource => ({
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
 const rasterProtocol = params.get("rasterProtocol");
-const baseImagery: RasterSource = showPresidio
+const baseImagery: RasterSource = earthImagery
   ? {
-      template: `${presidioData}/imagery/{z}/{x}/{y}.jpg`,
+      template:
+        showGlobeAssets && params.get("imagery") !== "local"
+          ? georeferencedImagery
+          : `${presidioData}/imagery/{z}/{x}/{y}.jpg`,
       tileSize: rasterTileSize,
       maxZoom: rasterZoom,
       maximumTiles: rasterCapacity,
@@ -116,7 +139,7 @@ const baseImagery: RasterSource = showPresidio
         : {}),
       ...(rasterProtocol === "tms" ? { scheme: "tms" } : {}),
     };
-const rasterSources: readonly RasterSource[] = showPresidio
+const rasterSources: readonly RasterSource[] = earthImagery
   ? [
       { ...baseImagery, maxZoom: Math.min(8, rasterZoom), maximumTiles: 24 },
       baseImagery,
@@ -127,8 +150,9 @@ const rasterSources: readonly RasterSource[] = showPresidio
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let scheduledPaint = false;
+let paintReady = false;
 const schedulePaint = () => {
-  if (scheduledPaint) return;
+  if (!paintReady || scheduledPaint) return;
   scheduledPaint = true;
   requestAnimationFrame(() => {
     scheduledPaint = false;
@@ -149,11 +173,12 @@ const fetchGeoid = async (url: string) => {
     throw new Error(`Geoid grid returned HTTP ${response.status}`);
   return decodeGeoidGrid(await response.arrayBuffer());
 };
-const geoidUrl = showPresidio
-  ? `${presidioData}/egm96-15.pgm`
-  : showTerrain
-    ? params.get("geoid")
-    : null;
+const geoidUrl =
+  earthImagery && showTerrain
+    ? `${presidioData}/egm96-15.pgm`
+    : showTerrain
+      ? params.get("geoid")
+      : null;
 const geoid = geoidUrl
   ? await fetchGeoid(geoidUrl).catch((error: unknown) => {
       reportError(error);
@@ -161,7 +186,7 @@ const geoid = geoidUrl
     })
   : undefined;
 const memory = createMemoryPool(
-  sharedMemory || coverageTransition
+  sharedMemory || (coverageTransition && !rasterCoverage)
     ? {
         totalBytes: 160_000,
         transitionBytes: params.get("transition") === "1" ? 160_000 : 0,
@@ -175,9 +200,10 @@ const host = createSceneHost({
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame:
     Number(params.get("uploadSlice")) ||
-    (coverageTransition ? 30_000 : undefined),
+    (rasterCoverage ? 65_536 : coverageTransition ? 30_000 : undefined),
   scheduleRender:
     streamedSurface ||
+    rasterCoverage ||
     showRaster ||
     showTerrain ||
     showMesh ||
@@ -194,7 +220,7 @@ const surfaceLayerOptions = {
   segments: SEGMENTS,
   capacity: coverageTransition
     ? Number(params.get("slots") ?? 5)
-    : showPresidio
+    : earthImagery
       ? 256
       : scenario === "budget" || sharedMemory
         ? 4
@@ -205,15 +231,17 @@ const surfaceLayerOptions = {
             : 1024,
   stitchLodEdges: showTerrain,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
-  rasterLayers: showRaster
-    ? rasterSources.map(({ tileSize, maximumTiles }) => ({
-        tileSize,
-        capacity: maximumTiles,
-        slotsPerPage: params.has("rasterPageSlots")
-          ? Number(params.get("rasterPageSlots"))
-          : undefined,
-      }))
-    : undefined,
+  rasterLayers: rasterCoverage
+    ? [{ tileSize: 128, capacity: 2, slotsPerPage: 1 }]
+    : showRaster
+      ? rasterSources.map(({ tileSize, maximumTiles }) => ({
+          tileSize,
+          capacity: maximumTiles,
+          slotsPerPage: params.has("rasterPageSlots")
+            ? Number(params.get("rasterPageSlots"))
+            : undefined,
+        }))
+      : undefined,
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
 const secondLayer = sharedMemory
@@ -443,10 +471,13 @@ if (
 }
 
 const presidio = geodeticFromDegrees(-122.473, 37.803, 32.39);
-const frame = showPresidio ? createSceneFrame(presidio) : sceneFrame();
-if (showPresidio) {
+const frame = earthImagery ? createSceneFrame(presidio) : sceneFrame();
+if (earthImagery) {
   container.classList.add("presidio");
-  document.querySelector<HTMLElement>("#presidio-credits")!.hidden = false;
+  if (showGlobeAssets) document.body.classList.add("globe-assets-page");
+  document.querySelector<HTMLElement>(
+    showGlobeAssets ? "#globe-assets-credits" : "#presidio-credits",
+  )!.hidden = false;
 }
 const sourceOver = showSourceOver ? setupSourceOver() : undefined;
 const assetSite =
@@ -540,12 +571,21 @@ const { mesh, splats } =
         );
 
         const mesh = showMesh
-          ? register("mesh", params.get("meshEndpoint") ?? "/mesh-fixture")
+          ? register(
+              "mesh",
+              params.get("meshEndpoint") ??
+                (showGlobeAssets
+                  ? new URL("mesh", sampleAssets).href
+                  : "/mesh-fixture"),
+            )
           : undefined;
         const splats = showSplats
           ? register(
               "splats",
-              "/splat-fixture",
+              params.get("splatEndpoint") ??
+                (showGlobeAssets
+                  ? new URL("splats", sampleAssets).href
+                  : "/splat-fixture"),
               createGaussianContentAdapterFactory({
                 backend: "webgpu",
                 getWebGpuDevice: host.webGpuDevice,
@@ -579,7 +619,11 @@ const pointCloud = showPoints
       const isHttp = showSite || params.get("format") === "pct1";
       const source = isHttp
         ? createHttpTileSource({
-            endpoint: "/point-fixture",
+            endpoint:
+              params.get("pointEndpoint") ??
+              (showGlobeAssets
+                ? new URL("points", sampleAssets).href
+                : "/point-fixture"),
             metadata: {
               pointCount: 25,
               bounds: {
@@ -606,13 +650,17 @@ const pointCloud = showPoints
       const cx = (bounds.min[0] + bounds.max[0]) / 2;
       const cy = (bounds.min[1] + bounds.max[1]) / 2;
       const cz = (bounds.min[2] + bounds.max[2]) / 2;
-      const scale = 0.25;
+      const scale = showGlobeAssets ? 1 : 0.25;
       const member = createPointCloudMember(host.memberContext(), {
         source,
-        presentation: {
-          mode: "fixed",
-          diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4,
-        },
+        presentation: showGlobeAssets
+          ? {
+              mode: "auto",
+              userScale: 1,
+              minDiameterCssPx: 0.25,
+              maxDiameterCssPx: PCT1_DIAMETER_CSS_PX,
+            }
+          : { mode: "fixed", diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4 },
         adaptive: false,
         refinementCutoffPx: 0,
         selectionDelayMs: 0,
@@ -631,9 +679,9 @@ const pointCloud = showPoints
         0,
         scale,
         0,
-        cx * scale,
+        cx * scale - (showGlobeAssets ? 60 : 0),
         -cy * scale,
-        15 - cz * scale,
+        (showGlobeAssets ? 20 : 15) - cz * scale,
         1,
       ];
       member.setModelMatrix(placement);
@@ -700,7 +748,7 @@ if (assetCamera) {
     output.hidden = false;
   });
 }
-const terrainZoom = showPresidio ? 14 : showBathymetry ? 10 : 16;
+const terrainZoom = earthImagery ? 14 : showBathymetry ? 10 : 16;
 let mixedTerrainEntries: SurfaceEntry[] = [];
 const clipTerrainButton =
   document.querySelector<HTMLButtonElement>("#clip-terrain")!;
@@ -806,11 +854,12 @@ const terrainCamera =
         return nadirCamera(frame, center, showMixedTerrain ? 75 : 100);
       })()
     : undefined;
-const terrainSensorCamera = showSite
-  ? assetCamera
-  : terrainNavigation && terrainCamera
-    ? withCalibration(terrainCamera)
-    : undefined;
+const terrainSensorCamera =
+  showSite && !showGlobeAssets
+    ? assetCamera
+    : terrainNavigation && terrainCamera
+      ? withCalibration(terrainCamera)
+      : undefined;
 let useTerrainSensor = false;
 const globe = () =>
   globeCamera(
@@ -859,7 +908,7 @@ const navigation =
         frame,
         layer,
         camera: showSite
-          ? nadirCamera(frame, frame.origin, 2e7)
+          ? nadirCamera(frame, frame.origin, showGlobeAssets ? 450 : 2e7)
           : (terrainCamera ?? rasterCamera ?? globe()),
         terrainClearance: showTerrain,
         pickAsset: showSite
@@ -886,7 +935,20 @@ const navigationControls = document.querySelector<HTMLElement>(
 )!;
 if ((showNavigation || showSite) && navigation) {
   navigationControls.hidden = false;
-  const site = { center: geodeticToScene(frame, frame.origin), radius: 50 };
+  const site = {
+    center: geodeticToScene(frame, frame.origin),
+    radius: showGlobeAssets ? 130 : 50,
+  };
+  if (showGlobeAssets) {
+    const overview =
+      document.querySelector<HTMLButtonElement>("#globe-overview")!;
+    overview.hidden = false;
+    overview.addEventListener("click", () =>
+      navigation.flyTo({ ...site, radius: 6_000_000 }),
+    );
+    document.querySelector<HTMLAnchorElement>("#dataset-explorer")!.hidden =
+      false;
+  }
   document
     .querySelector("#fly-site")
     ?.addEventListener("click", () => navigation.flyTo(site));
@@ -955,9 +1017,10 @@ const surface = manualSurface
       geometry: { segments: SEGMENTS, dataError: fixtureDataError },
       maximumPatches: surfaceLayerOptions.capacity,
       rendererBytes: layer.capacityBytes(),
+      refineForImagery: showGlobeAssets,
       ...(showRaster
         ? {
-            ...(showPresidio
+            ...(earthImagery
               ? {}
               : {
                   maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
@@ -971,24 +1034,24 @@ const surface = manualSurface
         : {}),
       ...(showTerrain
         ? {
-            maximumZoom: showPresidio ? terrainZoom + 2 : terrainZoom,
+            maximumZoom: earthImagery ? terrainZoom + 2 : terrainZoom,
             maximumDataZoom: terrainZoom,
             ...(showBathymetry ? { maximumErrorCssPx: 0.01 } : {}),
             source: createTerrainSurfaceSource(frame, {
-              template: showPresidio
+              template: earthImagery
                 ? `${presidioData}/terrain/{z}/{x}/{y}.png`
                 : `../webgpu-fixtures/terrain/${params.get("dem") ?? "ridge"}.png?z={z}&x={x}&y={y}`,
-              tileSize: showPresidio ? 256 : 64,
+              tileSize: earthImagery ? 256 : 64,
               encoding:
                 params.get("dem") === "rgb" ? "terrain-rgb" : "terrarium",
               maxZoom: terrainZoom,
               minimumHeight:
-                (showPresidio ? -350 : showBathymetry ? -300 : 0) +
+                (earthImagery ? -350 : showBathymetry ? -300 : 0) +
                 (geoid?.minimumOffset ?? 0),
               maximumHeight:
-                (showPresidio ? 400 : showClearance ? 80 : 50) +
+                (earthImagery ? 400 : showClearance ? 80 : 50) +
                 (geoid?.maximumOffset ?? 0),
-              finestError: showPresidio ? 3 : 2,
+              finestError: earthImagery ? 3 : 2,
               exaggeration: {
                 scale: Number(params.get("exaggeration") ?? 1),
                 relativeHeight: 0,
@@ -1012,7 +1075,7 @@ if (surface) {
   host.addMember(
     surface,
     layer,
-    ({ drawn, rasterLayers }) => {
+    ({ drawn, rasterLayers, rasterTargets }) => {
       layer.setEntries(
         drawn.map((patch) => {
           const color = showRaster
@@ -1034,6 +1097,7 @@ if (surface) {
           };
         }),
         rasterLayers,
+        rasterTargets,
       );
     },
     { id: "surface", qualityManaged: true },
@@ -1074,10 +1138,26 @@ const patchFor = (tile: TileId) => {
   return patch;
 };
 
+const rasterCoverageImages = (() => {
+  if (!rasterCoverage) return [];
+  const make = (x: number, y: number, rgba: readonly number[]): RasterImage => {
+    const pixels = new Uint8Array(128 * 128 * 4);
+    for (let i = 0; i < pixels.length; i += 4) pixels.set(rgba, i);
+    return { tile: { z: 1, x, y }, size: 128, pixels };
+  };
+  return [
+    make(0, 0, [24, 196, 68, 255]),
+    make(1, 0, [221, 172, 42, 255]),
+    make(0, 1, [20, 60, 219, 255]),
+    make(0, 0, [170, 42, 206, 255]),
+  ];
+})();
+
 type Prepared = {
   camera: SceneCamera;
   entries: SurfaceEntry[];
   report: Record<string, unknown>;
+  imagery?: readonly RasterImage[];
 };
 
 const prepare = (): Prepared => {
@@ -1097,6 +1177,22 @@ const prepare = (): Prepared => {
     return { camera: fixtureCamera, entries: mixedTerrainEntries, report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
+    if (rasterCoverage) {
+      const step = hashNumber("step", 0);
+      return {
+        camera: calibratedGlobe(),
+        entries: tileChildren(root).map((tile) => ({
+          ...split(tileKey(tile), patchFor(tile)),
+          colorA: RASTER_BACKGROUND,
+          colorB: RASTER_BACKGROUND,
+        })),
+        imagery: [
+          rasterCoverageImages[1]!,
+          rasterCoverageImages[step === 0 ? 0 : step === 1 ? 2 : 3]!,
+        ],
+        report: {},
+      };
+    }
     const refined = hashNumber("refined", 0) === 1;
     return {
       camera: calibratedGlobe(),
@@ -1184,13 +1280,13 @@ const paint = async () => {
   painting = true;
   try {
     const hash = window.location.hash;
-    const { camera, entries, report } = prepare();
+    const { camera, entries, imagery, report } = prepare();
     host.setCamera(camera);
-    if (!surface) layer.setEntries(entries);
+    if (!surface) layer.setEntries(entries, imagery ? [imagery] : undefined);
     let result = await host.renderFrame();
     // Draw until every queued upload has landed, bounded so a stuck queue
     // shows up as a failure instead of a hang.
-    if (showPresidio) {
+    if (earthImagery || rasterCoverage) {
       if (result.uploadsPending) schedulePaint();
     } else if (!coverageTransition) {
       for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
@@ -1351,7 +1447,7 @@ const paint = async () => {
   }
 };
 
-if (showPresidio && navigation) {
+if (earthImagery && navigation) {
   const resize = () =>
     navigation.resizePerspective(
       [container.clientWidth, container.clientHeight],
@@ -1370,4 +1466,5 @@ if (showPresidio && navigation) {
   );
 }
 window.addEventListener("hashchange", paint);
+paintReady = true;
 paint();

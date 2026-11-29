@@ -44,12 +44,17 @@ export type SurfaceGeometrySource = {
   shouldRetry?(error: unknown): boolean;
 };
 
-export type SurfaceMemberOptions = Omit<SurfaceSelectionOptions, "patch"> & {
+export type SurfaceMemberOptions = Omit<
+  SurfaceSelectionOptions,
+  "patch" | "refine"
+> & {
   readonly frame: SceneFrame;
   readonly geometry?: PatchOptions;
   readonly source?: SurfaceGeometrySource;
   readonly rasterLayers?: readonly RasterSource[];
   readonly cacheBytes?: number;
+  /** Subdivide when the selected raster tiles need smaller sampling cells. */
+  readonly refineForImagery?: boolean;
   /** Renderer demand for the layer's current page layout. */
   readonly rendererBytes: number;
 };
@@ -98,6 +103,7 @@ const fallbackCoverage = (
 
 export type SurfaceDrawSet = SurfaceSelection & {
   readonly rasterLayers?: readonly (readonly RasterImage[])[];
+  readonly rasterTargets?: readonly (readonly TileId[])[];
   readonly rasterPending?: boolean;
 };
 
@@ -145,6 +151,9 @@ const createRasterSlot = (
       if (!camera) fallback = undefined;
     },
     finishTransition: () => imagery.finishTransition(),
+    targets: () => imagery.targets(),
+    needsSubdivision: (patch: RasterSurface, camera: SceneCamera) =>
+      imagery.needsSubdivision(patch, camera),
     images() {
       if (fallback && updated && imagery.work().operations === 0)
         fallback = undefined;
@@ -311,11 +320,16 @@ export const createSurfaceMember = (
       selectedFor = camera;
       selectedFraction = qualityFraction;
       publishedProgress = progress;
+      const view = camera;
       const selectionOptions = {
         maximumPatches: options.maximumPatches,
         maximumZoom: options.maximumZoom,
         maximumDataZoom: options.maximumDataZoom,
         maximumErrorCssPx: cutoff / Math.max(0.05, qualityFraction),
+        refine: options.refineForImagery
+          ? (patch: RasterSurface) =>
+              imagery.some((layer) => layer.needsSubdivision(patch, view))
+          : undefined,
       };
       if (source) {
         const desired = selectSurfacePatches(options.frame, camera, {
@@ -385,6 +399,7 @@ export const createSurfaceMember = (
         ? {
             ...selection,
             rasterLayers: imagery.map((layer) => layer.images()),
+            rasterTargets: imagery.map((layer) => layer.targets()),
             rasterPending: rasterPending(),
           }
         : selection,
