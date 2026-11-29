@@ -2236,7 +2236,7 @@ describe("WebGPU raster source availability", () => {
 });
 
 describe("Tiled VTK.js globe demo", () => {
-  it("opens from the explorer and keeps the globe under streamed meshes, points and splats", async () => {
+  it("keeps the globe under streamed meshes, points and splats in the validation view", async () => {
     const page = await browser.newPage({
       viewport: { width: 800, height: 540 },
     });
@@ -2302,8 +2302,9 @@ describe("Tiled VTK.js globe demo", () => {
           });
         },
       );
-      await page.goto(server.origin);
-      await page.getByRole("link", { name: "WebGPU globe" }).click();
+      await page.goto(
+        server.origin + "/webgpu/index.html?scenario=globe-assets",
+      );
       await page.getByText("Site ready", { exact: true }).waitFor();
       await expect
         .poll(async () => rgb(await pixels(page), 400, 270))
@@ -2346,6 +2347,92 @@ describe("Tiled VTK.js globe demo", () => {
 });
 
 describe("WebGPU globe navigation", () => {
+  it("keeps the globe in view through an off-center horizontal and vertical right drag", async () => {
+    const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
+    try {
+      let frame = await settled(page);
+      const readCenter = () =>
+        page.evaluate(() => {
+          document.querySelector("#viewer")!.dispatchEvent(
+            new MouseEvent("click", {
+              clientX: 320,
+              clientY: 240,
+            }),
+          );
+          return document.querySelector("#hit")!.textContent;
+        });
+      const first = await readCenter();
+      await page.mouse.move(397, 261);
+      await page.mouse.down({ button: "right" });
+      for (const [x, y] of [
+        [430, 261],
+        [467, 261],
+        [472, 237],
+        [472, 187],
+        [471, 113],
+      ] as const) {
+        await page.mouse.move(x, y);
+        frame = await settled(page, frame);
+        const status = await page.locator("#navigation-status").textContent();
+        const values = status?.match(
+          /Altitude ([0-9.]+) m \| Roll ([0-9.]+) deg/,
+        );
+        expect(values).toBeTruthy();
+        expect(Math.abs(Number(values![1]) - 20_000_000)).toBeLessThan(30_000);
+        expect(Number(values![2])).toBeLessThan(0.4);
+        expect(await readCenter()).toMatch(/^Ground -?[0-9.]+, -?[0-9.]+$/);
+        expect(await readCenter()).not.toEqual(first);
+      }
+      await page.mouse.move(397, 261);
+      await settled(page, frame);
+      expect(await readCenter()).toEqual(first);
+      await page.mouse.up({ button: "right" });
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("preserves the image heading on the first drag pixel after an off-center zoom", async () => {
+    const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
+    try {
+      const beforeWheel = await settled(page);
+      await page.mouse.move(396, 278);
+      await page.mouse.wheel(0, -850);
+      const beforePan = await settled(page, beforeWheel);
+      const groundAt = (x: number) =>
+        page.evaluate((px) => {
+          document.querySelector("#viewer")!.dispatchEvent(
+            new MouseEvent("click", {
+              clientX: px,
+              clientY: 278,
+            }),
+          );
+          const hit = document.querySelector("#hit")!.textContent;
+          const match = hit?.match(/^Ground (-?[0-9.]+), (-?[0-9.]+)$/);
+          return match?.slice(1).map(Number) ?? [];
+        }, x);
+      const heading = async () => {
+        const [leftLat, leftLon] = await groundAt(384);
+        const [rightLat, rightLon] = await groundAt(400);
+        return Math.atan2(
+          rightLat! - leftLat!,
+          (rightLon! - leftLon!) *
+            Math.cos(((rightLat! + leftLat!) * Math.PI) / 360),
+        );
+      };
+      const start = await heading();
+      await page.mouse.move(396, 278);
+      await page.mouse.down();
+      await page.mouse.move(397, 278);
+      await settled(page, beforePan);
+      const end = await heading();
+      expect(Math.abs(((end - start) * 180) / Math.PI)).toBeLessThan(0.5);
+      await page.mouse.up();
+    } finally {
+      await page.close();
+    }
+  });
+
   it("keeps a grabbed ground point under the cursor through a pan and off-center orbit", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=160000");
     try {

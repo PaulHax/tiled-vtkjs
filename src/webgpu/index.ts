@@ -43,6 +43,7 @@ export {
 } from "../core/sceneFrame";
 export {
   createSceneNavigation,
+  createLocalSceneNavigation,
   type SceneExtent,
   type SceneNavigation,
   type SceneNavigationOptions,
