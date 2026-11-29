@@ -1,9 +1,14 @@
 import { WGS84_A } from "./ellipsoid";
+import type { Vec3 } from "./geometry";
 import { readRgbaTile } from "./imagePixels";
 import { createLruCache } from "./lru";
 import { finiteAbove, integerAtLeast } from "./numeric";
 import { distanceToBox } from "./orientedBox";
-import { projectedErrorCssPx, type SceneCamera } from "./sceneCamera";
+import {
+  projectToCssPx,
+  projectedErrorCssPx,
+  type SceneCamera,
+} from "./sceneCamera";
 import { retryTileResponse, TileResponseError } from "./tileResponse";
 import type { SurfacePatch } from "./surfacePatch";
 import type { SceneStreamedMemberContext } from "./streamedMember";
@@ -95,9 +100,28 @@ export const decodeRasterImage = async (
 
 export const RASTER_GRID_SIDE = 4;
 const RASTER_GRID_DEPTH = Math.log2(RASTER_GRID_SIDE);
-const MAX_RASTER_ZOOM = 30;
+export const MAX_RASTER_ZOOM = 30;
 
 export type RasterSurface = Pick<SurfacePatch, "tile" | "surfaceBounds">;
+
+const targetCenter = (patch: RasterSurface, target: TileId): Vec3 => {
+  const {
+    center,
+    axes: [east, north],
+    halfExtents,
+  } = patch.surfaceBounds;
+  if (target.z <= patch.tile.z) return center;
+  const span = 2 ** (target.z - patch.tile.z);
+  const across =
+    (2 * ((target.x + 0.5) / span - patch.tile.x) - 1) * halfExtents[0];
+  const up =
+    (1 - 2 * ((target.y + 0.5) / span - patch.tile.y)) * halfExtents[1];
+  return [
+    center[0] + across * east[0] + up * north[0],
+    center[1] + across * east[1] + up * north[1],
+    center[2] + across * east[2] + up * north[2],
+  ];
+};
 
 /** The imagery cut can run ahead of or behind the geometry cut. */
 const imageZoom = (
@@ -185,6 +209,12 @@ export const createRasterImagery = (
     for (const [key, tile] of demanded)
       if (tile.z === minZoom) add(key, active.get(key));
 
+    // The GPU protects the previously drawn cells until their replacements
+    // can be sampled. Give ready targets a chance to reach it during a hold.
+    for (const tile of targetTiles) {
+      const key = tileKey(tile);
+      add(key, active.get(key));
+    }
     const missing = targetTiles.filter((tile) => !active.has(tileKey(tile)));
     for (const [key, image] of retained) {
       // A ready target in another part of the view cannot replace this image.
@@ -342,12 +372,19 @@ export const createRasterImagery = (
       patches: readonly RasterSurface[],
       camera?: SceneCamera,
       finer: readonly RasterSurface[] = [],
+      acceptsTile?: (tile: TileId) => boolean,
     ) {
       retaining = finer.length > 0;
       if (camera) retainVisible(retaining ? finer : patches);
       else retained.clear();
-      const visible = new Map<string, { tile: TileId; distance: number }>();
+      const visible = new Map<
+        string,
+        { tile: TileId; offset: number; distance: number }
+      >();
       if (camera) {
+        const [left, top, width, height] = camera.projection.viewport;
+        const centerX = left + width / 2;
+        const centerY = top + height / 2;
         for (const patch of patches) {
           const tile = patch.tile;
           const distance = distanceToBox(patch.surfaceBounds, camera.eye);
@@ -356,11 +393,19 @@ export const createRasterImagery = (
           const zoom = Math.min(upper, zoomFor(patch, camera, distance));
           if (zoom < minZoom) continue;
           const addTarget = (target: TileId) => {
-            if (!coversTile(target)) return;
+            if (!coversTile(target) || acceptsTile?.(target) === false) return;
             const key = tileKey(target);
+            const point = projectToCssPx(camera, targetCenter(patch, target));
+            const offset = point
+              ? (point[0] - centerX) ** 2 + (point[1] - centerY) ** 2
+              : Infinity;
             const previous = visible.get(key);
-            if (!previous || distance < previous.distance) {
-              visible.set(key, { tile: target, distance });
+            if (
+              !previous ||
+              offset < previous.offset ||
+              (offset === previous.offset && distance < previous.distance)
+            ) {
+              visible.set(key, { tile: target, offset, distance });
             }
           };
           if (zoom <= tile.z) {
@@ -385,7 +430,7 @@ export const createRasterImagery = (
         }
       }
       const targets = [...visible.values()].sort(
-        (a, b) => a.distance - b.distance,
+        (a, b) => a.offset - b.offset || a.distance - b.distance,
       );
       requestedTargets = targets.map(({ tile }) => tile);
       rebuildDemand();

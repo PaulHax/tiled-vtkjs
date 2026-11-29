@@ -32,6 +32,8 @@ export type SurfaceSelectionOptions<Node extends SurfaceNode = SurfacePatch> = {
 
 export type SurfaceSelection<Node extends SurfaceNode = SurfacePatch> = {
   readonly drawn: readonly Node[];
+  /** Patches that can require imagery or elevation at the current view. */
+  readonly visible: readonly Node[];
   readonly visited: number;
   readonly frustumCulled: number;
   readonly horizonCulled: number;
@@ -57,6 +59,7 @@ export const selectSurfacePatches = <Node extends SurfaceNode>(
   const planes = cullingPlanes(camera);
   const cameraEcef = sceneToEcef(frame, camera.eye);
   const drawn: Node[] = [];
+  const visible: Node[] = [];
   let visited = 0;
   let frustumCulled = 0;
   let horizonCulled = 0;
@@ -93,7 +96,15 @@ export const selectSurfacePatches = <Node extends SurfaceNode>(
       patch.tile.z < maximumZoom &&
       (error > maximumError || options.refine?.(patch))
     ) {
-      const children = visiblePatches(tileChildren(patch.tile));
+      const frustumBefore = frustumCulled;
+      const tiles = tileChildren(patch.tile);
+      const children = visiblePatches(tiles);
+      // A coarse patch can provide emergency geometry coverage during a
+      // handoff even when its finer surface lies outside the view.
+      if (frustumCulled - frustumBefore === tiles.length) {
+        drawn.push(patch);
+        continue;
+      }
       if (
         children.length > 0 &&
         drawn.length + pending.length + children.length <= maximumPatches
@@ -103,6 +114,7 @@ export const selectSurfacePatches = <Node extends SurfaceNode>(
       }
     }
     drawn.push(patch);
+    visible.push(patch);
   }
-  return { drawn, visited, frustumCulled, horizonCulled };
+  return { drawn, visible, visited, frustumCulled, horizonCulled };
 };

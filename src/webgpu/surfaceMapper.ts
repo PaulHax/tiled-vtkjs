@@ -19,6 +19,7 @@ export type SurfaceDrawState = {
   readonly uvs: GPUBuffer;
   readonly clipping?: GPUBuffer;
   readonly stitched?: GPUBuffer;
+  readonly finerRaster?: GPUBuffer;
   readonly instanceCount: number;
   /** Interior cells per patch side; the ring adds one cell on each side. */
   readonly segments: number;
@@ -156,6 +157,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const geometryBindings = [patches, positions, uvs];
   const clipping = newStorageArray("surfaceFootprints", "vec4f");
   const seamPositions = newStorageArray("surfaceStitchedPositions", "vec4f");
+  const finerRaster = newStorageArray("surfaceFinerRaster", "vec4f");
   const rasterBindings = new WeakMap<GPUTexture, object[]>();
   const getRasterBindings = (entry: RasterTextureBinding): object[] => {
     const { texture } = entry;
@@ -315,10 +317,35 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         ([layer, pages]) => `
     {
       let image = surfacePatches[input.patchIndex].images[${layer * RASTER_GRID_SIDE ** 2}u + index];
-      let address = u32(image.w);
+      var address = u32(max(0.0, image.w));
+      var sampleUV = image.xy + uv * image.z;
+      ${
+        model.hasFinerRaster
+          ? `
+      if (image.w < 0.0) {
+        var node = (u32(-image.w) - 1u) * 2u;
+        let fallback = surfaceFinerRaster[node];
+        address = u32(fallback.w);
+        sampleUV = fallback.xy + uv * fallback.z;
+        var localUV = uv * ${RASTER_GRID_SIDE}.0 - vec2f(cell);
+        loop {
+          let doubled = localUV * 2.0;
+          let quadrant = min(vec2u(doubled), vec2u(1u));
+          let child = u32(surfaceFinerRaster[node + 1u][quadrant.y * 2u + quadrant.x]);
+          if (child == 0u) { break; }
+          localUV = doubled - vec2f(quadrant);
+          node = (child - 1u) * 2u;
+          let fineAddress = u32(surfaceFinerRaster[node].w);
+          if (fineAddress != 0u) {
+            address = fineAddress;
+            sampleUV = localUV;
+          }
+        }
+      }`
+          : ""
+      }
       if (address > 0u) {
         let addressInPage = i32(address % ${RASTER_PAGE_SLOT_STRIDE}u) - 1;
-        let sampleUV = image.xy + uv * image.z;
         var sample = vec4f(0.0);
         switch(address / ${RASTER_PAGE_SLOT_STRIDE}u) {
           ${pages
@@ -341,7 +368,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   );
 
   publicAPI.computePipelineHash = () => {
-    model.pipelineHash = `tiled-surface:${model.hasSurfaceClips ? 1 : 0}:${model.hasSurfaceSeams ? 1 : 0}:${(model.rasterTextures as SurfaceDrawState["rasterTextures"]).map(rasterBindingName).join(",")}`;
+    model.pipelineHash = `tiled-surface:${model.hasSurfaceClips ? 1 : 0}:${model.hasSurfaceSeams ? 1 : 0}:${model.hasFinerRaster ? 1 : 0}:${(model.rasterTextures as SurfaceDrawState["rasterTextures"]).map(rasterBindingName).join(",")}`;
   };
 
   publicAPI.opaquePass = (prepass: boolean) => {
@@ -353,12 +380,15 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
     model.rasterTextures = state.rasterTextures;
     model.hasSurfaceClips = Boolean(state.clipping);
     model.hasSurfaceSeams = Boolean(state.stitched);
+    model.hasFinerRaster = Boolean(state.finerRaster);
     if (state.stitched) bind(seamPositions, state.stitched);
     if (state.clipping) bind(clipping, state.clipping);
+    if (state.finerRaster) bind(finerRaster, state.finerRaster);
     model.additionalBindables = [
       ...geometryBindings,
       ...(state.clipping ? [clipping] : []),
       ...(state.stitched ? [seamPositions] : []),
+      ...(state.finerRaster ? [finerRaster] : []),
       ...state.rasterTextures.flatMap(getRasterBindings),
     ];
     bind(patches, state.patches);
