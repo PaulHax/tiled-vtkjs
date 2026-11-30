@@ -9,7 +9,11 @@ import {
 } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
 import { isBelowHorizon, occludeeFromPositions } from "./horizon";
-import { orientedBoxOfPoints, boxIntersectsPlanes } from "./orientedBox";
+import {
+  orientedBoxOfPoints,
+  boxIntersectsPlanes,
+  type OrientedBox,
+} from "./orientedBox";
 import {
   cullingPlanes,
   lookAt,
@@ -25,7 +29,12 @@ import {
   sceneToGeodetic,
   sceneUp,
 } from "./sceneFrame";
-import { chordSag, f32Step, tessellatePatch } from "./surfacePatch";
+import {
+  chordSag,
+  describeFlatPatch,
+  f32Step,
+  tessellatePatch,
+} from "./surfacePatch";
 import { selectSurfacePatches } from "./surfaceSelection";
 import {
   MAX_MERCATOR_LATITUDE,
@@ -195,6 +204,70 @@ describe("surface patches", () => {
     const edge = sceneToGeodetic(frame, at(left, 5, 1));
     expect(edge.latitude).toBeCloseTo(MAX_MERCATOR_LATITUDE, 12);
   });
+
+  it.each([
+    [{ z: 0, x: 0, y: 0 }, 2, 0],
+    [{ z: 1, x: 1, y: 0 }, 64, 1_000],
+    [{ z: 4, x: 0, y: 15 }, 16, 0],
+    [{ z: 5, x: 31, y: 15 }, 8, 60],
+    [{ z: 13, x: 4228, y: 2785 }, 32, 3],
+    [{ z: 30, x: 1_073_741_823, y: 536_870_912 }, 32, 0],
+  ] as const)(
+    "bounds the flat grid, including its skirt and caps, at %j",
+    (tile, segments, dataError) => {
+      const mesh = tessellatePatch(frame, tile, { segments, dataError });
+      const description = describeFlatPatch(frame, tile, segments, dataError);
+
+      const side = segments + 3;
+      const outside = (box: OrientedBox, offset: number) =>
+        Math.max(
+          ...box.axes.map(
+            (axis, a) =>
+              Math.abs(
+                axis.reduce(
+                  (projected, direction, c) =>
+                    projected +
+                    direction *
+                      (mesh.scenePositions[offset + c]! - box.center[c]!),
+                  0,
+                ),
+              ) - box.halfExtents[a]!,
+          ),
+        );
+      let maxOutside = -Infinity;
+      let maxSurfaceOutside = -Infinity;
+      for (let j = 0; j < side; j += 1) {
+        for (let i = 0; i < side; i += 1) {
+          const offset = (j * side + i) * 3;
+          maxOutside = Math.max(
+            maxOutside,
+            outside(description.bounds, offset),
+          );
+          if (i > 0 && j > 0 && i < side - 1 && j < side - 1) {
+            maxSurfaceOutside = Math.max(
+              maxSurfaceOutside,
+              outside(description.surfaceBounds, offset),
+            );
+          }
+        }
+      }
+
+      expect(maxOutside).toBeLessThanOrEqual(0);
+      expect(maxSurfaceOutside).toBeLessThanOrEqual(0);
+      for (const axis of [0, 1, 2] as const) {
+        expect(description.bounds.halfExtents[axis]).toBeCloseTo(
+          mesh.bounds.halfExtents[axis],
+          6,
+        );
+        expect(description.surfaceBounds.halfExtents[axis]).toBeCloseTo(
+          mesh.surfaceBounds.halfExtents[axis],
+          6,
+        );
+      }
+      expect(description.errors).toEqual(mesh.errors);
+      expect(description.geometricError).toBe(mesh.geometricError);
+    },
+  );
 
   it("drops ordinary ring vertices below the edge as skirts", () => {
     const patch = tessellatePatch(

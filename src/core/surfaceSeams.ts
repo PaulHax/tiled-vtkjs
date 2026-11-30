@@ -180,6 +180,12 @@ const matchesReleasedEdges = (
   return true;
 };
 
+const seamSources = new WeakMap<SurfacePatch, SurfacePatch>();
+
+/** The resident patch whose vertices were adjusted for the presented cut. */
+export const seamSource = (patch: SurfacePatch): SurfacePatch =>
+  seamSources.get(patch) ?? patch;
+
 const withStitchedEdges = (
   patch: SurfacePatch,
   samples: ReadonlyMap<number, Sample>,
@@ -236,7 +242,7 @@ const withStitchedEdges = (
       (row - 1) * (n + 1) * 3,
     );
   }
-  return {
+  const stitched: SurfacePatch = {
     ...patch,
     scenePositions,
     renderedPositions,
@@ -246,13 +252,54 @@ const withStitchedEdges = (
     surfaceBounds: orientedBoxOfPoints(interior, patch.surfaceBounds.axes),
     occludee: undefined,
   };
+  seamSources.set(stitched, seamSource(patch));
+  return stitched;
 };
 
-/** Reconcile the edges of the actual draw cut, beginning with its coarsest patches. */
-export const stitchSurfaceSeams = (
+type EdgeSamples = {
+  readonly neighbor: SurfacePatch;
+  readonly samples: readonly Sample[];
+};
+
+type PatchEdges = Map<SurfacePatch, Map<Side, EdgeSamples>>;
+
+const stitchSurfaceSeams = (
   input: readonly SurfacePatch[],
-  previous?: ReadonlyMap<SurfacePatch, SurfacePatch>,
+  previous: ReadonlyMap<SurfacePatch, SurfacePatch> | undefined,
+  previousEdges: PatchEdges,
+  nextEdges: PatchEdges,
 ): ReadonlyMap<SurfacePatch, SurfacePatch> => {
+  const edgeSamples = (
+    patch: SurfacePatch,
+    neighbor: SurfacePatch,
+    side: Side,
+    opposite: Side,
+  ) => {
+    const old = previousEdges.get(patch)?.get(side);
+    let edge = old?.neighbor === neighbor ? old : undefined;
+    if (!edge) {
+      const n = patch.segments;
+      const samples: Sample[] = [];
+      if (patch.tile.z === neighbor.tile.z) {
+        for (let offset = 1; offset < n; offset += 1) {
+          samples.push(
+            commonSample([
+              atVertex(patch, side.indexAt(offset, n + 3)),
+              atVertex(neighbor, opposite.indexAt(offset, n + 3)),
+            ]),
+          );
+        }
+      } else {
+        for (let offset = 0; offset <= n; offset += 1)
+          samples.push(sampleCoarseEdge(patch, neighbor, opposite, offset));
+      }
+      edge = { neighbor, samples };
+    }
+    let edges = nextEdges.get(patch);
+    if (!edges) nextEdges.set(patch, (edges = new Map()));
+    edges.set(side, edge);
+    return edge.samples;
+  };
   const groups = new Map<number, SurfacePatch[]>();
   for (const patch of input) {
     let group = groups.get(patch.tile.z);
@@ -287,22 +334,16 @@ export const stitchSurfaceSeams = (
         const adjacent = neighborTile(tile, side);
         const equal = adjacent && neighbors.get(tileKey(adjacent));
         if (equal && equal !== patch && equal.segments === n) {
-          for (let offset = 1; offset < n; offset += 1) {
-            const vertex = side.indexAt(offset, n + 3);
-            samples.set(
-              vertex,
-              commonSample([
-                atVertex(patch, vertex),
-                atVertex(equal, opposite.indexAt(offset, n + 3)),
-              ]),
-            );
-          }
+          const edge = edgeSamples(patch, equal, side, opposite);
+          for (let offset = 1; offset < n; offset += 1)
+            samples.set(side.indexAt(offset, n + 3), edge[offset - 1]!);
           continue;
         }
         const neighbor = coarserNeighbor(tile, side, cut);
         if (!neighbor) continue;
+        const edge = edgeSamples(patch, neighbor, side, opposite);
         for (let offset = 0; offset <= n; offset += 1) {
-          const sample = sampleCoarseEdge(patch, neighbor, opposite, offset);
+          const sample = edge[offset]!;
           if (offset > 0 && offset < n) {
             samples.set(side.indexAt(offset, n + 3), sample);
             continue;
@@ -340,6 +381,22 @@ export const stitchSurfaceSeams = (
     }
   }
   return revised;
+};
+
+/** Reconcile the draw cut from coarsest to finest, retaining unchanged edges. */
+export const createSurfaceSeamStitcher = () => {
+  let edges: PatchEdges = new Map();
+  return (
+    input: readonly SurfacePatch[],
+    previous?: ReadonlyMap<SurfacePatch, SurfacePatch>,
+  ) => {
+    // Corner ownership follows the current cut. A side's interior samples
+    // depend only on its patch and the exact adjacent patch (stitched if coarser).
+    const nextEdges: PatchEdges = new Map();
+    const stitched = stitchSurfaceSeams(input, previous, edges, nextEdges);
+    edges = nextEdges;
+    return stitched;
+  };
 };
 
 /** Upload only the two outside rows and columns of a revised grid. */

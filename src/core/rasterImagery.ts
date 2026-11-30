@@ -104,6 +104,11 @@ export const MAX_RASTER_ZOOM = 30;
 
 export type RasterSurface = Pick<SurfacePatch, "tile" | "surfaceBounds">;
 
+export type VisibleRasterTile = (
+  tile: TileId,
+  patch: RasterSurface,
+) => RasterSurface | undefined;
+
 const targetCenter = (patch: RasterSurface, target: TileId): Vec3 => {
   const {
     center,
@@ -215,6 +220,7 @@ export const createRasterImagery = (
   const capacity = integerAtLeast("maximumTiles", source.maximumTiles, 1);
   const maxZoom = integerAtLeast("maxZoom", source.maxZoom, 0);
   const minZoom = integerAtLeast("minZoom", source.minZoom ?? 0, 0);
+  const levelRule = source.levelRule ?? "at-most";
   const texelSize = finiteAbove(
     "targetTexelSize",
     source.targetTexelSize ?? 1,
@@ -238,7 +244,7 @@ export const createRasterImagery = (
         source.texelUnits === "device"
           ? texelSize / camera.devicePixelRatio
           : texelSize,
-        source.levelRule,
+        levelRule,
       ),
     );
     // A regional layer begins at its native minimum scale. The global layer
@@ -438,7 +444,7 @@ export const createRasterImagery = (
       patches: readonly RasterSurface[],
       camera?: SceneCamera,
       finer: readonly RasterSurface[] = [],
-      acceptsTile?: (tile: TileId) => boolean,
+      visibleRasterTile?: VisibleRasterTile,
     ) {
       retaining = finer.length > 0;
       if (camera) retainVisible(retaining ? finer : patches);
@@ -459,7 +465,12 @@ export const createRasterImagery = (
           const zoom = Math.min(upper, zoomFor(patch, camera, distance));
           if (zoom < minZoom) continue;
           const addTarget = (target: TileId) => {
-            if (!coversTile(target) || acceptsTile?.(target) === false) return;
+            if (
+              !coversTile(target) ||
+              (visibleRasterTile && !visibleRasterTile(target, patch))
+            ) {
+              return;
+            }
             const key = tileKey(target);
             const point = projectToCssPx(camera, targetCenter(patch, target));
             const offset = point
@@ -485,11 +496,27 @@ export const createRasterImagery = (
             const side = 2 ** (zoom - tile.z);
             for (let y = 0; y < side; y += 1) {
               for (let x = 0; x < side; x += 1) {
-                addTarget({
+                const child = {
                   z: zoom,
                   x: tile.x * side + x,
                   y: tile.y * side + y,
-                });
+                };
+                if (levelRule === "nearest" || !visibleRasterTile) {
+                  addTarget(child);
+                  continue;
+                }
+                if (!coversTile(child)) continue;
+                const footprint = visibleRasterTile(child, patch);
+                if (!footprint) continue;
+                // Perspective can put different parts of one patch at different
+                // source scales. Request the level needed by each visible part.
+                const localZoom = zoomFor(
+                  footprint,
+                  camera,
+                  distanceToBox(footprint.surfaceBounds, camera.eye),
+                );
+                if (localZoom >= minZoom)
+                  addTarget(atZoom(child, Math.min(zoom, localZoom)));
               }
             }
           }

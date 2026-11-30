@@ -1,17 +1,18 @@
-import type { Vec3 } from "./geometry";
-import { occludeeFromPositions } from "./horizon";
+import { boxOccludee } from "./horizon";
 import { readRgbaTile } from "./imagePixels";
 import { createLruCache } from "./lru";
 import { finiteAtLeast, integerAtLeast } from "./numeric";
 import type { OrientedBox } from "./orientedBox";
 import type { RequestStage } from "./requestAdmission";
 import { rasterTileUrl, type RasterSource } from "./rasterImagery";
-import { sceneToEcef, type SceneFrame } from "./sceneFrame";
+import type { SceneFrame } from "./sceneFrame";
 import type { SurfaceGeometrySource } from "./surfaceMember";
 import {
   DEFAULT_SEGMENTS,
+  describeFlatPatch,
   exaggerateHeight,
   tessellatePatch,
+  patchSampleHeight,
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
@@ -146,37 +147,16 @@ const pad = (
   ],
 });
 
-const boxOccludee = (
-  frame: SceneFrame,
-  box: OrientedBox,
-  minimumHeight: number,
-) => {
-  const corners: number[] = [];
-  for (const x of [-1, 1]) {
-    for (const y of [-1, 1]) {
-      for (const z of [-1, 1]) {
-        const corner = box.center.map(
-          (p, i) =>
-            p +
-            box.axes[0][i]! * box.halfExtents[0] * x +
-            box.axes[1][i]! * box.halfExtents[1] * y +
-            box.axes[2][i]! * box.halfExtents[2] * z,
-        ) as unknown as Vec3;
-        corners.push(...sceneToEcef(frame, corner));
-      }
-    }
-  }
-  return occludeeFromPositions(
-    corners,
-    sceneToEcef(frame, box.center),
-    minimumHeight,
-  );
-};
-
 export const createTerrainSurfaceSource = (
   frame: SceneFrame,
   source: TerrainSource,
-): SurfaceGeometrySource => {
+): SurfaceGeometrySource & {
+  referenceHeight(
+    longitude: number,
+    latitude: number,
+    patchHeight: number | undefined,
+  ): number | undefined;
+} => {
   const size = integerAtLeast("tileSize", source.tileSize, 1);
   const maxZoom = integerAtLeast("maxZoom", source.maxZoom, 0);
   if (
@@ -230,15 +210,50 @@ export const createTerrainSurfaceSource = (
       },
     });
   return {
+    upsample(tile, ancestor) {
+      const count = 2 ** ancestor.tile.z;
+      const west = ancestor.tile.x / count;
+      const east = (ancestor.tile.x + 1) / count;
+      const north = ancestor.tile.y / count;
+      const south = (ancestor.tile.y + 1) / count;
+      const patch = tessellatePatch(frame, tile, {
+        segments: ancestor.segments,
+        dataError: ancestor.errors.data,
+        exaggeration: ancestor.exaggeration,
+        horizonMinimumHeight: minimum,
+        height(longitude, latitude) {
+          const overlay = source.sampleOverlay?.(longitude, latitude);
+          if (overlay?.weight === 1) return overlay.height;
+          // A descendant includes its ancestor's shared boundary despite projection roundoff.
+          const x = Math.max(
+            west,
+            Math.min(east, (longitude + Math.PI) / (2 * Math.PI)),
+          );
+          const y = Math.max(
+            north,
+            Math.min(south, latitudeToMercatorY(latitude)),
+          );
+          return patchSampleHeight(ancestor, x, y) ?? overlay?.height;
+        },
+      });
+      return {
+        ...patch,
+        elevationAncestor: ancestor.elevationAncestor ?? ancestor.tile,
+      };
+    },
+    referenceHeight(longitude, latitude, patchHeight) {
+      const overlay = source.sampleOverlay?.(longitude, latitude);
+      // A feathered patch height already includes the blended overlay.
+      return overlay && (overlay.weight === 1 || patchHeight === undefined)
+        ? exaggerateHeight(overlay.height, source.exaggeration)
+        : patchHeight;
+    },
     shouldRetry: retryTileResponse,
     describe(tile) {
       const key = tileKey(tile);
       const saved = metadata.get(key);
       if (saved) return saved;
-      const patch = tessellatePatch(frame, tile, {
-        segments,
-        dataError: dataError(tile),
-      });
+      const patch = describeFlatPatch(frame, tile, segments, dataError(tile));
       // Elevation displaces a point along its geodetic normal. Near a tile's
       // center almost all that displacement lies on the box's vertical axis.
       const rect = tileRectangle(tile);

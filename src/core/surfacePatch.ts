@@ -1,4 +1,4 @@
-import { geodeticNormal, geodeticToEcef, WGS84_A } from "./ellipsoid";
+import { enuBasis, geodeticNormal, geodeticToEcef, WGS84_A } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
 import { occludeeFromPositions, type Occludee } from "./horizon";
 import { orientedBoxOfPoints, type OrientedBox } from "./orientedBox";
@@ -34,6 +34,8 @@ export type PatchErrors = {
  */
 export type SurfacePatch = {
   readonly tile: TileId;
+  /** Coarser elevation grid sampled by a temporarily subdivided patch. */
+  readonly elevationAncestor?: TileId;
   readonly segments: number;
   /** Scene-frame origin in doubles. Vertex offsets are relative to it. */
   readonly origin: Vec3;
@@ -45,6 +47,9 @@ export type SurfacePatch = {
   readonly scenePositions: Float64Array;
   /** Drawn coordinates when exaggeration displaces the canonical grid. */
   readonly renderedPositions?: Float64Array;
+  /** Ellipsoidal heights of the interior grid before exaggeration. */
+  readonly heights: Float64Array;
+  readonly exaggeration?: HeightExaggeration;
   /** Present when the interior height grid contains gaps. */
   readonly validHeights?: Uint8Array;
   /** Bounds of everything drawn, skirts and caps included. */
@@ -52,6 +57,8 @@ export type SurfacePatch = {
   /** Bounds of the surface alone, used for distance. */
   readonly surfaceBounds: OrientedBox;
   readonly occludee: Occludee | undefined;
+  /** Height used to shrink the horizon ellipsoid, even for whole-world patches. */
+  readonly horizonMinimumHeight?: number;
   readonly errors: PatchErrors;
   readonly geometricError: number;
 };
@@ -91,15 +98,51 @@ export const chordSag = (angle: number): number =>
 
 const clampIndex = (i: number, n: number) => Math.min(n + 1, Math.max(1, i));
 
+const patchGrid = (tile: TileId, segments: number) => {
+  if (!Number.isInteger(segments) || segments < 2 || segments % 2) {
+    throw new RangeError("segments must be an even integer of at least 2");
+  }
+  const rect = tileRectangle(tile);
+  const worldRows = 2 ** tile.z;
+  const latitudes = Array.from({ length: segments + 1 }, (_, j) =>
+    mercatorYToLatitude((tile.y + j / segments) / worldRows),
+  );
+  let maxRowAngle = 0;
+  for (let j = 0; j < segments; j += 1) {
+    maxRowAngle = Math.max(maxRowAngle, latitudes[j]! - latitudes[j + 1]!);
+  }
+  const width = rect.east - rect.west;
+  return {
+    latitudes,
+    sag: chordSag(Math.max(width / segments, maxRowAngle)),
+    longitudeAt: (i: number) => rect.west + (i / segments) * width,
+    centerLongitude: (rect.west + rect.east) / 2,
+    capNorth: tile.y === 0,
+    capSouth: tile.y === worldRows - 1,
+  };
+};
+
+// The skirt only has to hide gaps between neighbors whose errors differ, so
+// it scales with this level's error, as in CesiumJS.
+const patchSkirtDepth = (dataError: number, sag: number) =>
+  Math.min(1000, 4 * Math.max(dataError, sag, 0.01));
+
+const patchErrors = (data: number, sag: number, halfExtent: number) => {
+  const precision = f32Step(halfExtent);
+  return {
+    errors: { data, chordSag: sag, precision },
+    geometricError: Math.max(data, sag, precision),
+  };
+};
+
 export const tessellatePatch = (
   frame: SceneFrame,
   tile: TileId,
   options: PatchOptions = {},
 ): SurfacePatch => {
-  const segments = options.segments ?? DEFAULT_SEGMENTS;
-  if (!Number.isInteger(segments) || segments < 2 || segments % 2) {
-    throw new RangeError("segments must be an even integer of at least 2");
-  }
+  const n = options.segments ?? DEFAULT_SEGMENTS;
+  const { latitudes, sag, longitudeAt, centerLongitude, capNorth, capSouth } =
+    patchGrid(tile, n);
   const height = options.height ?? (() => 0);
   const dataError = options.dataError ?? 0;
   const exaggeration = options.exaggeration;
@@ -111,28 +154,14 @@ export const tessellatePatch = (
   ) {
     throw new RangeError("Invalid height exaggeration");
   }
-  const rect = tileRectangle(tile);
-  const n = segments;
   const side = n + 3;
-  const worldRows = 2 ** tile.z;
-
-  const latitudes = Array.from({ length: n + 1 }, (_, j) =>
-    mercatorYToLatitude((tile.y + j / n) / worldRows),
-  );
-  let maxRowAngle = 0;
-  for (let j = 0; j < n; j += 1) {
-    maxRowAngle = Math.max(maxRowAngle, latitudes[j]! - latitudes[j + 1]!);
-  }
-  const sag = chordSag(Math.max((rect.east - rect.west) / n, maxRowAngle));
-  const longitudeAt = (i: number) =>
-    rect.west + ((i - 1) / n) * (rect.east - rect.west);
 
   const surfaceHeights = new Float64Array((n + 1) * (n + 1));
   let validHeights: Uint8Array | undefined;
   for (let j = 0; j <= n; j += 1) {
     for (let i = 0; i <= n; i += 1) {
       const index = j * (n + 1) + i;
-      const sample = height(longitudeAt(i + 1), latitudes[j]!);
+      const sample = height(longitudeAt(i), latitudes[j]!);
       if (sample !== undefined && Number.isFinite(sample)) {
         surfaceHeights[index] = sample;
       } else {
@@ -144,24 +173,20 @@ export const tessellatePatch = (
   const heightIndex = (i: number, j: number) =>
     (clampIndex(j, n) - 1) * (n + 1) + clampIndex(i, n) - 1;
 
-  // The skirt only has to hide gaps between neighbors whose errors differ, so
-  // it scales with this level's error, as in CesiumJS.
-  const skirtDepth = Math.min(1000, 4 * Math.max(dataError, sag, 0.01));
+  const skirtDepth = patchSkirtDepth(dataError, sag);
   const ecef = new Float64Array(side * side * 3);
   const canonical =
     exaggeration && exaggeration.scale !== 1
       ? new Float64Array(ecef.length)
       : undefined;
   const uvs = new Float32Array(side * side * 2);
-  const capNorth = tile.y === 0;
-  const capSouth = tile.y === worldRows - 1;
   let minimumHeight = Infinity;
   for (let j = 0; j < side; j += 1) {
     for (let i = 0; i < side; i += 1) {
       const ci = clampIndex(i, n);
       const cj = clampIndex(j, n);
       const ring = ci !== i || cj !== j;
-      const longitude = longitudeAt(ci);
+      const longitude = longitudeAt(ci - 1);
       let latitude = latitudes[cj - 1]!;
       const sample = heightIndex(i, j);
       const original = surfaceHeights[sample]!;
@@ -224,7 +249,6 @@ export const tessellatePatch = (
     }
   }
 
-  const centerLongitude = (rect.west + rect.east) / 2;
   const centerLatitude = latitudes[n / 2]!;
   const up = ecefDirectionToScene(
     frame,
@@ -252,11 +276,10 @@ export const tessellatePatch = (
     }
   }
 
-  const errors: PatchErrors = {
-    data: dataError,
-    chordSag: sag,
-    precision: f32Step(halfExtent),
-  };
+  const horizonMinimumHeight = Math.min(
+    minimumHeight,
+    options.horizonMinimumHeight ?? 0,
+  );
   return {
     tile,
     segments: n,
@@ -265,6 +288,8 @@ export const tessellatePatch = (
     uvs,
     scenePositions: canonical ?? scenePositions,
     renderedPositions: canonical ? scenePositions : undefined,
+    heights: surfaceHeights,
+    exaggeration,
     validHeights,
     bounds: orientedBoxOfPoints(scenePositions, axes),
     surfaceBounds: orientedBoxOfPoints(surfacePoints, axes),
@@ -275,10 +300,175 @@ export const tessellatePatch = (
         latitude: centerLatitude,
         height: 0,
       }),
-      Math.min(minimumHeight, options.horizonMinimumHeight ?? 0),
+      horizonMinimumHeight,
     ),
-    errors,
-    geometricError: Math.max(errors.data, errors.chordSag, errors.precision),
+    horizonMinimumHeight,
+    ...patchErrors(dataError, sag, halfExtent),
+  };
+};
+
+/** Interpolate elevation at normalized Web Mercator coordinates. */
+export const patchSampleHeight = (
+  patch: SurfacePatch,
+  worldX: number,
+  worldY: number,
+): number | undefined => {
+  const { tile, segments, heights, validHeights } = patch;
+  const count = 2 ** tile.z;
+  const x = (worldX * count - tile.x) * segments;
+  const y = (worldY * count - tile.y) * segments;
+  if (x < 0 || x > segments || y < 0 || y > segments) return undefined;
+  const col = Math.min(Math.floor(x), segments - 1);
+  const row = Math.min(Math.floor(y), segments - 1);
+  const u = x - col;
+  const v = y - row;
+  const topLeft = row * (segments + 1) + col;
+  const bottomRight = topLeft + segments + 2;
+  const [middle, topWeight, middleWeight, bottomWeight] =
+    u >= v
+      ? [topLeft + 1, 1 - u, u - v, v]
+      : [topLeft + segments + 1, 1 - v, v - u, u];
+  if (
+    validHeights &&
+    ((topWeight > 0 && !validHeights[topLeft]) ||
+      (middleWeight > 0 && !validHeights[middle]) ||
+      (bottomWeight > 0 && !validHeights[bottomRight]))
+  )
+    return undefined;
+  return (
+    topWeight * heights[topLeft]! +
+    middleWeight * heights[middle]! +
+    bottomWeight * heights[bottomRight]!
+  );
+};
+
+export const patchReferenceHeight = (
+  patch: SurfacePatch,
+  worldX: number,
+  worldY: number,
+): number | undefined => {
+  const height = patchSampleHeight(patch, worldX, worldY);
+  return height === undefined
+    ? undefined
+    : exaggerateHeight(height, patch.exaggeration);
+};
+
+type Range = { min: number; max: number };
+
+const emptyRange = (): Range => ({ min: Infinity, max: -Infinity });
+
+const include = (range: Range, min: number, max: number) => {
+  range.min = Math.min(range.min, min);
+  range.max = Math.max(range.max, max);
+};
+
+/** Describes the flat grid in time proportional to its rows and columns. */
+export const describeFlatPatch = (
+  frame: SceneFrame,
+  tile: TileId,
+  segments: number,
+  dataError: number,
+): Pick<
+  SurfacePatch,
+  "bounds" | "surfaceBounds" | "errors" | "geometricError"
+> => {
+  const { latitudes, sag, longitudeAt, centerLongitude, capNorth, capSouth } =
+    patchGrid(tile, segments);
+  const centerLatitude = latitudes[segments / 2]!;
+  const originEcef = geodeticToEcef({
+    longitude: longitudeAt(segments / 2),
+    latitude: centerLatitude,
+    height: 0,
+  });
+  const { east, north, up } = enuBasis(centerLongitude, centerLatitude);
+  const axes = [
+    ecefDirectionToScene(frame, east),
+    ecefDirectionToScene(frame, north),
+    ecefDirectionToScene(frame, up),
+  ] as const;
+  const skirtDepth = patchSkirtDepth(dataError, sag);
+  const columns = latitudes.map((_, i) => {
+    const longitude = longitudeAt(i);
+    return [Math.cos(longitude), Math.sin(longitude)] as const;
+  });
+  const atLatitude = (latitude: number, height: number): Vec3 =>
+    geodeticToEcef({ longitude: 0, latitude, height });
+  const rows = latitudes.map((latitude) => atLatitude(latitude, 0));
+  const skirts = latitudes.map((latitude) => atLatitude(latitude, -skirtDepth));
+
+  const project = (axis: Vec3, ring: boolean) => {
+    // Each row scales the longitude factors by its nonnegative radius from
+    // the polar axis. The same two columns therefore bound every full row.
+    const longitude = emptyRange();
+    const factor = ([cos, sin]: (typeof columns)[number]) =>
+      axis[0] * cos + axis[1] * sin;
+    for (const column of columns) {
+      const value = factor(column);
+      include(longitude, value, value);
+    }
+    const first = factor(columns[0]!);
+    const last = factor(columns[segments]!);
+    const edges = { min: Math.min(first, last), max: Math.max(first, last) };
+    const offset =
+      originEcef[0] * axis[0] +
+      originEcef[1] * axis[1] +
+      originEcef[2] * axis[2];
+    const addRow = (range: Range, [radius, , z]: Vec3, factors: Range) => {
+      const vertical = z * axis[2] - offset;
+      include(
+        range,
+        radius * factors.min + vertical,
+        radius * factors.max + vertical,
+      );
+    };
+    const surface = emptyRange();
+    for (const row of rows) addRow(surface, row, longitude);
+    const full = { ...surface };
+    if (ring) {
+      for (let j = 0; j <= segments; j += 1) {
+        const horizontal =
+          (j === 0 && !capNorth) || (j === segments && !capSouth);
+        addRow(full, skirts[j]!, horizontal ? longitude : edges);
+      }
+      if (capNorth) addRow(full, atLatitude(Math.PI / 2, 0), longitude);
+      if (capSouth) addRow(full, atLatitude(-Math.PI / 2, 0), longitude);
+    }
+    return { surface, full };
+  };
+  const e = project(east, true);
+  const n = project(north, true);
+  const u = project(up, true);
+  const midpoint = ({ min, max }: Range) => (min + max) / 2;
+  // Projection and frame conversion round differently from the drawn grid.
+  const extent = ({ min, max }: Range) =>
+    (max - min) / 2 + 16 * Number.EPSILON * WGS84_A;
+  const box = (
+    easting: Range,
+    northing: Range,
+    elevation: Range,
+  ): OrientedBox => {
+    const x = midpoint(easting);
+    const y = midpoint(northing);
+    const z = midpoint(elevation);
+    return {
+      axes,
+      center: ecefToScene(frame, [
+        originEcef[0] + east[0] * x + north[0] * y + up[0] * z,
+        originEcef[1] + east[1] * x + north[1] * y + up[1] * z,
+        originEcef[2] + east[2] * x + north[2] * y + up[2] * z,
+      ]),
+      halfExtents: [extent(easting), extent(northing), extent(elevation)],
+    };
+  };
+  let halfExtent = 0;
+  for (const axis of [frame.east, frame.north, frame.up]) {
+    const { min, max } = project(axis, false).surface;
+    halfExtent = Math.max(halfExtent, -min, max);
+  }
+  return {
+    bounds: box(e.full, n.full, u.full),
+    surfaceBounds: box(e.surface, n.surface, u.surface),
+    ...patchErrors(dataError, sag, halfExtent),
   };
 };
 

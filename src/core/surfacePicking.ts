@@ -2,7 +2,11 @@ import { WGS84_B } from "./ellipsoid";
 import { scenePoint, type ScenePoint } from "./frames";
 import { sceneToGeodetic, sceneUp, type SceneFrame } from "./sceneFrame";
 import type { Vec3 } from "./geometry";
-import { boxIntersectsRay } from "./orientedBox";
+import {
+  boxIntersectsRay,
+  orientedBoxOfPoints,
+  type OrientedBox,
+} from "./orientedBox";
 import { triangleHit } from "./rayTriangle";
 import {
   containsScenePixel,
@@ -31,6 +35,28 @@ const pointAt = (positions: Float64Array, index: number): Vec3 => [
   positions[index * 3 + 1]!,
   positions[index * 3 + 2]!,
 ];
+
+const rowsPerBand = 4;
+const pickBands = new WeakMap<Float64Array, OrientedBox[]>();
+
+const bandsForPatch = (patch: SurfacePatch): OrientedBox[] => {
+  const positions = patch.renderedPositions ?? patch.scenePositions;
+  const cached = pickBands.get(positions);
+  if (cached) return cached;
+  const bands: OrientedBox[] = [];
+  const stride = patch.segments + 3;
+  for (let row = 1; row <= patch.segments; row += rowsPerBand) {
+    const last = Math.min(row + rowsPerBand, patch.segments + 1);
+    // Each strip includes both rows bordering its outermost triangle cells.
+    const vertices = positions.subarray(
+      3 * (row * stride + 1),
+      3 * (last * stride + patch.segments + 2),
+    );
+    bands.push(orientedBoxOfPoints(vertices, patch.surfaceBounds.axes));
+  }
+  pickBands.set(positions, bands);
+  return bands;
+};
 
 const pickSurfaceRay = (
   ray: Ray,
@@ -90,29 +116,38 @@ const pickSurfaceRay = (
     const range = clipping?.ranges.get(tileKey(patch.tile));
     // The outer ring covers seams and missing polar data. Only the interior
     // grid has ground samples. Match the diagonal used by the surface mapper.
-    for (let row = 1; row <= patch.segments; row += 1) {
-      for (let col = 1; col <= patch.segments; col += 1) {
-        const i = row * stride + col;
-        const mask = patch.validHeights;
-        const cell = (row - 1) * (patch.segments + 1) + col - 1;
-        const following = cell + patch.segments + 1;
-        const diagonal = !mask || Boolean(mask[cell] && mask[following + 1]);
-        test(
-          patch,
-          i,
-          i + 1,
-          i + stride + 1,
-          diagonal && (!mask || Boolean(mask[cell + 1])),
-          range,
-        );
-        test(
-          patch,
-          i,
-          i + stride + 1,
-          i + stride,
-          diagonal && (!mask || Boolean(mask[following])),
-          range,
-        );
+    const bands = patch.segments > rowsPerBand ? bandsForPatch(patch) : null;
+    for (let first = 1; first <= patch.segments; first += rowsPerBand) {
+      if (
+        bands &&
+        !boxIntersectsRay(bands[(first - 1) / rowsPerBand]!, ray, nearest)
+      )
+        continue;
+      const last = Math.min(first + rowsPerBand - 1, patch.segments);
+      for (let row = first; row <= last; row += 1) {
+        for (let col = 1; col <= patch.segments; col += 1) {
+          const i = row * stride + col;
+          const mask = patch.validHeights;
+          const cell = (row - 1) * (patch.segments + 1) + col - 1;
+          const following = cell + patch.segments + 1;
+          const diagonal = !mask || Boolean(mask[cell] && mask[following + 1]);
+          test(
+            patch,
+            i,
+            i + 1,
+            i + stride + 1,
+            diagonal && (!mask || Boolean(mask[cell + 1])),
+            range,
+          );
+          test(
+            patch,
+            i,
+            i + stride + 1,
+            i + stride,
+            diagonal && (!mask || Boolean(mask[following])),
+            range,
+          );
+        }
       }
     }
     if (nearest < previous) selected = patch;

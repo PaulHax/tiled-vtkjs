@@ -23,14 +23,26 @@ import {
   cullingPlanes,
   viewRotationMatrix,
 } from "../core/sceneCamera";
-import type { SceneFrame } from "../core/sceneFrame";
+import { sceneToGeodetic, type SceneFrame } from "../core/sceneFrame";
 import type {
   Submission,
   SubmissionScheduler,
 } from "../core/submissionScheduler";
-import { patchVertexCount, type SurfacePatch } from "../core/surfacePatch";
-import { packSurfaceSeam, stitchSurfaceSeams } from "../core/surfaceSeams";
-import { tileAncestorKeys, tileKey, type TileId } from "../core/webMercator";
+import {
+  patchReferenceHeight,
+  patchVertexCount,
+  type SurfacePatch,
+} from "../core/surfacePatch";
+import {
+  createSurfaceSeamStitcher,
+  packSurfaceSeam,
+} from "../core/surfaceSeams";
+import {
+  latitudeToMercatorY,
+  tileAncestorKeys,
+  tileKey,
+  type TileId,
+} from "../core/webMercator";
 import {
   createRasterLayer,
   MAX_ENCODED_RASTER_PAGES,
@@ -82,6 +94,11 @@ export type SurfaceLayerOptions = {
   readonly capMode?: "stretch" | "flat";
   readonly rasterLayers?: readonly RasterPageOptions[];
   readonly capColor?: Rgba;
+  readonly referenceHeight?: (
+    longitude: number,
+    latitude: number,
+    patchHeight: number | undefined,
+  ) => number | undefined;
   /** Match the boundary of a finer terrain patch to its resident coarser neighbor. */
   readonly stitchLodEdges?: boolean;
 };
@@ -98,6 +115,8 @@ export type SurfaceLayer = RenderLayer & {
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
   heightAt(frame: SceneFrame, point: Vec3): number | undefined;
+  /** Terrain clearance measured above the ellipsoid, before mesh chord sag. */
+  referenceHeightAt(frame: SceneFrame, point: Vec3): number | undefined;
 };
 
 type PresentedSurfaceEntry = SurfaceEntry & { readonly rasterTile?: TileId };
@@ -203,6 +222,7 @@ export const createSurfaceLayer = (
         data: SurfaceClipLayout;
       }
     | undefined;
+  let stitchSurfaceSeams = createSurfaceSeamStitcher();
   let seamLayout:
     | {
         source: readonly SurfacePatch[];
@@ -289,6 +309,8 @@ export const createSurfaceLayer = (
     visiblePrevious = [];
     clipStorage.release();
     seamStorage.release();
+    seamLayout = undefined;
+    stitchSurfaceSeams = createSurfaceSeamStitcher();
     finerStorage.release();
     uploadedClips = undefined;
     swaps = [];
@@ -435,6 +457,21 @@ export const createSurfaceLayer = (
         presented.entries.map(({ patch }) => patch),
         uploadedClips,
       );
+    },
+    referenceHeightAt(frame, point) {
+      const { longitude, latitude } = sceneToGeodetic(frame, point);
+      const x = (longitude + Math.PI) / (2 * Math.PI);
+      const y = Math.max(0, Math.min(1, latitudeToMercatorY(latitude)));
+      let height: number | undefined;
+      let zoom = -1;
+      for (const { patch } of presented?.entries ?? []) {
+        if (patch.tile.z <= zoom) continue;
+        const candidate = patchReferenceHeight(patch, x, y);
+        if (candidate === undefined) continue;
+        height = candidate;
+        zoom = patch.tile.z;
+      }
+      return options.referenceHeight?.(longitude, latitude, height) ?? height;
     },
     prepare({ camera }) {
       const device = options.device();
@@ -620,6 +657,7 @@ export const createSurfaceLayer = (
           ? rasterPages.map((raster) => raster.fineSamples(patches))
           : [];
       const hasFinerSamples = finerSamples.some(Boolean);
+      const rasterSamplers = rasterPages.map((raster) => raster.sampler());
       const finerRecords: number[] = [];
       const finerRoots: { offset: number; index: number }[] = [];
       const bindings = rasterPages.map(() => [] as RasterPatchCells[]);
@@ -641,7 +679,7 @@ export const createSurfaceLayer = (
         words[base + 16] = resident.slot * vertices;
         let coarsest: TileId | undefined;
         let refinedCoarsest: TileId | undefined;
-        rasterPages.forEach((raster, index) => {
+        rasterSamplers.forEach((sampleCell, index) => {
           const detail = finerSamples[index];
           const cells: RasterPatchCells["cells"][number][] = [];
           let refined: RasterPatchCells["cells"][number][] | undefined;
@@ -649,7 +687,7 @@ export const createSurfaceLayer = (
           for (let row = 0; row < RASTER_GRID_SIDE; row += 1) {
             for (let column = 0; column < RASTER_GRID_SIDE; column += 1) {
               const region = rasterCell(patch.tile, column, row);
-              const sample = raster.sample(patch.tile, region);
+              const sample = sampleCell(patch.tile, region);
               const cell = rasterOffset + (row * RASTER_GRID_SIDE + column) * 4;
               const fine = detail?.get(tileKey(region));
               if (fine) {

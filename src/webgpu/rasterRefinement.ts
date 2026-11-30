@@ -1,3 +1,4 @@
+import { rasterFootprintGrid } from "../core/rasterFootprint";
 import {
   MAX_RASTER_ZOOM,
   RASTER_GRID_SIDE,
@@ -92,32 +93,24 @@ export function rasterCellIntersectsPlanes(
   cell: TileId,
   planes: readonly Plane[],
 ): boolean {
-  const scale = 2 ** (cell.z - patch.tile.z);
-  const { segments, tile } = patch;
-  const side = segments + 3;
-  const x = cell.x - tile.x * scale;
-  const y = cell.y - tile.y * scale;
-  const start = (offset: number) =>
-    offset === 0 ? 0 : Math.floor((offset * segments) / scale) + 1;
-  const end = (offset: number) =>
-    offset + 1 === scale
-      ? side - 1
-      : Math.ceil(((offset + 1) * segments) / scale) + 1;
-  const x0 = start(x);
-  const y0 = start(y);
-  const x1 = end(x);
-  const y1 = end(y);
-  const positions = patch.renderedPositions ?? patch.scenePositions;
+  const grid = rasterFootprintGrid(patch, cell);
+  if (!grid) return true;
+  const {
+    stride,
+    positions,
+    drawn: { left, right, top, bottom },
+  } = grid;
   return planes.every(({ normal: [nx, ny, nz], d }) => {
-    for (let row = y0; row <= y1; row += 1) {
-      for (let col = x0; col <= x1; col += 1) {
-        const i = (row * side + col) * 3;
+    for (let row = top; row <= bottom; row += 1) {
+      for (let col = left; col <= right; col += 1) {
+        const i = (row * stride + col) * 3;
         const distance =
           positions[i]! * nx +
           positions[i + 1]! * ny +
           positions[i + 2]! * nz +
           d;
-        if (distance >= -patch.errors.precision) return true;
+        if (!Number.isFinite(distance) || distance >= -patch.errors.precision)
+          return true;
       }
     }
     return false;

@@ -2012,6 +2012,57 @@ describe("WebGPU decoded terrain", () => {
     }
   });
 
+  it("stops zoom above the known elevation while finer terrain is held", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ground = await sharp({
+      create: {
+        width: 64,
+        height: 64,
+        channels: 3,
+        background: { r: 128, g: 50, b: 0 },
+      },
+    })
+      .png()
+      .toBuffer();
+    try {
+      await page.route(
+        "**/webgpu-fixtures/terrain/flat.png?**",
+        async (route) => {
+          if (new URL(route.request().url()).searchParams.get("z") !== "0")
+            await held;
+          await route.fulfill({ contentType: "image/png", body: ground });
+        },
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/index.html?scenario=terrain&dem=flat&navigation=1",
+      );
+      await page.getByText("Terrain z0", { exact: true }).waitFor();
+      const status = page.locator("#navigation-status");
+      await status.filter({ hasText: "Altitude 100.000 m" }).waitFor();
+      await page.locator("#viewer canvas").click({
+        position: { x: VIEWPORT[0] / 2, y: VIEWPORT[1] / 2 },
+      });
+      const label = await page.locator("#hit").textContent();
+      const pickedHeight = Number(label?.match(/^Ground (-?[\d.]+) m$/)?.[1]);
+      expect(Math.abs(pickedHeight - 50)).toBeLessThan(1);
+      await page.mouse.move(VIEWPORT[0] / 2, VIEWPORT[1] / 2);
+      await page.mouse.wheel(0, -22500);
+      await status.filter({ hasNotText: "Altitude 100.000 m" }).waitFor();
+      expect(await status.textContent()).toContain("Altitude 50.010 m");
+      await page.getByText("Terrain z0", { exact: true }).waitFor();
+    } finally {
+      release();
+      await page.close();
+    }
+  });
+
   it("draws elevation while surrounding DEM responses are held", async () => {
     const page = await browser.newPage({
       viewport: { width: 640, height: 480 },
@@ -2508,6 +2559,7 @@ describe("WebGPU XYZ imagery", () => {
     { dpr: 2, rule: "nearest", texels: "css", zoom: 0 },
     { dpr: 2, rule: "nearest", texels: "device", zoom: 1 },
     { dpr: 1, rule: "at-most", texels: "css", zoom: 1 },
+    { dpr: 1, rule: undefined, texels: "css", zoom: 1 },
   ])(
     "uses imagery zoom $zoom at DPR $dpr with $rule $texels texels",
     async ({ dpr, rule, texels, zoom }) => {
@@ -2516,8 +2568,9 @@ describe("WebGPU XYZ imagery", () => {
         deviceScaleFactor: dpr,
       });
       try {
+        const choice = rule ? "&levelRule=" + rule : "";
         await page.goto(
-          `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&levelRule=${rule}&texels=${texels}`,
+          `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&texels=${texels}${choice}`,
         );
         await page.getByText(`Imagery z${zoom}`, { exact: true }).waitFor();
         const color = rgb(await pixels(page), 340 * dpr, 260 * dpr);
