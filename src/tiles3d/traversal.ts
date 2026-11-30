@@ -47,6 +47,11 @@ export type TileReadiness =
   | "submitted"
   | "failed";
 
+export type PresentedTileCoverage = {
+  readonly held: ReadonlySet<string>;
+  accepts(ids: readonly string[]): boolean;
+};
+
 export type TilesetTraversalOptions = {
   readonly root: TilesetTile;
   readonly camera: SelectionCamera;
@@ -61,6 +66,8 @@ export type TilesetTraversalOptions = {
   readonly readiness: (tileId: string) => TileReadiness;
   /** Physical publication when it follows logical admission asynchronously. */
   readonly presented?: (tileId: string) => boolean;
+  /** Still-admitted published detail and the policy for a regional cut. */
+  readonly presentedCoverage?: PresentedTileCoverage;
   /**
    * Whether a contentful tile may still be refined past, default true.
    *
@@ -565,14 +572,10 @@ const traverseHierarchy = (
   };
   const requestOrder = new Map<string, RequestOrder>();
 
-  const visit = (
+  const placementFor = (
     tile: TilesetTile,
     parentTransform: readonly number[],
-    depth: number,
-    coveredRegion?: Region,
-    retainSubmitted = false,
-    parentAtCenter = true,
-  ): VisitResult => {
+  ): TilePlacement => {
     let placement = placements.get(tile);
     if (!placement) {
       const transform = multiply(parentTransform, tile.transform);
@@ -586,6 +589,18 @@ const traverseHierarchy = (
       };
       placements.set(tile, placement);
     }
+    return placement;
+  };
+
+  const visit = (
+    tile: TilesetTile,
+    parentTransform: readonly number[],
+    depth: number,
+    coveredRegion?: Region,
+    retainSubmitted = false,
+    parentAtCenter = true,
+  ): VisitResult => {
+    const placement = placementFor(tile, parentTransform);
     const { transform: accumulated, bounds } = placement;
     if (!boxIntersectsFrustum(bounds, view.planes)) {
       return {
@@ -779,22 +794,93 @@ const traverseHierarchy = (
     };
   };
 
+  const retainPresentedDetail = (result: VisitResult): string[] => {
+    const coverage = options.presentedCoverage;
+    if (!coverage) return result.drawn;
+    const drawn = new Set(result.drawn);
+    const retained = new Set<string>();
+    const ancestors = new Set<string>();
+    for (const id of result.desired) {
+      if (
+        drawn.has(id) ||
+        !coverage.held.has(id) ||
+        options.readiness(id) !== "submitted"
+      )
+        continue;
+      retained.add(id);
+      for (let parent = id; parent.includes("/");) {
+        parent = parent.slice(0, parent.lastIndexOf("/"));
+        ancestors.add(parent);
+      }
+    }
+    if (!result.drawn.some((id) => ancestors.has(id))) return result.drawn;
+
+    // Null represents a genuinely uncovered visible branch. An empty cut
+    // represents a culled branch or a contentless node with no draw obligation.
+    const readyCut = (
+      tile: TilesetTile,
+      parentTransform: readonly number[],
+    ): string[] | null => {
+      const { transform, bounds } = placementFor(tile, parentTransform);
+      if (!boxIntersectsFrustum(bounds, view.planes)) return [];
+      const contentful = hasContent(tile);
+      const submitted =
+        contentful && options.readiness(tile.id) === "submitted";
+      if (
+        (contentful && options.refinable?.(tile.id) === false) ||
+        hierarchy.unknownRequestByTileId.has(tile.id)
+      )
+        return submitted ? [tile.id] : null;
+      if (submitted && !ancestors.has(tile.id)) return [tile.id];
+      const children = readyChildren(tile, transform);
+      if (children && (children.length || !contentful)) return children;
+      return submitted ? [tile.id] : null;
+    };
+    const readyChildren = (
+      tile: TilesetTile,
+      transform: readonly number[],
+    ): string[] | null => {
+      const cut: string[] = [];
+      for (const child of tile.children) {
+        const ready = readyCut(child, transform);
+        if (!ready) return null;
+        cut.push(...ready);
+      }
+      return cut;
+    };
+
+    let changed = false;
+    const regional = result.drawn.flatMap((id) => {
+      if (!ancestors.has(id) || options.refinable?.(id) === false) return [id];
+      const tile = hierarchy.tileById.get(id);
+      const placement = tile && placements.get(tile);
+      if (!tile || !placement || hierarchy.unknownRequestByTileId.has(id))
+        return [id];
+      const replacement = readyChildren(tile, placement.transform);
+      if (!replacement?.some((child) => retained.has(child))) return [id];
+      changed = true;
+      return replacement;
+    });
+    return changed && coverage.accepts(regional) ? regional : result.drawn;
+  };
+
   const rootParent = options.modelMatrix ?? IDENTITY;
   const result = visit(hierarchy.root, rootParent, 0);
+  const drawn = retainPresentedDetail(result);
   if (hierarchy.subtreeRequestByTileId.size) {
     // A drawn fallback can cross loaded subtree boundaries that refinement
     // no longer visits. Keep its metadata reachable until coverage switches.
     const visited = new Set<string>();
-    for (const drawn of result.drawn) {
+    for (const id of drawn) {
       for (
-        let id = drawn;
-        !visited.has(id);
-        id = id.slice(0, id.lastIndexOf("/"))
+        let ancestor = id;
+        !visited.has(ancestor);
+        ancestor = ancestor.slice(0, ancestor.lastIndexOf("/"))
       ) {
-        visited.add(id);
-        const request = hierarchy.subtreeRequestByTileId.get(id);
+        visited.add(ancestor);
+        const request = hierarchy.subtreeRequestByTileId.get(ancestor);
         if (request) neededSubtrees.set(request.id, request);
-        if (!id.includes("/")) break;
+        if (!ancestor.includes("/")) break;
       }
     }
   }
@@ -842,8 +928,12 @@ const traverseHierarchy = (
     : 0;
   return Object.freeze({
     desiredTileIds: Object.freeze(result.desired),
-    requestedTileIds: Object.freeze(requested),
-    drawnTileIds: Object.freeze(result.drawn),
+    requestedTileIds: Object.freeze(
+      drawn === result.drawn
+        ? requested
+        : [...new Set([...requested, ...drawn])],
+    ),
+    drawnTileIds: Object.freeze(drawn),
     recoveringCoverage: result.recoveringCoverage ?? false,
     effectiveScreenSpaceErrorPx: effective,
     rootScreenSpaceErrorPx: rootSse,

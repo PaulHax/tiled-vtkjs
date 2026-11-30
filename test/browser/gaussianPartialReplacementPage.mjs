@@ -5,6 +5,8 @@ import { IDENTITY } from "../../src/core/mat4";
 import { createMemoryPool } from "../../src/core/memoryPool";
 import { createSubmissionScheduler } from "../../src/core/submissionScheduler";
 import { createMeshPickSet } from "../../src/tiles3d/meshPicking";
+import { parseTileset } from "../../src/tiles3d/tilesetSource";
+import { createTilesetTraversal } from "../../src/tiles3d/traversal";
 import { createGaussianDistanceSorter } from "../../src/tiles3d/gaussianSort";
 import {
   createGaussianAlphaPass,
@@ -30,7 +32,7 @@ camera.setParallelScale(1.2);
 camera.setClippingRange(0.1, 100);
 const view = () => ({
   projection: "orthographic",
-  position: [0, 0, 10],
+  position: Array.from(camera.getPosition()),
   parallelScale: 1.2,
   viewportWidthCssPx: 256,
   viewportHeightCssPx: 256,
@@ -223,6 +225,62 @@ const submit = async (id, content, replaces = []) => {
   await settle();
 };
 window.fixture = {
+  async regionalCoverage(mode) {
+    const box = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
+    const tile = (uri, children) => ({
+      boundingVolume: { box },
+      geometricError: children ? 2 : 0,
+      content: { uri },
+      ...(children ? { children } : {}),
+    });
+    const { root } = parseTileset(
+      {
+        asset: { version: "1.1" },
+        geometricError: 2,
+        root: {
+          ...tile("root.glb", [tile("left.glb"), tile("right.glb")]),
+          refine: "REPLACE",
+        },
+      },
+      location.origin + "/fixture/tileset.json",
+    );
+    await submit("root", field(1, xA, [1, 0, 0], false));
+    await submit("root/0", field(1, xA, [0, 1, 0], false));
+    await submit("root/1", field(1, xB, [0, 0, 1], false));
+    adapter.setDrawnTiles(["root/0"]);
+    await settle();
+    const before = snapshot(0);
+
+    camera.setPosition(0.02, 0, 10);
+    camera.setFocalPoint(0.02, 0, 0);
+    adapter.setCamera(view());
+    const coverage = adapter.presentedCoverage();
+    const presented = new Set(adapter.presentedTileIds());
+    globalThis.forceCoarseRegionalProposal = true;
+    try {
+      const found = createTilesetTraversal()({
+        root,
+        camera: view(),
+        maximumScreenSpaceErrorPx: mode === "coarsening" ? Number.MAX_VALUE : 2,
+        readiness: (id) =>
+          (mode === "incomplete" && id === "root/1") ||
+          (mode === "no-ready-children" && id !== "root")
+            ? "loading"
+            : adapter.tileState(id),
+        presented: (id) => presented.has(id),
+        presentedCoverage:
+          mode === "count-limit"
+            ? { held: coverage.held, accepts: () => false }
+            : coverage,
+        refinable: (id) => mode !== "blocked-refinement" || id !== "root",
+      });
+      adapter.setDrawnTiles(found.drawnTileIds);
+    } finally {
+      delete globalThis.forceCoarseRegionalProposal;
+    }
+    await settle();
+    return { before, moved: snapshot(0) };
+  },
   async setup(mixed) {
     await submit("oldA", field(1, xA, [1, 0, 0], mixed));
     adapter.setDrawnTiles(["oldA"]);
