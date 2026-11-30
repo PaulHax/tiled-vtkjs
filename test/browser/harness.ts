@@ -352,6 +352,7 @@ export const openExample = async (
   options: {
     cloud?: string;
     telemetry?: boolean;
+    syntheticFrameMs?: number;
     files?: Readonly<Record<string, string>>;
     network?: NetworkProfile;
     /** Install request routing or page instrumentation before navigation. */
@@ -398,6 +399,8 @@ export const openExample = async (
 
   const query = new URLSearchParams({ url: cloud });
   if (options.telemetry) query.set("telemetry", "1");
+  if (options.syntheticFrameMs !== undefined)
+    query.set("syntheticFrameMs", String(options.syntheticFrameMs));
   await page.goto(`${server.origin}/instrumented/index.html?${query}`, {
     waitUntil: "load",
   });

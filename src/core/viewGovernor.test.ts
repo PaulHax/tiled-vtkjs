@@ -200,6 +200,18 @@ describe("createViewGovernor", () => {
     motion.release();
   });
 
+  it("measures continuous slow frames and still warms up after idle", () => {
+    const governor = createViewGovernor({ minSamples: 2, cooldownMs: 0 });
+    const present = (frameStartedAt: number, now: number) =>
+      governor.recordHostFrame({ frameStartedAt, now, hostFrameMs: 1_500 });
+
+    expect(present(0, 1_500).eligible).toBe(true);
+    expect(present(1_516, 3_000).eligible).toBe(true);
+    expect(governor.qualityFraction()).toBeLessThan(1);
+    expect(present(5_000, 6_500).eligible).toBe(false);
+    expect(present(6_516, 8_000).eligible).toBe(true);
+  });
+
   it("takes back a cut that did not make frames faster", () => {
     const governor = createViewGovernor({ minSamples: 30, cooldownMs: 0 });
     governor.setWorkState({
