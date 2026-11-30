@@ -393,6 +393,8 @@ export type LodController = {
    * Values outside [0, 1] and non-finite values are ignored.
    */
   setDensityFraction(densityFraction: number): void;
+  /** Apply each valid value before publishing their combined draw plan. */
+  setPointAllocation(points: number, densityFraction: number): void;
   /** Update a coordinator-owned byte allowance (ignored in pool-owned mode). */
   setMemoryBudgetBytes(bytes: number): void;
   /**
@@ -641,14 +643,23 @@ export const createLodController = (
   const memoryCeilingPoints = (): number => {
     const totals = residency.totals();
     const root = nodes.get(ROOT_KEY_STRING);
+    const budgetBytes = memoryBudgetBytes();
     const capacity = pointCapacity(
-      memoryBudgetBytes(),
+      budgetBytes,
       totals.residentPoints || root?.pointCount || 0,
       totals.residentBytes || (root ? nodePayloadBytes(root) : 0),
     );
-    return root && nodePayloadBytes(root) <= memoryBudgetBytes()
-      ? Math.max(root.pointCount, capacity)
-      : capacity;
+    // A fully funded visible frontier gives a better lower bound than the mean
+    // bytes per point. Selection still checks every tile against the byte grant.
+    const frontierPoints =
+      selection.memoryDemandBytes <= budgetBytes
+        ? selection.targetPoints + selection.budgetSkippedPoints
+        : 0;
+    const rootPoints =
+      root && nodePayloadBytes(root) <= budgetBytes ? root.pointCount : 0;
+    const fundedPoints =
+      selection.targetBytes <= budgetBytes ? selection.targetPoints : 0;
+    return Math.max(capacity, frontierPoints, fundedPoints, rootPoints);
   };
 
   let selection: PointSelection = EMPTY_SELECTION;
@@ -914,15 +925,25 @@ export const createLodController = (
   ): void => {
     if (disposed || !active || view === null) return;
     const previous = selection.target;
-    selection = selectPoints({
+    const byteLimit = memoryBudgetBytes();
+    const pointLimit = currentBudget();
+    const options = {
       hierarchy,
       view,
-      pointBudget: currentBudget(),
-      memoryBudgetBytes: memoryBudgetBytes(),
+      memoryBudgetBytes: byteLimit,
       refinementCutoffPx,
       previous,
       seed,
-    });
+    };
+    selection = selectPoints({ ...options, pointBudget: pointLimit });
+    if (
+      pointLimit < pointBudget &&
+      selection.budgetSkippedPoints > 0 &&
+      selection.memoryDemandBytes <= byteLimit
+    ) {
+      // Exact tile costs can admit an indivisible child that the average cost rounds out.
+      selection = selectPoints({ ...options, pointBudget });
+    }
     const target = selection.target;
     if (
       previous.size !== target.size ||
@@ -1125,6 +1146,29 @@ export const createLodController = (
       densityFraction = nextDensityFraction;
       updateDrawPlan();
       updateAutoDiameter();
+    },
+
+    setPointAllocation(points, nextDensityFraction) {
+      if (disposed) return;
+      const nextBudget = finiteNonNegative(points)
+        ? Math.floor(points)
+        : pointBudget;
+      const nextDensity =
+        finiteNonNegative(nextDensityFraction) && nextDensityFraction <= 1
+          ? nextDensityFraction
+          : densityFraction;
+      const densityChanged = densityFraction !== nextDensity;
+      if (nextBudget === pointBudget && !densityChanged) return;
+
+      const previousBudget = currentBudget();
+      pointBudget = nextBudget;
+      densityFraction = nextDensity;
+      if (currentBudget() !== previousBudget) {
+        reselectForBudget(previousBudget);
+      } else if (densityChanged) {
+        updateDrawPlan();
+        updateAutoDiameter();
+      }
     },
 
     setMemoryBudgetBytes(bytes) {

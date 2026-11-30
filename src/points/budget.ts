@@ -56,6 +56,7 @@ export type NodeSelection = {
   readonly selected: ReadonlySet<string>;
   /** Sum of `pointCount` over the selection; never exceeds the budget. */
   readonly totalPoints: number;
+  readonly totalBytes: number;
   readonly demandBytes: number;
   /** Candidates examined, including entries unavailable from the hierarchy. */
   readonly consideredNodes: number;
@@ -212,6 +213,7 @@ export const selectNodes = (options: SelectNodesOptions): NodeSelection => {
   return {
     selected,
     totalPoints,
+    totalBytes,
     demandBytes: totalBytes + budgetSkippedBytes,
     consideredNodes,
     availableNodes,

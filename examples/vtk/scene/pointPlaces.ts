@@ -10,7 +10,6 @@ type PointPlacement = {
   /** Easting-axis angle from true east, radians, and meters per grid unit. */
   readonly angle: number;
   readonly scale: number;
-  readonly ground: number;
   readonly region: "luxembourg" | "united-states";
 };
 
@@ -21,7 +20,6 @@ const city: PointPlacement = {
   origin: [5.81726784, 49.81813822, 47.84],
   angle: 0.00466447,
   scale: 0.99998518,
-  ground: 383,
   region: "luxembourg",
 };
 
@@ -30,7 +28,6 @@ const autzen: PointPlacement = {
   origin: [-123.06874946, 44.05625002, -22.39],
   angle: 0.03128619,
   scale: 0.30487049,
-  ground: 405,
   region: "united-states",
 };
 
@@ -39,7 +36,6 @@ const village: PointPlacement = {
   origin: [6.44614945, 49.67603341, 48.17],
   angle: -0.00371345,
   scale: 0.999988,
-  ground: 130,
   region: "luxembourg",
 };
 

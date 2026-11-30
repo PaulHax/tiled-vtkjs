@@ -3307,6 +3307,43 @@ const createManager = (
             .map((tile) => tile.id),
         submissionRevision: () => owner.submissionRevision,
         presentedTileIds: () => [...owner.presented].map((tile) => tile.id),
+        presentedCoverage() {
+          if (!owner.visible || owner.policyBlocked || sortAdmissionBlocked)
+            return undefined;
+          const held = new Set(
+            [...owner.presented]
+              .filter(
+                (tile) =>
+                  owner.tiles.get(tile.id) === tile &&
+                  tile.submitted &&
+                  !tile.retired,
+              )
+              .map(({ id }) => id),
+          );
+          if (!held.size) return undefined;
+          return {
+            held,
+            accepts(ids) {
+              let count = 0;
+              for (const id of ids) {
+                const tile = owner.tiles.get(id);
+                if (!tile?.submitted || tile.retired) return false;
+                count += tile.count;
+              }
+              // Another owner may mix its current and next regions at publication.
+              for (const other of owners) {
+                if (other === owner || !other.visible) continue;
+                const tiles = new Set(other.presented);
+                for (const id of other.drawn) {
+                  const tile = other.tiles.get(id);
+                  if (tile?.submitted) tiles.add(tile);
+                }
+                for (const tile of tiles) count += tile.count;
+              }
+              return count <= maximum;
+            },
+          };
+        },
         pickableMeshTiles: () => owner.mesh.submittedTiles(),
         pickSplats(view, cssX, cssY) {
           if (

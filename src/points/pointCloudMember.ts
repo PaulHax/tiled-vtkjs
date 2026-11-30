@@ -248,10 +248,10 @@ export const createPointCloudMember = (
     }
     controller.setMemoryBudgetBytes(next.memoryBudgetBytes);
     if (!config.adaptive) {
-      controller.setPointBudget(
+      controller.setPointAllocation(
         config.pointBudget ?? DEFAULT_FIXED_POINT_BUDGET,
+        1,
       );
-      controller.setDensityFraction(1);
       return;
     }
 
@@ -266,8 +266,7 @@ export const createPointCloudMember = (
       demandPoints: controllerInputs.demandPoints,
       minimum: adaptiveMinimum(config),
     });
-    controller.setPointBudget(budgets.pointBudget);
-    controller.setDensityFraction(budgets.densityFraction);
+    controller.setPointAllocation(budgets.pointBudget, budgets.densityFraction);
   };
 
   return {
