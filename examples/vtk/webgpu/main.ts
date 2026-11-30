@@ -590,6 +590,7 @@ const { mesh, splats } =
               createGaussianContentAdapterFactory({
                 backend: "webgpu",
                 getWebGpuDevice: host.webGpuDevice,
+                gpuDepthSort: params.get("depthSort") === "gpu",
                 createSortBackend: (onIdleFailure) =>
                   createGaussianSortWorkerBackend(
                     new Worker(

@@ -407,7 +407,9 @@ more than one streamed dataset needs, and are the reference for it:
   **Reset view** button returns to the dataset. The diagnostics include GPU
   allocations for the basemap and each dataset. Local datasets without
   Earth coordinates can be framed on their own.
-  The Jastrzębia Góra preset uses the existing hosted Gaussian dataset.
+  To open the Jastrzębia Góra Gaussian tileset with GPU distance sorting, use
+  `/?basemap=jastrzebia-gora&depthSort=gpu`. Omit `depthSort` to use the
+  default Float64 CPU order. Nearly equal depths can blend differently on the GPU.
   [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
   describes its source and local proxy.
   [Gaussian integration](./docs/gaussian-splats.md) describes the content

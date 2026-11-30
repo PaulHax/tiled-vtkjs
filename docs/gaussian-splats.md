@@ -47,6 +47,18 @@ parser allocations, the codec runtime heap or driver overhead.
 
 ## Distance ordering
 
+The WebGPU adapter accepts `gpuDepthSort: true` in
+`createGaussianContentAdapterFactory`. The mapper sorts the visible ranges of
+its prepared pages together by squared distance from the eye and uses the
+result directly for drawing. Moving the eye updates the order as tiles stream
+in or leave the view. The default CPU worker computes Float64 distance keys.
+GPU key precision can change the blend order of nearly coincident splats. If
+the mapper cannot run the GPU sort or reserve its workspace within the scene
+budget, the adapter requests the CPU order. During GPU initialization or a
+resize of the sort buffers, the splat layer can briefly disappear while WebGPU
+validates the new resources. Coverage and picking can already reflect the newly
+selected tiles during this interval.
+
 `createGaussianDistanceSorter` produces a stable global back-to-front order over
 all supplied ranges, including ranges from different tilesets. It uses Float64
 camera-distance keys and subtracts camera translation before adding local
