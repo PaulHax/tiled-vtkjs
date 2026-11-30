@@ -479,6 +479,11 @@ export const createTiles3dMember = (
         : null;
   };
 
+  const availablePresentedCoverage = () =>
+    memoryConstrained || rendererRefusal
+      ? undefined
+      : adapter.presentedCoverage?.();
+
   const select = (
     maximumScreenSpaceErrorPx: number,
     qualityFraction: number,
@@ -495,6 +500,9 @@ export const createTiles3dMember = (
       geometricErrorScale: config.geometricErrorScale,
       readiness,
       ...(published ? { presented: (id) => published.has(id) } : {}),
+      presentedCoverage: honourBlockedGroups
+        ? availablePresentedCoverage()
+        : undefined,
       unavailable: (id) => unavailableRepresentations.has(id),
       ...(honourBlockedGroups && blockedGroupAncestors.size > 0
         ? { refinable: (id: string) => !blockedGroupAncestors.has(id) }
@@ -847,11 +855,15 @@ export const createTiles3dMember = (
         nextContentRequests.map((request) => request.id),
       );
       let refining: Set<string> | undefined;
+      // A presented payload already belongs to the renderer. Keep its
+      // admission valid until the replacement publication releases that cover.
+      const published = availablePresentedCoverage()?.held;
       for (const id of demand.keys()) {
         if (nextRequested.has(id)) continue;
+        refining ??= new Set(next.desiredTileIds.flatMap(ancestorIds));
+        if (published?.has(id) && !refining.has(id)) continue;
         adapter.cancelTile(id);
         if (!next.drawnTileIds.includes(id)) {
-          refining ??= new Set(next.desiredTileIds.flatMap(ancestorIds));
           adapter.retireTile(id, refining.has(id) ? "refining" : "revisit");
         }
         demand.get(id)?.retained?.release();

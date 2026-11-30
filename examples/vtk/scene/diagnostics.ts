@@ -70,8 +70,8 @@ const meshFields = (stats: Tiles3dMemberStats): Field[] => [
 const pointFields = (stats: PointCloudMemberStats): Field[] => [
   ["mode", stats.adaptive ? "adaptive" : "fixed"],
   ["point budget", count(stats.controller.pointBudget)],
-  ["drawn points", count(stats.renderer.submittedPoints)],
-  ["drawn tiles", count(stats.renderer.submittedTiles)],
+  ["drawn points", count(stats.renderer.drawnPoints)],
+  ["drawn tiles", count(stats.renderer.drawnTiles)],
   ["resident", megabytes(stats.renderer.gpuResidentBytes)],
   ["decoded", megabytes(stats.controller.decodedBytes)],
   ["in flight", count(stats.controller.inFlight)],
@@ -132,8 +132,12 @@ export const renderDiagnostics = (
     <section class="view">
       <h2>View</h2>
       ${fieldsHtml([
-        ["frame", `${input.frameMs.toFixed(1)} ms`],
+        ["render work", `${input.frameMs.toFixed(1)} ms`],
         ["regime", coordinator.governor.regime],
+        [
+          "eligible frame samples",
+          count(coordinator.governor.capacitySamples.eligible),
+        ],
         ["view quality", percent(coordinator.viewQualityFraction)],
         ...(input.gaussian && input.gaussian.residentSplats > 0
           ? ([

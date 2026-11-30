@@ -4,8 +4,6 @@ import {
   createSurfaceLayer,
   createSurfaceMember,
   geodeticFromDegrees,
-  geodeticToScene,
-  sceneToGeodetic,
   lookAt,
   type RasterSource,
   type Vec3,
@@ -32,7 +30,6 @@ const globalImagery: RasterSource = {
   tileSize: 256,
   maxZoom: 14,
   maximumTiles: 48,
-  levelRule: "nearest",
 };
 
 const regionalRaster = (
@@ -52,7 +49,6 @@ const regionalRaster = (
     minZoom: 11,
     maxZoom: 19,
     maximumTiles: 64,
-    levelRule: "nearest",
     coverage,
   };
 };
@@ -92,7 +88,6 @@ const presets = {
       minZoom: 11,
       maxZoom: 16,
       maximumTiles: 64,
-      levelRule: "nearest",
       coverage: {
         west: -Math.PI,
         south: Math.PI / 12,
@@ -138,7 +133,10 @@ const presets = {
 } as const;
 
 export const createExplorerBasemap = async (
-  initialRegion: MapRegion,
+  initialLocation: {
+    readonly region: MapRegion;
+    readonly origin?: Vec3;
+  } | null,
   container: HTMLElement,
   memory: MemoryPool,
   onError: (error: unknown) => void,
@@ -148,16 +146,19 @@ export const createExplorerBasemap = async (
   if (!response.ok)
     throw new Error(`Elevation datum grid returned HTTP ${response.status}`);
   const geoid = decodeGeoidGrid(await response.arrayBuffer());
-  const preset = presets[initialRegion];
-  let region = initialRegion;
-  let georeferenced = true;
-  const [longitude, latitude, height] = preset.origin;
+  let region = initialLocation?.region ?? "luxembourg";
+  const preset = presets[region];
+  let georeferenced = initialLocation !== null;
+  const [longitude, latitude, height] =
+    initialLocation?.origin ?? preset.origin;
   const frame = createSceneFrame(
     geodeticFromDegrees(longitude, latitude, height),
   );
   const ecefToScene = createEcefToEnuTransform(longitude, latitude, height);
   const rasterLayers = [globalImagery, preset.source];
-  const presentation = new Set<(timestamp: number) => void>();
+  const presentation = new Set<
+    (timestamp: number, intervalMs: number | null) => void
+  >();
   let scheduled = 0;
   let drawing: Promise<void> | undefined;
   let nextFrame = false;
@@ -197,8 +198,6 @@ export const createExplorerBasemap = async (
               : "Loading basemap";
             if (status.value !== label) status.value = label;
           }
-          const timestamp = performance.now();
-          for (const listener of presentation) listener(timestamp);
           nextFrame ||= report.uploadsPending;
         }, onError)
         .finally(() => {
@@ -214,10 +213,27 @@ export const createExplorerBasemap = async (
     container,
     memory,
     scheduleRender,
+    onFrameCadence: (timestamp, intervalMs) => {
+      if (!disposed)
+        for (const listener of presentation) listener(timestamp, intervalMs);
+    },
     translucency: "source-over",
   });
   const capacity = 128;
   const segments = 32;
+  const terrainSource = createTerrainSurfaceSource(frame, {
+    template:
+      "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+    encoding: "terrarium",
+    tileSize: 256,
+    maxZoom: 12,
+    segments,
+    minimumHeight: -11_000 + geoid.minimumOffset,
+    maximumHeight: 8_850 + geoid.maximumOffset,
+    finestError: 3,
+    reference: { kind: "orthometric", geoidOffset: geoid.offsetAt },
+    sampleOverlay: sampleLuxembourgTerrain,
+  });
   const layer = createSurfaceLayer({
     memory,
     renderer: host.renderer,
@@ -226,6 +242,7 @@ export const createExplorerBasemap = async (
     capacity,
     segments,
     stitchLodEdges: true,
+    referenceHeight: terrainSource.referenceHeight,
     capMode: "stretch",
     rasterLayers: rasterLayers.map(({ tileSize, maximumTiles }) => ({
       tileSize,
@@ -237,19 +254,7 @@ export const createExplorerBasemap = async (
     maximumPatches: capacity,
     geometry: { segments },
     maximumDataZoom: 12,
-    source: createTerrainSurfaceSource(frame, {
-      template:
-        "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
-      encoding: "terrarium",
-      tileSize: 256,
-      maxZoom: 12,
-      segments,
-      minimumHeight: -11_000 + geoid.minimumOffset,
-      maximumHeight: 8_850 + geoid.maximumOffset,
-      finestError: 3,
-      reference: { kind: "orthometric", geoidOffset: geoid.offsetAt },
-      sampleOverlay: sampleLuxembourgTerrain,
-    }),
+    source: terrainSource,
     rendererBytes: layer.capacityBytes(),
     rasterLayers,
     maximumErrorCssPx: 1,
@@ -274,7 +279,7 @@ export const createExplorerBasemap = async (
         rasterTargets,
       );
     },
-    { id: "basemap", qualityManaged: true },
+    { id: "basemap", qualityManaged: true, active: georeferenced },
   );
   const viewport = () =>
     [
@@ -337,7 +342,7 @@ export const createExplorerBasemap = async (
     scheduleRender();
   });
   resize.observe(container);
-  scheduleRender();
+  syncBasemap();
 
   const lookAtExtent = (
     center: Vec3,
@@ -389,19 +394,11 @@ export const createExplorerBasemap = async (
   return {
     host,
     ecefToScene,
-    aboveGround(point: Vec3, meters: number) {
-      const place = sceneToGeodetic(frame, point);
-      return geodeticToScene(frame, {
-        ...place,
-        height:
-          (layer.heightAt(frame, point) ??
-            sampleLuxembourgTerrain(place.longitude, place.latitude)?.height ??
-            place.height) + meters,
-      });
-    },
     scheduleRender,
-    onPresentation: (listener: (timestamp: number) => void) =>
-      presentation.add(listener),
+    onPresentation: (
+      listener: (timestamp: number, intervalMs: number | null) => void,
+    ) => presentation.add(listener),
+    renderPending: () => drawing !== undefined || scheduled !== 0,
     lastFrameMs: () => lastFrame,
     diagnostics: () => ({
       residentBytes: layer.residentBytes(),

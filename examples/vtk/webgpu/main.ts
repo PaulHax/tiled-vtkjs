@@ -112,7 +112,7 @@ const rasterSource = (path: string): RasterSource => ({
   tileSize: rasterTileSize,
   maxZoom: rasterZoom,
   maximumTiles: rasterCapacity,
-  levelRule: params.get("levelRule") === "nearest" ? "nearest" : "at-most",
+  levelRule: params.get("levelRule") === "nearest" ? "nearest" : undefined,
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
 const rasterProtocol = params.get("rasterProtocol");
@@ -1441,7 +1441,9 @@ const paint = async () => {
       const status =
         document.querySelector<HTMLOutputElement>("#surface-status")!;
       const drawn = layer.presentedFrame()?.entries ?? [];
-      const levels = drawn.map(({ patch }) => patch.tile.z);
+      const levels = drawn.map(
+        ({ patch }) => (patch.elevationAncestor ?? patch.tile).z,
+      );
       const maximum = Math.max(...levels);
       const minimum = Math.min(...levels);
       status.value = !levels.length

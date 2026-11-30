@@ -1,3 +1,4 @@
+import type { PresentedTileCoverage } from "./traversal";
 import type { MemberPickResult } from "../core/streamedMember";
 /** Content realization contract beneath tile selection and residency. */
 
@@ -83,6 +84,8 @@ export type TileContentAdapter = Omit<
   ): TileSubmissionOutcome;
   /** Published coverage when preparation and presentation are asynchronous. */
   presentedTileIds?(): readonly string[];
+  /** Still-admitted published generations and their regional count policy. */
+  presentedCoverage?(): PresentedTileCoverage | undefined;
   pickableMeshTiles(): readonly SubmittedMeshTile[];
   pickSplats?(
     view: SelectionCamera,

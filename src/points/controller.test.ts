@@ -387,6 +387,46 @@ describe("createLodController", () => {
     controller.dispose();
   });
 
+  it("draws the same point prefixes after a joint budget and density edit", async () => {
+    const createView = async () => {
+      const onDrawPlan =
+        vi.fn<NonNullable<LodControllerOptions["onDrawPlan"]>>();
+      const scene = makeMirrored(SMALL_TREE, { onDrawPlan });
+      await bootAndLand(scene.controller, scene.deferred);
+      return {
+        controller: scene.controller,
+        visiblePrefixes: () =>
+          onDrawPlan.mock
+            .lastCall![0].entries.filter(({ key }) =>
+              scene.visible.has(keyToString(key)),
+            )
+            .map(({ key, pointCount }) => [keyToString(key), pointCount]),
+      };
+    };
+    const separate = await createView();
+    const joint = await createView();
+
+    separate.controller.setPointBudget(160);
+    separate.controller.setDensityFraction(0.5);
+    joint.controller.setPointAllocation(160, 0.5);
+    await settle();
+
+    const displayed = joint.visiblePrefixes();
+    expect(displayed).toEqual(separate.visiblePrefixes());
+    expect(displayed.map(([, points]) => points)).toEqual([50, 30]);
+
+    separate.controller.setPointBudget(Number.NaN);
+    separate.controller.setDensityFraction(0.25);
+    joint.controller.setPointAllocation(Number.NaN, 0.25);
+    expect(joint.visiblePrefixes()).toEqual(separate.visiblePrefixes());
+    expect(joint.visiblePrefixes().map(([, points]) => points)).toEqual([
+      25, 15,
+    ]);
+
+    separate.controller.dispose();
+    joint.controller.dispose();
+  });
+
   it("changes progressive density without selection, I/O, or tile batches", async () => {
     const onDrawPlan = vi.fn();
     const { controller, deferred, loadCalls, batches } = makeController(
@@ -819,6 +859,24 @@ describe("createLodController", () => {
 
     expect(loadCalls.length).toBe(fetchesBefore); // all served from cache
     expect(controller.stats().residentTiles).toBe(3);
+    controller.dispose();
+  });
+
+  it("restores the visible tiles when their known payloads exactly fit the byte grant", async () => {
+    const { controller, deferred, visible } = makeMirrored(SMALL_TREE);
+    await bootAndLand(controller, deferred);
+    const initial = [...visible.keys()].sort();
+    expect(initial).toHaveLength(3);
+    const bytes = controller.governorInputs().memoryDemand.desiredBytes;
+    controller.setActive(false);
+    await settle();
+    expect(visible.size).toBe(0);
+    controller.setMemoryBudgetBytes(bytes);
+    controller.setActive(true);
+    await settle();
+    for (const request of deferred.values()) request.resolve();
+    await settle();
+    expect([...visible.keys()].sort()).toEqual(initial);
     controller.dispose();
   });
 

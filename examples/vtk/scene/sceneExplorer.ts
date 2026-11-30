@@ -121,6 +121,7 @@ type TilesSource = {
   readonly label: string;
   readonly endpoint: string;
   readonly tilesetToScene?: Tiles3dMemberConfig["tilesetToScene"];
+  readonly mapRegion?: MapRegion;
   readonly mapOrigin?: readonly [number, number, number];
   readonly view?: ViewTarget;
   readonly place?: Place;
@@ -424,6 +425,64 @@ const sourceForLocation = (
     : tilesPreset(place);
 };
 
+const datasetMapLocation = (input: PointSource | TilesSource) => {
+  if (input.place) {
+    const { longitude, latitude, napZeroHeight } = input.place;
+    return {
+      region: "amsterdam",
+      origin: [longitude, latitude, napZeroHeight],
+    } as const;
+  }
+  if ("source" in input) return hostedPointPlacement(input.source) ?? null;
+  return input.mapRegion
+    ? { region: input.mapRegion, origin: input.mapOrigin }
+    : null;
+};
+
+const presetSources = (
+  preset: ExplorerPreset,
+  parameters: URLSearchParams,
+  mapScene: MapRegion | null,
+): readonly (PointSource | TilesSource)[] => {
+  const url = parameters.get("url");
+  const tiles = parameters.get("tiles");
+  const pointPlace = parameters.get("pointPlace");
+  if (
+    mapScene === "amsterdam" &&
+    !parameters.has("tiles") &&
+    !parameters.has("pointPlace") &&
+    !parameters.has("url")
+  )
+    return [
+      tilesPreset(AMSTERDAM),
+      pointPresets.find(({ place }) => place === AMSTERDAM)!,
+    ];
+  if (mapScene === "jastrzebia-gora" && !parameters.has("tiles"))
+    return [createGaussianSource()];
+  if (preset === "points" && !parameters.has("tiles")) {
+    const source = url
+      ? sourceForLocation({ kind: "points-url", value: url })
+      : pointPlace
+        ? sourceForLocation({ kind: "points-place", value: pointPlace })
+        : null;
+    return [source ?? pointPresets[0]!];
+  }
+  const place =
+    PLACES.find((candidate) =>
+      candidate.label.startsWith(parameters.get("place") ?? ""),
+    ) ?? PLACES[0]!;
+  if (preset === "tiles" || parameters.has("tiles"))
+    return [
+      tiles
+        ? sourceForLocation({ kind: "tiles-url", value: tiles })!
+        : tilesPreset(place),
+    ];
+  return [
+    tilesPreset(place),
+    pointPresets.find((candidate) => candidate.place === place)!,
+  ];
+};
+
 const pointPresentation = (
   mode: "auto" | "fixed",
   value: number,
@@ -482,7 +541,17 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   const reportSceneError = (error: unknown) => {
     sceneError = error instanceof Error ? error.message : String(error);
   };
-  let mappedMode = true;
+  const linkedSources = parameters
+    .getAll("data")
+    .map(parseLocation)
+    .filter((location): location is DatasetLocation => location !== null)
+    .map(sourceForLocation)
+    .filter((source): source is PointSource | TilesSource => source !== null);
+  const initialSources = linkedSources.length
+    ? linkedSources
+    : presetSources(preset, parameters, mapScene);
+  const initialLocation = datasetMapLocation(initialSources[0]!);
+  let mappedMode = initialLocation !== null;
   const applyVisibility = (dataset: Dataset) => {
     dataset.registration.setActive(
       dataset.visible && (!map || mappedMode === !!dataset.region),
@@ -495,7 +564,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   const map = benchmarkParams
     ? null
     : await createExplorerBasemap(
-        mapScene ?? "luxembourg",
+        initialLocation,
         viewer,
         memory,
         reportSceneError,
@@ -776,8 +845,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
             getOpenGLRenderWindow: () => host!.openGLRenderWindow,
           });
       const placement = map ? hostedPointPlacement(input.source) : undefined;
-      const region =
-        placement?.region ?? (input.place ? "amsterdam" : undefined);
+      const region = datasetMapLocation(input)?.region;
       const registration = map
         ? registerMapped(member, id, region)
         : host!.coordinator.register(member, { id, qualityManaged: true });
@@ -793,23 +861,10 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       if (host) member.setCamera(host.cameraView());
       const view = boundsView(source);
       const mappedView =
-        map && placement && view && transform
+        placement && view && transform
           ? {
-              center: map.aboveGround(
-                transformPoint(transform, [
-                  view.center[0],
-                  view.center[1],
-                  placement.ground,
-                ]),
-                20,
-              ),
-              distance:
-                Math.hypot(
-                  view.bounds![1]! - view.bounds![0]!,
-                  view.bounds![3]! - view.bounds![2]!,
-                ) *
-                placement.scale *
-                1.35,
+              center: transformPoint(transform, view.center),
+              distance: view.distance * placement.scale,
             }
           : view;
       const dataset: Dataset = {
@@ -1002,13 +1057,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       const localPlacement =
         input.tilesetToScene ??
         (input.place ? ecefToEnu(input.place) : IDENTITY);
-      const region = input.place
-        ? "amsterdam"
-        : input.attribution
-          ? "jastrzebia-gora"
-          : input.mapOrigin
-            ? "united-states"
-            : undefined;
+      const region = datasetMapLocation(input)?.region;
       const localToScene =
         map && region
           ? multiply(
@@ -1039,7 +1088,9 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
             map.host.memberContext(),
             config,
             webGpuWorkers!,
-            gaussian,
+            region
+              ? (options) => gaussian({ ...options, ambientLightFraction: 0.2 })
+              : gaussian,
           )
         : createTiles3dMember(host!.coordinator.context(renderer), config, {
             ...host!.tiles3dServices,
@@ -1245,7 +1296,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     const raised = quantum !== null && steering > asked;
     targetNote.hidden = !raised;
     targetNote.textContent = raised
-      ? `Steering to ${steering.toFixed(0)} ms while ${coordinator.governor.regime === "interaction" ? "moving" : "settled"}: this display refreshes every ${quantum.toFixed(1)} ms, so nothing slower than that can be measured.`
+      ? `Steering to ${steering.toFixed(0)} ms while ${coordinator.governor.regime === "interaction" ? "moving" : "settled"}: one display refresh takes about ${quantum.toFixed(1)} ms.`
       : "";
     message.hidden =
       sceneError === null && (loading > 0 || datasets.length > 0);
@@ -1514,91 +1565,11 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   });
 
   const initial = async (): Promise<void> => {
-    const encoded = parameters
-      .getAll("data")
-      .map(parseLocation)
-      .filter((location): location is DatasetLocation => location !== null)
-      .map(sourceForLocation)
-      .filter((source): source is PointSource | TilesSource => source !== null);
-    if (encoded.length > 0) {
-      for (const [index, source] of encoded.entries()) {
-        if ("source" in source) {
-          await addPointDataset(
-            source,
-            undefined,
-            index === 0 && cameraParam == null,
-          );
-        } else {
-          await addTilesDataset(
-            source,
-            undefined,
-            index === 0 && cameraParam == null,
-          );
-        }
-      }
-      syncUrl();
-      return;
-    }
-    if (
-      mapScene === "amsterdam" &&
-      !parameters.has("tiles") &&
-      !parameters.has("pointPlace") &&
-      !parameters.has("url")
-    ) {
-      await addTilesDataset(tilesPreset(AMSTERDAM));
-      await addPointDataset(
-        pointPresets.find(({ place }) => place === AMSTERDAM)!,
-        undefined,
-        false,
-      );
-      return;
-    }
-    if (mapScene === "jastrzebia-gora" && !parameters.has("tiles")) {
-      await addTilesDataset(createGaussianSource());
-      return;
-    }
-    const place =
-      PLACES.find((candidate) =>
-        candidate.label.startsWith(parameters.get("place") ?? ""),
-      ) ?? PLACES[0]!;
-    if (preset === "points" && !parameters.has("tiles")) {
-      const url = parameters.get("url");
-      const pointPlace = parameters.get("pointPlace");
-      const pointPlaceSource = pointPlace
-        ? sourceForLocation({ kind: "points-place", value: pointPlace })
-        : null;
-      const source = url
-        ? {
-            source: url,
-            label: basename(url),
-            location: { kind: "points-url" as const, value: url },
-          }
-        : pointPlaceSource && "source" in pointPlaceSource
-          ? pointPlaceSource
-          : pointPresets[0]!;
-      await addPointDataset(source);
-    } else if (preset === "tiles" || parameters.has("tiles")) {
-      const tiles = parameters.get("tiles");
-      await addTilesDataset(
-        tiles
-          ? (sourceForLocation({
-              kind: "tiles-url",
-              value: tiles,
-            }) as TilesSource)
-          : tilesPreset(place),
-      );
-    } else {
-      await addTilesDataset(tilesPreset(place), undefined, true);
-      await addPointDataset(
-        {
-          source: place.copcUrl,
-          label: place.label,
-          place,
-          location: { kind: "points-place", value: place.label },
-        },
-        undefined,
-        false,
-      );
+    for (const [index, source] of initialSources.entries()) {
+      const frame =
+        index === 0 && (linkedSources.length === 0 || cameraParam == null);
+      if ("source" in source) await addPointDataset(source, undefined, frame);
+      else await addTilesDataset(source, undefined, frame);
     }
     syncUrl();
   };

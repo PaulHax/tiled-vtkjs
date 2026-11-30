@@ -143,6 +143,7 @@ export const createFreemanSource = () => {
     ),
     // The reconstruction's published origin is a local reference for its geometry.
     // This street-level anchor provides an approximate map placement in Manhattan.
+    mapRegion: "united-states" as const,
     mapOrigin: FREEMAN_MAP_ORIGIN,
     view: { center: [0, 0, 10] as [number, number, number], distance: 100 },
     fetchTileset,

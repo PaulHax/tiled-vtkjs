@@ -162,6 +162,7 @@ export type PointSelection = {
   /** Visible page references the walk stopped at, in the order it met them. */
   readonly neededPages: readonly string[];
   readonly targetPoints: number;
+  readonly targetBytes: number;
   readonly memoryDemandBytes: number;
   readonly consideredNodes: number;
   readonly availableNodes: number;
@@ -182,6 +183,7 @@ export const EMPTY_SELECTION: PointSelection = {
   target: new Set(),
   neededPages: [],
   targetPoints: 0,
+  targetBytes: 0,
   memoryDemandBytes: 0,
   consideredNodes: 0,
   availableNodes: 0,
@@ -264,6 +266,7 @@ export const selectPoints = (input: {
     target: selection.selected,
     neededPages,
     targetPoints: selection.totalPoints,
+    targetBytes: selection.totalBytes,
     memoryDemandBytes: selection.demandBytes,
     consideredNodes: selection.consideredNodes,
     availableNodes: selection.availableNodes,

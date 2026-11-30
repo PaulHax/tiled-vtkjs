@@ -8,9 +8,15 @@ import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU
 import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
+import type { CameraView } from "../core/camera";
+import { multiply } from "../core/mat4";
 import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
 import type { RenderLayer } from "../core/renderLayer";
-import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
+import {
+  projectionMatrix,
+  viewRotationMatrix,
+  type SceneCamera,
+} from "../core/sceneCamera";
 import type {
   SceneStreamedMember,
   SceneWorkMember,
@@ -32,6 +38,17 @@ export type SceneHostOptions = {
   readonly maxUploadBytesPerFrame?: number;
   readonly memory?: MemoryPool;
   readonly scheduleRender?: () => void;
+  /**
+   * Observe the first animation tick after GPU completion. Supplying this
+   * enables the governor to request paints through scheduleRender until the
+   * adaptive quality settles. The interval is null on the first tick after
+   * idle or a visibility change. The timestamp represents a browser paint
+   * opportunity.
+   */
+  readonly onFrameCadence?: (
+    timestamp: number,
+    intervalMs: number | null,
+  ) => void;
 };
 
 export type FrameReport = {
@@ -85,6 +102,23 @@ export type SceneHost = {
 
 type Api = Record<string, any>;
 
+const MAX_FRAME_START_GAP_MS = 80;
+
+const movementView = (camera: SceneCamera): CameraView => {
+  const {
+    fy,
+    viewport: [, , width, height],
+  } = camera.projection;
+  return {
+    viewProj: multiply(projectionMatrix(camera), viewRotationMatrix(camera)),
+    position: camera.eye,
+    viewportWidthCssPx: width,
+    viewportHeightCssPx: height,
+    projection: "perspective",
+    fovY: 2 * Math.atan(height / (2 * fy)),
+  };
+};
+
 export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const renderWindow = vtkRenderWindow.newInstance();
   const renderer = vtkRenderer.newInstance({
@@ -118,6 +152,46 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     maxUploadBytesPerFrame: options.maxUploadBytesPerFrame,
   });
   const { submissions } = coordinator;
+  const onFrameCadence = options.onFrameCadence;
+  let previousPaintAt: number | null = null;
+  let previousCadenceCamera: SceneCamera | undefined;
+  let cadenceCallback = 0;
+  let visibilityEpoch = 0;
+  const resetCadence = () => {
+    previousPaintAt = null;
+    visibilityEpoch += 1;
+  };
+  if (onFrameCadence)
+    document.addEventListener("visibilitychange", resetCadence);
+
+  const reportCadence = (startedAt: number, workMs: number, epoch: number) => {
+    if (!onFrameCadence || document.hidden || epoch !== visibilityEpoch) return;
+    cancelAnimationFrame(cadenceCallback);
+    cadenceCallback = requestAnimationFrame((paintAt) => {
+      cadenceCallback = 0;
+      if (document.hidden || epoch !== visibilityEpoch) return;
+      // A gap before work starts is idle. Work already underway can occupy
+      // several refreshes and still belongs to the cadence measurement.
+      const intervalMs =
+        previousPaintAt !== null &&
+        startedAt - previousPaintAt <= MAX_FRAME_START_GAP_MS &&
+        paintAt > previousPaintAt
+          ? paintAt - previousPaintAt
+          : null;
+      previousPaintAt = paintAt;
+      if (intervalMs !== null) {
+        coordinator.recordHostFrame({
+          hostFrameMs: intervalMs,
+          frameStartedAt: startedAt,
+          vtkFrameMs: workMs,
+          now: paintAt,
+        });
+      }
+      onFrameCadence(paintAt, intervalMs);
+      if (coordinator.needsFrame()) scheduleRender();
+    });
+  };
+
   const addLayer = (layer: RenderLayer) => {
     if (layers.includes(layer)) return;
     layers.push(layer);
@@ -296,7 +370,10 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       camera = next;
     },
     diagnostics: coordinator.stats,
-    setQualityTargets: coordinator.setQualityTargets,
+    setQualityTargets(targets) {
+      coordinator.setQualityTargets(targets);
+      if (onFrameCadence) scheduleRender();
+    },
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
     requestDeviceReset() {
@@ -312,6 +389,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         configuration.finalize();
         attachView();
       }
+      const epoch = visibilityEpoch;
       await initialize();
       const start = performance.now();
       resize();
@@ -323,6 +401,16 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
       frame += 1;
       const context = { camera, frame };
+      if (
+        onFrameCadence &&
+        !document.hidden &&
+        context.camera !== previousCadenceCamera
+      ) {
+        previousCadenceCamera = context.camera;
+        coordinator.noteRenderedCameras(
+          new Map([[renderer, movementView(context.camera)]]),
+        );
+      }
       for (const member of members.values()) member.setCamera(context.camera);
       for (const member of actorMembers.keys())
         member.setSceneCamera(context.camera);
@@ -340,6 +428,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       const managedUploadBytes = submissions.stats().lastFrameAdmittedBytes;
       await current?.queue.onSubmittedWorkDone();
       const complete = performance.now();
+      reportCadence(start, complete - start, epoch);
+      // Queue the next draw after the observation callback so its quality
+      // decision applies to the next frame without a blank refresh tick.
+      if (onFrameCadence && !document.hidden && coordinator.needsFrame())
+        scheduleRender();
       return {
         frame: context.frame,
         managedUploadBytes,
@@ -378,6 +471,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       };
     },
     dispose() {
+      if (onFrameCadence) {
+        cancelAnimationFrame(cadenceCallback);
+        resetCadence();
+        document.removeEventListener("visibilitychange", resetCadence);
+      }
       detachView();
       for (const layer of layers) layer.dispose();
       layers.length = 0;

@@ -1609,6 +1609,11 @@ setInterval(updateDiagnostics, DIAGNOSTICS_INTERVAL_MS);
 // Every browser check passes an explicit `?url=`, so the default below is the
 // interactive opening scene only and nothing under test observes it.
 const initialParameters = new URLSearchParams(window.location.search);
+const initialFrameMs = initialParameters.get("syntheticFrameMs");
+if (initialFrameMs !== null) {
+  const duration = Number(initialFrameMs);
+  if (Number.isFinite(duration) && duration > 0) syntheticFrameMs = duration;
+}
 const initialUrl = initialParameters.get("url") ?? HOSTED_POINT_CLOUDS[0]!.url;
 urlInput.value = initialUrl;
 const exampleSceneSelect = installExampleSceneSelect(sceneSelect, {
