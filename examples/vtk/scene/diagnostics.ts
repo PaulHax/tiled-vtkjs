@@ -145,9 +145,11 @@ export const renderDiagnostics = (
               ["splat resources", megabytes(input.gaussian.residentBytes)],
               [
                 "splat sort",
-                input.gaussian.pendingSort
-                  ? "working"
-                  : `${input.gaussian.sortMs.toFixed(1)} ms`,
+                input.gaussian.depthSort === "gpu"
+                  ? "GPU"
+                  : input.gaussian.pendingSort
+                    ? "working"
+                    : `${input.gaussian.sortMs.toFixed(1)} ms`,
               ],
             ] as Field[])
           : []),

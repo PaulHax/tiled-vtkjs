@@ -631,6 +631,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   const referenceLimit = benchmarkParams?.get("referenceSplatLimit");
   const gaussian = createGaussianContentAdapterFactory({
     trace,
+    gpuDepthSort: parameters.get("depthSort") === "gpu",
     ...(referenceLimit == null
       ? {}
       : { maximumVisibleSplats: Number(referenceLimit) }),

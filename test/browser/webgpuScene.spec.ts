@@ -841,39 +841,63 @@ const routeSplats = async (
 };
 
 describe("WebGPU streamed splats", () => {
-  it("draws and picks the last streamed page with a small upload slice", async () => {
-    const page = await browser.newPage({
-      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
-    });
-    try {
-      const positions = new Float32Array(4_500 * 3);
-      for (let i = 0; i < positions.length; i += 3) positions[i + 1] = -2;
-      positions.set([3, 15, 0], positions.length - 3);
-      await routeSplats(page, "GLB", positions);
-      await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=splats&uploadSlice=32000`,
-      );
-      const ready = page.getByText("Splats ready", { exact: true });
-      const error = page.getByRole("alert");
-      await ready.or(error).first().waitFor();
-      if (await error.isVisible())
-        throw new Error(
-          (await error.textContent()) ?? "Splat streaming failed",
+  it.each(["cpu", "gpu", "cpu fallback"])(
+    "draws and picks the last streamed page with %s depth sorting",
+    async (sort) => {
+      const page = await browser.newPage({
+        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      });
+      try {
+        const positions = new Float32Array(4_500 * 3);
+        for (let i = 0; i < positions.length; i += 3) positions[i + 1] = -2;
+        positions.set([3, 15, 0], positions.length - 3);
+        await routeSplats(page, "GLB", positions);
+        if (sort === "gpu") {
+          await page.route("**/assets/gaussianSort.worker-*.js", (route) =>
+            route.abort(),
+          );
+        } else if (sort === "cpu fallback") {
+          await page.addInitScript(() => {
+            const createComputePipeline =
+              GPUDevice.prototype.createComputePipeline;
+            GPUDevice.prototype.createComputePipeline = function (descriptor) {
+              if (descriptor.label?.startsWith("Gaussian sort:"))
+                throw new Error("Gaussian compute unavailable");
+              return createComputePipeline.call(this, descriptor);
+            };
+          });
+        }
+        await page.goto(
+          `${server.origin}/webgpu/index.html?scenario=splats&uploadSlice=32000${sort === "cpu" ? "" : "&depthSort=gpu"}`,
         );
-      const image = await pixels(page);
-      const [r, g, b] = rgb(image, 330, 190);
-      expect(r).toBeGreaterThan(155);
-      expect(g).toBeLessThan(70);
-      expect(b).toBeGreaterThan(75);
-      expect(rgb(image, 230, 190)[0]).toBeLessThan(135);
-      await page
-        .locator("#viewer canvas")
-        .click({ position: { x: 330, y: 190 } });
-      expect(await page.locator("#hit").textContent()).toBe("Splat 15.00 m");
-    } finally {
-      await page.close();
-    }
-  });
+        const ready = page.getByText("Splats ready", { exact: true });
+        const error = page.getByRole("alert");
+        await ready.or(error).first().waitFor();
+        if (await error.isVisible())
+          throw new Error(
+            (await error.textContent()) ?? "Splat streaming failed",
+          );
+        await expect
+          .poll(async () => {
+            const image = await pixels(page);
+            const [red, green, blue] = rgb(image, 330, 190);
+            return (
+              red > 155 &&
+              green < 70 &&
+              blue > 75 &&
+              rgb(image, 230, 190)[0] < 135
+            );
+          })
+          .toBe(true);
+        await page
+          .locator("#viewer canvas")
+          .click({ position: { x: 330, y: 190 } });
+        expect(await page.locator("#hit").textContent()).toBe("Splat 15.00 m");
+      } finally {
+        await page.close();
+      }
+    },
+  );
 
   it.each(["GLB", "SPZ"] as const)(
     "loads %s Gaussian tiles and depth-tests them against terrain",
