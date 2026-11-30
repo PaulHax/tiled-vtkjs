@@ -12,7 +12,7 @@
     "isolatedModules": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
-    "types": ["node"],
+    "types": ["node", "@webgpu/types"],
     "noEmit": true
   },
   "include": ["src", "test/types"]

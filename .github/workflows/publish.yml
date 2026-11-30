@@ -114,6 +114,13 @@ jobs:
       - name: Verify memory policy, texture realization and decoder codecs in Chromium
         run: npx vitest run --config vitest.browser.config.ts test/browser/memoryPolicy.spec.ts test/browser/meshAlpha.spec.ts test/browser/tiles3dDecodeWorker.spec.ts test/browser/gaussianWorkers.spec.ts test/browser/gaussianTiles.spec.ts test/browser/gaussianAdapter.spec.ts test/browser/gaussianAlphaPass.spec.ts test/browser/gaussianPartialReplacement.spec.ts test/browser/explorerLifecycle.spec.ts
 
+      - name: Verify streamed Gaussian sorting and terrain imagery in WebGPU
+        run: >
+          npx vitest run --config vitest.browser.config.ts
+          test/browser/webgpuScene.spec.ts test/browser/rasterTerrainHistory.spec.ts
+          test/browser/explorerBasemap.spec.ts
+          -t 'depth sorting|same imagery detail'
+
   release:
     needs: [test, example-chain]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NPM_PUBLISH_ENABLED == 'true'
