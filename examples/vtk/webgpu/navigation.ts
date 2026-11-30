@@ -32,7 +32,7 @@ export const installGlobeNavigation = (options: Options) => {
   const controller = createSceneNavigation({
     frame,
     groundHeight: options.terrainClearance
-      ? (point) => layer.heightAt(frame, point)
+      ? (point) => layer.referenceHeightAt(frame, point)
       : undefined,
     pick(view, x, y) {
       if (layer.presentedFrame()?.camera !== view) return undefined;

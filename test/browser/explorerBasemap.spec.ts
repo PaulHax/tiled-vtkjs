@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium, type Browser, type Page } from "playwright";
@@ -18,7 +19,7 @@ const viewport = { width: 1060, height: 740 };
 beforeAll(async () => {
   server = await startStaticServer({
     "/fixtures": resolve("test/fixtures"),
-    "/": resolve("examples/vtk/dist"),
+    "/": resolve(process.env.TILED_VTKJS_EXPLORER_DIST ?? "examples/vtk/dist"),
   });
   browser = await chromium.launch({
     headless: true,
@@ -243,8 +244,14 @@ const projectedCopc = async (
   return data;
 };
 
-const routeCopc = (page: Page, url: string, copc: Buffer) =>
-  page.context().route(url, (route) => {
+const routeCopc = (
+  page: Page,
+  url: string,
+  copc: Buffer,
+  dataReady?: Promise<void>,
+) =>
+  page.context().route(url, async (route) => {
+    if (dataReady) await dataReady;
     const range = route
       .request()
       .headers()
@@ -379,6 +386,102 @@ const imageryReliefPx = ({
 };
 
 describe("the WebGPU demo with a basemap", () => {
+  const adaptiveFixture = "adaptive.copc.laz";
+  const fixtures = [
+    { file: "fixture.copc.laz", varyPointCount: false },
+    ...(existsSync(resolve("test/fixtures", adaptiveFixture))
+      ? [{ file: adaptiveFixture, varyPointCount: true }]
+      : []),
+  ];
+  it.each(fixtures)(
+    "uses completed frame cadence to adapt $file",
+    async ({ file, varyPointCount }) => {
+      const page = await browser.newPage({
+        viewport,
+        // Keep the CSS view and its point demand while reducing software
+        // rasterization work for the larger fixture.
+        deviceScaleFactor: varyPointCount ? 0.5 : 1,
+      });
+      try {
+        // Let the browser suite bound the test. The number of eligible frames
+        // is fixed, while a large software-rendered frame can take seconds.
+        if (varyPointCount) page.setDefaultTimeout(0);
+        await page.addInitScript(() => {
+          const queue = GPUQueue.prototype;
+          const complete = queue.onSubmittedWorkDone;
+          queue.onSubmittedWorkDone = async function () {
+            const gpu = complete.call(this);
+            if (
+              document.querySelector<HTMLInputElement>("#stationary-target")
+                ?.value === "1"
+            ) {
+              // Hold completion across real display opportunities while the
+              // strict target is active. No timing threshold depends on how
+              // fast the real queue executes the fixture.
+              const displayTicks = new Promise<void>((resolve) => {
+                let remaining = 5;
+                const tick = () => {
+                  if (--remaining === 0) resolve();
+                  else requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+              });
+              await Promise.all([gpu, displayTicks]);
+            } else {
+              await gpu;
+            }
+          };
+        });
+        await addMapRoutes(page);
+        await page.goto(server.origin + "/?url=/fixtures/" + file);
+        await page.getByText("Local coordinates", { exact: true }).waitFor();
+        await page.locator(".governor-diagnostics > summary").click();
+        const field = (selector: string, label: RegExp) =>
+          page.locator(selector).filter({ hasText: label }).locator("+ dd");
+        const quality = field("#stats dt", /^view quality$/);
+        const frames = field("#stats dt", /^eligible frame samples$/);
+        const pointBudget = field("#dataset-list dt", /^point budget$/);
+        const currentFps = page.locator("#frame-rate [data-role=current]");
+        const target = page.getByLabel(/^Settled target/);
+        const setTarget = async (value: string) => {
+          await target.fill(value);
+          await target.press("Tab");
+        };
+        const relaxedTarget = "10000";
+        await setTarget(relaxedTarget);
+        await waitForDrawnPoints(page);
+        await frames.filter({ hasText: /^[1-9]/ }).waitFor();
+        await quality.filter({ hasText: /^100%$/ }).waitFor();
+        const budget = (await pointBudget.textContent())!;
+        if (varyPointCount)
+          expect(Number(budget.replaceAll(",", ""))).toBeGreaterThan(200_000);
+
+        await setTarget("1");
+        await quality.filter({ hasNotText: /^100%$/ }).waitFor();
+        if (varyPointCount) {
+          const reduced = pointBudget.filter({ hasNotText: budget });
+          await reduced.waitFor({ state: "attached" });
+          expect(
+            Number((await reduced.textContent())?.replaceAll(",", "")),
+          ).toBeLessThan(Number(budget.replaceAll(",", "")));
+        }
+        await waitForDrawnPoints(page);
+        await currentFps.filter({ hasText: /[1-9].* fps/ }).waitFor();
+
+        await setTarget(relaxedTarget);
+        await quality.filter({ hasText: /^100%$/ }).waitFor();
+        if (varyPointCount)
+          await pointBudget
+            .filter({ hasText: budget })
+            .waitFor({ state: "attached" });
+        await frames.filter({ hasText: /^[1-9]/ }).waitFor();
+        await currentFps.filter({ hasText: /^0\.0 fps$/ }).waitFor();
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it("drapes Luxembourg aerial imagery over relief while displaying the point cloud", async () => {
     const page = await browser.newPage({ viewport });
     try {
@@ -497,8 +600,61 @@ describe("the WebGPU demo with a basemap", () => {
     }
   });
 
+  it.each(["url", "data"])(
+    "opens a hosted stadium link on its own imagery before point data arrives (%s)",
+    async (parameter) => {
+      const page = await browser.newPage({ viewport });
+      const url = HOSTED_POINT_CLOUDS[1]!.url;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      try {
+        await addMapRoutes(page);
+        await routeCopc(
+          page,
+          url,
+          await projectedCopc([637291, 851210], 409),
+          held,
+        );
+        const firstRegional = page.waitForRequest((request) =>
+          /nationalmap\.gov|wmts1\.geoportail\.lu/.test(
+            new URL(request.url()).hostname,
+          ),
+        );
+        const value = parameter === "data" ? "points-url:" + url : url;
+        await page.goto(
+          server.origin + "/?" + new URLSearchParams({ [parameter]: value }),
+          {
+            waitUntil: "domcontentloaded",
+          },
+        );
+        const image = await firstRegional;
+        expect(new URL(image.url()).hostname).toMatch(/nationalmap\.gov$/);
+        await imageryCredit(page)
+          .getByRole("link", { name: "USGS aerial imagery" })
+          .waitFor();
+        release();
+        await waitForDrawnPoints(page);
+      } finally {
+        release();
+        await page.close();
+      }
+    },
+  );
+
   it("keeps a local file usable without putting it at an invented map location", async () => {
     const page = await browser.newPage({ viewport });
+    const mapRequests: string[] = [];
+    page.on("request", (request) => {
+      const url = request.url();
+      if (
+        url.startsWith(terrainDirectory) ||
+        url.includes("tiles.maps.eox.at") ||
+        url.includes("wmts1.geoportail.lu")
+      )
+        mapRequests.push(url);
+    });
     try {
       await addMapRoutes(page);
       await page.goto(server.origin + "/?url=/fixtures/fixture.copc.laz");
@@ -515,6 +671,7 @@ describe("the WebGPU demo with a basemap", () => {
         .click();
       await status.getByText("Local coordinates").waitFor();
       await waitForDrawnPoints(page);
+      expect(mapRequests).toEqual([]);
     } finally {
       await page.close();
     }
