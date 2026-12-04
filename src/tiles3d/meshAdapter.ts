@@ -56,6 +56,9 @@ export type MeshAdapterOptions = {
     removeActor(actor: unknown): void;
   };
   readonly scheduleRender: () => void;
+  readonly backend?: "webgpu";
+  /** Fraction of diffuse illumination supplied by uniform ambient light on lit meshes. */
+  readonly ambientLightFraction?: number;
   /** Optional owning view for pre-uploading new triangle vertex/index chunks.
    * Material textures and recovery of resident mesh buffers use VTK's render path.
    */
@@ -469,6 +472,14 @@ const rgbaImageData = (
 };
 
 export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
+  const ambientLightFraction = options.ambientLightFraction ?? 0;
+  if (
+    !Number.isFinite(ambientLightFraction) ||
+    ambientLightFraction < 0 ||
+    ambientLightFraction > 1
+  ) {
+    throw new RangeError("ambientLightFraction must be between 0 and 1");
+  }
   const maxJobBytes = options.submissions.stats().maxBytesPerFrame;
   if (!Number.isFinite(maxJobBytes) || maxJobBytes <= 0) {
     throw new RangeError("maxSubmissionJobBytes must be finite and > 0");
@@ -659,6 +670,10 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
         logicalGeometryUploadBytes += colors.byteLength;
       }
       actor.getProperty().setLighting(!authored.unlit);
+      if (ambientLightFraction > 0 && !authored.unlit) {
+        actor.getProperty().setAmbient(ambientLightFraction);
+        actor.getProperty().setDiffuse(1 - ambientLightFraction);
+      }
       actor.getProperty().setColor(factor[0], factor[1], factor[2]);
       actor
         .getProperty()
@@ -667,11 +682,23 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
         );
       actor.setForceOpaque(authored.alphaMode !== "BLEND");
       actor.setForceTranslucent(authored.alphaMode === "BLEND");
-      const replacement = alphaShaderReplacement(authored);
-      if (replacement) {
-        mapper.setViewSpecificProperties({
-          OpenGL: { ShaderReplacements: [replacement] },
-        });
+      if (options.backend === "webgpu") {
+        const property = actor.getProperty();
+        property.setAlphaMode(
+          authored.alphaMode === "MASK"
+            ? 1
+            : authored.alphaMode === "BLEND"
+              ? 2
+              : 0,
+        );
+        property.setAlphaCutoff(authored.alphaCutoff);
+      } else {
+        const replacement = alphaShaderReplacement(authored);
+        if (replacement) {
+          mapper.setViewSpecificProperties({
+            OpenGL: { ShaderReplacements: [replacement] },
+          });
+        }
       }
       const decodedTexture = primitive.material.baseColorTexture;
       if (decodedTexture) {

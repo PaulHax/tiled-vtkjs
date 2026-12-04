@@ -99,9 +99,21 @@ describe("explorer controls", () => {
         .locator("#dataset-url")
         .fill(`${session.origin}/large.copc.laz`);
       await session.page.locator("#submit-dataset").click();
-      await expect
-        .poll(async () => (await session.datasets())[0]?.label)
-        .toBe("large.copc.laz");
+      await session.page.waitForFunction(() => {
+        const dialog = document.querySelector<HTMLDialogElement>(
+          "#add-dataset-dialog",
+        );
+        const error = document.querySelector("#add-dataset-error");
+        return !dialog?.open || !!error?.textContent;
+      });
+      expect(
+        await session.page.locator("#add-dataset-error").textContent(),
+      ).toBe("");
+      expect(
+        await session.page
+          .locator("#dataset-list .dataset-source-select option:checked")
+          .textContent(),
+      ).toBe("large.copc.laz");
       await waitForPoints();
       expect(session.failures).toEqual([]);
     } finally {

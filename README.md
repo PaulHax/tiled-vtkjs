@@ -377,7 +377,7 @@ removed.
 
 ### vtk.js examples
 
-The runnable app in [`examples/vtk`](./examples/vtk/) contains five examples.
+The runnable app in [`examples/vtk`](./examples/vtk/) includes WebGL and WebGPU examples.
 Two use `createLodController` directly, which is all a single point cloud
 needs:
 
@@ -394,16 +394,29 @@ Three more use the member API; `createStreamedSceneCoordinator` with
 `createTiles3dMember` and `createPointCloudMember`; which is what a scene of
 more than one streamed dataset needs, and are the reference for it:
 
-- **Explorer** (`/`) is the page a visitor lands on: add any number of point
-  clouds and 3D Tiles datasets to one scene, each with its own controls, over
-  one shared view governor. It is also the page the recorded-gesture benchmark
-  drives; `?record=1` adds the capture panel and nothing else loads it.
-  The 3D Tiles presets include Jastrzębia Góra, a geolocated Gaussian
-  reconstruction with 103.5 million retained splats, 8,784 tiles and 13 hierarchy
-  levels. Gaussian tiles share the same dataset controls, coordinator and
-  diagnostics as meshes and point clouds. [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
-  describe the source license and local proxy. [Gaussian integration](./docs/gaussian-splats.md)
-  describes the supported content profile and resource accounting.
+- **Dataset demo** (`/`) opens the Luxembourg lidar in an oblique WebGPU view.
+  The globe drapes global satellite and regional aerial imagery over streamed
+  [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/). The demo
+  approximates mean-sea-level heights in the composite DEM using the
+  [EGM96 geoid](https://geographiclib.sourceforge.io/C++/doc/geoid.html).
+  Local surveys can supply higher-resolution elevations with their own vertical
+  reference, including the [Luxembourg bare-earth survey](./examples/vtk/scene/LUXEMBOURG_TERRAIN.md).
+  The dataset picker and **Add
+  dataset** load the hosted point clouds, buildings, meshes, and Gaussian
+  splat tilesets. Zoom out to see global satellite imagery. The
+  **Reset view** button returns to the dataset. The diagnostics include GPU
+  allocations for the basemap and each dataset. Local datasets without
+  Earth coordinates can be framed on their own.
+  To open the Jastrzębia Góra Gaussian tileset with GPU distance sorting, use
+  `/?basemap=jastrzebia-gora&depthSort=gpu`. Omit `depthSort` to use the
+  default Float64 CPU order. Nearly equal depths can blend differently on the GPU.
+  [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
+  describes its source and local proxy.
+  [Gaussian integration](./docs/gaussian-splats.md) describes the content
+  profile and resource accounting.
+  The recorded benchmarks still use the instrumented WebGL host.
+  The synthetic WebGPU validation scenarios are under `/webgpu/`.
+
 - **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
   LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.
 - **Combined** (`/combined/`) puts AHN4 lidar and 3DBAG buildings in one scene
@@ -536,6 +549,20 @@ at its ESM package directory:
 ```bash
 VTK_JS_DIR=/path/to/vtk-js/dist/esm npm run example
 ```
+
+To run the Presidio WebGPU example with a local tile corpus, set
+`TILED_VTKJS_PRESIDIO_DATA` to a directory containing 256-pixel XYZ imagery
+at `imagery/{z}/{x}/{y}.jpg`, Terrarium elevation at
+`terrain/{z}/{x}/{y}.png`, and the GeographicLib grid `egm96-15.pgm`.
+
+```sh
+TILED_VTKJS_PRESIDIO_DATA=/path/to/presidio-data npm run example
+```
+
+Open `/webgpu/index.html?scenario=presidio`. The app displays the source
+credits. The dataset is supplied separately from the example. When a tile is
+missing from the local corpus, the demo server requests it from USGS imagery
+or Mapzen Terrain Tiles.
 
 A `?place=` query parameter opens the mesh and combined examples on a named
 place. A `?url=` query parameter loads a cloud on startup in either point-cloud

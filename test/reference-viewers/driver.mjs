@@ -9,7 +9,7 @@ const interpolate = (from, to, fraction) =>
 
 const poseAt = (config, state) => {
   const camera = config.camera;
-  if (config.route) {
+  if (config.route && camera.type !== "map") {
     const [radius, heading, elevation, ...target] = state;
     const horizontal = radius * Math.cos(elevation);
     return {
@@ -30,6 +30,7 @@ const poseAt = (config, state) => {
         camera.center[1],
       ],
       zoom,
+      pitch: camera.pitch ?? 0,
       resolution:
         camera.farResolution === undefined
           ? undefined
@@ -119,9 +120,14 @@ export async function initialize(config) {
   canvas.dataset.benchmarkCanvas = "";
   const gl = globalThis.benchmarkContexts.get(canvas);
   const extension = gl?.getExtension("WEBGL_debug_renderer_info");
+  const webgpu = await viewer.graphicsInfo?.();
   const gpu = extension
     ? gl.getParameter(extension.UNMASKED_RENDERER_WEBGL)
-    : null;
+    : webgpu
+      ? [webgpu.vendor, webgpu.architecture, webgpu.device, webgpu.description]
+          .filter(Boolean)
+          .join(" ")
+      : null;
 
   const probe =
     config.coverage && !config.checkpoints
@@ -129,11 +135,17 @@ export async function initialize(config) {
           willReadFrequently: true,
         })
       : null;
-  if (config.coverage && !gl?.getContextAttributes()?.preserveDrawingBuffer)
+  if (
+    config.coverage &&
+    !viewer.captureSource &&
+    !viewer.captureCheckpoint &&
+    !gl?.getContextAttributes()?.preserveDrawingBuffer
+  )
     throw new Error("Coverage pass requires a preserved WebGL drawing buffer");
+  const captureSource = () => viewer.captureSource?.() ?? canvas;
   const coverage = () => {
     probe.clearRect(0, 0, 96, 72);
-    probe.drawImage(canvas, 0, 0, 96, 72);
+    probe.drawImage(captureSource(), 0, 0, 96, 72);
     return foregroundFraction(
       probe.getImageData(0, 0, 96, 72).data,
       4,
@@ -142,14 +154,18 @@ export async function initialize(config) {
   };
 
   const checkpoints = [];
-  const capture = (label, atMs, elapsed, exact, recovery) => {
+  const capture = async (label, atMs, elapsed, exact, recovery) => {
+    const start = performance.now();
+    const { image } = viewer.captureCheckpoint
+      ? await viewer.captureCheckpoint()
+      : { image: createImageBitmap(captureSource()) };
     checkpoints.push({
       label,
       atMs,
-      elapsed,
+      elapsed: elapsed + performance.now() - start,
       pose: poseAt(config, exact),
       ...(recovery ? { recovery } : {}),
-      image: createImageBitmap(canvas),
+      image,
     });
   };
   const exactPose = (keyframes, at) => {
@@ -181,6 +197,55 @@ export async function initialize(config) {
           })
           .sort((a, b) => a.at - b.at)
       : [];
+  const runHeldPoses = async (keyframes) => {
+    for (const [at, label] of config.route.checkpoints) {
+      const state = exactPose(keyframes, at);
+      const [phaseStartMs] = config.route.phases.find(
+        ([, phase]) => phase === label,
+      );
+      const duration = at - phaseStartMs;
+      const offsets = recoveryOffsets(duration);
+      const start = performance.now();
+      let previous = start;
+      let next = 0;
+      frame(state);
+      for (;;) {
+        const now = await nextFrame();
+        const elapsed = now - start;
+        const begin = performance.now();
+        const snapshot = frame(state);
+        samples.push({
+          elapsed: phaseStartMs + elapsed,
+          intervalMs: now - previous,
+          mainThreadMs: performance.now() - begin,
+          ...snapshot,
+        });
+        previous = now;
+        if (offsets[next] <= elapsed) {
+          // A blocked frame can miss an observation. Keep the actual
+          // elapsed time and skip the missed offsets.
+          while (offsets[next + 1] <= elapsed) next++;
+          await capture(
+            label,
+            phaseStartMs + offsets[next++],
+            phaseStartMs + performance.now() - start,
+            state,
+            { phaseStartMs },
+          );
+        }
+        if (elapsed >= duration) {
+          await capture(
+            label,
+            at,
+            phaseStartMs + performance.now() - start,
+            state,
+          );
+          break;
+        }
+      }
+    }
+    return samples;
+  };
   globalThis.referenceBenchmark = {
     async takeCheckpoints() {
       const output = document.createElement("canvas");
@@ -195,6 +260,7 @@ export async function initialize(config) {
       return captures;
     },
     gpu,
+    webgpu,
     navigationToReadyMs,
     initialSettledMs,
     canvas: { width: canvas.width, height: canvas.height },
@@ -225,7 +291,7 @@ export async function initialize(config) {
             progressAt = now;
           }
           if (ready && settled && (settledSince ??= now) + 500 <= now) {
-            capture(label, at, now - start, exact);
+            await capture(label, at, now - start, exact);
             break;
           }
           if (!ready || !settled) settledSince = undefined;
@@ -246,6 +312,8 @@ export async function initialize(config) {
     },
     async run(keyframes) {
       samples.length = 0;
+      if (config.checkpoints && config.route?.sampleHolds)
+        return runHeldPoses(keyframes);
       let segment = 1;
       let checkpointIndex = 0;
       const start = await nextFrame();
@@ -295,7 +363,7 @@ export async function initialize(config) {
             if (due.recovery) continue;
             throw new Error("Missed scheduled quality checkpoint " + due.label);
           }
-          capture(due.label, due.at, capturedAt, exact, due.recovery);
+          await capture(due.label, due.at, capturedAt, exact, due.recovery);
         }
         last = now;
         if (elapsed === duration) return samples;

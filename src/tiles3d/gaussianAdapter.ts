@@ -3,7 +3,14 @@
 import vtkDataArray from "@kitware/vtk.js/Common/Core/DataArray";
 import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
+import {
+  createDepthSorter,
+  type GaussianDepthSorter,
+} from "@kitware/vtk.js/Rendering/WebGPU/PointGaussianMapper/depthSorter";
+import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
+import { TUPLE_BYTES } from "@kitware/vtk.js/Rendering/WebGPU/GaussianPageStorage";
 import vtkPointGaussianMapper, {
+  type PreparedPointPages,
   type PreparedPointTextures,
 } from "@kitware/vtk.js/Rendering/Core/PointGaussianMapper";
 import vtkRenderPass, {
@@ -23,6 +30,7 @@ import {
   type Submission,
 } from "../core/submissionScheduler";
 import type { CameraView } from "../core/camera";
+import { cameraEye, isSceneCamera } from "../core/selectionCamera";
 import type {
   DecodedGaussianPrimitive,
   DecodedMeshTileContent,
@@ -40,10 +48,14 @@ import type {
 import {
   createMeshAdapter,
   type MeshAdapter,
+  type MeshAdapterOptions,
   type MeshAdapterStats,
 } from "./meshAdapter";
+import { pickGaussian } from "./gaussianPicking";
+import { createWebGpuGaussianPages } from "./webgpuGaussianPages";
 import { collectContentBuffers } from "./decode/transfer";
 import {
+  createGaussianDistanceSorter,
   createGaussianSortController,
   createGaussianSortWorkerBackend,
   gaussianSortHistogramBytes,
@@ -75,6 +87,7 @@ export type GaussianRendererStats = {
   residentSplats: number;
   residentBytes: number;
   pendingSort: boolean;
+  depthSort: "cpu" | "gpu";
   pendingPreparation: boolean;
   attributeUploadBytes: number;
   orderUploadBytes: number;
@@ -103,9 +116,16 @@ export type GaussianContentAdapterFactoryOptions = {
   createSortBackend?: (
     onIdleFailure: (error: GaussianSortWorkerError) => void,
   ) => GaussianSortBackend;
+  backend?: MeshAdapterOptions["backend"];
+  /** True allows CPU fallback. Required stages and publishes GPU order only. */
+  gpuDepthSort?: boolean | "required";
+  /** Reports failures in required GPU mode to the renderer host. */
+  onGpuSortError?: (error: Error) => void;
   maximumVisibleSplats?: number;
   resourceBudgetBytes?: number;
   getOpenGLRenderWindow?: TileContentAdapterOptions["getOpenGLRenderWindow"];
+  /** The vtk.js device wrapper for the view that draws this renderer. */
+  getWebGpuDevice?: () => { isA(className: string): boolean } | null;
 };
 
 /** Host render-pass hook without requiring the optional VTK peer declarations. */
@@ -454,9 +474,7 @@ export const createGaussianContentAdapterFactory = (
         { ...options, renderer },
         maximum,
         budget,
-        configuration.createSortBackend,
-        configuration.getOpenGLRenderWindow,
-        configuration.trace,
+        configuration,
       );
       managers.set(renderer, manager);
     }
@@ -529,10 +547,9 @@ const createManager = (
   firstOptions: TileContentAdapterOptions,
   maximum: number,
   budget: number,
-  createBackend?: GaussianContentAdapterFactoryOptions["createSortBackend"],
-  getOpenGLRenderWindow?: TileContentAdapterOptions["getOpenGLRenderWindow"],
-  observer?: GaussianContentAdapterFactoryOptions["trace"],
+  configuration: GaussianContentAdapterFactoryOptions,
 ) => {
+  const observer = configuration.trace;
   const trace =
     observer &&
     ((stage: string, detail: Record<string, unknown>) =>
@@ -550,7 +567,69 @@ const createManager = (
     Math.max(1, Math.floor(Math.min(maxBytes, 1024 * 1024) / bytes));
   // 40 bytes of geometry plus two 16-byte color and 4-byte order textures.
   // Allocator and driver overhead are outside these logical byte estimates.
-  const gpuBytesPerTuple = getOpenGLRenderWindow ? 80 : 60;
+  const { backend: renderBackend, getOpenGLRenderWindow } = configuration;
+  const deviceSource = configuration.getWebGpuDevice;
+  const getWebGpuDevice =
+    deviceSource &&
+    (() => {
+      const device = deviceSource();
+      if (!device) return null;
+      if (!device.isA("vtkWebGPUDevice"))
+        throw new TypeError("The Gaussian adapter requires a vtkWebGPUDevice");
+      return device as vtkWebGPUDevice;
+    });
+  const webgpu = renderBackend === "webgpu";
+  if (webgpu && !getWebGpuDevice)
+    throw new TypeError("The WebGPU Gaussian adapter requires getWebGpuDevice");
+  const gpuBytesPerTuple = webgpu
+    ? TUPLE_BYTES + Uint32Array.BYTES_PER_ELEMENT
+    : getOpenGLRenderWindow
+      ? 80
+      : 60;
+  const requiredGpuSort = configuration.gpuDepthSort === "required";
+  if (requiredGpuSort && !webgpu)
+    throw new TypeError("Required GPU sorting needs a WebGPU renderer");
+  type WebGpuPages = ReturnType<typeof createWebGpuGaussianPages>;
+  type RequiredGpuSort = {
+    prepared: PreparedPointPages;
+    sorter: GaussianDepthSorter;
+    lease: MemoryLease;
+    bytes: number;
+  };
+  let activeGpuSort: RequiredGpuSort | null = null;
+  let stagedGpuSort: RequiredGpuSort | null = null;
+  const releaseRequiredSort = (workspace: RequiredGpuSort | null) => {
+    workspace?.sorter.release();
+    workspace?.lease.release();
+  };
+  const requiredSortBytes = () =>
+    (activeGpuSort?.bytes ?? 0) +
+    (stagedGpuSort !== activeGpuSort ? (stagedGpuSort?.bytes ?? 0) : 0);
+  let gpuSortFailure: Error | null = null;
+  let frameDevice: vtkWebGPUDevice | null = null;
+  let frameDeviceGeneration = 0;
+  let pages: WebGpuPages | null = null;
+  let stagedPages: WebGpuPages | null = null;
+  let stagingDevice: vtkWebGPUDevice | null = null;
+  const releaseStagedPages = () => {
+    if (stagedGpuSort !== activeGpuSort) releaseRequiredSort(stagedGpuSort);
+    stagedGpuSort = null;
+    if (stagedPages !== pages) stagedPages?.dispose();
+    stagedPages = null;
+    stagingDevice = null;
+  };
+  const requestedGpuSort =
+    webgpu && (configuration.gpuDepthSort === true || requiredGpuSort);
+  let gpuDepthSort = requestedGpuSort;
+  let gpuSortScratchBytes = 0;
+  const gpuSortMemory: MemoryLease[] = [];
+  const releaseGpuSortMemory = (): void => {
+    if (activeGpuSort === stagedGpuSort) stagedGpuSort = null;
+    releaseRequiredSort(activeGpuSort);
+    activeGpuSort = null;
+    for (const lease of gpuSortMemory.splice(0)) lease.release();
+    gpuSortScratchBytes = 0;
+  };
   let arena = createGaussianStorage();
   let attached = true;
   let nextOwner = 0,
@@ -559,8 +638,19 @@ const createManager = (
   const memoryPool =
     firstOptions.memoryPool ?? createMemoryPool({ totalBytes: budget });
   const memory = memoryPool.createOwner();
+  const gpuTupleLimit = (): number => {
+    if (!webgpu) return Infinity;
+    const limits = getWebGpuDevice?.()?.getHandle()?.limits;
+    const bytes = limits
+      ? Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize)
+      : 128 * 1024 * 1024;
+    return Math.floor(bytes / TUPLE_BYTES);
+  };
   const arenaTupleLimit = (): number =>
-    Math.floor(memoryPool.stats().totalBytes / gpuBytesPerTuple);
+    Math.min(
+      gpuTupleLimit(),
+      Math.floor(memoryPool.stats().totalBytes / gpuBytesPerTuple),
+    );
   // Reserved capacity, allocated arrays and published storage can differ.
   let arenaMemory: MemoryLease | undefined;
   let realizedMemory: MemoryLease | undefined;
@@ -572,7 +662,7 @@ const createManager = (
   let disposed = false,
     dirty = false,
     pendingSort = false;
-  let camera: CameraView | null = null;
+  let camera: Pick<CameraView, "position"> | null = null;
   let cameraRevision = 0;
   let storage: Storage | null = null,
     candidate: Storage | null = null;
@@ -604,7 +694,7 @@ const createManager = (
     presentationRevision = 0,
     acceptedSortRevision = 0,
     sortTargetRevision = 0;
-  let latestColorCamera: readonly number[] | null = null;
+  let latestColorCamera: CameraView["position"] | null = null;
   let mapperColorsDirty = false;
   let context: GaussianGpuContext | null = null;
   let watchedCanvas: WebGL2RenderingContext["canvas"] | null = null;
@@ -701,23 +791,26 @@ const createManager = (
     coordinateShiftAndScaleEnabled: false,
     boundScale: 6,
   });
-  mapper.setSplatShaderCode(
-    [
-      "//VTK::Color::Impl",
-      "float gaussianRadius2 = dot(offsetVCVSOutput, offsetVCVSOutput);",
-      "float sourceOpacity = max(opacity, 0.0);",
-      "float shape = sourceOpacity > 1.0 ? sqrt(1.0 + 2.718281828459045 * log(sourceOpacity)) : 1.0;",
-      "float supportRadius = 3.0 + 0.7 * (shape - 1.0);",
-      "if (gaussianRadius2 > supportRadius * supportRadius) { discard; }",
-      "float gaussian = exp(-0.5 * gaussianRadius2);",
-      "opacity = sourceOpacity > 1.0 ? 1.0 - pow(1.0 - gaussian, sourceOpacity) : sourceOpacity * gaussian;",
-      "opacity = clamp(opacity, 0.0, 1.0);",
-      "ambientColor *= opacity;",
-      "diffuseColor *= opacity;",
-    ].join("\n"),
-  );
-  mapper.setPointOrder(orderArray);
-  mapper.setInputData(polyData);
+  if (renderBackend !== "webgpu")
+    mapper.setSplatShaderCode(
+      [
+        "//VTK::Color::Impl",
+        "float gaussianRadius2 = dot(offsetVCVSOutput, offsetVCVSOutput);",
+        "float sourceOpacity = max(opacity, 0.0);",
+        "float shape = sourceOpacity > 1.0 ? sqrt(1.0 + 2.718281828459045 * log(sourceOpacity)) : 1.0;",
+        "float supportRadius = 3.0 + 0.7 * (shape - 1.0);",
+        "if (gaussianRadius2 > supportRadius * supportRadius) { discard; }",
+        "float gaussian = exp(-0.5 * gaussianRadius2);",
+        "opacity = sourceOpacity > 1.0 ? 1.0 - pow(1.0 - gaussian, sourceOpacity) : sourceOpacity * gaussian;",
+        "opacity = clamp(opacity, 0.0, 1.0);",
+        "ambientColor *= opacity;",
+        "diffuseColor *= opacity;",
+      ].join("\n"),
+    );
+  if (!webgpu) {
+    mapper.setPointOrder(orderArray);
+    mapper.setInputData(polyData);
+  }
   const actor = vtkActor.newInstance();
   premultipliedGaussianActors.add(actor);
   actor.setMapper(mapper);
@@ -726,6 +819,190 @@ const createManager = (
   actor.setVisibility(false);
   actor.getProperty().setLighting(false);
   firstOptions.renderer.addActor(actor);
+
+  const fallBackToWorker = (reason: string): void => {
+    if (disposed || !gpuDepthSort) return;
+    gpuDepthSort = false;
+    releaseGpuSortMemory();
+    trace?.("gpu-sort-fallback", { reason });
+    cancelPublication();
+    scheduleRefresh();
+  };
+
+  let gpuSort: NonNullable<PreparedPointPages["gpuSort"]> | undefined;
+
+  const describeGpuPages = (
+    pageSet: WebGpuPages,
+    primitives: readonly PackedPrimitive[],
+  ) => {
+    const { storage } = pageSet;
+    const pageSize = storage.getPageTupleCount();
+    const ranges: number[] = [];
+    let visibleCount = 0;
+    for (const { offset, count } of primitives) {
+      visibleCount += count;
+      const end = offset + count;
+      for (let slot = offset; slot < end;) {
+        const page = Math.floor(slot / pageSize);
+        const first = slot % pageSize;
+        const length = Math.min(pageSize - first, end - slot);
+        ranges.push(page, first, length);
+        slot += length;
+      }
+    }
+    return { ranges: Uint32Array.from(ranges), visibleCount };
+  };
+
+  const requiredScratchBytes = (
+    pageSet: WebGpuPages,
+    count: number,
+    rangeCount: number,
+  ) => {
+    const alignment =
+      getWebGpuDevice?.()?.getHandle()?.limits
+        .minUniformBufferOffsetAlignment ?? 256;
+    return Math.min(
+      64 * 1024 * 1024,
+      32 * count +
+        8 * rangeCount +
+        32 * pageSet.storage.getPageCount() +
+        256 +
+        14 * alignment,
+    );
+  };
+
+  const setGpuPages = (
+    pageSet: WebGpuPages,
+    primitives: readonly PackedPrimitive[],
+  ): void => {
+    const { storage } = pageSet;
+    const { ranges, visibleCount } = describeGpuPages(pageSet, primitives);
+    if (!visibleCount) {
+      mapper.setPreparedPointPages(null);
+      releaseGpuSortMemory();
+      return;
+    }
+    if (!gpuDepthSort) return;
+    // Budget for the key/index buffers, range table, page translations and
+    // sort uniforms. Keep a high-water reservation while vtk.js reuses them.
+    const required = requiredScratchBytes(
+      pageSet,
+      visibleCount,
+      ranges.length / 3,
+    );
+    if (required > gpuSortScratchBytes) {
+      try {
+        gpuSortMemory.push(
+          memory.reserveRenderer(required - gpuSortScratchBytes),
+        );
+      } catch (error) {
+        if (!resourcePolicyError(error)) throw error;
+        mapper.setPreparedPointPages({ storage, order: orderArray });
+        fallBackToWorker((error as Error).message);
+        return;
+      }
+      gpuSortScratchBytes = required;
+    }
+    if (gpuSort?.maxScratchBytes !== gpuSortScratchBytes)
+      gpuSort = {
+        maxScratchBytes: gpuSortScratchBytes,
+        onFallback: fallBackToWorker,
+      };
+
+    const prepared = mapper.getPreparedPointPages();
+    const previousRanges = prepared?.ranges;
+    if (
+      prepared?.storage === storage &&
+      prepared.gpuSort === gpuSort &&
+      prepared.order === orderArray &&
+      previousRanges?.length === ranges.length &&
+      ranges.every((value, index) => previousRanges[index] === value)
+    )
+      return;
+    mapper.setPreparedPointPages({
+      storage,
+      ranges,
+      gpuSort,
+      order: orderArray,
+    });
+  };
+
+  const failRequiredGpuSort = (error: Error) => {
+    if (disposed || gpuSortFailure) return;
+    gpuSortFailure = error;
+    trace?.("gpu-sort-error", { reason: error.message });
+    if (configuration.onGpuSortError)
+      safeCall(() => configuration.onGpuSortError?.(error));
+    else report(error);
+  };
+
+  const prepareRequiredGpuSort = (
+    device: vtkWebGPUDevice,
+    pageSet: WebGpuPages,
+    primitives: readonly PackedPrimitive[],
+    valid: () => boolean,
+    ready: () => void,
+    failed: (error: unknown) => void,
+  ) => {
+    const { storage } = pageSet;
+    const { ranges, visibleCount } = describeGpuPages(pageSet, primitives);
+    const previous = activeGpuSort?.prepared;
+    if (
+      activeGpuSort &&
+      previous?.storage === storage &&
+      activeGpuSort.sorter.getDevice() === device &&
+      previous.ranges?.length === ranges.length &&
+      ranges.every((range, index) => range === previous.ranges?.[index])
+    ) {
+      stagedGpuSort = activeGpuSort;
+      ready();
+      return;
+    }
+
+    const tupleBuffer = storage.getBuffer()?.getHandle();
+    if (!tupleBuffer || storage.getDevice() !== device)
+      throw new Error(
+        "Cannot prepare GPU order before uploading Gaussian pages",
+      );
+    // Reserve the maximum number of compact ranges. A later subset (explicit
+    // hide) can split contiguous ranges while still fitting this workspace.
+    const rangeCount = ranges.length / 3;
+    const bytes = requiredScratchBytes(pageSet, visibleCount, rangeCount);
+    const lease = memory.reserveRenderer(bytes);
+    const check = () => {
+      if (!valid()) return;
+      try {
+        if (
+          sorter.prepare(
+            tupleBuffer,
+            visibleCount,
+            rangeCount,
+            storage.getPageCount(),
+            bytes,
+          )
+        )
+          ready();
+      } catch (error) {
+        failed(error);
+      }
+    };
+    const sorter = createDepthSorter(device, check);
+    stagedGpuSort = {
+      lease,
+      bytes,
+      sorter,
+      prepared: {
+        storage,
+        ranges,
+        gpuSort: {
+          maxScratchBytes: bytes,
+          preparedSorter: sorter,
+          onFallback: (reason) => failRequiredGpuSort(new Error(reason)),
+        },
+      },
+    };
+    check();
+  };
 
   const report = (error: unknown): void => {
     const policy = resourcePolicyError(error);
@@ -769,6 +1046,8 @@ const createManager = (
   };
   const sourceCharge = (): number =>
     arena.capacity * gpuBytesPerTuple +
+    gpuSortScratchBytes +
+    requiredSortBytes() +
     (storage && storage.positions !== arena.positions
       ? (storage.positions.length / 3) * gpuBytesPerTuple
       : 0);
@@ -808,6 +1087,25 @@ const createManager = (
   };
   const hideTiles = (tiles: ReadonlySet<Tile>): void => {
     if (!storage || !tiles.size) return;
+    if (requiredGpuSort) {
+      for (const tile of tiles) displayed.delete(tile);
+      if (displayed.size && activeGpuSort && pages) {
+        const { ranges } = describeGpuPages(
+          pages,
+          storage.primitives.filter(({ tile }) => displayed.has(tile)),
+        );
+        activeGpuSort.prepared = { ...activeGpuSort.prepared, ranges };
+        mapper.setPreparedPointPages(activeGpuSort.prepared);
+      } else {
+        mapper.setPreparedPointPages(null);
+        releaseGpuSortMemory();
+      }
+      actor.setVisibility(displayed.size > 0);
+      presentationRevision++;
+      for (const owner of owners) safeCall(owner.options.onPresentationChange);
+      notify(true);
+      return;
+    }
     const removed = storage.primitives.filter((packed) =>
       tiles.has(packed.tile),
     );
@@ -856,6 +1154,11 @@ const createManager = (
     );
     if (!getOpenGLRenderWindow) orderUploadBytes += order.byteLength;
     for (const tile of tiles) displayed.delete(tile);
+    if (pages && gpuDepthSort)
+      setGpuPages(
+        pages,
+        storage.primitives.filter(({ tile }) => displayed.has(tile)),
+      );
     actor.setVisibility(order.length > 0);
     presentationRevision++;
     for (const owner of owners) safeCall(owner.options.onPresentationChange);
@@ -946,7 +1249,7 @@ const createManager = (
     }
   };
   const makeBackend =
-    createBackend ??
+    configuration.createSortBackend ??
     ((onIdleFailure: (error: GaussianSortWorkerError) => void) =>
       createGaussianSortWorkerBackend(
         new Worker(
@@ -961,6 +1264,7 @@ const createManager = (
   let backend: GaussianSortBackend | undefined;
   let releaseWorker: (() => void) | undefined;
   let workerRestarted = false;
+  let sortLocally = false;
   let sortUnavailable = false;
   let sortAdmissionBlocked = false;
   const retireBackend = (): void => {
@@ -1037,13 +1341,25 @@ const createManager = (
     newerPublication = false;
     if (stagingGpu !== displayedGpu) stagingGpu?.release();
     stagingGpu = null;
+    releaseStagedPages();
+  };
+
+  const hasWorkerOrder = () =>
+    mapper.getPreparedPointPages()?.order === orderArray;
+
+  const orderChanges = (order: Uint32Array): boolean => {
+    const previous = orderArray.getData();
+    return (
+      previous.length !== order.length ||
+      order.some((slot, index) => previous[index] !== slot)
+    );
   };
 
   const commitPresentation = (
     presentation: Pick<GaussianSortPresentation, "cameraPosition">,
     snapshot: SortSnapshot,
     target: Realization,
-    order: Uint32Array,
+    order: Uint32Array | undefined,
     colorRanges: [number, number][],
     sortElapsedMs: number | null,
     textures: PreparedPointTextures | null,
@@ -1051,88 +1367,127 @@ const createManager = (
   ): void => {
     const next = target.storage;
     const nextMemory = target.memory;
+    const changedOrder =
+      order !== undefined && (!webgpu || orderChanges(order));
+    const uploadOrder =
+      order !== undefined &&
+      (changedOrder ||
+        (webgpu && (stagedPages !== pages || !hasWorkerOrder())));
+    if (order && !changedOrder) order = orderArray.getData() as Uint32Array;
+    const retainedOrder =
+      order ??
+      (gpuDepthSort && hasWorkerOrder()
+        ? (orderArray.getData() as Uint32Array)
+        : undefined);
     nextMemory?.setCpu(
       [
         next.positions.buffer,
         next.scales.buffer,
         next.rotations.buffer,
         next.colors.buffer,
-        order.buffer,
+        ...(retainedOrder ? [retainedOrder.buffer] : []),
       ] as ArrayBuffer[],
-      Math.max(0, next.arena.capacity * 4 - order.byteLength),
+      Math.max(0, next.arena.capacity * 4 - (retainedOrder?.byteLength ?? 0)),
     );
     const changedStorage = storage !== next;
     const updates = next.arena.takePackedUpdates();
-    const histories: Parameters<
-      typeof mapper.setPointAttributeUpdateRanges
-    >[0] = {};
-    const sources = [
-      {
-        name: "positions" as const,
-        source: polyData.getPoints(),
-        values: next.positions,
-        components: 3,
-        ranges: updates,
-      },
-      {
-        name: "radius" as const,
-        source: scaleArray,
-        values: next.scales,
-        components: 3,
-        ranges: updates,
-      },
-      {
-        name: "rotation" as const,
-        source: rotationArray,
-        values: next.rotations,
-        components: 4,
-        ranges: updates,
-      },
-      {
-        name: "colors" as const,
-        source: colorArray,
-        values: next.colors,
-        components: 4,
-        ranges: [...updates, ...colorRanges],
-      },
-    ];
-    for (const { name, source, values, components, ranges } of sources) {
-      if (source.getData() !== values) {
-        source.setData(values, components);
-        if (!getOpenGLRenderWindow) attributeUploadBytes += values.byteLength;
-      } else if (ranges.length) {
-        const fromMTime = source.getMTime();
-        source.modified();
-        histories[name] = {
-          source,
-          fromMTime,
-          toMTime: source.getMTime(),
-          ranges,
-        };
-        if (!getOpenGLRenderWindow)
-          attributeUploadBytes += ranges.reduce(
-            (sum, range) => sum + range[1] * components * 4,
-            0,
-          );
-      }
-    }
-    // Prime the point ranges using the work already done in packing. A
-    // bounds request during paint otherwise scans the entire backing atlas.
-    const points = polyData.getPoints();
-    for (let axis = 0; axis < 3; axis++) {
-      let min = 0;
-      let max = 0;
-      for (const packed of next.primitives) {
-        const bounds = next.arena.packedBounds(packed.allocationRevision);
-        if (bounds) {
-          min = Math.min(min, bounds[axis * 2]!);
-          max = Math.max(max, bounds[axis * 2 + 1]!);
+    if (!webgpu) {
+      const histories: Parameters<
+        typeof mapper.setPointAttributeUpdateRanges
+      >[0] = {};
+      const sources = [
+        {
+          name: "positions" as const,
+          source: polyData.getPoints(),
+          values: next.positions,
+          components: 3,
+          ranges: updates,
+        },
+        {
+          name: "radius" as const,
+          source: scaleArray,
+          values: next.scales,
+          components: 3,
+          ranges: updates,
+        },
+        {
+          name: "rotation" as const,
+          source: rotationArray,
+          values: next.rotations,
+          components: 4,
+          ranges: updates,
+        },
+        {
+          name: "colors" as const,
+          source: colorArray,
+          values: next.colors,
+          components: 4,
+          ranges: [...updates, ...colorRanges],
+        },
+      ];
+      for (const { name, source, values, components, ranges } of sources) {
+        if (source.getData() !== values) {
+          source.setData(values, components);
+          if (!getOpenGLRenderWindow) attributeUploadBytes += values.byteLength;
+        } else if (ranges.length) {
+          const fromMTime = source.getMTime();
+          source.modified();
+          histories[name] = {
+            source,
+            fromMTime,
+            toMTime: source.getMTime(),
+            ranges,
+          };
+          if (!getOpenGLRenderWindow)
+            attributeUploadBytes += ranges.reduce(
+              (sum, range) => sum + range[1] * components * 4,
+              0,
+            );
         }
       }
-      points.setRange({ min, max }, axis);
+      // Prime the point ranges using the work already done in packing. A
+      // bounds request during paint otherwise scans the entire backing atlas.
+      const points = polyData.getPoints();
+      for (let axis = 0; axis < 3; axis++) {
+        let min = 0;
+        let max = 0;
+        for (const packed of next.primitives) {
+          const bounds = next.arena.packedBounds(packed.allocationRevision);
+          if (bounds) {
+            min = Math.min(min, bounds[axis * 2]!);
+            max = Math.max(max, bounds[axis * 2 + 1]!);
+          }
+        }
+        points.setRange({ min, max }, axis);
+      }
+      if (Object.keys(histories).length)
+        mapper.setPointAttributeUpdateRanges(histories);
     }
-    if (Object.keys(histories).length)
-      mapper.setPointAttributeUpdateRanges(histories);
+    if (webgpu) {
+      if (requiredGpuSort) {
+        if (activeGpuSort !== stagedGpuSort) releaseRequiredSort(activeGpuSort);
+        activeGpuSort = stagedGpuSort;
+        mapper.setPreparedPointPages(activeGpuSort?.prepared ?? null);
+      } else if (gpuDepthSort && stagedPages) {
+        setGpuPages(stagedPages, snapshot.primitives);
+      } else if (
+        stagedPages !== pages ||
+        (stagedPages &&
+          (!hasWorkerOrder() || mapper.getPreparedPointPages()?.gpuSort))
+      ) {
+        mapper.setPreparedPointPages(
+          stagedPages
+            ? { storage: stagedPages.storage, order: orderArray }
+            : null,
+        );
+      }
+      if (!snapshot.count) releaseGpuSortMemory();
+      if (pages !== stagedPages) {
+        pages?.dispose();
+        pages = stagedPages;
+      }
+    }
+    releaseStagedPages();
     if (changedStorage) {
       actor.setUserMatrix([
         1,
@@ -1160,20 +1515,21 @@ const createManager = (
       firstOptions.renderer.removeActor(actor);
       attached = false;
     }
-    orderArray.setData(order, 1);
+    if (order && changedOrder) orderArray.setData(order, 1);
+    if (order && uploadOrder && !getOpenGLRenderWindow)
+      orderUploadBytes += order.byteLength;
     if (textures && gpu) {
       gpu.activate();
       mapper.setPreparedPointTextures(textures);
       if (displayedGpu !== gpu) displayedGpu?.release();
       displayedGpu = gpu;
       stagingGpu = null;
-    } else if (!order.length && displayedGpu?.positions !== next.positions) {
+    } else if (!snapshot.count && displayedGpu?.positions !== next.positions) {
       displayedGpu?.release();
       displayedGpu = null;
       mapper.setPreparedPointTextures(null);
     }
-    if (!getOpenGLRenderWindow) orderUploadBytes += order.byteLength;
-    actor.setVisibility(order.length > 0);
+    actor.setVisibility(snapshot.count > 0);
     if (packing && storage?.arena !== next.arena) {
       packing.job.cancel();
       packing = null;
@@ -1210,6 +1566,9 @@ const createManager = (
         reusableTiles.delete(tile);
     const live = retainRanges(next.arena, resident);
     next.arena.retireExcept(live);
+    if (pages)
+      for (const key of pages.allocations.keys())
+        if (!live.has(key)) pages.allocations.delete(key);
     if (gpu) {
       const packed =
         candidate?.arena === next.arena
@@ -1329,17 +1688,26 @@ const createManager = (
     latestColorCamera?.every((value, axis) => value === position[axis]);
 
   const publish = (
-    presentation: Pick<GaussianSortPresentation, "cameraPosition" | "order">,
+    presentation: Pick<GaussianSortPresentation, "cameraPosition"> & {
+      order?: Uint32Array;
+    },
     snapshot: SortSnapshot,
     target: Realization,
     sortElapsedMs: number | null,
   ): boolean => {
-    if (!compatible(snapshot, target)) return false;
+    if (gpuSortFailure || !compatible(snapshot, target)) return false;
     if (selectionReturned(snapshot)) {
       scheduleRefresh();
       return true;
     }
+    const sorted = presentation.order;
+    const switchingToWorker =
+      webgpu &&
+      !gpuDepthSort &&
+      sorted &&
+      mapper.getPreparedPointPages()?.gpuSort;
     if (
+      !switchingToWorker &&
       ((!mapperColorsDirty && displayedAt(presentation.cameraPosition)) ||
         (displayedAt(camera?.position) &&
           !displayedAt(presentation.cameraPosition)) ||
@@ -1358,44 +1726,51 @@ const createManager = (
       }
       cancelPublication();
     }
-    if (presentation.order.length !== snapshot.count) {
+    if (sorted && sorted.length !== snapshot.count) {
       sortFailure(new Error("Gaussian sort returned an invalid order length"));
       return true;
     }
     if (snapshot.count && getOpenGLRenderWindow && !context) return true;
     const next = target.storage;
     let scratch: MemoryLease | undefined;
-    let order: Uint32Array;
-    let drawToStorage: Uint32Array;
+    let order: Uint32Array | undefined;
+    let drawToStorage: Uint32Array | undefined;
     try {
-      if (snapshot.count)
-        scratch = memory.retain(
-          [presentation.order.buffer as ArrayBuffer],
-          snapshot.count * 8,
+      if (sorted) {
+        if (snapshot.count)
+          scratch = memory.retain(
+            [sorted.buffer as ArrayBuffer],
+            snapshot.count * 8,
+          );
+        order = new Uint32Array(snapshot.count);
+        drawToStorage = new Uint32Array(snapshot.count);
+        scratch?.setCpu(
+          [sorted.buffer, order.buffer, drawToStorage.buffer] as ArrayBuffer[],
+          0,
         );
-      order = new Uint32Array(snapshot.count);
-      drawToStorage = new Uint32Array(snapshot.count);
-      scratch?.setCpu(
-        [
-          presentation.order.buffer,
-          order.buffer,
-          drawToStorage.buffer,
-        ] as ArrayBuffer[],
-        0,
-      );
+      }
     } catch (error) {
       scratch?.release();
       sortFailure(error);
       return true;
     }
+    let cancelled = false;
+    let deferredCommit: Submission | undefined;
     const failPublication = (error: unknown): void => {
+      cancelled = true;
+      deferredCommit?.cancel();
       scratch?.release();
       publication = null;
       newerPublication = false;
       if (stagingGpu !== displayedGpu) stagingGpu?.release();
       stagingGpu = null;
+      releaseStagedPages();
       clearCachedOrder();
       sortFailure(error);
+      if (requiredGpuSort && !resourcePolicyError(error))
+        failRequiredGpuSort(
+          error instanceof Error ? error : new Error(String(error)),
+        );
       wakeIdle();
     };
     trace?.("prepare", {
@@ -1403,14 +1778,17 @@ const createManager = (
       camera: presentation.cameraPosition,
     });
     const steps = function* () {
-      const maximumId = yield* stageGaussianOrder(
-        snapshot.primitives,
-        presentation.order,
-        order,
-        drawToStorage,
-        indexTuplesPerStep(4),
-        indexTuplesPerStep(8),
-      );
+      const maximumId =
+        sorted && order && drawToStorage
+          ? yield* stageGaussianOrder(
+              snapshot.primitives,
+              sorted,
+              order,
+              drawToStorage,
+              indexTuplesPerStep(4),
+              indexTuplesPerStep(8),
+            )
+          : -1;
       const windowContext = snapshot.count ? context : null;
       if (windowContext) {
         stagingGpu =
@@ -1429,7 +1807,7 @@ const createManager = (
           storage !== next ||
           !displayed.has(packed.tile) ||
           !displayedAt(presentation.cameraPosition),
-        order,
+        order: order ?? (orderArray.getData() as Uint32Array),
         colorTuplesPerStep: tuplesPerStep(16),
         uploadTuplesPerStep,
         onAttributeUpload: (bytes) => {
@@ -1451,9 +1829,66 @@ const createManager = (
           orderUploadBytes += bytes;
         },
       });
-      yield {
-        bytes: 0,
+      let immediateUploads: Iterable<{ run(): void }> = [];
+      let uploadBytes = 0;
+      if (webgpu && snapshot.count) {
+        const device = getWebGpuDevice?.();
+        if (!device)
+          throw new Error("The WebGPU Gaussian device is unavailable");
+        stagingDevice = device;
+        const gpuPages =
+          pages?.positions === next.positions
+            ? pages
+            : createWebGpuGaussianPages(next.positions);
+        stagedPages = gpuPages;
+        const allocationWrites = snapshot.primitives.filter(
+          ({ allocationKey, allocationRevision }) =>
+            gpuPages.needsUpload(device) ||
+            gpuPages.allocations.get(allocationKey) !== allocationRevision,
+        );
+        const offsets = new Set(allocationWrites.map(({ offset }) => offset));
+        const remainingColors = colorRanges.filter(
+          ([offset]) => !offsets.has(offset),
+        );
+        const countBytes = (bytes: number) => {
+          attributeUploadBytes += bytes;
+        };
+        const tuplesPerUpload = uploadTuplesPerStep(TUPLE_BYTES);
+        // New allocations do not overlap slots in the published draw order.
+        yield* gpuPages.uploads(
+          device,
+          next,
+          allocationWrites.map(({ offset, count }) => [offset, count]),
+          tuplesPerUpload,
+          countBytes,
+        );
+        for (const { allocationKey, allocationRevision } of allocationWrites)
+          gpuPages.allocations.set(allocationKey, allocationRevision);
+        // Color updates to published slots travel with the draw-order swap.
+        immediateUploads = gpuPages.uploads(
+          device,
+          next,
+          remainingColors,
+          tuplesPerUpload,
+          countBytes,
+        );
+        uploadBytes =
+          remainingColors.reduce(
+            (sum, [, count]) => sum + count * TUPLE_BYTES,
+            0,
+          ) +
+          (order &&
+          (gpuPages !== pages || orderChanges(order) || !hasWorkerOrder())
+            ? order.byteLength
+            : 0);
+      } else if (webgpu && pages?.positions === next.positions) {
+        stagedPages = pages;
+      }
+      const commit = {
+        bytes: uploadBytes,
+        atomic: uploadBytes > maxBytes,
         requiresPaint: true,
+        onError: failPublication,
         run() {
           if (
             !compatible(snapshot, target) ||
@@ -1478,6 +1913,7 @@ const createManager = (
           }
           publication = null;
           try {
+            for (const upload of immediateUploads) upload.run();
             const textures = gpu?.prepared(maximumId) ?? null;
             commitPresentation(
               presentation,
@@ -1503,27 +1939,56 @@ const createManager = (
           }
         },
       };
+      if (requiredGpuSort && snapshot.count && stagedPages && stagingDevice) {
+        const pageSet = stagedPages;
+        const device = stagingDevice;
+        yield {
+          bytes: 0,
+          requiresPaint: true,
+          run() {
+            prepareRequiredGpuSort(
+              device,
+              pageSet,
+              snapshot.primitives,
+              () => !cancelled && !disposed,
+              () => {
+                deferredCommit = submissions.enqueue(commit);
+              },
+              failPublication,
+            );
+          },
+        };
+      } else yield commit;
     };
+    const work = enqueueSubmissionSteps(
+      submissions,
+      trace
+        ? tracePresentationSteps(
+            steps(),
+            {
+              revision: snapshot.revision,
+              camera: presentation.cameraPosition,
+            },
+            trace,
+          )
+        : steps(),
+      failPublication,
+      noteProgress,
+    );
     publication = {
       snapshot,
       storage: target.storage,
       memory: target.memory,
       scratch,
-      job: enqueueSubmissionSteps(
-        submissions,
-        trace
-          ? tracePresentationSteps(
-              steps(),
-              {
-                revision: snapshot.revision,
-                camera: presentation.cameraPosition,
-              },
-              trace,
-            )
-          : steps(),
-        failPublication,
-        noteProgress,
-      ),
+      job: {
+        cancel() {
+          if (cancelled) return false;
+          cancelled = true;
+          work.cancel();
+          deferredCommit?.cancel();
+          return true;
+        },
+      },
     };
     return true;
   };
@@ -1542,7 +2007,9 @@ const createManager = (
           lane: "sort",
           ready: () =>
             !waitingForSortTarget() &&
-            (!!backend || memoryPool.admission.canAcquireWorker("sort")),
+            (sortLocally ||
+              !!backend ||
+              memoryPool.admission.canAcquireWorker("sort")),
           async start(signal) {
             const work = memory.work(signal, sortWorkBytes());
             try {
@@ -1584,6 +2051,14 @@ const createManager = (
                 gaussianSortHistogramBytes(count),
             );
           try {
+            if (!backend && sortLocally) {
+              const local = createGaussianDistanceSorter();
+              backend = {
+                sort: async ({ ranges, cameraPosition }) =>
+                  local.sort(ranges, cameraPosition),
+                dispose() {},
+              };
+            }
             if (!backend) {
               releaseWorker = memoryPool.admission.acquireWorker("sort", {
                 idle: () => sorting === null,
@@ -1689,6 +2164,13 @@ const createManager = (
       }
     },
     onWorkerError(error) {
+      if (requestedGpuSort && !sortLocally) {
+        // An unavailable worker must not stop GPU rendering. Sort the
+        // transition locally, under the same work and memory budget.
+        sortLocally = true;
+        freeSortCapacity();
+        return "retry";
+      }
       if (!workerRestarted) {
         workerRestarted = true;
         return "retry";
@@ -1710,7 +2192,7 @@ const createManager = (
     if (sameSortRanges(sortRanges, ranges)) return;
     forgetOrder();
     sortRanges = ranges;
-    if (ranges.length > 0 && !sortUnavailable)
+    if (ranges.length > 0 && !sortUnavailable && !sortLocally)
       releaseSortCapacity ??= memoryPool.admission.reserveSortCapacity();
     else freeSortCapacity();
     sortAvailability += 1;
@@ -1719,7 +2201,7 @@ const createManager = (
   };
 
   const requestSort = (position: CameraView["position"]): void => {
-    if (sortUnavailable) return;
+    if (requiredGpuSort || sortUnavailable) return;
     pendingSort = true;
     sorter.request(position);
   };
@@ -1963,13 +2445,6 @@ const createManager = (
         safeCall(() => owner.options.onPolicyRefusal?.(refusal));
       return;
     }
-    const ranges: GaussianSortRange[] = primitives.map((packed) => ({
-      id: packed.id,
-      generation: packed.tile.generation,
-      positions: packed.primitive.positions,
-      immutablePositions: true,
-      modelToScene: packed.matrix,
-    }));
     const snapshot: SortSnapshot = {
       revision: ++sortTargetRevision,
       atlas: targetStorage.arena.identity,
@@ -1990,7 +2465,25 @@ const createManager = (
     sortTarget = { storage: targetStorage, memory: targetMemory, snapshot };
     if (publication && !compatible(publication.snapshot, publication))
       cancelPublication();
-    setSortScene(ranges);
+    // Required mode publishes every frontier through GPU validation. Legacy
+    // compute mode retains its worker bridge for a growing frontier.
+    if (
+      requiredGpuSort ||
+      (gpuDepthSort && (!visible || isDisplayedFrontier(snapshot, sortTarget)))
+    ) {
+      publish({ cameraPosition: camera.position }, snapshot, sortTarget, null);
+      notify();
+      return;
+    }
+    setSortScene(
+      primitives.map((packed) => ({
+        id: packed.id,
+        generation: packed.tile.generation,
+        positions: packed.primitive.positions,
+        immutablePositions: true,
+        modelToScene: packed.matrix,
+      })),
+    );
     const order = cachedOrder;
     if (!visible) {
       publish(
@@ -2005,14 +2498,15 @@ const createManager = (
       if (workerMemory || pendingSort) requestSort(camera.position);
     } else if (
       order &&
-      camera.position.every(
-        (value, axis) => value === order.cameraPosition[axis],
-      )
+      (gpuDepthSort ||
+        camera.position.every(
+          (value, axis) => value === order.cameraPosition[axis],
+        ))
     ) {
       publish(order, snapshot, sortTarget, null);
     } else if (sortUnavailable) {
       completeAdmissions();
-    } else requestSort(camera.position);
+    } else if (!gpuDepthSort || !pendingSort) requestSort(camera.position);
     notify();
   };
 
@@ -2067,6 +2561,12 @@ const createManager = (
         displayedGpu?.release();
         displayedGpu = null;
         mapper.setPreparedPointTextures(null);
+        if (webgpu) {
+          mapper.setPreparedPointPages(null);
+          releaseGpuSortMemory();
+          pages?.dispose();
+          pages = null;
+        }
         setSortScene([]);
         const empty = makeStorage([], null, arena);
         polyData.getPoints().setData(empty.positions, 3);
@@ -2345,6 +2845,7 @@ const createManager = (
     retiredSources.clear();
     for (const lease of new Set([arenaMemory, realizedMemory, displayedMemory]))
       lease?.release();
+    releaseGpuSortMemory();
     memory.close();
     for (const owner of owners) {
       owner.disposed = true;
@@ -2357,6 +2858,8 @@ const createManager = (
     if (attached) firstOptions.renderer.removeActor(actor);
     actor.delete();
     mapper.delete();
+    pages?.dispose();
+    pages = null;
     polyData.delete();
     scaleArray.delete();
     rotationArray.delete();
@@ -2407,9 +2910,10 @@ const createManager = (
       const count = current.reduce((sum, tile) => sum + tile.count, 0);
       const visible = sortTarget?.snapshot.count ?? 0;
       return {
-        displayedSplats: displayed.size
-          ? Number(orderArray.getNumberOfTuples())
-          : 0,
+        displayedSplats: [...displayed].reduce(
+          (total, tile) => total + tile.count,
+          0,
+        ),
         visibleSplats: visible,
         residentSplats: count,
         residentBytes:
@@ -2419,6 +2923,7 @@ const createManager = (
             0,
           ),
         pendingSort: pendingSort || dirty,
+        depthSort: gpuDepthSort ? "gpu" : "cpu",
         pendingPreparation: !!allocationJob || !!packing || !!publication,
         attributeUploadBytes,
         orderUploadBytes,
@@ -2438,10 +2943,19 @@ const createManager = (
                 ? stagingGpu.positions.length / 3
                 : 0)) *
             gpuBytesPerTuple
-          : (storage?.bytes ?? 0),
+          : webgpu
+            ? (pages?.storage.getBuffer() ? pages.storage.getByteLength() : 0) +
+              (stagedPages !== pages && stagedPages?.storage.getBuffer()
+                ? stagedPages.storage.getByteLength()
+                : 0)
+            : (storage?.bytes ?? 0),
         workerAttributeBytes:
-          visible * 12 + (sortTarget?.snapshot.primitives.length ?? 0) * 128,
-        sortWorkspaceBytes: sortWorkspaceBytes(visible),
+          !gpuDepthSort || workerMemory
+            ? visible * 12 + (sortTarget?.snapshot.primitives.length ?? 0) * 128
+            : 0,
+        sortWorkspaceBytes: gpuDepthSort
+          ? gpuSortScratchBytes + requiredSortBytes()
+          : sortWorkspaceBytes(visible),
         replacementBytes: [...displayed]
           .filter((tile) => tile.retired)
           .reduce((sum, tile) => sum + tile.bytes, 0),
@@ -2459,6 +2973,7 @@ const createManager = (
           ...options,
           memory,
           retainReplacements: true,
+          backend: renderBackend,
           onError(error) {
             queueMicrotask(() => {
               if (owner.disposed) return;
@@ -2695,9 +3210,11 @@ const createManager = (
             projectedCapacity > arenaCapacity &&
             pool.rendererBytes + projectedCapacity * gpuBytesPerTuple >
               pool.totalBytes + pool.transitionBytes;
+          const bufferLimit = gpuTupleLimit();
           const compactReplacement =
             replacementIds.length > 0 &&
-            (fullGaussianBytes + fullMeshBytes > owner.ceiling ||
+            (projectedCapacity > bufferLimit ||
+              fullGaussianBytes + fullMeshBytes > owner.ceiling ||
               projectedCapacity * gpuBytesPerTuple + fullMeshBytes >
                 pool.totalBytes ||
               growthCannotOverlap);
@@ -2707,6 +3224,18 @@ const createManager = (
                 arenaTupleLimit(),
               )
             : projectedCapacity;
+          if (finalCapacity > bufferLimit)
+            return {
+              status: "blocked",
+              refusal: {
+                domain: "count",
+                finalCount: finalCapacity,
+                peakCount: projectedCapacity,
+                limitCount: bufferLimit,
+                reason: "count-limit",
+                wake: "selection",
+              },
+            };
           const gaussianBytes = gaussianShare(
             owner,
             compactReplacement ? finalTiles : combined,
@@ -2980,23 +3509,100 @@ const createManager = (
           cancelPublication();
           scheduleRefresh();
         },
+        prepareFrame() {
+          const device = getWebGpuDevice?.();
+          if (!device) return;
+          if (requiredGpuSort) {
+            const generation = device.getGeneration();
+            const deviceChanged =
+              frameDevice !== null &&
+              (frameDevice !== device || frameDeviceGeneration !== generation);
+            frameDevice = device;
+            frameDeviceGeneration = generation;
+            if (
+              !deviceChanged &&
+              !pages?.needsUpload(device) &&
+              (!stagingDevice || stagingDevice === device)
+            )
+              return;
+
+            cancelPublication();
+            mapper.setPreparedPointPages(null);
+            releaseGpuSortMemory();
+            pages?.dispose();
+            pages = null;
+            // Republish the retained frontier even if its camera and tiles did
+            // not change. The old GPU order belongs to the previous device.
+            latestColorCamera = null;
+            if (deviceChanged) gpuSortFailure = null;
+            scheduleRefresh();
+            return;
+          }
+          const rebuild = pages?.needsUpload(device) && displayed.size > 0;
+          if (rebuild || (stagingDevice && stagingDevice !== device)) {
+            cancelPublication();
+            scheduleRefresh();
+          }
+          if (!rebuild || !pages || !storage) return;
+          const visible = storage.primitives.filter(({ tile }) =>
+            displayed.has(tile),
+          );
+          if (latestColorCamera) {
+            // Recreate the published colors even if a sort was staging a new view.
+            for (const step of stageGaussianAttributes({
+              attributes: storage,
+              ranges: visible,
+              gpu: null,
+              camera: latestColorCamera,
+              recolor: () => false,
+              order: orderArray.getData() as Uint32Array,
+              colorTuplesPerStep: tuplesPerStep(16),
+              uploadTuplesPerStep,
+              onAttributeUpload: () => {},
+              onOrderUpload: () => {},
+            }))
+              step.run();
+          }
+          for (const step of pages.uploads(
+            device,
+            storage,
+            visible.map(({ offset, count }) => [offset, count]),
+            uploadTuplesPerStep(TUPLE_BYTES),
+            (bytes) => {
+              attributeUploadBytes += bytes;
+            },
+          ))
+            step.run();
+          for (const { allocationKey, allocationRevision } of visible)
+            pages.allocations.set(allocationKey, allocationRevision);
+          if (hasWorkerOrder())
+            orderUploadBytes += orderArray.getData().byteLength;
+        },
         setCamera(view) {
           if (disposed || owner.disposed) return;
+          const position = cameraEye(view);
           const moved =
             camera === null ||
-            camera.position.some(
-              (value, index) => value !== view.position[index],
-            );
+            camera.position.some((value, index) => value !== position[index]);
           if (moved && trace)
             trace("camera", {
               cameraRevision: ++cameraRevision,
-              camera: view.position,
+              camera: position,
             });
-          camera = { ...view, position: [...view.position] };
+          camera = { position: [...position] };
           if (!sortTarget) scheduleRefresh();
-          else if (moved && sortTarget.snapshot.count && !sortUnavailable) {
-            requestSort(view.position);
-            notify();
+          else if (moved && sortTarget.snapshot.count) {
+            if (gpuDepthSort) {
+              if (
+                sortTarget.snapshot.primitives.some(
+                  ({ primitive }) => primitive.harmonicDegree > 0,
+                )
+              )
+                updatePresentation();
+            } else if (!sortUnavailable) {
+              requestSort(position);
+              notify();
+            }
           }
         },
         setVisible(visible) {
@@ -3114,7 +3720,65 @@ const createManager = (
             .map((tile) => tile.id),
         submissionRevision: () => owner.submissionRevision,
         presentedTileIds: () => [...owner.presented].map((tile) => tile.id),
+        presentedCoverage() {
+          if (!owner.visible || owner.policyBlocked || sortAdmissionBlocked)
+            return undefined;
+          const held = new Set(
+            [...owner.presented]
+              .filter(
+                (tile) =>
+                  owner.tiles.get(tile.id) === tile &&
+                  tile.submitted &&
+                  !tile.retired,
+              )
+              .map(({ id }) => id),
+          );
+          if (!held.size) return undefined;
+          return {
+            held,
+            accepts(ids) {
+              let count = 0;
+              for (const id of ids) {
+                const tile = owner.tiles.get(id);
+                if (!tile?.submitted || tile.retired) return false;
+                count += tile.count;
+              }
+              // Another owner may mix its current and next regions at publication.
+              for (const other of owners) {
+                if (other === owner || !other.visible) continue;
+                const tiles = new Set(other.presented);
+                for (const id of other.drawn) {
+                  const tile = other.tiles.get(id);
+                  if (tile?.submitted) tiles.add(tile);
+                }
+                for (const tile of tiles) count += tile.count;
+              }
+              return count <= maximum;
+            },
+          };
+        },
         pickableMeshTiles: () => owner.mesh.submittedTiles(),
+        pickSplats(view, cssX, cssY) {
+          if (
+            renderBackend !== "webgpu" ||
+            !storage ||
+            !isSceneCamera(view) ||
+            !owner.visible
+          )
+            return null;
+          const ranges = storage.primitives.filter(
+            ({ tile }) => tile.owner === owner && displayed.has(tile),
+          );
+          return pickGaussian(
+            view,
+            cssX,
+            cssY,
+            storage,
+            ranges,
+            mapper.getLowpassMatrix(),
+            mapper.getBoundScale(),
+          );
+        },
         workState: () => ({
           workRevision: owner.workRevision + workRevision,
           pendingJobs:

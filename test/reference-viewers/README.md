@@ -10,7 +10,7 @@ The benchmark gives each viewer an explicit camera path and serves local assets 
 | Point clouds           | `tiled-vtkjs-points`, `three-tiles-point-tiles`, `cesium-point-tiles`, `deck-tiles-point-tiles`  | Same points, colors and additive octree. tiled-vtkjs reads native COPC ranges. The other viewers read uncompressed PNTS tiles.            |
 | Potree                 | `potree-points`                                                                                  | Separate generated Potree 2 fixture.                                                                                                      |
 | Native splat LOD       | `spark-splats`, `playcanvas-splats`                                                              | Shared source splats. Spark generates LOD from PLY in the smoke case and accepts paged RAD in custom cases. PlayCanvas uses Streamed SOG. |
-| Raster zoom            | `maplibre-raster`, `openlayers-cog`                                                              | XYZ raster tiles and an internally tiled COG with overviews. OpenLayers reads the COG by byte range.                                      |
+| Raster zoom            | `tiled-vtkjs-webgpu-raster`, `maplibre-raster`, `three-tiles-raster`, `openlayers-cog`           | XYZ raster tiles and an internally tiled COG with overviews. OpenLayers reads the COG by byte range.                                      |
 
 The [Svirnas roof comparison](./svirnas/README.md) includes matched crops, repeated close-up scores and the recorded camera path used to measure time to detail.
 
@@ -34,10 +34,44 @@ npm --prefix test/reference-viewers run bench -- \
   --coverage --latency 40 --case tiled-vtkjs-gaussian-tiles --out artifacts/reference-coverage
 ```
 
+The WebGPU and MapLibre XYZ cases use the same asset paths, source zoom range,
+and camera route. The WebGPU camera matches the Mercator center scale while
+drawing an ellipsoid. For an imagery comparison away from the globe outline,
+use a local zoom range and compare settled screenshots at the same source
+zoom. The WebGPU coverage pass reads the resolved color attachment, and the
+hardware run records and checks the WebGPU adapter as well as the WebGL
+renderer for their respective cases.
+
 The trace first approaches from the coarse view, then reverses zoom on the same page with the viewer's caches warm. It also oscillates near an LOD boundary and orbits at fixed distance. Thresholds vary by asset and renderer. Adjust a capture's camera keyframes to cross the intended boundary. Browser HTTP caching is disabled by the asset server so the warm test measures the viewer's own reuse. The server applies delay and transfer pacing per request.
 
 Compare the screenshots and settled detail alongside frame intervals and request volume. Animation intervals are browser callback cadence. The host timer covers work performed synchronously by the benchmark adapter. Selected tile IDs are available for some viewers. An empty selection, a blank canvas, and a localized coverage hole each measure different behavior. The coverage pass flags globally blank frames and records foreground area, so use image inspection or a dataset-specific mask to assess smaller holes. Use `summary.json` for case summaries and the per-case JSON for samples. The settled-reference pass writes
 `summary-settled-reference.json`. Frame timings from software smoke runs and coverage readback runs are diagnostic.
+
+## Compare XYZ imagery over terrain
+
+Use a local `assetRoot` with the same XYZ imagery and DEM bytes for the
+`tiled-vtkjs-webgpu`, `maplibre`, and `three-tiles-raster` viewers. Give each
+case the same `camera.center`, zoom range, pitch, and route. The ground target
+uses `camera.targetHeight` in each viewer's height reference. Three uses its
+ellipsoidal terrain plugin and MapLibre uses its native `raster-dem` layer.
+For a local comparison of orthometric inputs, find the raw target height for
+those viewers and add the local geoid correction to the WebGPU target height.
+
+Set the case's `terrain.asset` to a template such as
+`terrain/{z}/{x}/{y}.png`, and supply its `tileSize`, `maxZoom`, `encoding`
+(`terrarium` or `terrain-rgb`), and conservative `minimumHeight` and
+`maximumHeight` in the source height reference. `terrain.reference` is `ellipsoidal`
+or `orthometric`. For orthometric inputs, `terrain.geoid` is the path of the
+GeographicLib PGM grid under the same asset root. WebGPU applies the grid
+while building patches. Choose `terrain.finestError` and the comparator
+settings to match visible detail. Use `terrain.exaggeration` consistently.
+
+Run with `--coverage` first to complete and inspect the tile corpus, terrain
+silhouette, and imagery at each checkpoint. Missing dataset tiles fail the
+capture. Preserve the same corpus for the separate `--gpu` timing run.
+The WebGPU trace records managed upload bytes, CPU preparation and submission
+time, and the wait for submitted GPU work. Queue wait includes time already
+in flight when the frame was submitted.
 
 ## Compare a recorded point cloud
 
@@ -205,6 +239,15 @@ node test/reference-viewers/recorded-route.mjs artifacts/city/city-full.json art
 Capture candidate checkpoints with `--coverage --checkpoints`. For the
 reference, use the same route and viewer with tighter detail settings and
 enough residency to let the selected LOD settle, and add `--settled-reference`.
+For a visible-detail comparison with discrete camera moves, set
+`route.sampleHolds: true` on a checkpoint case. Each checkpoint is a jump to
+the given pose followed by a stationary interval from its named phase start
+to the checkpoint time. Record actual capture times and keep skipped sample
+offsets missing. Include the same detail pose before and after an overview
+to measure a cold and warm approach. Use the continuous route in a separate
+hardware timing pass. The WebGPU raster case accepts `maxConcurrentOperations`
+so both the library default and the demo's operation budget can be measured.
+
 The two passes default to separate output directories under
 `artifacts/reference-viewers/`. Settled-reference filenames include
 `-settled-reference` so they can also share an explicit `--out` directory.

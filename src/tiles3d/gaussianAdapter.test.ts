@@ -1786,6 +1786,31 @@ describe("Gaussian admission ownership", () => {
     }
   });
 
+  it("counts a second owner's drawn and pending coverage before retaining detail", async () => {
+    const f = fixture(undefined, 8);
+    try {
+      await f.show("detail", 3);
+      const other = f.additionalAdapter();
+      expect(other.submitTile("old", field(3))).toBe("queued");
+      await f.settle();
+      other.setDrawnTiles(["old"]);
+      await f.settle();
+      expect(other.submitTile("next", field(4), undefined, ["old"])).toBe(
+        "queued",
+      );
+      await f.settle();
+      expect(f.adapter.presentedCoverage?.()?.accepts(["detail"])).toBe(true);
+
+      other.setDrawnTiles(["next"]);
+      expect(f.adapter.presentedCoverage?.()?.accepts(["detail"])).toBe(false);
+      other.setVisible(false);
+      expect(other.presentedCoverage?.()).toBeUndefined();
+      expect(f.adapter.presentedCoverage?.()?.accepts(["detail"])).toBe(true);
+    } finally {
+      f.dispose();
+    }
+  });
+
   it("checks a cached tile and its fresh sibling against another owner's splats", async () => {
     const f = fixture(undefined, 12);
     try {

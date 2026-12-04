@@ -10,6 +10,7 @@ export const createGaussianSource = () => {
     label: GAUSSIAN_CITY.label,
     endpoint: "/gaussian-city",
     location: { kind: "tiles-url" as const, value: GAUSSIAN_CITY.url },
+    mapRegion: "jastrzebia-gora" as const,
     attribution: GAUSSIAN_CITY,
   };
   return {

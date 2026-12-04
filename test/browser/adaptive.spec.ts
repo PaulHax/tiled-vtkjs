@@ -294,9 +294,11 @@ const changesIn = (trace: QualityTrace): QualityState[] =>
  * time chose.
  */
 const openAdaptive = async (cloud: string): Promise<ExampleSession> => {
-  const session = await openExample({ cloud });
+  const session = await openExample({
+    cloud,
+    syntheticFrameMs: NEUTRAL_FRAME_MS,
+  });
   await session.setBudgetMode("adaptive");
-  await session.setSyntheticFrameMs(NEUTRAL_FRAME_MS);
   await recordBudgetStates(session);
   return session;
 };
@@ -414,15 +416,14 @@ describeAdaptive("the adaptive budget loop at stated frame times", () => {
       // view compositing a basemap and video underneath, and applying it here
       // would normalise every honest 33 ms frame up to 47 ms — past the top of
       // the settled dead-band — and walk the budget down to its floor while
-      // nothing was ever late. A frame reported at exactly the settled target
-      // is the one input that tells the two apart.
+      // nothing was ever late. Use the effective target after display-refresh quantization.
       const session = await openAdaptive(cloud.urlPath);
       try {
         const settled = await settleAndAssert(session, SETTLE_MS);
         const view = governorOf(settled);
         expect(
-          view.targetFrameTimeMs,
-          "the settled target is not the one these frames are stated against",
+          view.configuredFrameTimeMs,
+          "the fixture uses the configured stationary target",
         ).toBe(SETTLED_TARGET_MS);
         const before = view.viewQualityFraction;
         expect(
@@ -431,7 +432,7 @@ describeAdaptive("the adaptive budget loop at stated frame times", () => {
         ).toBeGreaterThan(MIN_VIEW_QUALITY_FRACTION);
 
         await drainBudgetStates(session);
-        await session.setSyntheticFrameMs(SETTLED_TARGET_MS);
+        await session.setSyntheticFrameMs(view.targetFrameTimeMs);
         await watching(session, SAMPLE_INTERVAL_MS, () =>
           drive(
             session,

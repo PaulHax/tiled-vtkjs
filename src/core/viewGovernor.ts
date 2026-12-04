@@ -32,6 +32,8 @@ export type TransientFrameMetrics = {
    * `requestAnimationFrame` callbacks, or from a presentation timestamp.
    */
   readonly hostFrameMs: number;
+  /** Start of frame work. Supply it with `now`, using the same clock. */
+  readonly frameStartedAt?: number;
   readonly vtkFrameMs?: number;
   readonly gpuMs?: number;
   readonly inputDelayMs?: number;
@@ -187,7 +189,7 @@ const EMERGENCY_SETTLE_FRAMES = 2;
  * empty the view.
  */
 const EMERGENCY_EFFECTIVE = 0.8;
-/** Presentation gap after which the next frames start from an idle GPU. */
+/** Gap before rendering resumes after the GPU has had time to idle. */
 const IDLE_GAP_MS = 1_000;
 /**
  * How long frames after idle are kept out of every decision. A GPU that has
@@ -607,7 +609,16 @@ export const createViewGovernor = (
     const now = stampFrom(metrics);
     // Only a gap after earlier frames is idle: a governor's first frames are
     // drawn while its scene loads, not at the start of a gesture.
-    if (Number.isFinite(lastFrameAt) && now - lastFrameAt > IDLE_GAP_MS) {
+    const frameStartedAt =
+      finiteNonNegative(metrics.frameStartedAt) &&
+      finiteNonNegative(metrics.now) &&
+      metrics.frameStartedAt <= metrics.now
+        ? metrics.frameStartedAt
+        : now;
+    if (
+      Number.isFinite(lastFrameAt) &&
+      frameStartedAt - lastFrameAt > IDLE_GAP_MS
+    ) {
       warmUntil = now + WARM_UP_MS;
     }
     lastFrameAt = now;

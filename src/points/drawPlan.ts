@@ -3,7 +3,8 @@
  * the coarsest spacing that leaves on screen.
  */
 
-import { boundsIntersectsFrustum, type PreparedView } from "../core/camera";
+import { boundsIntersectsFrustum } from "../core/camera";
+import type { PreparedPointView } from "./pointSelection";
 import { ROOT_KEY, keyToString, type VoxelKey } from "./octree";
 import { projectedSpacingScale } from "./pointDensity";
 import {
@@ -79,7 +80,7 @@ export const samePrefixes = (
 export const largestTerminalSpacing = (input: {
   readonly target: ReadonlySet<string>;
   readonly hierarchy: Hierarchy;
-  readonly view: PreparedView;
+  readonly view: PreparedPointView;
   readonly refinementCutoffPx: number;
   readonly plan: DrawPlan;
 }): number | null => {

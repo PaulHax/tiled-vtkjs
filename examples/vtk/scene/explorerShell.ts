@@ -2,13 +2,9 @@ export type ExplorerPreset = "points" | "tiles" | "combined";
 
 const copy = (
   preset: ExplorerPreset,
-): { title: string; description: string } =>
+): { title: string; description?: string } =>
   preset === "points"
-    ? {
-        title: "tiled-vtkjs · explorer",
-        description:
-          "Stream point clouds and 3D Tiles into one governed vtk.js view. Each dataset keeps its own rendering controls.",
-      }
+    ? { title: "tiled-vtkjs" }
     : preset === "tiles"
       ? {
           title: "tiled-vtkjs · 3D Tiles",
@@ -24,7 +20,7 @@ const copy = (
 export const renderExplorerShell = (preset: ExplorerPreset): void => {
   const { title, description } = copy(preset);
   document.body.innerHTML = `
-    <section class="panel" aria-label="Dataset explorer controls">
+    <section class="panel" aria-label="Dataset controls">
       <header class="title-row">
         <h1>${title}</h1>
         <div class="title-actions">
@@ -32,7 +28,11 @@ export const renderExplorerShell = (preset: ExplorerPreset): void => {
         </div>
       </header>
 
-      <p class="description">${description}</p>
+      ${description ? `<p class="description">${description}</p>` : ""}
+      <section id="basemap-controls" class="map-scenes" aria-label="Basemap controls" hidden>
+        <label><input type="checkbox" id="show-basemap" checked /> Basemap</label>
+        <output id="basemap-status" role="status" aria-busy="true"></output>
+      </section>
       <section id="frame-rate" class="frame-rate-card" aria-label="Frame rate"></section>
 
       <details class="dataset-card global-card" open>

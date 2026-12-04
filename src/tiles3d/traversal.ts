@@ -1,11 +1,11 @@
 /** Pure camera-driven traversal for explicit and implicit REPLACE hierarchies. */
 
+import type { Plane } from "../core/sceneCamera";
 import {
-  prepareView,
-  type CameraView,
-  type Plane,
-  type PreparedView,
-} from "../core/camera";
+  prepareSelectionCamera,
+  type PreparedSelectionCamera,
+  type SelectionCamera,
+} from "../core/selectionCamera";
 import {
   IDENTITY,
   multiply,
@@ -13,8 +13,10 @@ import {
   transformVector,
 } from "../core/mat4";
 import {
+  encloseTilesetVolume,
   substituteImplicitTemplate,
   type ImplicitTileAddress,
+  type TilesetBoundingVolume,
   type TilesetBox,
   type TilesetImplicitTiling,
   type TilesetTile,
@@ -45,9 +47,14 @@ export type TileReadiness =
   | "submitted"
   | "failed";
 
+export type PresentedTileCoverage = {
+  readonly held: ReadonlySet<string>;
+  accepts(ids: readonly string[]): boolean;
+};
+
 export type TilesetTraversalOptions = {
   readonly root: TilesetTile;
-  readonly camera: CameraView;
+  readonly camera: SelectionCamera;
   /** The finest threshold configured for this member. */
   readonly maximumScreenSpaceErrorPx: number;
   /** Normalized allocation; the threshold relaxes by `1 / max(q, 0.05)`. */
@@ -59,6 +66,8 @@ export type TilesetTraversalOptions = {
   readonly readiness: (tileId: string) => TileReadiness;
   /** Physical publication when it follows logical admission asynchronously. */
   readonly presented?: (tileId: string) => boolean;
+  /** Still-admitted published detail and the policy for a regional cut. */
+  readonly presentedCoverage?: PresentedTileCoverage;
   /**
    * Whether a contentful tile may still be refined past, default true.
    *
@@ -105,6 +114,7 @@ type WorldBox = {
   readonly axes: readonly [Vec3, Vec3, Vec3];
   readonly radius: Vec3;
   readonly faces: readonly { normal: Vec3; radius: number }[];
+  readonly sphere: boolean;
 };
 
 type TilePlacement = {
@@ -112,19 +122,25 @@ type TilePlacement = {
   bounds: WorldBox;
 };
 
-const worldBox = (box: TilesetBox, matrix: readonly number[]): WorldBox => {
+const worldBox = (
+  box: TilesetBox,
+  matrix: readonly number[],
+  sphere = false,
+): WorldBox => {
   const h = box.halfAxes;
   const axes: [Vec3, Vec3, Vec3] = [
     transformVector(matrix, [h[0], h[1], h[2]]),
     transformVector(matrix, [h[3], h[4], h[5]]),
     transformVector(matrix, [h[6], h[7], h[8]]),
   ];
-  const extent = (axis: number) =>
-    Math.abs(axes[0][axis]!) +
-    Math.abs(axes[1][axis]!) +
-    Math.abs(axes[2][axis]!);
+  const extent = (axis: number) => {
+    const values = [axes[0][axis]!, axes[1][axis]!, axes[2][axis]!] as const;
+    return sphere
+      ? Math.hypot(...values)
+      : Math.abs(values[0]) + Math.abs(values[1]) + Math.abs(values[2]);
+  };
   const faces = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; !sphere && i < 3; i++) {
     const a = axes[(i + 1) % 3]!,
       b = axes[(i + 2) % 3]!;
     const x = a[1] * b[2] - a[2] * b[1],
@@ -146,22 +162,41 @@ const worldBox = (box: TilesetBox, matrix: readonly number[]): WorldBox => {
     axes,
     radius: [extent(0), extent(1), extent(2)],
     faces,
+    sphere,
   };
+};
+
+const worldVolume = (
+  volume: TilesetBoundingVolume,
+  transform: readonly number[],
+  model: readonly number[],
+): WorldBox => {
+  // Regions are already global. Only the scene's placement applies.
+  return worldBox(
+    encloseTilesetVolume(volume),
+    "region" in volume ? model : transform,
+    "radius" in volume,
+  );
 };
 
 const dot = (left: Vec3, right: Vec3): number =>
   left[0] * right[0] + left[1] * right[1] + left[2] * right[2];
 
-/** Exact plane-vs-oriented-box rejection. */
+const projectionRadius = (box: WorldBox, axis: Vec3) => {
+  const x = dot(axis, box.axes[0]);
+  const y = dot(axis, box.axes[1]);
+  const z = dot(axis, box.axes[2]);
+  return box.sphere
+    ? Math.hypot(x, y, z)
+    : Math.abs(x) + Math.abs(y) + Math.abs(z);
+};
+
 const boxIntersectsFrustum = (
   box: WorldBox,
   planes: readonly Plane[],
 ): boolean => {
   for (const plane of planes) {
-    const radius =
-      Math.abs(dot(plane.normal, box.axes[0])) +
-      Math.abs(dot(plane.normal, box.axes[1])) +
-      Math.abs(dot(plane.normal, box.axes[2]));
+    const radius = projectionRadius(box, plane.normal);
     if (dot(plane.normal, box.center) + plane.d + radius < 0) return false;
   }
   return true;
@@ -204,7 +239,7 @@ const screenSpaceError = (
   tile: TilesetTile,
   matrix: readonly number[],
   box: WorldBox,
-  view: PreparedView,
+  view: PreparedSelectionCamera,
   errorScale: GeometricErrorScale,
 ): number => {
   const scale =
@@ -213,7 +248,7 @@ const screenSpaceError = (
       : maximumScale(matrix);
   return view.screenSpaceError(
     tile.geometricError * scale,
-    boxDistance(box, view.view.position),
+    boxDistance(box, view.position),
   );
 };
 
@@ -308,7 +343,7 @@ const implicitHierarchy = (
 
   const proxy = (
     address: ImplicitTileAddress,
-    boundingVolume: TilesetBox,
+    boundingVolume: TilesetBoundingVolume,
   ): TilesetTile => {
     const id = implicitTileId(address);
     unknownRequestByTileId.set(id, implicitRequest(descriptor, address));
@@ -327,7 +362,7 @@ const implicitHierarchy = (
 
   const buildSubtree = (
     subtreeRoot: ImplicitTileAddress,
-    fallbackBounds: TilesetBox,
+    fallbackBounds: TilesetBoundingVolume,
   ): TilesetTile => {
     const request = implicitRequest(descriptor, subtreeRoot);
     const parsed = snapshot?.subtreeById.get(request.id);
@@ -506,7 +541,7 @@ const traverseHierarchy = (
     );
   }
   const effective = options.maximumScreenSpaceErrorPx / Math.max(quality, 0.05);
-  const view = prepareView(options.camera);
+  const view = prepareSelectionCamera(options.camera);
   const neededSubtrees = new Map<string, TileContentRequest>();
 
   const hasSubmittedDescendant = (tile: TilesetTile): boolean =>
@@ -516,21 +551,12 @@ const traverseHierarchy = (
         hasSubmittedDescendant(child),
     );
 
-  const matrix = options.camera.viewProj;
-  const screenAxes: [Vec3, Vec3] = [
-    [matrix[0]!, matrix[4]!, matrix[8]!],
-    [matrix[1]!, matrix[5]!, matrix[9]!],
-  ];
-  // The clip-space x=0 and y=0 planes conservatively bound the center ray.
+  // The two planes through the image center conservatively bound its ray.
   const spansScreenCenter = (box: WorldBox) =>
-    screenAxes.every((axis, index) => {
-      const distance = dot(axis, box.center) + matrix[12 + index]!;
-      const extent = box.axes.reduce(
-        (sum, halfAxis) => sum + Math.abs(dot(axis, halfAxis)),
-        0,
-      );
-      return Math.abs(distance) <= extent;
-    });
+    view.centerPlanes.every(
+      ({ normal, d }) =>
+        Math.abs(dot(normal, box.center) + d) <= projectionRadius(box, normal),
+    );
   type Region = {
     readonly needsFallback: boolean;
     readonly error: number;
@@ -546,6 +572,26 @@ const traverseHierarchy = (
   };
   const requestOrder = new Map<string, RequestOrder>();
 
+  const placementFor = (
+    tile: TilesetTile,
+    parentTransform: readonly number[],
+  ): TilePlacement => {
+    let placement = placements.get(tile);
+    if (!placement) {
+      const transform = multiply(parentTransform, tile.transform);
+      placement = {
+        transform,
+        bounds: worldVolume(
+          tile.boundingVolume,
+          transform,
+          options.modelMatrix ?? IDENTITY,
+        ),
+      };
+      placements.set(tile, placement);
+    }
+    return placement;
+  };
+
   const visit = (
     tile: TilesetTile,
     parentTransform: readonly number[],
@@ -554,15 +600,7 @@ const traverseHierarchy = (
     retainSubmitted = false,
     parentAtCenter = true,
   ): VisitResult => {
-    let placement = placements.get(tile);
-    if (!placement) {
-      const transform = multiply(parentTransform, tile.transform);
-      placement = {
-        transform,
-        bounds: worldBox(tile.boundingVolume, transform),
-      };
-      placements.set(tile, placement);
-    }
+    const placement = placementFor(tile, parentTransform);
     const { transform: accumulated, bounds } = placement;
     if (!boxIntersectsFrustum(bounds, view.planes)) {
       return {
@@ -756,22 +794,93 @@ const traverseHierarchy = (
     };
   };
 
+  const retainPresentedDetail = (result: VisitResult): string[] => {
+    const coverage = options.presentedCoverage;
+    if (!coverage) return result.drawn;
+    const drawn = new Set(result.drawn);
+    const retained = new Set<string>();
+    const ancestors = new Set<string>();
+    for (const id of result.desired) {
+      if (
+        drawn.has(id) ||
+        !coverage.held.has(id) ||
+        options.readiness(id) !== "submitted"
+      )
+        continue;
+      retained.add(id);
+      for (let parent = id; parent.includes("/");) {
+        parent = parent.slice(0, parent.lastIndexOf("/"));
+        ancestors.add(parent);
+      }
+    }
+    if (!result.drawn.some((id) => ancestors.has(id))) return result.drawn;
+
+    // Null represents a genuinely uncovered visible branch. An empty cut
+    // represents a culled branch or a contentless node with no draw obligation.
+    const readyCut = (
+      tile: TilesetTile,
+      parentTransform: readonly number[],
+    ): string[] | null => {
+      const { transform, bounds } = placementFor(tile, parentTransform);
+      if (!boxIntersectsFrustum(bounds, view.planes)) return [];
+      const contentful = hasContent(tile);
+      const submitted =
+        contentful && options.readiness(tile.id) === "submitted";
+      if (
+        (contentful && options.refinable?.(tile.id) === false) ||
+        hierarchy.unknownRequestByTileId.has(tile.id)
+      )
+        return submitted ? [tile.id] : null;
+      if (submitted && !ancestors.has(tile.id)) return [tile.id];
+      const children = readyChildren(tile, transform);
+      if (children && (children.length || !contentful)) return children;
+      return submitted ? [tile.id] : null;
+    };
+    const readyChildren = (
+      tile: TilesetTile,
+      transform: readonly number[],
+    ): string[] | null => {
+      const cut: string[] = [];
+      for (const child of tile.children) {
+        const ready = readyCut(child, transform);
+        if (!ready) return null;
+        cut.push(...ready);
+      }
+      return cut;
+    };
+
+    let changed = false;
+    const regional = result.drawn.flatMap((id) => {
+      if (!ancestors.has(id) || options.refinable?.(id) === false) return [id];
+      const tile = hierarchy.tileById.get(id);
+      const placement = tile && placements.get(tile);
+      if (!tile || !placement || hierarchy.unknownRequestByTileId.has(id))
+        return [id];
+      const replacement = readyChildren(tile, placement.transform);
+      if (!replacement?.some((child) => retained.has(child))) return [id];
+      changed = true;
+      return replacement;
+    });
+    return changed && coverage.accepts(regional) ? regional : result.drawn;
+  };
+
   const rootParent = options.modelMatrix ?? IDENTITY;
   const result = visit(hierarchy.root, rootParent, 0);
+  const drawn = retainPresentedDetail(result);
   if (hierarchy.subtreeRequestByTileId.size) {
     // A drawn fallback can cross loaded subtree boundaries that refinement
     // no longer visits. Keep its metadata reachable until coverage switches.
     const visited = new Set<string>();
-    for (const drawn of result.drawn) {
+    for (const id of drawn) {
       for (
-        let id = drawn;
-        !visited.has(id);
-        id = id.slice(0, id.lastIndexOf("/"))
+        let ancestor = id;
+        !visited.has(ancestor);
+        ancestor = ancestor.slice(0, ancestor.lastIndexOf("/"))
       ) {
-        visited.add(id);
-        const request = hierarchy.subtreeRequestByTileId.get(id);
+        visited.add(ancestor);
+        const request = hierarchy.subtreeRequestByTileId.get(ancestor);
         if (request) neededSubtrees.set(request.id, request);
-        if (!id.includes("/")) break;
+        if (!ancestor.includes("/")) break;
       }
     }
   }
@@ -819,8 +928,12 @@ const traverseHierarchy = (
     : 0;
   return Object.freeze({
     desiredTileIds: Object.freeze(result.desired),
-    requestedTileIds: Object.freeze(requested),
-    drawnTileIds: Object.freeze(result.drawn),
+    requestedTileIds: Object.freeze(
+      drawn === result.drawn
+        ? requested
+        : [...new Set([...requested, ...drawn])],
+    ),
+    drawnTileIds: Object.freeze(drawn),
     recoveringCoverage: result.recoveringCoverage ?? false,
     effectiveScreenSpaceErrorPx: effective,
     rootScreenSpaceErrorPx: rootSse,

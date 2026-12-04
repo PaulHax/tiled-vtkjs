@@ -26,6 +26,10 @@ export type DiagnosticsInput = {
   readonly coordinator: StreamedSceneCoordinatorStats;
   readonly rows: readonly MemberRow[];
   readonly gaussian?: GaussianRendererStats | null;
+  readonly basemap?: {
+    readonly residentBytes: number;
+    readonly drawnPatches: number;
+  };
   readonly frameMs: number;
   readonly rendererName: string;
   readonly textureFormat: string;
@@ -66,8 +70,8 @@ const meshFields = (stats: Tiles3dMemberStats): Field[] => [
 const pointFields = (stats: PointCloudMemberStats): Field[] => [
   ["mode", stats.adaptive ? "adaptive" : "fixed"],
   ["point budget", count(stats.controller.pointBudget)],
-  ["drawn points", count(stats.renderer.submittedPoints)],
-  ["drawn tiles", count(stats.renderer.submittedTiles)],
+  ["drawn points", count(stats.renderer.drawnPoints)],
+  ["drawn tiles", count(stats.renderer.drawnTiles)],
   ["resident", megabytes(stats.renderer.gpuResidentBytes)],
   ["decoded", megabytes(stats.controller.decodedBytes)],
   ["in flight", count(stats.controller.inFlight)],
@@ -128,8 +132,12 @@ export const renderDiagnostics = (
     <section class="view">
       <h2>View</h2>
       ${fieldsHtml([
-        ["frame", `${input.frameMs.toFixed(1)} ms`],
+        ["render work", `${input.frameMs.toFixed(1)} ms`],
         ["regime", coordinator.governor.regime],
+        [
+          "eligible frame samples",
+          count(coordinator.governor.capacitySamples.eligible),
+        ],
         ["view quality", percent(coordinator.viewQualityFraction)],
         ...(input.gaussian && input.gaussian.residentSplats > 0
           ? ([
@@ -137,10 +145,18 @@ export const renderDiagnostics = (
               ["splat resources", megabytes(input.gaussian.residentBytes)],
               [
                 "splat sort",
-                input.gaussian.pendingSort
-                  ? "working"
-                  : `${input.gaussian.sortMs.toFixed(1)} ms`,
+                input.gaussian.depthSort === "gpu"
+                  ? "GPU"
+                  : input.gaussian.pendingSort
+                    ? "working"
+                    : `${input.gaussian.sortMs.toFixed(1)} ms`,
               ],
+            ] as Field[])
+          : []),
+        ...(input.basemap
+          ? ([
+              ["basemap patches", count(input.basemap.drawnPatches)],
+              ["basemap GPU", megabytes(input.basemap.residentBytes)],
             ] as Field[])
           : []),
         ["submission queue", megabytes(coordinator.submissions.queuedBytes)],

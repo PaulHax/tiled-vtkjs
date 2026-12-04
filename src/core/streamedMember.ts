@@ -3,6 +3,7 @@ import type { Mat16 } from "./mat4";
 import type { MemoryPool } from "./memoryPool";
 import type { ScenePoint } from "./frames";
 import type { SubmissionScheduler } from "./submissionScheduler";
+import type { SceneCamera } from "./sceneCamera";
 
 export type StreamedMemberContext = {
   /** The renderer that owns the streamed anchor. Kept neutral at this seam. */
@@ -122,13 +123,9 @@ export const occlusionFromPick = (
       ? { status: "hit", rayDepth: result.rayDepth }
       : { status: "clear" };
 
-/** Renderer-neutral lifecycle every streamed scene format implements. */
-export type StreamedMember = {
-  setCamera(view: CameraView): void;
-  setModelMatrix(matrix: Mat16 | null): void;
-  setDevicePixelRatio(devicePixelRatio: number): void;
+/** Scheduling and lifetime shared by every registered member. */
+export type StreamedWorkMember = {
   setActive(active: boolean): void;
-  setConfig(kindConfig: object): void;
   beginInteraction(): void;
   endInteraction(): void;
   prepareFrame(): void;
@@ -137,12 +134,34 @@ export type StreamedMember = {
   governorInputs(): GovernorInputs;
   /** Called from the coordinator's `prepareFrame` when it changed, at most once a frame. */
   applyAllocation(allocation: Allocation): void;
-  pick(view: CameraView, cssX: number, cssY: number): MemberPickResult | null;
+  dispose(): void;
+};
+
+export type SceneStreamedMemberContext = Pick<
+  StreamedMemberContext,
+  "memory" | "scheduleRender" | "onWorkChange"
+>;
+
+export type SceneWorkMember = StreamedWorkMember & {
+  setSceneCamera(camera: SceneCamera): void;
+};
+
+/** Owns source data and selection, then publishes a desired draw set. */
+export type SceneStreamedMember<DrawSet> = SceneWorkMember & {
+  drawSet(): DrawSet;
+};
+
+/** Viewport and placement methods for the existing point and 3D Tiles members. */
+export type StreamedMember<View = CameraView> = StreamedWorkMember & {
+  setCamera(view: View): void;
+  setModelMatrix(matrix: Mat16 | null): void;
+  setDevicePixelRatio(devicePixelRatio: number): void;
+  setConfig(kindConfig: object): void;
+  pick(view: View, cssX: number, cssY: number): MemberPickResult | null;
   occlusionDepth(
-    view: CameraView,
+    view: View,
     cssX: number,
     cssY: number,
   ): OcclusionResult | null;
   stats(): object;
-  dispose(): void;
 };

@@ -366,28 +366,400 @@ export async function playcanvasViewer(config) {
   };
 }
 
+const dataTileUrl = (asset) =>
+  decodeURI(new URL(`/data/${asset}`, location.href).href);
+
+const mapFov = 2 * Math.atan(1 / 3);
+const mapDistance = (radius, height, latitude, zoom) =>
+  (height * 1.5 * 2 * Math.PI * radius * Math.cos(latitude)) /
+  (512 * 2 ** zoom);
+
+export async function threeRasterViewer(config) {
+  const [
+    T,
+    { TilesRenderer },
+    {
+      GeneratedSurfacePlugin,
+      ImageOverlayPlugin,
+      XYZTilesOverlay,
+      TerrariumMeshPlugin,
+      TerrainRGBMeshPlugin,
+    },
+  ] = await Promise.all([
+    import("three"),
+    import("3d-tiles-renderer"),
+    import("3d-tiles-renderer/plugins"),
+  ]);
+  const renderer = new T.WebGLRenderer({
+    antialias: false,
+    logarithmicDepthBuffer: true,
+  });
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setClearColor(
+    new T.Color(...config.background.map((value) => value / 255)),
+  );
+  container().appendChild(renderer.domElement);
+  const scene = new T.Scene();
+  const camera = new T.PerspectiveCamera(
+    T.MathUtils.radToDeg(mapFov),
+    innerWidth / innerHeight,
+    0.01,
+    1e8,
+  );
+  const tiles = new TilesRenderer();
+  if (config.memoryMiB !== undefined) {
+    tiles.lruCache.maxBytesSize = config.memoryMiB * mib;
+    tiles.lruCache.minBytesSize =
+      (config.retentionFraction ?? 0.75) * tiles.lruCache.maxBytesSize;
+  }
+  const imagery = new XYZTilesOverlay({
+    url: decodeURI(config.url),
+    levels: (config.maxZoom ?? 4) + 1,
+    tileDimension: 256,
+    projection: "EPSG:3857",
+  });
+  const terrain = config.terrain;
+  if (terrain) {
+    const TerrainPlugin =
+      terrain.encoding === "terrain-rgb"
+        ? TerrainRGBMeshPlugin
+        : TerrariumMeshPlugin;
+    tiles.registerPlugin(
+      new TerrainPlugin({
+        url: dataTileUrl(terrain.asset),
+        tileDimension: terrain.tileSize ?? 256,
+        maxZoom: terrain.maxZoom,
+        heightScale: terrain.exaggeration ?? 1,
+        projection: "ellipsoid",
+        unlit: true,
+      }),
+    );
+  } else {
+    tiles.registerPlugin(
+      new GeneratedSurfacePlugin({ overlay: imagery, projection: "ellipsoid" }),
+    );
+  }
+  const drape = new ImageOverlayPlugin({ overlays: [imagery] });
+  tiles.registerPlugin(drape);
+  tiles.setCamera(camera);
+  tiles.setResolutionFromRenderer(camera, renderer);
+  scene.add(tiles.group);
+  let error;
+  tiles.addEventListener("load-error", (event) => {
+    error = event.error;
+  });
+  return {
+    canvas: renderer.domElement,
+    pose({ center, zoom, pitch }) {
+      const [lon, lat] = center.map(T.MathUtils.degToRad);
+      const ellipsoid = tiles.ellipsoid;
+      const radius = ellipsoid.radius.x;
+      const target = ellipsoid.getCartographicToPosition(
+        lat,
+        lon,
+        config.camera.targetHeight ?? 0,
+        new T.Vector3(),
+      );
+      const up = ellipsoid.getCartographicToNormal(lat, lon, new T.Vector3());
+      const east = new T.Vector3(-Math.sin(lon), Math.cos(lon), 0);
+      const north = new T.Vector3().crossVectors(up, east).normalize();
+      const angle = T.MathUtils.degToRad(pitch);
+      const distance = mapDistance(radius, innerHeight, lat, zoom);
+      camera.position
+        .copy(target)
+        .addScaledVector(up, distance * Math.cos(angle))
+        .addScaledVector(north, -distance * Math.sin(angle));
+      camera.up.copy(north);
+      camera.lookAt(target);
+      camera.updateMatrixWorld();
+    },
+    draw() {
+      if (error) throw error;
+      tiles.update();
+      renderer.render(scene, camera);
+    },
+    stats: () => ({
+      ready: tiles.visibleTiles.size > 0,
+      settled:
+        tiles.loadProgress === 1 &&
+        !drape.needsUpdate &&
+        drape.pendingTiles.size === 0,
+      drawnTiles: tiles.visibleTiles.size,
+      drawCalls: renderer.info.render.calls,
+      residentBytes: tiles.lruCache.cachedBytes,
+    }),
+  };
+}
+
+export async function webGpuRasterViewer(config) {
+  const {
+    WGS84_A,
+    createSceneFrame,
+    createSceneHost,
+    createSurfaceLayer,
+    createSurfaceMember,
+    createTerrainSurfaceSource,
+    decodeGeoidGrid,
+    geodeticFromDegrees,
+    geodeticToScene,
+    lookAt,
+  } = await import("tiled-vtkjs/webgpu");
+  const element = container();
+  const frame = createSceneFrame(
+    geodeticFromDegrees(...config.camera.center, 0),
+  );
+  const segments = 32;
+  const capacity = 256;
+  const rasterCapacity = 64;
+  const tileSize = 256;
+  let dirty = true;
+  let rendering;
+  let error;
+  let report;
+  let cumulativeManagedUploadBytes = 0;
+  let targetCamera;
+  const scheduleRender = () => {
+    dirty = true;
+  };
+  const memory =
+    config.memoryMiB === undefined &&
+    config.maxConcurrentOperations === undefined
+      ? undefined
+      : (await import("tiled-vtkjs/core")).createMemoryPool({
+          totalBytes:
+            config.memoryMiB === undefined ? undefined : config.memoryMiB * mib,
+          maxConcurrentOperations: config.maxConcurrentOperations,
+        });
+  const host = createSceneHost({
+    container: element,
+    memory,
+    background: config.background.map((channel) => channel / 255),
+    scheduleRender,
+  });
+  const terrain = config.terrain;
+  if (
+    terrain &&
+    terrain.reference !== "orthometric" &&
+    terrain.reference !== "ellipsoidal"
+  ) {
+    throw new Error(
+      "Terrain needs an explicit orthometric or ellipsoidal vertical reference",
+    );
+  }
+  let geoid;
+  if (terrain?.reference === "orthometric") {
+    if (!terrain.geoid)
+      throw new Error("Orthometric terrain requires a matching geoid grid");
+    const response = await fetch(dataTileUrl(terrain.geoid));
+    if (!response.ok) throw new Error(`Geoid returned HTTP ${response.status}`);
+    geoid = decodeGeoidGrid(await response.arrayBuffer());
+  }
+  const source = terrain
+    ? createTerrainSurfaceSource(frame, {
+        template: dataTileUrl(terrain.asset),
+        encoding: terrain.encoding,
+        tileSize: terrain.tileSize ?? 256,
+        maxZoom: terrain.maxZoom,
+        minimumHeight: terrain.minimumHeight + (geoid?.minimumOffset ?? 0),
+        maximumHeight: terrain.maximumHeight + (geoid?.maximumOffset ?? 0),
+        finestError: terrain.finestError,
+        reference: geoid
+          ? { kind: "orthometric", geoidOffset: geoid.offsetAt }
+          : { kind: "ellipsoidal" },
+        exaggeration: { scale: terrain.exaggeration ?? 1, relativeHeight: 0 },
+        segments,
+      })
+    : undefined;
+  const layer = createSurfaceLayer({
+    memory: host.memory,
+    renderer: host.renderer,
+    device: host.device,
+    submissions: host.submissions,
+    segments,
+    capacity,
+    stitchLodEdges: Boolean(terrain),
+    rasterLayers: [{ tileSize, capacity: rasterCapacity }],
+  });
+  const maxZoom = config.maxZoom ?? 4;
+  const surface = createSurfaceMember(host.memberContext(), {
+    frame,
+    geometry: { segments },
+    maximumPatches: capacity,
+    maximumZoom: Math.max(maxZoom + 2, terrain?.maxZoom ?? 0),
+    maximumDataZoom: terrain?.maxZoom,
+    source,
+    rendererBytes: layer.capacityBytes(),
+    rasterLayers: [
+      {
+        template: decodeURI(config.url),
+        tileSize,
+        maxZoom,
+        maximumTiles: rasterCapacity,
+        levelRule: "nearest",
+        texelUnits: "css",
+      },
+    ],
+  });
+  const color = [...config.background.map((channel) => channel / 255), 1];
+  host.addMember(surface, layer, ({ drawn, rasterLayers, rasterTargets }) => {
+    layer.setEntries(
+      drawn.map((patch) => ({
+        id: `${patch.tile.z}/${patch.tile.x}/${patch.tile.y}`,
+        patch,
+        colorA: color,
+        colorB: color,
+        split: 0,
+        checks: 0,
+      })),
+      rasterLayers,
+      rasterTargets,
+    );
+  });
+  const canvas = () => element.querySelector("canvas");
+  const captured =
+    config.coverage && !config.checkpoints
+      ? new OffscreenCanvas(
+          innerWidth * devicePixelRatio,
+          innerHeight * devicePixelRatio,
+        )
+      : undefined;
+  const copy = captured?.getContext("2d");
+  const draw = () => {
+    if (rendering || !dirty) return;
+    dirty = false;
+    rendering = host
+      .renderFrame()
+      .then(async (result) => {
+        if (copy) copy.putImageData(await host.readColorPixels(), 0, 0);
+        report = result;
+        cumulativeManagedUploadBytes += result.managedUploadBytes;
+      })
+      .catch((reason) => {
+        error = reason;
+      })
+      .finally(() => {
+        rendering = undefined;
+      });
+  };
+  const captureCheckpoint = async () => {
+    const camera = targetCamera;
+    await rendering;
+    if (layer.presentedFrame()?.camera !== camera) {
+      draw();
+      await rendering;
+    }
+    if (error) throw error;
+    if (layer.presentedFrame()?.camera !== camera)
+      throw new Error("WebGPU checkpoint did not present its requested camera");
+    return {
+      image: host.readColorPixels().then((pixels) => createImageBitmap(pixels)),
+    };
+  };
+  return {
+    canvas,
+    captureSource: captured ? () => captured : undefined,
+    captureCheckpoint: config.checkpoints ? captureCheckpoint : undefined,
+    graphicsInfo: () => host.adapterInfo(),
+    pose({ center, zoom, pitch }) {
+      const ground = geodeticFromDegrees(
+        ...center,
+        config.camera.targetHeight ?? 0,
+      );
+      // Match MapLibre's Mercator center scale and perspective focal length.
+      const distance = mapDistance(WGS84_A, innerHeight, ground.latitude, zoom);
+      const target = geodeticToScene(frame, ground);
+      const northPoint = geodeticToScene(frame, {
+        ...ground,
+        latitude: ground.latitude + 1e-7,
+      });
+      const verticalPoint = geodeticToScene(frame, {
+        ...ground,
+        height: ground.height + distance,
+      });
+      const northDelta = northPoint.map((value, i) => value - target[i]);
+      const northLength = Math.hypot(...northDelta);
+      const north = northDelta.map((value) => value / northLength);
+      const angle = (pitch * Math.PI) / 180;
+      const eye = target.map(
+        (value, axis) =>
+          value +
+          (verticalPoint[axis] - value) * Math.cos(angle) -
+          north[axis] * distance * Math.sin(angle),
+      );
+      targetCamera = lookAt(eye, target, north, {
+        viewportCssPx: [innerWidth, innerHeight],
+        devicePixelRatio,
+        verticalFov: mapFov,
+      });
+      host.setCamera(targetCamera);
+      scheduleRender();
+    },
+    draw,
+    stats() {
+      if (error) throw error;
+      const presented = layer.presentedFrame();
+      const drawn = presented?.entries ?? [];
+      const zooms = drawn.flatMap(({ rasterTile }) =>
+        rasterTile ? [rasterTile.z] : [],
+      );
+      return {
+        ready: Boolean(report && zooms.length),
+        settled:
+          !rendering &&
+          presented?.camera === targetCamera &&
+          !report?.uploadsPending &&
+          surface.governorInputs().work.operations === 0 &&
+          zooms.length > 0,
+        drawnTiles: drawn.length,
+        residentBytes: report?.residentBytes,
+        paints: report?.frame,
+        managedUploadBytes: report?.managedUploadBytes,
+        cumulativeManagedUploadBytes,
+        cpuPrepareMs: report?.cpuPrepareMs,
+        cpuSubmitMs: report?.cpuSubmitMs,
+        queueWaitMs: report?.queueWaitMs,
+        rasterZoom: zooms.length ? Math.min(...zooms) : undefined,
+      };
+    },
+  };
+}
+
 export async function mapLibreViewer(config) {
   const { Map, setWorkerUrl } = await import("maplibre-gl");
   setWorkerUrl("/maplibre/maplibre-gl-worker.mjs");
+  const terrain = config.terrain;
   const map = new Map({
     container: container(),
     interactive: false,
     attributionControl: false,
     style: {
       version: 8,
+      ...(config.camera.projection === "globe"
+        ? { projection: { type: "globe" } }
+        : {}),
       sources: {
         data: {
           type: "raster",
-          tiles: [
-            new URL(config.url, location.href).href
-              .replaceAll("%7B", "{")
-              .replaceAll("%7D", "}")
-              .replaceAll("%20", " "),
-          ],
+          tiles: [decodeURI(new URL(config.url, location.href).href)],
           tileSize: 256,
           maxzoom: config.maxZoom ?? 4,
         },
+        ...(terrain
+          ? {
+              elevation: {
+                type: "raster-dem",
+                tiles: [dataTileUrl(terrain.asset)],
+                tileSize: terrain.tileSize ?? 256,
+                maxzoom: terrain.maxZoom,
+                encoding:
+                  terrain.encoding === "terrain-rgb" ? "mapbox" : "terrarium",
+              },
+            }
+          : {}),
       },
+      terrain: terrain
+        ? { source: "elevation", exaggeration: terrain.exaggeration ?? 1 }
+        : undefined,
       layers: [{ id: "data", type: "raster", source: "data" }],
     },
   });
@@ -401,9 +773,9 @@ export async function mapLibreViewer(config) {
   });
   return {
     canvas: map.getCanvas(),
-    pose({ center, zoom }) {
+    pose({ center, zoom, pitch }) {
       if (error) throw error;
-      map.jumpTo({ center, zoom });
+      map.jumpTo({ center, zoom, pitch });
     },
     stats: () => ({ ready, settled: map.areTilesLoaded() }),
   };
@@ -574,6 +946,8 @@ export const viewers = {
   spark: threeViewer,
   potree: threeViewer,
   playcanvas: playcanvasViewer,
+  "tiled-vtkjs-webgpu": webGpuRasterViewer,
+  "three-tiles-raster": threeRasterViewer,
   maplibre: mapLibreViewer,
   openlayers: cogViewer,
 };

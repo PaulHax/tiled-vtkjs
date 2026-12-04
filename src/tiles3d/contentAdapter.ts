@@ -1,9 +1,11 @@
+import type { PresentedTileCoverage } from "./traversal";
+import type { MemberPickResult } from "../core/streamedMember";
 /** Content realization contract beneath tile selection and residency. */
 
 import type { MemoryPool } from "../core/memoryPool";
 import type { ResourcePolicyError } from "../core/memoryResources";
 import type { Mat16 } from "../core/mat4";
-import type { CameraView } from "../core/camera";
+import type { SelectionCamera } from "../core/selectionCamera";
 import type { DecodedTileContent, GaussianAppearanceProfile } from "./decode";
 import type {
   MeshAdapter,
@@ -42,7 +44,7 @@ export type TileContentAdapterStats = MeshAdapterStats;
 /**
  * A submitted tile is ready to participate in a coherent presentation.
  * Implementations retain the last complete presentation while asynchronous
- * uploads or draw-order jobs are pending. Only triangles enter the pick set.
+ * uploads or draw-order jobs are pending.
  * Decoded content and its buffers are read-only and can be shared across views.
  */
 export type TileContentAdapter = Omit<
@@ -63,7 +65,8 @@ export type TileContentAdapter = Omit<
   ): { content: DecodedTileContent; release(): void } | undefined;
   presentationMatrix(): Mat16;
   estimateTileBytes(content: DecodedTileContent): number;
-  setCamera(view: CameraView): void;
+  setCamera(view: SelectionCamera): void;
+  prepareFrame?(): void;
   retireTile(id: string, reuse?: "revisit" | "refining"): boolean;
   submitTile(
     id: string,
@@ -81,7 +84,14 @@ export type TileContentAdapter = Omit<
   ): TileSubmissionOutcome;
   /** Published coverage when preparation and presentation are asynchronous. */
   presentedTileIds?(): readonly string[];
+  /** Still-admitted published generations and their regional count policy. */
+  presentedCoverage?(): PresentedTileCoverage | undefined;
   pickableMeshTiles(): readonly SubmittedMeshTile[];
+  pickSplats?(
+    view: SelectionCamera,
+    cssX: number,
+    cssY: number,
+  ): MemberPickResult | null;
 };
 
 export type TileContentAdapterFactory = (

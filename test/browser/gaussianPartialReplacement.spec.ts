@@ -14,6 +14,29 @@ beforeAll(async () => {
   await build({
     configFile: false,
     logLevel: "silent",
+    plugins: [
+      {
+        name: "coarse-regional-proposal",
+        enforce: "pre",
+        transform(source, id) {
+          if (!id.endsWith("/src/tiles3d/traversal.ts")) return;
+          const anchor =
+            "  const result = visit(hierarchy.root, rootParent, 0);";
+          if (source.split(anchor).length !== 2)
+            throw new Error(
+              "The regional coverage fixture lost its selection boundary",
+            );
+          return source.replace(
+            anchor,
+            anchor +
+              `
+  if (globalThis.forceCoarseRegionalProposal)
+    result.drawn.splice(0, result.drawn.length, hierarchy.root.id);
+`,
+          );
+        },
+      },
+    ],
     build: {
       outDir: directory,
       lib: {
@@ -63,6 +86,9 @@ type Ledger = {
   owners: number;
 };
 type Fixture = {
+  regionalCoverage(
+    mode: string,
+  ): Promise<{ before: Snapshot; moved: Snapshot }>;
   setup(mixed: boolean): Promise<{
     old: Snapshot;
     first: Snapshot & { state: string };
@@ -175,5 +201,47 @@ it.each([false, true])(
       owners: 0,
       actors: 0,
     });
+  },
+);
+
+it.each([
+  "complete",
+  "incomplete",
+  "no-ready-children",
+  "count-limit",
+  "coarsening",
+  "blocked-refinement",
+])(
+  "keeps visible regional detail only when the replacement is admissible (%s)",
+  async (mode) => {
+    const page = await browser.newPage({
+      viewport: { width: 256, height: 256 },
+    });
+    const errors: Error[] = [];
+    page.on("pageerror", (error) => errors.push(error));
+    try {
+      await page.goto(server.origin + "/fixture/index.html");
+      await page.locator('html[data-ready="true"]').waitFor();
+      const { before, moved } = await page.evaluate(
+        (mode) =>
+          (window as unknown as { fixture: Fixture }).fixture.regionalCoverage(
+            mode,
+          ),
+        mode,
+      );
+      expect(before.a[1]).toBeGreaterThan(150);
+      if (mode === "complete") {
+        expect(moved.a[1]).toBeGreaterThan(150);
+        expect(moved.a[0]).toBeLessThan(20);
+        expect(moved.b[2]).toBeGreaterThan(150);
+      } else {
+        expect(moved.a[0]).toBeGreaterThan(150);
+        expect(moved.a[1]).toBeLessThan(20);
+        expect(moved.b[2]).toBeLessThan(20);
+      }
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
   },
 );

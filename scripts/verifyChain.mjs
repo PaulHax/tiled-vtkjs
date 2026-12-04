@@ -114,18 +114,24 @@ const checkExampleBundle = () => {
   const simpleEntry = entries.find(
     (chunk) => chunk.src === "simple/index.html",
   );
-  if (!explorerEntry || !simpleEntry) {
+  const webgpuEntry = entries.find(
+    (chunk) => chunk.src === "webgpu/index.html",
+  );
+  if (!explorerEntry || !simpleEntry || !webgpuEntry) {
     fail(
-      `explorer or simple example entry is missing from ${manifestPath} — run 'npm run example:build' first`,
+      `an explorer, simple, or WebGPU example entry is missing from ${manifestPath} — run 'npm run example:build' first`,
     );
   }
 
-  const entryBundle = (entry) => {
+  const entryBundle = (entry, includeDynamic = false) => {
     const files = new Set();
     const visit = (chunk) => {
       if (files.has(chunk.file)) return;
       files.add(chunk.file);
       for (const imported of chunk.imports ?? []) visit(manifest[imported]);
+      if (includeDynamic)
+        for (const imported of chunk.dynamicImports ?? [])
+          visit(manifest[imported]);
     };
     visit(entry);
     return Buffer.concat(
@@ -165,6 +171,30 @@ const checkExampleBundle = () => {
       );
     }
   }
+  const webgpuBundle = entryBundle(webgpuEntry).toString("utf8");
+  for (const className of [
+    "vtkWebGPURenderWindow",
+    "vtkWebGPUCamera",
+    "vtkWebGPUCellArrayMapper",
+    "vtkWebGPUPointSpriteMapper",
+    "vtkWebGPUSourceOverTranslucentPass",
+  ]) {
+    if (!registers(webgpuBundle, className)) {
+      fail(`WebGPU example is missing ${className} from its static bundle`);
+    }
+  }
+
+  if (
+    !registers(
+      entryBundle(webgpuEntry, true).toString("utf8"),
+      "vtkWebGPUGaussianPageStorage",
+    )
+  ) {
+    fail(
+      "WebGPU example is missing vtkWebGPUGaussianPageStorage from its asset chunks",
+    );
+  }
+
   // The harness — telemetry, gesture capture, the automation surface — must
   // stay out of the bundle an ordinary visitor downloads. It is reached by a
   // dynamic import guarded on a URL parameter, so the isolation is structural

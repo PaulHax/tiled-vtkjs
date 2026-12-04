@@ -1,4 +1,11 @@
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  writeFile,
+} from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -204,9 +211,9 @@ const profiles =
       }
     : undefined;
 
-const assetCorpusSha256 = values.checkpoints
-  ? await hashAssetCorpus(assetRoot)
-  : undefined;
+const assetCorpusSha256 = preparingAssets
+  ? undefined
+  : await hashAssetCorpus(assetRoot);
 
 let fileServer;
 let server;
@@ -258,6 +265,16 @@ const summary = (samples) => {
     const values = samples.map((sample) => sample[key]).filter(Number.isFinite);
     return values.length ? Math.max(...values) : null;
   };
+  const uniquePaints = samples.filter(
+    ({ paints }, index) =>
+      Number.isFinite(paints) && paints !== samples[index - 1]?.paints,
+  );
+  const paintP95 = (key) => {
+    const values = uniquePaints
+      .map((sample) => sample[key])
+      .filter(Number.isFinite);
+    return values.length ? percentile(values, 0.95) : null;
+  };
   return {
     frameCount: frame.length,
     rafP95Ms: percentile(frame, 0.95),
@@ -276,6 +293,11 @@ const summary = (samples) => {
       samples.map(({ mainThreadMs }) => mainThreadMs),
       0.95,
     ),
+    cpuPrepareP95Ms: paintP95("cpuPrepareMs"),
+    cpuSubmitP95Ms: paintP95("cpuSubmitMs"),
+    queueWaitP95Ms: paintP95("queueWaitMs"),
+    peakManagedUploadBytesPerFrame: peak("managedUploadBytes"),
+    peakManagedUploadBytes: peak("cumulativeManagedUploadBytes"),
     viewerReadyAtEnd: samples.at(-1)?.ready ?? null,
     viewerReportedUnreadyFrames: samples.filter(({ ready }) => !ready).length,
     selectionChanges: visible?.changes ?? null,
@@ -344,13 +366,45 @@ try {
       "/laz-perf.wasm",
     ].map((prefix) => [prefix, fileServer.origin]),
   );
+  const includeWebGPU = tests.some(
+    (test) => test.viewer === "tiled-vtkjs-webgpu",
+  );
+  const vtkJs = includeWebGPU
+    ? await realpath(
+        resolve(
+          process.env.VTK_JS_DIR ??
+            resolve(repo, "node_modules/@kitware/vtk.js"),
+        ),
+      )
+    : undefined;
   server = await createServer({
     root: here,
     configFile: false,
+    resolve: vtkJs
+      ? {
+          alias: [
+            {
+              find: "tiled-vtkjs/core",
+              replacement: resolve(repo, "dist/core.js"),
+            },
+            {
+              find: "tiled-vtkjs/webgpu",
+              replacement: resolve(repo, "dist/webgpu.js"),
+            },
+            {
+              find: /^@kitware\/vtk\.js\/(.+)$/,
+              replacement: `${vtkJs}/$1.js`,
+            },
+          ],
+        }
+      : undefined,
     cacheDir: resolve(here, "node_modules/.vite"),
     optimizeDeps: {
+      // Local vtk.js and tiled-vtkjs artifacts keep the same paths after rebuilds.
+      force: includeWebGPU,
       noDiscovery: true,
       include: [
+        ...(vtkJs ? ["tiled-vtkjs/core", "tiled-vtkjs/webgpu"] : []),
         "ol/Map.js",
         "ol/View.js",
         "ol/source/GeoTIFF.js",
@@ -366,7 +420,14 @@ try {
         ).filter((name) => name !== "cesium" && name !== "ol"),
       ],
     },
-    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null, proxy },
+    server: {
+      host: "127.0.0.1",
+      port: 0,
+      hmr: false,
+      watch: null,
+      proxy,
+      fs: vtkJs ? { allow: [repo, vtkJs] } : undefined,
+    },
   });
   await server.listen();
   const origin = server.resolvedUrls.local[0];
@@ -381,6 +442,14 @@ try {
         "--use-angle=swiftshader",
         "--enable-unsafe-swiftshader",
         "--disable-dev-shm-usage",
+        ...(includeWebGPU
+          ? [
+              "--enable-unsafe-webgpu",
+              "--enable-features=Vulkan",
+              "--use-vulkan=swiftshader",
+              "--use-webgpu-adapter=swiftshader",
+            ]
+          : []),
       ],
     });
   }
@@ -467,6 +536,7 @@ try {
         (run + 1) +
         (settledReference ? "-settled-reference" : "");
       const record = {
+        assetCorpusSha256,
         id: test.id,
         format: test.format,
         viewer: test.viewer,
@@ -498,7 +568,6 @@ try {
         const background = test.background ?? (vtk ? [20, 23, 28] : [0, 0, 0]);
         if (values.checkpoints) {
           record.clearColor = background;
-          record.assetCorpusSha256 = assetCorpusSha256;
         }
         const entry = new URL(
           vtk ? "combined/index.html" : "index.html",
@@ -582,6 +651,7 @@ try {
             throw new Error(globalThis.benchmarkInitError);
           return {
             gpu: globalThis.referenceBenchmark.gpu,
+            webgpu: globalThis.referenceBenchmark.webgpu,
             canvas: globalThis.referenceBenchmark.canvas,
             initialSettledMs: globalThis.referenceBenchmark.initialSettledMs,
             navigationToReadyMs:
@@ -602,10 +672,13 @@ try {
           );
         if (
           values.gpu &&
-          (!environment.gpu || isSoftwareRenderer(environment.gpu))
+          (!environment.gpu ||
+            isSoftwareRenderer(environment.gpu) ||
+            (test.viewer === "tiled-vtkjs-webgpu" &&
+              environment.webgpu?.isFallbackAdapter !== false))
         )
           throw new Error(
-            "Hardware timing requires a verified WebGL renderer, got " +
+            "Hardware timing requires a verified graphics adapter, got " +
               environment.gpu,
           );
 

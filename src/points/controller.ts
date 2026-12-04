@@ -10,17 +10,13 @@
  * selection debounce, and runs one selection pass whenever any of them moves.
  */
 
+import { modelFrameOf, type ModelFrame } from "../core/camera";
 import {
-  copyCameraView,
-  modelFrameOf,
-  prepareView,
-  sameCameraView,
-  usableView,
-  viewInModelFrame,
-  type CameraView,
-  type ModelFrame,
-  type PreparedView,
-} from "../core/camera";
+  copySelectionCamera,
+  sameSelectionCamera,
+  usableSelectionCamera,
+  type SelectionCamera,
+} from "../core/selectionCamera";
 import {
   resourcePolicyError,
   reuseMemoryResult,
@@ -71,6 +67,8 @@ import {
   selectPoints,
   type Hierarchy,
   type HierarchyEntry,
+  preparePointView,
+  type PreparedPointView,
   type PointSelection,
 } from "./pointSelection";
 import { pointCapacity } from "./pointQuality";
@@ -366,7 +364,7 @@ export type LodController = {
    * (not a similarity), camera updates are held and the last good view stays
    * in force.
    */
-  setCamera(view: CameraView): void;
+  setCamera(view: SelectionCamera): void;
   /**
    * The transform the tiles draw under (the host actor's model/user matrix),
    * or null for identity. The controller's frustum/SSE math needs a
@@ -395,6 +393,8 @@ export type LodController = {
    * Values outside [0, 1] and non-finite values are ignored.
    */
   setDensityFraction(densityFraction: number): void;
+  /** Apply each valid value before publishing their combined draw plan. */
+  setPointAllocation(points: number, densityFraction: number): void;
   /** Update a coordinator-owned byte allowance (ignored in pool-owned mode). */
   setMemoryBudgetBytes(bytes: number): void;
   /**
@@ -446,7 +446,7 @@ export type LodController = {
    * caller its fallback is authorized.
    */
   pickPoint(
-    view: CameraView,
+    view: SelectionCamera,
     cursorXCssPx: number,
     cursorYCssPx: number,
   ): PointPickResult | null;
@@ -570,10 +570,10 @@ export const createLodController = (
       : INITIAL_AUTO_DIAMETER_CSS_PX;
   let active = options.active ?? true;
   /** The camera in the tiles' local frame: what all selection math reads. */
-  let view: PreparedView | null = null;
+  let view: PreparedPointView | null = null;
   /** The camera as the host supplied it, kept to re-derive `view` when the
    * model matrix changes. */
-  let worldView: CameraView | null = null;
+  let worldView: SelectionCamera | null = null;
   /**
    * The model transform tiles draw under, resolved once per change: the
    * matrix as applied (for the no-op guard), the frame (inverse + uniform
@@ -643,14 +643,23 @@ export const createLodController = (
   const memoryCeilingPoints = (): number => {
     const totals = residency.totals();
     const root = nodes.get(ROOT_KEY_STRING);
+    const budgetBytes = memoryBudgetBytes();
     const capacity = pointCapacity(
-      memoryBudgetBytes(),
+      budgetBytes,
       totals.residentPoints || root?.pointCount || 0,
       totals.residentBytes || (root ? nodePayloadBytes(root) : 0),
     );
-    return root && nodePayloadBytes(root) <= memoryBudgetBytes()
-      ? Math.max(root.pointCount, capacity)
-      : capacity;
+    // A fully funded visible frontier gives a better lower bound than the mean
+    // bytes per point. Selection still checks every tile against the byte grant.
+    const frontierPoints =
+      selection.memoryDemandBytes <= budgetBytes
+        ? selection.targetPoints + selection.budgetSkippedPoints
+        : 0;
+    const rootPoints =
+      root && nodePayloadBytes(root) <= budgetBytes ? root.pointCount : 0;
+    const fundedPoints =
+      selection.targetBytes <= budgetBytes ? selection.targetPoints : 0;
+    return Math.max(capacity, frontierPoints, fundedPoints, rootPoints);
   };
 
   let selection: PointSelection = EMPTY_SELECTION;
@@ -916,15 +925,25 @@ export const createLodController = (
   ): void => {
     if (disposed || !active || view === null) return;
     const previous = selection.target;
-    selection = selectPoints({
+    const byteLimit = memoryBudgetBytes();
+    const pointLimit = currentBudget();
+    const options = {
       hierarchy,
       view,
-      pointBudget: currentBudget(),
-      memoryBudgetBytes: memoryBudgetBytes(),
+      memoryBudgetBytes: byteLimit,
       refinementCutoffPx,
       previous,
       seed,
-    });
+    };
+    selection = selectPoints({ ...options, pointBudget: pointLimit });
+    if (
+      pointLimit < pointBudget &&
+      selection.budgetSkippedPoints > 0 &&
+      selection.memoryDemandBytes <= byteLimit
+    ) {
+      // Exact tile costs can admit an indivisible child that the average cost rounds out.
+      selection = selectPoints({ ...options, pointBudget });
+    }
     const target = selection.target;
     if (
       previous.size !== target.size ||
@@ -1056,9 +1075,7 @@ export const createLodController = (
   /** Adopt the local restatement of the stored world camera, if usable. */
   const applyWorldView = (): void => {
     if (worldView === null || !modelMatrixUsable) return;
-    view = prepareView(
-      modelFrame ? viewInModelFrame(worldView, modelFrame) : worldView,
-    );
+    view = preparePointView(worldView, modelFrame);
     if (active) requestSelection();
   };
 
@@ -1077,11 +1094,12 @@ export const createLodController = (
     },
     trimCache: (bytes) => residency.trimCache(bytes),
     setCamera(nextView) {
-      if (disposed || !usableView(nextView)) return;
+      if (disposed || !usableSelectionCamera(nextView)) return;
       // Hosts feed the camera on every render, so an unchanged view is a
       // no-op rather than a reason to rerun selection.
-      if (worldView !== null && sameCameraView(worldView, nextView)) return;
-      worldView = copyCameraView(nextView);
+      if (worldView !== null && sameSelectionCamera(worldView, nextView))
+        return;
+      worldView = copySelectionCamera(nextView);
       applyWorldView();
     },
 
@@ -1128,6 +1146,29 @@ export const createLodController = (
       densityFraction = nextDensityFraction;
       updateDrawPlan();
       updateAutoDiameter();
+    },
+
+    setPointAllocation(points, nextDensityFraction) {
+      if (disposed) return;
+      const nextBudget = finiteNonNegative(points)
+        ? Math.floor(points)
+        : pointBudget;
+      const nextDensity =
+        finiteNonNegative(nextDensityFraction) && nextDensityFraction <= 1
+          ? nextDensityFraction
+          : densityFraction;
+      const densityChanged = densityFraction !== nextDensity;
+      if (nextBudget === pointBudget && !densityChanged) return;
+
+      const previousBudget = currentBudget();
+      pointBudget = nextBudget;
+      densityFraction = nextDensity;
+      if (currentBudget() !== previousBudget) {
+        reselectForBudget(previousBudget);
+      } else if (densityChanged) {
+        updateDrawPlan();
+        updateAutoDiameter();
+      }
     },
 
     setMemoryBudgetBytes(bytes) {
@@ -1300,11 +1341,8 @@ export const createLodController = (
     },
 
     pickPoint(pickView, cursorXCssPx, cursorYCssPx) {
-      if (disposed || !active || !usableView(pickView)) return null;
+      if (disposed || !active || !usableSelectionCamera(pickView)) return null;
       if (!modelMatrixUsable) return null;
-      const localView = modelFrame
-        ? viewInModelFrame(pickView, modelFrame)
-        : pickView;
       const pickTiles: PickTile[] = [];
       for (const { keyString, tile, pointCount } of presentedTiles()) {
         if (pointCount === 0) continue;
@@ -1316,10 +1354,11 @@ export const createLodController = (
         });
       }
       const result = pickPointInTiles(
-        localView,
+        pickView,
         cursorXCssPx,
         cursorYCssPx,
         pickTiles,
+        modelFrame,
       );
       // The sweep solved on the model-local ray; hand the answer back in the
       // caller's world coordinates through the same matrix.

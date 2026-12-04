@@ -1,5 +1,3 @@
-import type { SceneHost } from "./host";
-
 const WIDTH = 320;
 const HEIGHT = 80;
 const MAX_FPS = 120;
@@ -20,7 +18,12 @@ export type FrameRateMonitor = {
 
 /** Frame cadence display shared by coordinator-backed scene examples. */
 export const createFrameRateMonitor = (
-  host: SceneHost,
+  host: {
+    onPresentation(
+      listener: (timestamp: number, intervalMs?: number | null) => void,
+    ): void;
+    renderPending?(): boolean;
+  },
   container: HTMLElement,
 ): FrameRateMonitor => {
   container.innerHTML = `
@@ -91,17 +94,21 @@ export const createFrameRateMonitor = (
     latest.removeAttribute("hidden");
   };
 
-  host.onPresentation((presentedAt) => {
+  host.onPresentation((presentedAt, reportedInterval) => {
     lastActiveAt = presentedAt;
     idle = false;
     const prior = previousAt;
     previousAt = presentedAt;
-    if (prior === null) return;
-    const intervalMs = presentedAt - prior;
+    const intervalMs =
+      reportedInterval === undefined && prior !== null
+        ? presentedAt - prior
+        : reportedInterval;
     if (
+      intervalMs === undefined ||
+      intervalMs === null ||
       !Number.isFinite(intervalMs) ||
       intervalMs <= 0 ||
-      intervalMs > IDLE_MS
+      (reportedInterval === undefined && intervalMs > IDLE_MS)
     ) {
       filteredIntervalMs = null;
       return;
@@ -124,6 +131,7 @@ export const createFrameRateMonitor = (
   const idleTimer = setInterval(() => {
     if (
       idle ||
+      host.renderPending?.() ||
       lastActiveAt === null ||
       performance.now() - lastActiveAt < IDLE_MS
     )

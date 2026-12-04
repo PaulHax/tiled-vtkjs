@@ -35,6 +35,7 @@ const codecs = [
 const entrypoints = [
   ".",
   "./core",
+  "./webgpu",
   "./points",
   "./points/vtk",
   "./points/copc-worker",
@@ -83,7 +84,7 @@ const serve = async (directory) => {
 
 const checkIsolatedBundles = async (consumer, name) => {
   const results = {};
-  for (const domain of ["root", "core", "points", "tiles3d"]) {
+  for (const domain of ["root", "core", "points", "tiles3d", "webgpu"]) {
     const specifier = domain === "root" ? name : `${name}/${domain}`;
     const entry = join(consumer, `${domain}.mjs`);
     await writeFile(
@@ -131,11 +132,31 @@ const checkIsolatedBundles = async (consumer, name) => {
           ]
         : domain === "points"
           ? ["/tiles3d/", "@kitware/vtk.js", "@loaders.gl/", "/ktx-parse/"]
-          : ["/points/", "@kitware/vtk.js", "/copc/", "/laz-perf/"];
+          : domain === "webgpu"
+            ? [
+                "/points/",
+                "/tiles3d/",
+                "/Rendering/OpenGL/",
+                "@loaders.gl/",
+                "/copc/",
+                "/laz-perf/",
+              ]
+            : ["/points/", "@kitware/vtk.js", "/copc/", "/laz-perf/"];
+    const checkedPaths =
+      domain === "webgpu"
+        ? // vtk.js Core HardwareSelector uses the pass enumeration in both backends.
+          paths.filter(
+            (path) =>
+              !path.endsWith("/Rendering/OpenGL/HardwareSelector/Constants.js"),
+          )
+        : paths;
     for (const forbidden of excluded) {
+      const offenders = [
+        ...new Set(checkedPaths.filter((path) => path.includes(forbidden))),
+      ];
       assert(
-        !paths.some((path) => path.includes(forbidden)),
-        `${specifier} bundles forbidden domain ${forbidden}`,
+        offenders.length === 0,
+        `${specifier} bundles forbidden domain ${forbidden}: ${offenders.map((path) => path.split(forbidden).at(-1)).join(", ")}`,
       );
     }
     results[domain] = {

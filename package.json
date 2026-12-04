@@ -44,6 +44,10 @@
       "types": "./dist/core/index.d.ts",
       "import": "./dist/core.js"
     },
+    "./webgpu": {
+      "types": "./dist/webgpu/index.d.ts",
+      "import": "./dist/webgpu.js"
+    },
     "./points": {
       "types": "./dist/points/index.d.ts",
       "import": "./dist/points.js"
@@ -88,6 +92,7 @@
     "test:perf": "npm run example:build && vitest run --config vitest.perf.config.ts",
     "telemetry:capture": "TILED_VTKJS_BROWSER_GPU=1 npm run test:perf -- test/browser/telemetry-capture.perf.spec.ts",
     "bench:replay": "npm run build && npm run example:build && TILED_VTKJS_BROWSER_GPU=1 vitest run --config vitest.perf.config.ts test/browser/replay.perf.spec.ts",
+    "test:presidio": "npm run test:browser -- test/browser/webgpuScene.spec.ts -t \"geographically aligned z14|full.atlas\"",
     "bench:analyze": "node scripts/analyzeReplay.mjs",
     "trace:analyze": "node scripts/analyzeTrace.mjs",
     "fixture:tiles3d": "node scripts/generateTiles3dFixture.mjs",
@@ -119,6 +124,7 @@
     "@semantic-release/github": "^11.0.0",
     "@semantic-release/npm": "^13.1.0",
     "@types/node": "^26.1.1",
+    "@webgpu/types": "0.1.74",
     "cesium": "^1.144.0",
     "draco3dgltf": "^1.5.7",
     "gltf-validator": "^2.0.0-dev.3.10",

@@ -1,13 +1,19 @@
 /** StreamedMember implementation for the constrained 3D Tiles profile. */
 
+import { copyCameraView, sameCameraView } from "../core/camera";
+import { indexCoverageDescendants } from "../core/coverage";
+import { scenePoint } from "../core/frames";
 import {
-  copyCameraView,
-  sameCameraView,
-  type CameraView,
-} from "../core/camera";
+  cameraEye,
+  isSceneCamera,
+  type SelectionCamera,
+} from "../core/selectionCamera";
+import type { SceneWorkMember } from "../core/streamedMember";
 import {
+  invert,
   multiply,
   sameMatrix,
+  transformPoint,
   validateAffineMatrix,
   type Mat16,
 } from "../core/mat4";
@@ -155,11 +161,29 @@ const contentRequests = (
     return url === undefined ? [] : [{ id, url }];
   });
 
+export type Tiles3dMember = Omit<
+  StreamedMember,
+  "stats" | "pick" | "occlusionDepth"
+> &
+  SceneWorkMember & {
+    stats(): Tiles3dMemberStats;
+    pick(
+      view: SelectionCamera,
+      cssX: number,
+      cssY: number,
+    ): ReturnType<StreamedMember["pick"]>;
+    occlusionDepth(
+      view: SelectionCamera,
+      cssX: number,
+      cssY: number,
+    ): ReturnType<StreamedMember["occlusionDepth"]>;
+  };
+
 export const createTiles3dMember = (
   context: StreamedMemberContext,
   initialConfig: Tiles3dMemberConfig,
   services: Tiles3dMemberServices,
-): StreamedMember => {
+): Tiles3dMember => {
   const observer = services.trace;
   const trace =
     observer &&
@@ -171,7 +195,7 @@ export const createTiles3dMember = (
   let disposed = false;
   let sourceState: Tiles3dMemberStats["sourceState"] = "idle";
   let source: TilesetSource | null = null;
-  let camera: CameraView | null = null;
+  let camera: SelectionCamera | null = null;
   let modelMatrix: readonly number[] | null = null;
   let devicePixelRatio = context.devicePixelRatio;
   let allocation: Allocation = {
@@ -455,6 +479,11 @@ export const createTiles3dMember = (
         : null;
   };
 
+  const availablePresentedCoverage = () =>
+    memoryConstrained || rendererRefusal
+      ? undefined
+      : adapter.presentedCoverage?.();
+
   const select = (
     maximumScreenSpaceErrorPx: number,
     qualityFraction: number,
@@ -471,6 +500,9 @@ export const createTiles3dMember = (
       geometricErrorScale: config.geometricErrorScale,
       readiness,
       ...(published ? { presented: (id) => published.has(id) } : {}),
+      presentedCoverage: honourBlockedGroups
+        ? availablePresentedCoverage()
+        : undefined,
       unavailable: (id) => unavailableRepresentations.has(id),
       ...(honourBlockedGroups && blockedGroupAncestors.size > 0
         ? { refinable: (id: string) => !blockedGroupAncestors.has(id) }
@@ -483,27 +515,8 @@ export const createTiles3dMember = (
     return result;
   };
 
-  /**
-   * Ids grouped under every ancestor prefix, so "the subtree under x" is one
-   * lookup instead of a prefix scan of the whole list.
-   */
-  const indexByAncestor = (ids: readonly string[]): Map<string, string[]> => {
-    const index = new Map<string, string[]>();
-    for (const id of ids) {
-      for (const ancestor of ancestorIds(id)) {
-        const bucket = index.get(ancestor);
-        if (bucket) bucket.push(id);
-        else index.set(ancestor, [id]);
-      }
-    }
-    return index;
-  };
-
-  // The desired set changes only with the selection that produced it, and the
-  // admitted set only when the adapter says so, so each index is rebuilt once
-  // per change rather than once per admission. Both are read many times per
-  // admission and once per blocked tile across a whole selection refresh, so
-  // scanning instead would cost O(tiles^2).
+  // Rebuild each index only when its cut changes. Admissions query both
+  // repeatedly while a parent and its ready descendants compete for space.
   let desiredIndex = new Map<string, string[]>();
   let desiredIndexOf: TilesetTraversalResult | null = null;
   let submittedIndex = new Map<string, string[]>();
@@ -512,7 +525,10 @@ export const createTiles3dMember = (
   const desiredDescendants = (id: string): readonly string[] => {
     if (!traversal) return [];
     if (desiredIndexOf !== traversal) {
-      desiredIndex = indexByAncestor(traversal.desiredTileIds);
+      desiredIndex = indexCoverageDescendants(
+        traversal.desiredTileIds,
+        ancestorIds,
+      );
       desiredIndexOf = traversal;
     }
     return desiredIndex.get(id) ?? [];
@@ -522,7 +538,10 @@ export const createTiles3dMember = (
   const replacedDescendants = (id: string): string[] => {
     const revision = adapter.submissionRevision();
     if (submittedIndexRevision !== revision) {
-      submittedIndex = indexByAncestor(adapter.submittedTileIds());
+      submittedIndex = indexCoverageDescendants(
+        adapter.submittedTileIds(),
+        ancestorIds,
+      );
       submittedIndexRevision = revision;
     }
     return [...(submittedIndex.get(id) ?? [])];
@@ -824,7 +843,7 @@ export const createTiles3dMember = (
         requested: next.requestedTileIds,
         presented: prioritizedPresentation,
         sse: next.effectiveScreenSpaceErrorPx,
-        camera: camera.position,
+        camera: cameraEye(camera),
       });
       traversal = next;
       subtreeQueue?.setSelection(next.neededSubtreeRequests);
@@ -836,11 +855,15 @@ export const createTiles3dMember = (
         nextContentRequests.map((request) => request.id),
       );
       let refining: Set<string> | undefined;
+      // A presented payload already belongs to the renderer. Keep its
+      // admission valid until the replacement publication releases that cover.
+      const published = availablePresentedCoverage()?.held;
       for (const id of demand.keys()) {
         if (nextRequested.has(id)) continue;
+        refining ??= new Set(next.desiredTileIds.flatMap(ancestorIds));
+        if (published?.has(id) && !refining.has(id)) continue;
         adapter.cancelTile(id);
         if (!next.drawnTileIds.includes(id)) {
-          refining ??= new Set(next.desiredTileIds.flatMap(ancestorIds));
           adapter.retireTile(id, refining.has(id) ? "refining" : "revisit");
         }
         demand.get(id)?.retained?.release();
@@ -1207,19 +1230,24 @@ export const createTiles3dMember = (
   applyPlacement();
   beginLoad();
 
-  return {
-    setCamera(view) {
-      if (disposed) return;
-      // Hosts restate the camera unconditionally — every pre-paint pass and
-      // twice per pick — so acting on an unchanged view costs a full tileset
-      // traversal for nothing, and does it inside the span the host times.
-      if (camera !== null && sameCameraView(camera, view)) return;
+  const setCamera = (view: SelectionCamera) => {
+    if (disposed || camera === view) return;
+    if (isSceneCamera(view)) {
+      camera = view;
+      devicePixelRatio = view.devicePixelRatio;
+    } else {
+      if (camera && !isSceneCamera(camera) && sameCameraView(camera, view))
+        return;
       camera = copyCameraView(view);
-      adapter.setCamera(camera);
-      retryIfDesiredSelectionChanged();
-      refreshSelection();
-    },
+    }
+    adapter.setCamera(camera);
+    retryIfDesiredSelectionChanged();
+    refreshSelection();
+  };
 
+  return {
+    setCamera,
+    setSceneCamera: setCamera,
     setModelMatrix(matrix: Mat16 | null) {
       if (disposed) return;
       if (sameMatrix(modelMatrix, matrix ?? null)) return;
@@ -1325,6 +1353,7 @@ export const createTiles3dMember = (
     },
     prepareFrame() {
       if (!disposed && active) {
+        adapter.prepareFrame?.();
         const revision = context.memory.policyRevision();
         const availability = context.memory.availability();
         if (revision !== lastPolicyRevision) {
@@ -1432,8 +1461,23 @@ export const createTiles3dMember = (
       refreshSelection();
     },
 
-    pick: (view, cssX, cssY) =>
-      active ? pickSet.pick(view, cssX, cssY) : null,
+    pick(view, cssX, cssY) {
+      if (!active) return null;
+      const mesh = pickSet.pick(view, cssX, cssY);
+      const splat = adapter.pickSplats?.(view, cssX, cssY);
+      if (
+        splat?.status !== "hit" ||
+        (mesh?.status === "hit" && mesh.rayDepth <= splat.rayDepth)
+      )
+        return mesh;
+      const drawnInverse = invert(adapter.presentationMatrix());
+      if (!drawnInverse) return null;
+      const canonical = transformPoint(
+        presentedScene ? multiply(presentedScene, drawnInverse) : drawnInverse,
+        splat.scenePoint,
+      );
+      return { ...splat, scenePoint: scenePoint(...canonical) };
+    },
     occlusionDepth: (view, cssX, cssY) =>
       active ? pickSet.occlusionDepth(view, cssX, cssY) : null,
 
