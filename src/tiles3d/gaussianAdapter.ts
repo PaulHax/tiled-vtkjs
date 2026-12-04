@@ -606,6 +606,8 @@ const createManager = (
     (activeGpuSort?.bytes ?? 0) +
     (stagedGpuSort !== activeGpuSort ? (stagedGpuSort?.bytes ?? 0) : 0);
   let gpuSortFailure: Error | null = null;
+  let frameDevice: vtkWebGPUDevice | null = null;
+  let frameDeviceGeneration = 0;
   let pages: WebGpuPages | null = null;
   let stagedPages: WebGpuPages | null = null;
   let stagingDevice: vtkWebGPUDevice | null = null;
@@ -3510,18 +3512,38 @@ const createManager = (
         prepareFrame() {
           const device = getWebGpuDevice?.();
           if (!device) return;
+          if (requiredGpuSort) {
+            const generation = device.getGeneration();
+            const deviceChanged =
+              frameDevice !== null &&
+              (frameDevice !== device || frameDeviceGeneration !== generation);
+            frameDevice = device;
+            frameDeviceGeneration = generation;
+            if (
+              !deviceChanged &&
+              !pages?.needsUpload(device) &&
+              (!stagingDevice || stagingDevice === device)
+            )
+              return;
+
+            cancelPublication();
+            mapper.setPreparedPointPages(null);
+            releaseGpuSortMemory();
+            pages?.dispose();
+            pages = null;
+            // Republish the retained frontier even if its camera and tiles did
+            // not change. The old GPU order belongs to the previous device.
+            latestColorCamera = null;
+            if (deviceChanged) gpuSortFailure = null;
+            scheduleRefresh();
+            return;
+          }
           const rebuild = pages?.needsUpload(device) && displayed.size > 0;
           if (rebuild || (stagingDevice && stagingDevice !== device)) {
             cancelPublication();
             scheduleRefresh();
           }
           if (!rebuild || !pages || !storage) return;
-          if (requiredGpuSort) {
-            failRequiredGpuSort(
-              new Error("The WebGPU device for the Gaussian sorter changed"),
-            );
-            return;
-          }
           const visible = storage.primitives.filter(({ tile }) =>
             displayed.has(tile),
           );
