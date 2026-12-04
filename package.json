@@ -124,6 +124,7 @@
     "@semantic-release/github": "^11.0.0",
     "@semantic-release/npm": "^13.1.0",
     "@types/node": "^26.1.1",
+    "@webgpu/types": "0.1.74",
     "cesium": "^1.144.0",
     "draco3dgltf": "^1.5.7",
     "gltf-validator": "^2.0.0-dev.3.10",
