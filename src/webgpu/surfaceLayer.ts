@@ -43,9 +43,12 @@ import {
   tileKey,
   type TileId,
 } from "../core/webMercator";
+import { createRasterEdgeLayout } from "./rasterEdges";
+import { rasterTileBytes } from "./rasterMipmaps";
 import {
   createRasterLayer,
   MAX_ENCODED_RASTER_PAGES,
+  RASTER_EDGE_FLAG,
   rasterCell,
   type RasterPageOptions,
   type RasterPatchCells,
@@ -112,6 +115,8 @@ export type SurfaceLayer = RenderLayer & {
   /** Replace the terrain exclusions with the footprints of the meshes being drawn. */
   setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
   capacityBytes(): number;
+  /** Geometry and the first texture array of each imagery layer. */
+  minimumBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
   heightAt(frame: SceneFrame, point: Vec3): number | undefined;
@@ -195,6 +200,11 @@ export const createSurfaceLayer = (
   const memory = options.memory.createOwner();
   const clipStorage = createSurfaceStorage(memory, "terrain footprint edges");
   const seamStorage = createSurfaceStorage(memory, "terrain stitched edges");
+  const rasterEdgeStorage = createSurfaceStorage(
+    memory,
+    "surface raster edges",
+  );
+  let rasterEdgesFor = createRasterEdgeLayout();
   const finerStorage = createSurfaceStorage(
     memory,
     "surface raster refinement",
@@ -239,9 +249,21 @@ export const createSurfaceLayer = (
   const positionsBytes = options.capacity * vertices * POSITION_BYTES;
   const uvBytes = options.capacity * vertices * UV_BYTES;
   const geometryBytes = positionsBytes + uvBytes + records.byteLength;
+  // One header per image and at most four spans per cell in the drawn cut.
+  const rasterEdgeBytes =
+    rasterOptions.reduce((bytes, { capacity }) => bytes + capacity * 16, 0) +
+    (options.capacity * rasterOptions.length * RASTER_GRID_SIDE ** 2 +
+      (3 * refinementBytes) / RASTER_NODE_BYTES) *
+      4 *
+      16;
+  const minimumBytes = rasterOptions.reduce(
+    (bytes, { tileSize, capacity, slotsPerPage = capacity }) =>
+      bytes + rasterTileBytes(tileSize) * Math.min(slotsPerPage, capacity),
+    geometryBytes,
+  );
   const capacityBytes = rasterOptions.reduce(
-    (bytes, page) => bytes + page.tileSize ** 2 * page.capacity * 4,
-    geometryBytes + refinementBytes,
+    (bytes, page) => bytes + rasterTileBytes(page.tileSize) * page.capacity,
+    geometryBytes + refinementBytes + rasterEdgeBytes,
   );
 
   const releasePage = (page: SurfacePage | undefined) => {
@@ -312,6 +334,8 @@ export const createSurfaceLayer = (
     seamLayout = undefined;
     stitchSurfaceSeams = createSurfaceSeamStitcher();
     finerStorage.release();
+    rasterEdgeStorage.release();
+    rasterEdgesFor = createRasterEdgeLayout();
     uploadedClips = undefined;
     swaps = [];
     for (const raster of rasterPages) raster.release();
@@ -438,6 +462,7 @@ export const createSurfaceLayer = (
       footprints = prepareFootprints(next);
     },
     capacityBytes: () => capacityBytes,
+    minimumBytes: () => minimumBytes,
     presentedFrame: () => presented,
     pick(cssX, cssY) {
       if (!presented) return undefined;
@@ -659,7 +684,7 @@ export const createSurfaceLayer = (
       const hasFinerSamples = finerSamples.some(Boolean);
       const rasterSamplers = rasterPages.map((raster) => raster.sampler());
       const finerRecords: number[] = [];
-      const finerRoots: { offset: number; index: number }[] = [];
+      const finerRoots: { offset: number; index: number; layer: number }[] = [];
       const bindings = rasterPages.map(() => [] as RasterPatchCells[]);
       const finerBindings = rasterPages.map(
         () => new Map<string, RasterPatchCells>(),
@@ -692,14 +717,18 @@ export const createSurfaceLayer = (
               const fine = detail?.get(tileKey(region));
               if (fine) {
                 refined ??= [...cells];
-                const index = appendRasterSubtree(
+                const root = appendRasterSubtree(
                   finerRecords,
                   region,
                   sample,
                   fine,
                   refined,
                 );
-                finerRoots.push({ offset: cell + 3, index });
+                finerRoots.push({
+                  offset: cell + 3,
+                  index: root,
+                  layer: index,
+                });
               } else if (sample) {
                 refined?.push(sample);
               }
@@ -745,24 +774,64 @@ export const createSurfaceLayer = (
         : undefined;
       const finerRaster =
         finerData && finerData.byteLength <= finerCapacity && reserveFiner()
-          ? finerStorage.write(device, finerData)
+          ? finerStorage.reserve(device, finerData.byteLength)
           : undefined;
       if (finerRaster)
         for (const { offset, index } of finerRoots) floats[offset] = -index;
-      rasterPages.forEach((raster, index) => {
+      const rasterCoverage = rasterPages.map((raster, index) => {
         const normal = bindings[index]!;
         const detail = finerBindings[index]!;
         if (!finerRaster || !detail.size) {
           raster.presented(normal);
-          return;
+          return normal;
         }
         const kept = normal.map((record) => {
           const refined = detail.get(record.patch);
           detail.delete(record.patch);
           return refined ?? record;
         });
-        raster.presented([...kept, ...detail.values()]);
+        const displayed = [...kept, ...detail.values()];
+        raster.presented(displayed);
+        return displayed;
       });
+      const rasterTextures = rasterPages.flatMap((page, layer) =>
+        page.textures().map((entry) => ({ ...entry, layer })),
+      );
+      const edgeLayout = rasterEdgesFor(rasterCoverage, rasterTextures);
+      const rasterEdges = rasterEdgeStorage.write(device, edgeLayout?.records);
+      if (rasterEdges && edgeLayout) {
+        const layerStride = RASTER_GRID_SIDE ** 2 * 4;
+        const patchStride = PATCH_RECORD_BYTES / 4;
+        for (const [layer, addresses] of edgeLayout.addresses.entries()) {
+          if (!addresses.size) continue;
+          for (let patch = 0; patch < drawn.length; patch += 1) {
+            const start = patch * patchStride + 23 + layer * layerStride;
+            for (let cell = start; cell < start + layerStride; cell += 4) {
+              if (addresses.has(floats[cell]!))
+                floats[cell]! += RASTER_EDGE_FLAG;
+            }
+          }
+        }
+        if (finerData && finerRaster) {
+          const nodeWords = RASTER_NODE_BYTES / Float32Array.BYTES_PER_ELEMENT;
+          for (const [i, { index, layer }] of finerRoots.entries()) {
+            const addresses = edgeLayout.addresses[layer]!;
+            if (!addresses.size) continue;
+            const end = finerRoots[i + 1]?.index;
+            const stop =
+              end === undefined ? finerData.length : (end - 1) * nodeWords;
+            for (
+              let word = (index - 1) * nodeWords + 3;
+              word < stop;
+              word += nodeWords
+            ) {
+              if (addresses.has(finerData[word]!))
+                finerData[word]! += RASTER_EDGE_FLAG;
+            }
+          }
+        }
+      }
+      if (finerRaster) finerStorage.write(device, finerData);
       const visible = drawn.map((entry, index) => {
         const { patch } = entry;
         const range = uploadedClips?.ranges.get(tileKey(patch.tile));
@@ -796,9 +865,13 @@ export const createSurfaceLayer = (
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
         capMode: options.capMode ?? "flat",
-        rasterTextures: rasterPages.flatMap((page, layer) =>
-          page.textures().map((entry) => ({ ...entry, layer })),
-        ),
+        rasterEdges,
+        rasterTextures: rasterTextures.map((entry, index) => ({
+          ...entry,
+          edgeOffset: rasterEdges
+            ? edgeLayout?.textureOffsets[index]
+            : undefined,
+        })),
         capColor: options.capColor ?? [0.85, 0.88, 0.92, 1],
       };
       mapper.setDrawState(state);
@@ -812,7 +885,8 @@ export const createSurfaceLayer = (
           (bytes, page) => bytes + page.residentBytes(),
           clipStorage.residentBytes() +
             seamStorage.residentBytes() +
-            finerStorage.residentBytes(),
+            finerStorage.residentBytes() +
+            rasterEdgeStorage.residentBytes(),
         ),
       ),
     releaseGraphicsResources: release,

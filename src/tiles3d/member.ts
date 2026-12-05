@@ -3,6 +3,7 @@
 import { copyCameraView, sameCameraView } from "../core/camera";
 import { indexCoverageDescendants } from "../core/coverage";
 import { scenePoint } from "../core/frames";
+import type { Bounds } from "../core/geometry";
 import {
   cameraEye,
   isSceneCamera,
@@ -73,6 +74,7 @@ import { parseSubtree, type ParsedSubtree } from "./subtree";
 import {
   createTilesetTraversal,
   sameSubtreeHierarchy,
+  tilesetRootBounds,
   type SubtreeHierarchyState,
   type TilesetTraversalResult,
 } from "./traversal";
@@ -167,6 +169,8 @@ export type Tiles3dMember = Omit<
 > &
   SceneWorkMember & {
     stats(): Tiles3dMemberStats;
+    /** Bounds of the loaded tileset in scene coordinates, before content renders. */
+    sceneBounds(): Bounds | undefined;
     pick(
       view: SelectionCamera,
       cssX: number,
@@ -1248,6 +1252,10 @@ export const createTiles3dMember = (
   return {
     setCamera,
     setSceneCamera: setCamera,
+    sceneBounds: () =>
+      !disposed && source
+        ? tilesetRootBounds(source.root, traversalModelMatrix())
+        : undefined,
     setModelMatrix(matrix: Mat16 | null) {
       if (disposed) return;
       if (sameMatrix(modelMatrix, matrix ?? null)) return;
