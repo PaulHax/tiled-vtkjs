@@ -10,9 +10,13 @@ import {
 } from "../../../src/webgpu";
 import { decodeGeoidGrid } from "../../../src/core/geoidGrid";
 import { createTerrainSurfaceSource } from "../../../src/core/terrainHeight";
-import type { MemoryPool } from "../../../src/core/memoryPool";
+import {
+  defaultMemoryBudgetBytes,
+  type MemoryPool,
+} from "../../../src/core/memoryPool";
 import { tileKey, type GeodeticRectangle } from "../../../src/core/webMercator";
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
+import { rasterTileBytes } from "../../../src/webgpu/rasterMipmaps";
 import { installGlobeNavigation } from "../webgpu/navigation";
 import { sampleLuxembourgTerrain } from "./luxembourgTerrain";
 import { AMSTERDAM } from "./places";
@@ -24,18 +28,19 @@ export type MapRegion =
   | "luxembourg"
   | "united-states";
 
-const globalImagery: RasterSource = {
+type RasterSourceDefinition = Omit<RasterSource, "maximumTiles">;
+
+const globalImagery: RasterSourceDefinition = {
   template:
     "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/{z}/{y}/{x}.jpg",
   tileSize: 256,
   maxZoom: 14,
-  maximumTiles: 48,
 };
 
 const regionalRaster = (
   template: string,
   [west, south, east, north]: readonly [number, number, number, number],
-): RasterSource => {
+): RasterSourceDefinition => {
   const radians = (degrees: number) => (degrees * Math.PI) / 180;
   const coverage: GeodeticRectangle = {
     west: radians(west),
@@ -48,7 +53,6 @@ const regionalRaster = (
     tileSize: 256,
     minZoom: 11,
     maxZoom: 19,
-    maximumTiles: 64,
     coverage,
   };
 };
@@ -87,14 +91,13 @@ const presets = {
       tileSize: 256,
       minZoom: 11,
       maxZoom: 16,
-      maximumTiles: 64,
       coverage: {
         west: -Math.PI,
         south: Math.PI / 12,
         east: -Math.PI / 3,
         north: Math.PI / 3,
       },
-    } satisfies RasterSource,
+    } satisfies RasterSourceDefinition,
     provider: "USGS aerial imagery",
     credit:
       "https://www.usgs.gov/programs/national-geospatial-program/national-map",
@@ -126,7 +129,7 @@ const presets = {
       ),
       // The service encodes uncovered coastal areas as opaque black.
       noDataRgb: [0, 0, 0],
-    } satisfies RasterSource,
+    } satisfies RasterSourceDefinition,
     provider: "GUGiK orthophotomap",
     credit: "https://www.geoportal.gov.pl/en/data/orthophotomap-orto/",
   },
@@ -155,7 +158,27 @@ export const createExplorerBasemap = async (
     geodeticFromDegrees(longitude, latitude, height),
   );
   const ecefToScene = createEcefToEnuTransform(longitude, latitude, height);
-  const rasterLayers = [globalImagery, preset.source];
+  const rendererBudget = Math.min(
+    memory.stats().totalBytes,
+    defaultMemoryBudgetBytes(),
+  );
+  // Leave most of the scene pool for geometry and streamed datasets.
+  const rasterSource = (
+    source: RasterSourceDefinition,
+    byteBudget: number,
+  ): RasterSource => ({
+    ...source,
+    maximumTiles: Math.max(
+      1,
+      Math.floor(byteBudget / rasterTileBytes(source.tileSize)),
+    ),
+  });
+  const regionalSource = (source: RasterSourceDefinition) =>
+    rasterSource(source, rendererBudget / 12);
+  const rasterLayers = [
+    rasterSource(globalImagery, rendererBudget / 64),
+    regionalSource(preset.source),
+  ];
   const presentation = new Set<
     (timestamp: number, intervalMs: number | null) => void
   >();
@@ -247,6 +270,8 @@ export const createExplorerBasemap = async (
     rasterLayers: rasterLayers.map(({ tileSize, maximumTiles }) => ({
       tileSize,
       capacity: maximumTiles,
+      // A 256 px RGBA page with mipmaps reserves about 10.7 MiB.
+      slotsPerPage: 32,
     })),
   });
   const member = createSurfaceMember(host.memberContext(), {
@@ -255,7 +280,7 @@ export const createExplorerBasemap = async (
     geometry: { segments },
     maximumDataZoom: 12,
     source: terrainSource,
-    rendererBytes: layer.capacityBytes(),
+    rendererBytes: layer.minimumBytes(),
     rasterLayers,
     maximumErrorCssPx: 1,
     refineForImagery: true,
@@ -279,7 +304,7 @@ export const createExplorerBasemap = async (
         rasterTargets,
       );
     },
-    { id: "basemap", qualityManaged: true, active: georeferenced },
+    { id: "basemap", active: georeferenced },
   );
   const viewport = () =>
     [
@@ -353,7 +378,7 @@ export const createExplorerBasemap = async (
     georeferenced = next !== null;
     if (next && next !== region) {
       region = next;
-      member.setRasterSource(1, presets[region].source);
+      member.setRasterSource(1, regionalSource(presets[region].source));
       // Regional presets can jump to a disjoint footprint. Start the draw
       // cut there while the member keeps its decoded global imagery.
       layer.releaseGraphicsResources();
