@@ -184,19 +184,22 @@ export const createExplorerBasemap = async (
   >();
   let scheduled = 0;
   let drawing: Promise<void> | undefined;
-  let nextFrame = false;
+  let needsPaint = false;
+  let interacting = false;
   let disposed = false;
   let lastFrame = 0;
   let rendererName = "WebGPU";
-  const scheduleRender = () => {
-    if (disposed) return;
-    if (drawing) {
-      nextFrame = true;
+  const requestPaint = () => {
+    if (disposed || drawing || scheduled || (!needsPaint && !interacting))
       return;
-    }
-    if (scheduled) return;
     scheduled = requestAnimationFrame(() => {
       scheduled = 0;
+      if (!needsPaint) {
+        // A camera update can arrive later in this refresh during an active gesture.
+        requestPaint();
+        return;
+      }
+      needsPaint = false;
       host.setCamera(navigation.camera());
       drawing = host
         .renderFrame()
@@ -221,21 +224,23 @@ export const createExplorerBasemap = async (
               : "Loading basemap";
             if (status.value !== label) status.value = label;
           }
-          nextFrame ||= report.uploadsPending;
+          needsPaint ||= report.uploadsPending;
         }, onError)
         .finally(() => {
           drawing = undefined;
-          if (nextFrame) {
-            nextFrame = false;
-            scheduleRender();
-          }
+          requestPaint();
         });
     });
+  };
+  const scheduleRender = () => {
+    needsPaint = true;
+    requestPaint();
   };
   const host = createSceneHost({
     container,
     memory,
     scheduleRender,
+    maxUploadBytesPerInteractionFrame: 256 * 1024,
     onFrameCadence: (timestamp, intervalMs) => {
       if (!disposed)
         for (const listener of presentation) listener(timestamp, intervalMs);
@@ -317,8 +322,18 @@ export const createExplorerBasemap = async (
     frame,
     layer,
     schedulePaint: scheduleRender,
-    beginInteraction: host.beginInteraction,
-    endInteraction: host.endInteraction,
+    beginInteraction() {
+      interacting = true;
+      member.setDetailScale(2);
+      host.beginInteraction();
+      scheduleRender();
+    },
+    endInteraction() {
+      interacting = false;
+      member.setDetailScale(1);
+      host.endInteraction();
+      scheduleRender();
+    },
     terrainClearance: true,
     camera: lookAt(
       [0, -preset.distance * 0.25, preset.distance],

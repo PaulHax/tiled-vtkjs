@@ -36,6 +36,8 @@ export type SceneHostOptions = {
   /** Use traversal order across translucent actors and depth-test against opaque geometry. */
   readonly translucency?: "source-over";
   readonly maxUploadBytesPerFrame?: number;
+  /** Per-view upload slice during explicit interaction or sustained camera motion. */
+  readonly maxUploadBytesPerInteractionFrame?: number;
   readonly memory?: MemoryPool;
   readonly scheduleRender?: () => void;
   /**
@@ -150,6 +152,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     memory,
     scheduleRender,
     maxUploadBytesPerFrame: options.maxUploadBytesPerFrame,
+    maxUploadBytesPerInteractionFrame:
+      options.maxUploadBytesPerInteractionFrame,
   });
   const { submissions } = coordinator;
   const onFrameCadence = options.onFrameCadence;
@@ -402,9 +406,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       frame += 1;
       const context = { camera, frame };
       if (
-        onFrameCadence &&
         !document.hidden &&
-        context.camera !== previousCadenceCamera
+        (options.maxUploadBytesPerInteractionFrame !== undefined ||
+          (onFrameCadence && context.camera !== previousCadenceCamera))
       ) {
         previousCadenceCamera = context.camera;
         coordinator.noteRenderedCameras(

@@ -831,6 +831,50 @@ describe("createStreamedSceneCoordinator", () => {
     expect(member.dispose).toHaveBeenCalledOnce();
   });
 
+  it("limits uploads through repeated camera changes and restores the still budget", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    let now = 0;
+    const coordinator = makeCoordinator({
+      now: () => now,
+      maxUploadBytesPerFrame: 24,
+      maxUploadBytesPerInteractionFrame: 8,
+    });
+    const paint = (frame: number, ms: number, x: number) => {
+      now = ms;
+      const view: CameraView = { ...VIEW, position: [x, 0, 0] };
+      coordinator.noteRenderedCameras(new Map([["main", view]]));
+      coordinator.prepareFrame(frame);
+    };
+    const published: number[] = [];
+    const upload = (id: number) =>
+      coordinator.submissions.enqueue({
+        bytes: 8,
+        run: () => published.push(id),
+      });
+
+    try {
+      paint(1, 0, 0);
+      upload(1);
+      upload(2);
+      paint(2, 1000, 1);
+      expect(published).toEqual([1, 2]);
+
+      upload(3);
+      upload(4);
+      upload(5);
+      upload(6);
+      paint(3, 1016, 2);
+      expect(published).toEqual([1, 2, 3]);
+      paint(4, 1116, 2);
+      expect(published).toEqual([1, 2, 3, 4]);
+      paint(5, 1137, 2);
+      expect(published).toEqual([1, 2, 3, 4, 5, 6]);
+    } finally {
+      coordinator.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("replays held interaction depth to members registered mid-gesture", () => {
     const coordinator = makeCoordinator();
     coordinator.beginInteraction();

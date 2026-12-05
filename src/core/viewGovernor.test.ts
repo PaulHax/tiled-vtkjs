@@ -187,6 +187,30 @@ describe("createViewGovernor", () => {
     motion.release();
   });
 
+  it("reduces detail after repeated missed refreshes while tiles stream", () => {
+    const governor = createViewGovernor({ minSamples: 30, cooldownMs: 0 });
+    let now = present(governor, 16.7, 5, 0);
+    governor.setWorkState({
+      workPending: true,
+      physicalTileOperations: 1,
+      physicalHierarchyOperations: 0,
+    });
+    const motion = governor.beginMotion("explicit");
+    now = present(governor, 33.4, 4, now);
+    expect(governor.qualityFraction()).toBe(1);
+    now = present(governor, 33.4, 1, now);
+    expect(governor.qualityFraction()).toBeCloseTo(0.5);
+    expect(governor.stats()).toMatchObject({
+      capacitySamples: { lastEligible: false },
+      lastAdjustment: { reason: "emergency-cut" },
+    });
+
+    present(governor, 33.4, 7, now);
+    expect(governor.qualityFraction()).toBe(1);
+    motion.release();
+    governor.dispose();
+  });
+
   it("ignores frames drawn while a GPU wakes from idle", () => {
     const governor = createViewGovernor({ minSamples: 30, cooldownMs: 0 });
     let now = present(governor, 16.7, 10, 0);
