@@ -201,13 +201,10 @@ const IDLE_GAP_MS = 1_000;
 const WARM_UP_MS = 500;
 /** Continuous on-time presentation that hands back one emergency cut. */
 const RELIEF_CALM_MS = 1_000;
-/**
- * A frame slower than this multiple of its budget votes for a cut: under
- * 17 fps at a 60 Hz budget. Anything faster is left to the sampling loop,
- * which holds while work is pending rather than cutting the detail of a view
- * whose frame time may not depend on it at all.
- */
+/** With eligible workload samples, reserve emergency cuts for severe slowdowns. */
 const EMERGENCY_COLLAPSE = 3.5;
+/** When streaming blocks capacity samples, repeated missed refreshes can call for a cut. */
+const STREAMING_COLLAPSE = 1.5;
 /** How long cuts stay off after one bought nothing. */
 const EMERGENCY_SUSPEND_MS = 5_000;
 /** Faster than any display refreshes: a shorter interval is a doubled tick. */
@@ -562,7 +559,9 @@ export const createViewGovernor = (
     now: number,
   ): void => {
     const lateMs = quality.lateThresholdMs(true);
-    const collapseMs = quality.onTimeMs(true) * EMERGENCY_COLLAPSE;
+    const collapseMs =
+      quality.onTimeMs(true) *
+      (pendingWork() ? STREAMING_COLLAPSE : EMERGENCY_COLLAPSE);
     emergencyWindow.push({
       ms: observedMs,
       collapsed: severeInput || observedMs > collapseMs,
