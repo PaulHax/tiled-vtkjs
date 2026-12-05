@@ -199,11 +199,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   };
   const removeLayer = (layer: RenderLayer) => {
     const index = layers.indexOf(layer);
-    if (index >= 0) layers.splice(index, 1);
+    if (index < 0) return;
+    layers.splice(index, 1);
     const member = members.get(layer);
-    if (!member) return;
     members.delete(layer);
-    member.registration.release();
+    member?.registration.release();
     layer.dispose();
     scheduleRender();
   };

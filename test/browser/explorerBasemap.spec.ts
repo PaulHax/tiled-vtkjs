@@ -677,6 +677,64 @@ describe("the WebGPU demo with a basemap", () => {
     }
   });
 
+  it("fits an unloaded local tileset from the mapped dataset view", async () => {
+    const page = await browser.newPage({ viewport });
+    try {
+      await addMapRoutes(page);
+      const copc = HOSTED_POINT_CLOUDS[0]!.url;
+      await routeCopc(page, copc, await luxembourgCloud());
+
+      const tileset = server.origin + "/local-mesh/tileset.json";
+      const mesh = globeAssets().get("/globe-assets/mesh/roof.gltf")!;
+      await page.route(tileset, (route) =>
+        route.fulfill({
+          json: {
+            asset: { version: "1.1" },
+            geometricError: 0,
+            root: {
+              transform: [
+                1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 20000, -30000, 0, 1,
+              ],
+              boundingVolume: { sphere: [60, 0, 35, 53] },
+              geometricError: 0,
+              refine: "REPLACE",
+              content: { uri: "roof.gltf" },
+            },
+          },
+        }),
+      );
+      await page.route(server.origin + "/local-mesh/roof.gltf", (route) =>
+        route.fulfill({ body: mesh, contentType: "model/gltf+json" }),
+      );
+      const url = new URL(server.origin);
+      url.searchParams.append("data", "points-url:" + copc);
+      url.searchParams.append("data", "tiles-url:" + tileset);
+      await page.goto(url.href);
+      await waitForDrawnPoints(page);
+      const localCard = page.locator("#dataset-list > details").nth(1);
+      await localCard.locator("summary small").click();
+      await localCard.getByRole("button", { name: "Zoom to fit" }).click();
+
+      await page
+        .locator("#basemap-status")
+        .getByText("Local coordinates")
+        .waitFor();
+      await expect
+        .poll(async () => {
+          const { data } = await captureCanvas(page);
+          let roofPixels = 0;
+          for (let i = 0; i < data.length; i += 3) {
+            if (data[i]! > 75 && data[i + 1]! > 40 && data[i + 2]! < 40)
+              roofPixels++;
+          }
+          return roofPixels;
+        })
+        .toBeGreaterThan(200);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("draws the Amsterdam building and COPC presets over the aerial basemap", async () => {
     const page = await browser.newPage({ viewport });
     try {

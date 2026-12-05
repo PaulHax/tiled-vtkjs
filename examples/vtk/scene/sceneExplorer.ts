@@ -1,6 +1,6 @@
 import { createDatasetOperations } from "./datasetOperations";
 import { createFreemanSource, FREEMAN_URL } from "./freeman";
-import type { StreamedMemberRegistration } from "../../../src";
+import type { Bounds, StreamedMemberRegistration } from "../../../src";
 import type { StreamedWorkRegistration } from "../../../src/core/streamedSceneCoordinator";
 import type { SceneWorkMember } from "../../../src/core/streamedMember";
 import {
@@ -82,7 +82,8 @@ type Dataset = {
   visible: boolean;
   readonly location: DatasetLocation | null;
   readonly controls: HarnessDatasetControls;
-  view: ViewTarget | null;
+  readonly view: ViewTarget | null;
+  readonly sceneBounds?: () => Bounds | undefined;
   stats(): PointCloudMemberStats | Tiles3dMemberStats;
   release(): void;
 };
@@ -181,8 +182,7 @@ const tilesEndpoint = (value: string): string => {
   return url.href.replace(/\/$/, "");
 };
 
-const boundsView = (source: TileSource): ViewTarget | null => {
-  const bounds = source.metadata().bounds;
+const boundsView = (bounds: Bounds | undefined): ViewTarget | null => {
   if (!bounds) return null;
   const center: [number, number, number] = [
     (bounds.min[0] + bounds.max[0]) / 2,
@@ -195,7 +195,7 @@ const boundsView = (source: TileSource): ViewTarget | null => {
       bounds.max[1] - bounds.min[1],
       bounds.max[2] - bounds.min[2],
     ) / 2;
-  return radius > 0
+  return Number.isFinite(radius) && radius > 0
     ? {
         center,
         distance: radius * 2.8,
@@ -690,7 +690,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   let nextDatasetId = 1;
   let loading = 0;
   let sceneError: string | null = null;
-  const pendingTilesFrames = new Set<Dataset>();
+  let pendingTilesFrame: Dataset | null = null;
   let replacing: Dataset | null = null;
 
   const syncTargets = (): void => {
@@ -729,21 +729,28 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     window.history.replaceState(null, "", url);
   };
 
-  const frameDataset = (dataset: Dataset): boolean => {
+  const frameDataset = (dataset: Dataset) => {
+    pendingTilesFrame = null;
     const region = dataset.region ?? null;
-    if (!dataset.view)
-      return map ? map.frameVisible(region) : host!.frameVisible();
-    const { center, distance, bounds } = dataset.view;
-    if (map) map.lookAt(center, distance, region);
-    else host!.lookAt(center, distance, bounds);
-    return true;
+    const view = dataset.view ?? boundsView(dataset.sceneBounds?.());
+    if (view) {
+      if (map) map.lookAt(view.center, view.distance, region);
+      else host!.lookAt(view.center, view.distance, view.bounds);
+    } else if (dataset.sceneBounds) {
+      if (dataset.visible) {
+        pendingTilesFrame = dataset;
+        map?.setRegion(region);
+      }
+    } else {
+      viewHost.frameVisible();
+    }
   };
 
   const removeDataset = (dataset: Dataset, frameRemaining = true): void => {
     operations.cancel(dataset.card);
     const index = datasets.indexOf(dataset);
     if (index >= 0) datasets.splice(index, 1);
-    pendingTilesFrames.delete(dataset);
+    if (pendingTilesFrame === dataset) pendingTilesFrame = null;
     dataset.release();
     dataset.card.remove();
     syncUrl();
@@ -860,7 +867,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         placement && projectedPointsToScene(placement, map!.ecefToScene);
       if (transform) member.setModelMatrix(transform);
       if (host) member.setCamera(host.cameraView());
-      const view = boundsView(source);
+      const view = boundsView(source.metadata().bounds);
       const mappedView =
         placement && view && transform
           ? {
@@ -1128,6 +1135,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         region,
         visible: true,
         view,
+        sceneBounds: member.sceneBounds,
         controls: {
           setVisible: (next) => {
             visible.checked = next;
@@ -1159,15 +1167,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       query<HTMLButtonElement>("remove").addEventListener("click", () =>
         removeDataset(dataset),
       );
-      if (frame) {
-        if (dataset.view) {
-          frameDataset(dataset);
-        } else {
-          pendingTilesFrames.add(dataset);
-          if (map) map.lookAt([0, 0, 0], 1_000, region ?? null);
-          else host!.lookAt([0, 0, 0], 1_000);
-        }
-      }
+      if (frame) frameDataset(dataset);
       return dataset;
     } finally {
       operation.finish();
@@ -1207,6 +1207,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   });
 
   resetView.addEventListener("click", () => {
+    pendingTilesFrame = null;
     if (datasets.length === 1 || (map && datasets.length))
       frameDataset(datasets[0]!);
     else viewHost.frameVisible();
@@ -1303,23 +1304,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       sceneError === null && (loading > 0 || datasets.length > 0);
     message.textContent =
       sceneError ?? "Add a point cloud or 3D Tiles dataset.";
-    for (const dataset of pendingTilesFrames) {
-      if (
-        (dataset.stats() as Tiles3dMemberStats).renderer.drawnActors > 0 &&
-        (map ? map.frameVisible(dataset.region ?? null) : host!.frameVisible())
-      ) {
-        pendingTilesFrames.delete(dataset);
-        if (!host) {
-          dataset.view = map!.lastFrameFit();
-          continue;
-        }
-        const camera = host.camera;
-        dataset.view = {
-          center: [...camera.getFocalPoint()] as [number, number, number],
-          distance: camera.getDistance(),
-        };
-      }
-    }
+    if (pendingTilesFrame) frameDataset(pendingTilesFrame);
   };
   updateDiagnostics();
   const diagnosticsTimer = setInterval(updateDiagnostics, 250);

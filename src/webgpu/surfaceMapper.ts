@@ -7,7 +7,7 @@ import vtkWebGPUUniformBuffer from "@kitware/vtk.js/Rendering/WebGPU/UniformBuff
 import { registerOverride } from "@kitware/vtk.js/Rendering/WebGPU/ViewNodeFactory";
 
 import { RASTER_GRID_SIDE } from "../core/rasterImagery";
-import { RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
+import { RASTER_EDGE_FLAG, RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
 
 /**
  * What one frame of the surface needs on the GPU. The surface layer owns the
@@ -20,6 +20,7 @@ export type SurfaceDrawState = {
   readonly clipping?: GPUBuffer;
   readonly stitched?: GPUBuffer;
   readonly finerRaster?: GPUBuffer;
+  readonly rasterEdges?: GPUBuffer;
   readonly instanceCount: number;
   /** Interior cells per patch side; the ring adds one cell on each side. */
   readonly segments: number;
@@ -76,6 +77,7 @@ const fragmentShader = `
 //VTK::Renderer::Dec
 //VTK::Mapper::Dec
 //VTK::Surface::Dec
+//VTK::RasterEdge::Function
 //VTK::RenderEncoder::Dec
 //VTK::IOStructs::Dec
 
@@ -86,6 +88,7 @@ const fragmentShader = `
 {
   var output: fragmentOutput;
   let v = input.uv.y;
+  //VTK::Surface::RasterGradients
   //VTK::Surface::Clip
   var computedColor: vec4f;
   if ((v < 0.0 || v > 1.0) && surfaceUBO.CapMode == 1u) {
@@ -113,9 +116,62 @@ type RasterTextureBinding = {
   readonly layer: number;
   readonly array: number;
   readonly texture: GPUTexture;
+  readonly edgeOffset?: number;
 };
 const rasterBindingName = ({ layer, array }: RasterTextureBinding) =>
   `${layer}_${array}`;
+
+const RASTER_ANISOTROPY = 8;
+const RASTER_EDGE_BLEND_PIXELS = 12;
+const rasterEdgeBlend = `
+fn edgeMip(offset: u32, along: f32) -> f32 {
+  var index = offset;
+  while (index != 0u) {
+    let span = surfaceRasterEdges[index];
+    if (along < span.x) { return 0.0; }
+    if (along < span.y) { return span.z; }
+    index = select(0u, index + 1u, span.w > 0.0);
+  }
+  return 0.0;
+}
+
+fn rasterEdgeGradientScale(
+  slot: u32, uv: vec2f, dx: vec2f, dy: vec2f, textureWidth: f32,
+) -> f32 {
+  let distance = vec4f(uv.x, 1.0 - uv.x, uv.y, 1.0 - uv.y);
+  let texelStep = sqrt(dx * dx + dy * dy);
+  let width = max(vec4f(texelStep.x, texelStep.x, texelStep.y, texelStep.y), vec4f(1e-9))
+    * ${RASTER_EDGE_BLEND_PIXELS}.0;
+  if (all(distance >= width)) { return 1.0; }
+
+  let offsets = surfaceRasterEdges[slot];
+  var edgeLods = vec4f(0.0);
+  let along = uv.yx;
+  for (var edge = 0u; edge < 4u; edge += 1u) {
+    if (offsets[edge] > 0.0 && distance[edge] < width[edge]) {
+      edgeLods[edge] = edgeMip(u32(offsets[edge]), along[edge / 2u]);
+    }
+  }
+  if (all(edgeLods == vec4f(0.0))) { return 1.0; }
+
+  // Estimate the anisotropic filter's mip from the footprint axes and the
+  // sampler's aspect-ratio limit. Increase both gradients to keep the ratio.
+  let x = dx * textureWidth;
+  let y = dy * textureWidth;
+  let xx = dot(x, x);
+  let yy = dot(y, y);
+  let xy = dot(x, y);
+  let major = 0.5 * (xx + yy + length(vec2f(xx - yy, 2.0 * xy)));
+  let determinant = x.x * y.y - x.y * y.x;
+  let minor = determinant * determinant / max(major, 1e-12);
+  let footprint = max(minor, major / ${RASTER_ANISOTROPY ** 2}.0);
+  let mip = 0.5 * log2(max(footprint, 1e-12));
+  let blend = 1.0 - smoothstep(vec4f(0.0), width, distance);
+  let mipFloor = edgeLods * blend;
+  let bias = select(vec4f(0.0), max(vec4f(0.0), mipFloor - mip), mipFloor > vec4f(0.0));
+  return exp2(max(max(bias.x, bias.y), max(bias.z, bias.w)));
+}
+`;
 
 function vtkTiledSurfaceMapper(publicAPI: Api, model: Api) {
   model.classHierarchy.push("vtkTiledSurfaceMapper");
@@ -158,6 +214,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const clipping = newStorageArray("surfaceFootprints", "vec4f");
   const seamPositions = newStorageArray("surfaceStitchedPositions", "vec4f");
   const finerRaster = newStorageArray("surfaceFinerRaster", "vec4f");
+  const rasterEdges = newStorageArray("surfaceRasterEdges", "vec4f");
   const rasterBindings = new WeakMap<GPUTexture, object[]>();
   const getRasterBindings = (entry: RasterTextureBinding): object[] => {
     const { texture } = entry;
@@ -165,9 +222,12 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
     let bindings = rasterBindings.get(texture);
     if (bindings) return bindings;
     const view = texture.createView({ dimension: "2d-array" });
-    const sampler = model.device
-      .getHandle()
-      .createSampler({ magFilter: "linear", minFilter: "linear" });
+    const sampler = model.device.getHandle().createSampler({
+      magFilter: "linear",
+      minFilter: "linear",
+      mipmapFilter: "linear",
+      maxAnisotropy: RASTER_ANISOTROPY,
+    });
     // The BindGroup tracks replacement of these immutable bindables itself.
     const time = { getMTime: () => 0 };
     const visibility = GPUShaderStage.FRAGMENT;
@@ -304,6 +364,28 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         layer.push(entry);
       }
       if (layers.size) {
+        if (model.hasRasterEdges) {
+          fragment.setCode(
+            vtkWebGPUShaderCache.substitute(
+              fragment.getCode(),
+              "//VTK::RasterEdge::Function",
+              rasterEdgeBlend,
+            ).result,
+          );
+        }
+        // Derivatives must precede clipping and use patch UVs, which are
+        // continuous across cells that bind different images or atlas pages.
+        fragment.setCode(
+          vtkWebGPUShaderCache.substitute(
+            fragment.getCode(),
+            "//VTK::Surface::RasterGradients",
+            `
+  let rasterDx = dpdx(input.uv);
+  let rasterDy = dpdy(input.uv);
+  let rasterAxes = vec2f(1.0, select(0.0, 1.0, v >= 0.0 && v <= 1.0));
+`,
+          ).result,
+        );
         fragment.setCode(
           vtkWebGPUShaderCache.substitute(
             fragment.getCode(),
@@ -319,6 +401,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
       let image = surfacePatches[input.patchIndex].images[${layer * RASTER_GRID_SIDE ** 2}u + index];
       var address = u32(max(0.0, image.w));
       var sampleUV = image.xy + uv * image.z;
+      var sampleScale = image.z;
       ${
         model.hasFinerRaster
           ? `
@@ -327,6 +410,8 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         let fallback = surfaceFinerRaster[node];
         address = u32(fallback.w);
         sampleUV = fallback.xy + uv * fallback.z;
+        sampleScale = fallback.z;
+        var localScale = ${RASTER_GRID_SIDE}.0;
         var localUV = uv * ${RASTER_GRID_SIDE}.0 - vec2f(cell);
         loop {
           let doubled = localUV * 2.0;
@@ -334,24 +419,38 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
           let child = u32(surfaceFinerRaster[node + 1u][quadrant.y * 2u + quadrant.x]);
           if (child == 0u) { break; }
           localUV = doubled - vec2f(quadrant);
+          localScale *= 2.0;
           node = (child - 1u) * 2u;
           let fineAddress = u32(surfaceFinerRaster[node].w);
           if (fineAddress != 0u) {
             address = fineAddress;
             sampleUV = localUV;
+            sampleScale = localScale;
           }
         }
       }`
           : ""
       }
       if (address > 0u) {
-        let addressInPage = i32(address % ${RASTER_PAGE_SLOT_STRIDE}u) - 1;
+        let addressInPage = i32(address % ${RASTER_EDGE_FLAG}u) - 1;
+        let gradientX = rasterDx * rasterAxes * sampleScale;
+        let gradientY = rasterDy * rasterAxes * sampleScale;
         var sample = vec4f(0.0);
         switch(address / ${RASTER_PAGE_SLOT_STRIDE}u) {
           ${pages
             .map((page) => {
               const name = rasterBindingName(page);
-              return `case ${page.array}u: { sample = textureSampleLevel(rasterPage${name}, rasterSampler${name}, sampleUV, addressInPage, 0.0); }`;
+              const scale =
+                page.edgeOffset === undefined
+                  ? ""
+                  : `if ((address & ${RASTER_EDGE_FLAG}u) != 0u) {
+                  edgeScale = rasterEdgeGradientScale(${page.edgeOffset}u + u32(addressInPage), sampleUV, gradientX, gradientY, ${page.texture.width}.0);
+                }`;
+              return `case ${page.array}u: {
+                var edgeScale = 1.0;
+                ${scale}
+                sample = textureSampleGrad(rasterPage${name}, rasterSampler${name}, sampleUV, addressInPage, gradientX * edgeScale, gradientY * edgeScale);
+              }`;
             })
             .join("\n")}
           default: {}
@@ -368,7 +467,14 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   );
 
   publicAPI.computePipelineHash = () => {
-    model.pipelineHash = `tiled-surface:${model.hasSurfaceClips ? 1 : 0}:${model.hasSurfaceSeams ? 1 : 0}:${model.hasFinerRaster ? 1 : 0}:${(model.rasterTextures as SurfaceDrawState["rasterTextures"]).map(rasterBindingName).join(",")}`;
+    const atlas = (model.rasterTextures as SurfaceDrawState["rasterTextures"])
+      .map((entry) =>
+        entry.edgeOffset === undefined
+          ? rasterBindingName(entry)
+          : `${rasterBindingName(entry)}:${entry.edgeOffset}:${entry.texture.width}`,
+      )
+      .join(",");
+    model.pipelineHash = `tiled-surface:${model.hasSurfaceClips ? 1 : 0}:${model.hasSurfaceSeams ? 1 : 0}:${model.hasFinerRaster ? 1 : 0}:${atlas}`;
   };
 
   publicAPI.opaquePass = (prepass: boolean) => {
@@ -381,6 +487,8 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
     model.hasSurfaceClips = Boolean(state.clipping);
     model.hasSurfaceSeams = Boolean(state.stitched);
     model.hasFinerRaster = Boolean(state.finerRaster);
+    model.hasRasterEdges = Boolean(state.rasterEdges);
+    if (state.rasterEdges) bind(rasterEdges, state.rasterEdges);
     if (state.stitched) bind(seamPositions, state.stitched);
     if (state.clipping) bind(clipping, state.clipping);
     if (state.finerRaster) bind(finerRaster, state.finerRaster);
@@ -389,6 +497,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
       ...(state.clipping ? [clipping] : []),
       ...(state.stitched ? [seamPositions] : []),
       ...(state.finerRaster ? [finerRaster] : []),
+      ...(state.rasterEdges ? [rasterEdges] : []),
       ...state.rasterTextures.flatMap(getRasterBindings),
     ];
     bind(patches, state.patches);

@@ -2365,6 +2365,86 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("averages high-frequency imagery when the projected globe minifies it", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const size = 128;
+      const stripes = Buffer.alloc(size * size * 3);
+      for (let x = 0; x < size; x++) {
+        for (let y = 0; y < size; y++) {
+          const index = (y * size + x) * 3;
+          stripes.fill(x % 2 ? 255 : 0, index, index + 3);
+        }
+      }
+      const image = await sharp(stripes, {
+        raw: { width: size, height: size, channels: 3 },
+      })
+        .png()
+        .toBuffer();
+      await page.route("**/webgpu-fixtures/imagery/0.png?**", (route) =>
+        route.fulfill({ body: image, contentType: "image/png" }),
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=340000000&rasterZoom=0",
+      );
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const rendered = await pixels(page);
+      for (let x = 316; x <= 324; x++) {
+        const red = rgb(rendered, x, 240)[0];
+        expect(Math.abs(red - 128)).toBeLessThanOrEqual(3);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("softens a mixed-resolution imagery edge while preserving detail inside the tile", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const size = 128;
+      const stripes = Buffer.alloc(size * size * 3);
+      for (let y = 0; y < size; y += 1) {
+        for (let x = 0; x < size; x += 1) {
+          const index = (y * size + x) * 3;
+          stripes.fill(x % 2 ? 224 : 32, index, index + 3);
+        }
+      }
+      const [overview, detail] = await Promise.all(
+        [Buffer.alloc(stripes.length, 128), stripes].map((input) =>
+          sharp(input, { raw: { width: size, height: size, channels: 3 } })
+            .png()
+            .toBuffer(),
+        ),
+      );
+      await page.route("**/webgpu-fixtures/imagery/*.png?**", (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname.endsWith("/0.png"))
+          return route.fulfill({ body: overview, contentType: "image/png" });
+        if (url.searchParams.get("x") === "1")
+          return route.fulfill({ body: detail, contentType: "image/png" });
+        return route.fulfill({ status: 404 });
+      });
+      await page.goto(
+        server.origin +
+          "/webgpu/index.html?scenario=raster&lon=0&lat=5&alt=240000&rasterZoom=1&geometryZoom=0&rasterCapacity=5&rasterPageSlots=1",
+      );
+      await expect
+        .poll(async () => rgb(await pixels(page), 350, 240))
+        .toEqual([32, 32, 32]);
+      const image = await pixels(page);
+      expect(rgb(image, 315, 240)).toEqual([128, 128, 128]);
+      expect(rgb(image, 321, 240)[0]).toBeGreaterThan(110);
+      expect(rgb(image, 335, 240)).toEqual([32, 32, 32]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("loads closer imagery during wheel navigation and restores the globe overview", async () => {
     const page = await open(
       "scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&navigation=1&levelRule=nearest",
@@ -2388,6 +2468,66 @@ describe("WebGPU XYZ imagery", () => {
       await page.close();
     }
   });
+
+  it.each([16, 128])(
+    "keeps loaded imagery through a small zoom reversal with %i atlas slots per page",
+    async (slotsPerPage) => {
+      const page = await browser.newPage({
+        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      });
+      try {
+        const imagery = await Promise.all(
+          Array.from({ length: 19 }, (_, z) =>
+            sharp({
+              create: {
+                width: 128,
+                height: 128,
+                channels: 3,
+                background: { r: 20 + z * 10, g: 100, b: 170 },
+              },
+            })
+              .png()
+              .toBuffer(),
+          ),
+        );
+        await page.route("**/webgpu-fixtures/imagery/*.png*", (route) => {
+          const z = Number(
+            new URL(route.request().url()).pathname
+              .split("/")
+              .at(-1)
+              ?.split(".")[0],
+          );
+          return route.fulfill({ body: imagery[z]!, contentType: "image/png" });
+        });
+        await page.goto(
+          server.origin +
+            `/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1800&rasterZoom=18&geometryZoom=17&navigation=1&dataError=10&rasterCapacity=128&rasterPageSlots=${slotsPerPage}`,
+        );
+        const imageryReady = page.getByText(/^Imagery z[0-9]+$/);
+        const foreground = async () => rgb(await pixels(page), 360, 280);
+        const fine = [180, 100, 170];
+        await imageryReady.waitFor();
+        await expect.poll(foreground).toEqual(fine);
+
+        const zoom = async (delta: number, altitude: RegExp) => {
+          await page.mouse.wheel(0, delta);
+          await page.getByText(altitude).waitFor();
+          await imageryReady.waitFor();
+          return foreground();
+        };
+        await page.mouse.move(320, 240);
+        expect(await zoom(100, /^Altitude 2198\./)).toEqual(fine);
+        expect(await zoom(100, /^Altitude 2685\./)).toEqual(fine);
+        expect(await zoom(100, /^Altitude 3279\./)).toEqual(fine);
+        expect(await zoom(-300, /^Altitude 1800\./)).toEqual(fine);
+
+        await zoom(600, /^Altitude 5976\./);
+        await expect.poll(foreground).toEqual([170, 100, 170]);
+      } finally {
+        await page.close();
+      }
+    },
+  );
 
   it("draws neighboring tiles from separate texture arrays in one raster layer", async () => {
     const page = await browser.newPage({
@@ -3469,7 +3609,7 @@ describe("WebGPU surface coverage", () => {
     }
   });
 
-  it("admits a second layer after the first releases its GPU page", async () => {
+  it("hands shared GPU memory to a second layer and removes its draw", async () => {
     const page = await open("scenario=shared-memory");
     try {
       const frame = await settled(page);
@@ -3479,8 +3619,13 @@ describe("WebGPU surface coverage", () => {
       await page.evaluate(() => {
         window.location.hash = "secondary=1";
       });
-      await settled(page, frame);
+      const secondaryFrame = await settled(page, frame);
       expect(isBlue(rgb(await pixels(page), 320, 240))).toBe(true);
+      await page.evaluate(() => {
+        window.location.hash = "secondary=1&remove=1";
+      });
+      await settled(page, secondaryFrame);
+      expect(rgb(await pixels(page), 320, 240)).toEqual([0, 0, 0]);
     } finally {
       await page.close();
     }

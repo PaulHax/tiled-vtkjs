@@ -54,10 +54,10 @@ export function appendRasterSubtree(
   const append = (
     tile: TileId,
     node: RasterNode,
-    inherited: RasterImage | undefined,
+    inherited: Pick<RasterSample, "image" | "address"> | undefined,
   ): number => {
     const index = records.length;
-    const sampled = node.image?.image ?? inherited;
+    const sampled = node.image ?? inherited;
     const fallback = node === root ? ancestor : undefined;
     records.push(
       fallback?.u ?? 0,
@@ -75,15 +75,23 @@ export function appendRasterSubtree(
         if (child) {
           records[index + 4 + quadrant] = append(childTile, child, sampled);
         } else if (sampled) {
-          shown.push({ image: sampled, cell: childTile });
+          shown.push({
+            image: sampled.image,
+            address: sampled.address,
+            cell: childTile,
+          });
         }
       }
     } else if (sampled) {
-      shown.push({ image: sampled, cell: tile });
+      shown.push({
+        image: sampled.image,
+        address: sampled.address,
+        cell: tile,
+      });
     }
     return index / NODE_WORDS + 1;
   };
-  return append(cell, root, ancestor?.image);
+  return append(cell, root, ancestor);
 }
 
 // Include every vertex of the terrain triangles overlapping the imagery cell.
