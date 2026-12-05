@@ -528,6 +528,108 @@ describe("the WebGPU demo with a basemap", () => {
     }
   });
 
+  it("keeps imagery coverage during a Luxembourg pan and sharpens after release", async () => {
+    const page = await browser.newPage({ viewport });
+    let releaseCoarse = () => {};
+    let releaseDetail = () => {};
+    const coarseResponse = new Promise<void>((resolve) => {
+      releaseCoarse = resolve;
+    });
+    const detailResponse = new Promise<void>((resolve) => {
+      releaseDetail = resolve;
+    });
+    try {
+      await addMapRoutes(page);
+      await routeCopc(
+        page,
+        HOSTED_POINT_CLOUDS[0]!.url,
+        await luxembourgCloud(),
+      );
+      const colorTile = (r: number, g: number, b: number) =>
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer();
+      const [initial, coarse, detail] = await Promise.all([
+        colorTile(34, 75, 205),
+        colorTile(41, 155, 53),
+        colorTile(220, 110, 25),
+      ]);
+      let panStarted = false;
+      let panReleased = false;
+      const tileZoom = (url: string) =>
+        Number(new URL(url).pathname.split("/").at(-3));
+      const isAerialTile = (url: string) =>
+        new URL(url).hostname === "wmts1.geoportail.lu";
+      await page.route("https://wmts1.geoportail.lu/**", async (route) => {
+        const zoom = tileZoom(route.request().url());
+        if (panStarted && zoom < 19) await coarseResponse;
+        if (panReleased && zoom === 19) await detailResponse;
+        await route.fulfill({
+          body: !panStarted ? initial : zoom < 19 ? coarse : detail,
+          contentType: "image/png",
+          headers: cors,
+        });
+      });
+      await page.goto(server.origin);
+      await page
+        .getByRole("checkbox", { name: "Visible", exact: true })
+        .uncheck();
+      await waitForBasemap(page);
+      expect((await coloredPixels(page)).blue).toBeGreaterThan(200);
+      panStarted = true;
+      const coarseRequested = page.waitForRequest(
+        (request) =>
+          isAerialTile(request.url()) && tileZoom(request.url()) < 19,
+      );
+      const canvas = page.locator("#viewer canvas");
+      const bounds = (await canvas.boundingBox())!;
+      const x = bounds.x + bounds.width * 0.67;
+      const y = bounds.y + bounds.height * 0.55;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      const fineRequested = page.waitForRequest(
+        (request) =>
+          isAerialTile(request.url()) &&
+          tileZoom(request.url()) === 19 &&
+          panReleased,
+      );
+      try {
+        await page.mouse.move(bounds.x + bounds.width * 0.1, y, { steps: 8 });
+        await coarseRequested;
+        await page
+          .locator('#basemap-status[aria-busy="true"]')
+          .waitFor({ state: "attached" });
+        releaseCoarse();
+        await waitForBasemap(page);
+        const during = await coloredPixels(page);
+        expect(during.aerialGreen).toBeGreaterThan(200);
+        expect(during.uncoveredGlobePixels).toBe(0);
+        expect(during.orange).toBe(0);
+      } finally {
+        panReleased = true;
+        await page.mouse.up();
+      }
+      await fineRequested;
+      await page
+        .locator('#basemap-status[aria-busy="true"]')
+        .waitFor({ state: "attached" });
+      releaseDetail();
+      await waitForBasemap(page);
+      expect((await coloredPixels(page)).orange).toBeGreaterThan(200);
+    } finally {
+      releaseCoarse();
+      releaseDetail();
+      await page.close();
+    }
+  });
+
   it("switches from the original Luxembourg preset to Autzen and drapes imagery over streamed relief", async () => {
     const page = await browser.newPage({ viewport });
     try {

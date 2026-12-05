@@ -325,18 +325,21 @@ export const createRasterImagery = (
     patch: RasterSurface,
     camera: SceneCamera,
     distance: number,
-    scale = 1,
+    texelScale = 1,
   ) => {
+    const targetMaxZoom = Math.max(
+      minZoom,
+      maxZoom - Math.max(0, Math.floor(Math.log2(texelScale))),
+    );
     const zoom = Math.min(
-      maxZoom,
+      targetMaxZoom,
       imageZoom(
         patch,
         camera,
         distance,
         size,
-        texelSize /
-          (scale *
-            (source.texelUnits === "device" ? camera.devicePixelRatio : 1)),
+        (texelSize * texelScale) /
+          (source.texelUnits === "device" ? camera.devicePixelRatio : 1),
         levelRule,
       ),
     );
@@ -367,6 +370,7 @@ export const createRasterImagery = (
   let retained = new Map<string, RasterImage>();
   let targetTiles: readonly TileId[] = [];
   let retaining = false;
+  let retainingDetail = false;
   let progress = 0;
   const publish = () => {
     const images = new Map<string, RasterImage>();
@@ -389,6 +393,7 @@ export const createRasterImagery = (
       const parent = tileParent(image.tile);
       if (
         retaining ||
+        retainingDetail ||
         // With room in the atlas, keep one extra level through a small zoom-out.
         (parent && requestedTargets.get(tileKey(parent))?.keepFiner) ||
         missing.some(
@@ -551,8 +556,10 @@ export const createRasterImagery = (
       camera?: SceneCamera,
       finer: readonly RasterSurface[] = [],
       visibleRasterTile?: VisibleRasterTile,
+      detailScale = 1,
     ) {
       retaining = finer.length > 0;
+      retainingDetail = detailScale > 1;
       if (camera) retainVisible(retaining ? finer : patches);
       else retained.clear();
       const visible = new Map<string, RasterTarget>();
@@ -562,7 +569,10 @@ export const createRasterImagery = (
           const distance = distanceToBox(patch.surfaceBounds, camera.eye);
           const upper = tile.z + RASTER_GRID_DEPTH;
           if (minZoom > upper || !coversTile(tile)) continue;
-          const zoom = Math.min(upper, zoomFor(patch, camera, distance));
+          const zoom = Math.min(
+            upper,
+            zoomFor(patch, camera, distance, detailScale),
+          );
           if (zoom < minZoom) continue;
           const addTarget = (target: TileId, region: RasterSurface) => {
             if (!coversTile(target)) return;
@@ -578,8 +588,12 @@ export const createRasterImagery = (
               keepFiner:
                 (previous?.keepFiner ?? false) ||
                 (levelRule === "at-most" &&
-                  zoomFor(region, camera, distance, COARSENING_MARGIN) >
-                    target.z),
+                  zoomFor(
+                    region,
+                    camera,
+                    distance,
+                    detailScale / COARSENING_MARGIN,
+                  ) > target.z),
             });
           };
           if (zoom <= tile.z) {
@@ -608,6 +622,7 @@ export const createRasterImagery = (
                       footprint,
                       camera,
                       distanceToBox(footprint.surfaceBounds, camera.eye),
+                      detailScale,
                     );
               if (localZoom >= minZoom)
                 addTarget(atZoom(child, Math.min(zoom, localZoom)), footprint);
@@ -627,11 +642,16 @@ export const createRasterImagery = (
     },
     images: () => snapshot,
     targets: () => targetTiles,
-    needsSubdivision(patch: RasterSurface, camera: SceneCamera) {
+    needsSubdivision(
+      patch: RasterSurface,
+      camera: SceneCamera,
+      detailScale = 1,
+    ) {
       const zoom = zoomFor(
         patch,
         camera,
         distanceToBox(patch.surfaceBounds, camera.eye),
+        detailScale,
       );
       return (
         coversTile(patch.tile) &&

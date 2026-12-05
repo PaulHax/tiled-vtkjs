@@ -116,7 +116,7 @@ export const installGlobeNavigation = (options: Options) => {
     "wheel",
     (event) => {
       event.preventDefault();
-      if (!enabled || drag) return;
+      if (!enabled || drag || event.deltaY === 0) return;
       flight += 1;
       const [x, y] = pointer(event);
       if (!wheel || wheel.x !== x || wheel.y !== y) {
