@@ -3609,7 +3609,7 @@ describe("WebGPU surface coverage", () => {
     }
   });
 
-  it("admits a second layer after the first releases its GPU page", async () => {
+  it("hands shared GPU memory to a second layer and removes its draw", async () => {
     const page = await open("scenario=shared-memory");
     try {
       const frame = await settled(page);
@@ -3619,8 +3619,13 @@ describe("WebGPU surface coverage", () => {
       await page.evaluate(() => {
         window.location.hash = "secondary=1";
       });
-      await settled(page, frame);
+      const secondaryFrame = await settled(page, frame);
       expect(isBlue(rgb(await pixels(page), 320, 240))).toBe(true);
+      await page.evaluate(() => {
+        window.location.hash = "secondary=1&remove=1";
+      });
+      await settled(page, secondaryFrame);
+      expect(rgb(await pixels(page), 320, 240)).toEqual([0, 0, 0]);
     } finally {
       await page.close();
     }

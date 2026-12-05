@@ -369,11 +369,7 @@ export const createExplorerBasemap = async (
   resize.observe(container);
   syncBasemap();
 
-  const lookAtExtent = (
-    center: Vec3,
-    distance: number,
-    next: MapRegion | null,
-  ) => {
+  const setRegion = (next: MapRegion | null) => {
     const needsSync = (next !== null) !== georeferenced;
     georeferenced = next !== null;
     if (next && next !== region) {
@@ -388,16 +384,21 @@ export const createExplorerBasemap = async (
       onCoordinateMode(georeferenced);
       syncBasemap();
     }
+  };
+
+  const lookAtExtent = (
+    center: Vec3,
+    distance: number,
+    next: MapRegion | null,
+  ) => {
+    setRegion(next);
     navigation.fit(
       { center, radius: distance * Math.sin(verticalFov / 2) },
       georeferenced,
       next === "luxembourg" ? Math.PI / 4 : 0,
     );
   };
-  let lastFrameFit: { center: Vec3; distance: number } | null = null;
-  const frameVisible = (
-    next: MapRegion | null = georeferenced ? region : null,
-  ) => {
+  const frameVisible = () => {
     const bounds = host.renderer.computeVisiblePropBounds();
     if (!bounds || bounds[0] > bounds[1]) return false;
     const center: Vec3 = [
@@ -412,8 +413,7 @@ export const createExplorerBasemap = async (
         bounds[5] - bounds[4],
       ) / 2;
     if (!Number.isFinite(radius) || radius <= 0) return false;
-    lastFrameFit = { center, distance: radius * 2.8 };
-    lookAtExtent(center, lastFrameFit.distance, next);
+    lookAtExtent(center, radius * 2.8, georeferenced ? region : null);
     return true;
   };
   return {
@@ -432,7 +432,7 @@ export const createExplorerBasemap = async (
     rendererName: () => rendererName,
     lookAt: lookAtExtent,
     frameVisible,
-    lastFrameFit: () => lastFrameFit,
+    setRegion,
     dispose() {
       disposed = true;
       cancelAnimationFrame(scheduled);

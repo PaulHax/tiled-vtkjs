@@ -1,5 +1,6 @@
 /** Pure camera-driven traversal for explicit and implicit REPLACE hierarchies. */
 
+import type { Bounds } from "../core/geometry";
 import type { Plane } from "../core/sceneCamera";
 import {
   prepareSelectionCamera,
@@ -177,6 +178,17 @@ const worldVolume = (
     "region" in volume ? model : transform,
     "radius" in volume,
   );
+};
+
+export const tilesetRootBounds = (
+  root: TilesetTile,
+  model: readonly number[],
+): Bounds => {
+  const {
+    center: [x, y, z],
+    radius: [dx, dy, dz],
+  } = worldVolume(root.boundingVolume, multiply(model, root.transform), model);
+  return { min: [x - dx, y - dy, z - dz], max: [x + dx, y + dy, z + dz] };
 };
 
 const dot = (left: Vec3, right: Vec3): number =>

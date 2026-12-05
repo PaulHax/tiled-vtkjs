@@ -1227,7 +1227,8 @@ const prepare = (): Prepared => {
       segments: SEGMENTS,
       height: () => 0.005,
     });
-    secondLayer.setEntries([{ ...split("higher", higher), colorA: BLUE }]);
+    if (hashNumber("remove", 0) === 1) host.removeLayer(secondLayer);
+    else secondLayer.setEntries([{ ...split("higher", higher), colorA: BLUE }]);
     const handOver = hashNumber("secondary", 0) === 1;
     return {
       camera,
