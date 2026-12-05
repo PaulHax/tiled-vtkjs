@@ -1,7 +1,7 @@
 import { copyCameraView, sameCameraView, type CameraView } from "./camera";
 import { sameMatrix, type Mat16 } from "./mat4";
 import type { MemoryPool, MemoryPoolMember } from "./memoryPool";
-import { finiteNonNegative } from "./numeric";
+import { finiteNonNegative, wholeAtLeast } from "./numeric";
 import { allocateViewQuality } from "./viewBudget";
 import {
   createSubmissionFrameBudget,
@@ -64,7 +64,9 @@ export type StreamedSceneCoordinatorOptions = {
   readonly devicePixelRatio?: number;
   /** Configure on the first coordinator that uses this page pool. */
   readonly maxUploadBytesPerFrame?: number;
-  /** Injectable monotonic-ish clock for deterministic stall tests. */
+  /** Per-view upload slice during explicit interaction or sustained camera motion. */
+  readonly maxUploadBytesPerInteractionFrame?: number;
+  /** Injectable clock for deterministic stall and camera motion tests. */
   readonly now?: () => number;
   /** Motion/sample policy. Quality range and member target override are owned here. */
   readonly governor?: Omit<
@@ -280,6 +282,8 @@ const allocate = (
   );
 };
 
+const UPLOAD_MOTION_WINDOW_MS = 120;
+
 const preparationBudgets = new WeakMap<
   MemoryPool,
   ReturnType<typeof createSubmissionFrameBudget>
@@ -294,6 +298,14 @@ export const createStreamedSceneCoordinator = (
     );
   }
   const memory = options.memory;
+  const interactionUploadBytes =
+    options.maxUploadBytesPerInteractionFrame === undefined
+      ? undefined
+      : wholeAtLeast(
+          "maxUploadBytesPerInteractionFrame",
+          options.maxUploadBytesPerInteractionFrame,
+          1,
+        );
   let budget = preparationBudgets.get(memory);
   if (!budget) {
     budget = createSubmissionFrameBudget(options.maxUploadBytesPerFrame);
@@ -327,6 +339,9 @@ export const createStreamedSceneCoordinator = (
   let appliedTargetState: MemberState | null = null;
   let appliedTargets: AdaptiveQualityTargets | undefined;
   const motionReferences: MotionReference[] = [];
+  const motionNow = options.now ?? (() => performance.now());
+  let lastCameraChangeAt = Number.NEGATIVE_INFINITY;
+  let movingCameraUntil = Number.NEGATIVE_INFINITY;
 
   const governorOptions = (
     targets?: AdaptiveQualityTargets,
@@ -560,7 +575,14 @@ export const createStreamedSceneCoordinator = (
     prepareLayers?.();
     // A queued preparation callback can follow a paint in the same frame.
     // Drain against the same allowance so any deferred work is scheduled again.
-    submissions.prepareFrame(pageFrame, painting);
+    submissions.prepareFrame(
+      pageFrame,
+      painting,
+      interactionUploadBytes !== undefined &&
+        (motionReferences.length > 0 || motionNow() < movingCameraUntil)
+        ? interactionUploadBytes
+        : undefined,
+    );
     const submitted = submissions.stats().lastFrameAdmittedJobs > 0;
     capacityWorkSinceLastReport ||= submitted;
     if (first || submitted) {
@@ -732,7 +754,13 @@ export const createStreamedSceneCoordinator = (
 
     noteRenderedCameras(views) {
       if (disposed) return;
-      governor.noteRenderedCameras(views, options.scheduleRender);
+      const moved = governor.noteRenderedCameras(views, options.scheduleRender);
+      if (!moved || interactionUploadBytes === undefined) return;
+      const at = motionNow();
+      // Require repeated rendered-camera changes so a single jump can refine immediately.
+      if (at - lastCameraChangeAt < UPLOAD_MOTION_WINDOW_MS)
+        movingCameraUntil = at + UPLOAD_MOTION_WINDOW_MS;
+      lastCameraChangeAt = at;
     },
 
     setQualityTargets(targets) {

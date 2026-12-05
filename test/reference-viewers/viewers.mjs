@@ -535,6 +535,7 @@ export async function webGpuRasterViewer(config) {
     memory,
     background: config.background.map((channel) => channel / 255),
     scheduleRender,
+    maxUploadBytesPerInteractionFrame: config.maxUploadBytesPerInteractionFrame,
   });
   const terrain = config.terrain;
   if (

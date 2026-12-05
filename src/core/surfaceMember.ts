@@ -1,6 +1,7 @@
 import { indexCoverageDescendants } from "./coverage";
 import { isBelowHorizon } from "./horizon";
 import { createLruCache } from "./lru";
+import { finiteAtLeast } from "./numeric";
 import { boxIntersectsPlanes, distanceToBox } from "./orientedBox";
 import { rasterFootprint } from "./rasterFootprint";
 import {
@@ -127,6 +128,8 @@ export type SurfaceDrawSet = Omit<SurfaceSelection, "visible"> & {
 export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
   /** Replace a source in an existing layer, preserving its tile size and capacity. */
   setRasterSource(layer: number, source: RasterSource): void;
+  /** Scale the screen error and texel sizes requested for new terrain and imagery. */
+  setDetailScale(scale: number): void;
 };
 
 const sourcesCanOverlap = (first: RasterSource, second: RasterSource) => {
@@ -176,15 +179,19 @@ const createRasterSlot = (
       camera?: SceneCamera,
       finer?: readonly RasterSurface[],
       visibleRasterTile?: VisibleRasterTile,
+      detailScale?: number,
     ) {
-      imagery.update(patches, camera, finer, visibleRasterTile);
+      imagery.update(patches, camera, finer, visibleRasterTile, detailScale);
       updated = true;
       if (!camera) fallback = undefined;
     },
     finishTransition: () => imagery.finishTransition(),
     targets: () => imagery.targets(),
-    needsSubdivision: (patch: RasterSurface, camera: SceneCamera) =>
-      imagery.needsSubdivision(patch, camera),
+    needsSubdivision: (
+      patch: RasterSurface,
+      camera: SceneCamera,
+      detailScale: number,
+    ) => imagery.needsSubdivision(patch, camera, detailScale),
     images() {
       if (fallback && updated && imagery.work().operations === 0)
         fallback = undefined;
@@ -387,6 +394,8 @@ export const createSurfaceMember = (
     };
   };
 
+  let detailScale = 1;
+
   return {
     setSceneCamera(next) {
       camera = next;
@@ -399,6 +408,14 @@ export const createSurfaceMember = (
         selectedFor = undefined;
         context.scheduleRender();
       }
+    },
+    setDetailScale(scale) {
+      if (disposed) return;
+      const next = finiteAtLeast("detailScale", scale, 1);
+      if (next === detailScale) return;
+      detailScale = next;
+      selectedFor = undefined;
+      if (active) context.scheduleRender();
     },
     setActive(next) {
       active = next;
@@ -434,10 +451,13 @@ export const createSurfaceMember = (
         maximumPatches: options.maximumPatches,
         maximumZoom: options.maximumZoom,
         maximumDataZoom: options.maximumDataZoom,
-        maximumErrorCssPx: cutoff / Math.max(0.05, qualityFraction),
+        maximumErrorCssPx:
+          (cutoff * detailScale) / Math.max(0.05, qualityFraction),
         refine: options.refineForImagery
           ? (patch: RasterSurface) =>
-              imagery.some((layer) => layer.needsSubdivision(patch, view))
+              imagery.some((layer) =>
+                layer.needsSubdivision(patch, view, detailScale),
+              )
           : undefined,
       };
       const planes = cullingPlanes(camera);
@@ -523,7 +543,13 @@ export const createSurfaceMember = (
               )
             : undefined;
         for (const layer of imagery)
-          layer.update(desired.visible, camera, retained, visibleRasterTile);
+          layer.update(
+            desired.visible,
+            camera,
+            retained,
+            visibleRasterTile,
+            detailScale,
+          );
         requests?.want(missing);
         const pending = rasterPending();
         waitingForImagery = keepFiner && pending;
@@ -601,6 +627,7 @@ export const createSurfaceMember = (
             camera,
             filling ? fallback : undefined,
             visibleRasterTile,
+            detailScale,
           );
         selection = {
           drawn: filling ? fallback! : desired.drawn,

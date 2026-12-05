@@ -50,7 +50,11 @@ export type SubmissionSchedulerStats = {
 export type SubmissionScheduler = {
   enqueue(job: SubmissionJob): Submission;
   /** Drain one bounded slice, leaving publication for a paint if needed. */
-  prepareFrame(pageFrame?: number, painting?: boolean): void;
+  prepareFrame(
+    pageFrame?: number,
+    painting?: boolean,
+    viewByteLimit?: number,
+  ): void;
   hasPending(): boolean;
   stats(): SubmissionSchedulerStats;
   dispose(): void;
@@ -144,6 +148,9 @@ export const createSubmissionScheduler = (
     options.budget ?? createSubmissionFrameBudget(maxBytes, maxTimeMs);
   const view = {};
   let ownFrame = 0;
+  let lastPageFrame: number | undefined;
+  let admittedViewBytes = 0;
+  let admittedViewJobs = 0;
   const queue: QueuedJob[] = [];
   let queuedBytes = 0;
   let lastFrameAdmittedJobs = 0;
@@ -199,12 +206,20 @@ export const createSubmissionScheduler = (
       };
     },
 
-    prepareFrame(pageFrame = ++ownFrame, painting = true) {
+    prepareFrame(
+      pageFrame = ++ownFrame,
+      painting = true,
+      viewByteLimit = maxBytes,
+    ) {
       lastFrameAdmittedJobs = 0;
       lastFrameAdmittedBytes = 0;
       lastFrameElapsedMs = 0;
       if (disposed) return;
       budget.begin(pageFrame);
+      if (lastPageFrame !== pageFrame) {
+        lastPageFrame = pageFrame;
+        admittedViewBytes = admittedViewJobs = 0;
+      }
       let elapsed = 0;
       let frameBytes = 0;
       let frameJobs = 0;
@@ -214,6 +229,8 @@ export const createSubmissionScheduler = (
         const next = queue[0]!;
         if (
           (!painting && next.job!.requiresPaint) ||
+          (admittedViewJobs > 0 &&
+            admittedViewBytes + next.bytes > viewByteLimit) ||
           !budget.admit(view, next.bytes)
         )
           break;
@@ -233,6 +250,8 @@ export const createSubmissionScheduler = (
         elapsed += spent;
         frameJobs += 1;
         frameBytes += next.bytes;
+        admittedViewBytes += next.bytes;
+        admittedViewJobs += 1;
         discardCancelledHead();
       }
       draining = false;

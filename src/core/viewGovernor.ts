@@ -158,10 +158,11 @@ export type ViewGovernor = {
   setOptions(options?: ViewGovernorOptions): void;
   beginMotion(kind: MotionSourceKind): MotionReference;
   recordCameraChange(): void;
+  /** Returns whether a rendered view moved beyond camera jitter. */
   noteRenderedCameras(
     views: ReadonlyMap<unknown, CameraView | null | undefined>,
     scheduleRender?: () => void,
-  ): void;
+  ): boolean;
   resetMotionBaselines(): void;
   recordTransientFrame(metrics: TransientFrameMetrics): void;
   recordCapacitySample(metrics: CapacitySampleMetrics): void;
@@ -717,7 +718,7 @@ export const createViewGovernor = (
     recordCameraChange: markCameraChanged,
 
     noteRenderedCameras(views, scheduleRender) {
-      if (disposed) return;
+      if (disposed) return false;
       let moved = false;
       for (const [key, view] of views) {
         if (view && cameraMoved(renderedCameras.get(key), view)) moved = true;
@@ -728,7 +729,7 @@ export const createViewGovernor = (
           view ? copyCameraView(view) : view,
         ]),
       );
-      if (!moved) return;
+      if (!moved) return false;
       markCameraChanged();
       if (!inferredBurst) inferredBurst = takeMotionReference("inferred");
       if (inferredBurstTimer !== null) clearTimeout(inferredBurstTimer);
@@ -736,6 +737,7 @@ export const createViewGovernor = (
         endInferredBurst();
         scheduleRender?.();
       }, motionDebounceMs);
+      return true;
     },
 
     resetMotionBaselines() {
