@@ -9,10 +9,9 @@ This fixture is used only by ``adaptive.spec.ts``. It has enough visible demand
 to demonstrate both reduction and growth without making every browser scenario
 render hundreds of thousands of points.
 
-Regenerate it with the copclib environment used by the multipage fixture:
+With ``copclib`` and ``numpy`` installed, regenerate it from the repository root.
 
-    /home/paulhax/src/tele/telesculptor-web/reg-ui/.venv/bin/python \
-      test/fixtures/generate_adaptive_fixture.py
+    python test/fixtures/generate_adaptive_fixture.py
 """
 
 import collections

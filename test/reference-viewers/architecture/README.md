@@ -1,7 +1,8 @@
 # Streaming architecture measurements
 
-Run from the tiled-vtkjs checkout in WSL. Install the reference viewer packages
-with the shared lock.
+Run from the tiled-vtkjs checkout in WSL. The shared lock is optional when
+installing the reference viewer packages and coordinates access to the GPU
+during benchmarks.
 
     export TILED_VTKJS_MACHINE_LOCK=/path/to/benchmark.lock
     flock -s "$TILED_VTKJS_MACHINE_LOCK" npm ci --prefix test/reference-viewers
