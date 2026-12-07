@@ -1,3 +1,4 @@
+import { TileAttemptsExhausted } from "../../core/retryPolicy";
 import type {
   DecodeJob,
   DecodeTileRequest,
@@ -54,6 +55,7 @@ type DecodeWorkerErrorMessage = {
   error: {
     readonly name: string;
     readonly message: string;
+    readonly exhausted?: { readonly attempts: number; readonly detail: string };
     readonly tileUri?: string;
     readonly stage?: TileDecodeStage;
     readonly reason?: string;
@@ -385,6 +387,16 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
       } else {
         this.#failedJobs += 1;
         const payload = message.error;
+        if (payload?.exhausted) {
+          this.#reject(
+            active,
+            new TileAttemptsExhausted(
+              payload.exhausted.attempts,
+              payload.exhausted.detail,
+            ),
+          );
+          return;
+        }
         const decodeError =
           payload?.name === "ResourcePolicyError" &&
           payload.domain &&

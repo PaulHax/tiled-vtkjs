@@ -1,3 +1,4 @@
+import { TileAttemptsExhausted } from "../core/retryPolicy";
 import { boxOccludee, isBelowHorizon } from "../core/horizon";
 import { boxIntersectsPlanes } from "../core/orientedBox";
 import {
@@ -40,7 +41,7 @@ import {
   createSurfacePreparation,
   type SurfacePreparation,
 } from "./surfacePreparation";
-import { TileResponseError } from "../core/tileResponse";
+import { readTileTransport, TileResponseError } from "../core/tileResponse";
 import { tileKey, tileParent, type TileId } from "../core/webMercator";
 
 export type SurfaceGeometrySource = {
@@ -67,6 +68,7 @@ export type SurfaceMemberOptions = {
   readonly maximumPatches?: number;
   readonly maximumZoom?: number;
   readonly maximumDataZoom?: number;
+  readonly onError?: (error: unknown) => void;
 };
 
 export type SurfaceDrawSet = {
@@ -118,6 +120,9 @@ export const createSurfaceMember = (
   options: SurfaceMemberOptions,
 ): SurfaceMember => {
   const { resources } = context;
+  const reportNetworkFailure = (error: unknown) => {
+    if (error instanceof TileAttemptsExhausted) options.onError?.(error);
+  };
   const source = options.source;
   const preparation = createSurfacePreparation();
   const maxData =
@@ -143,6 +148,7 @@ export const createSurfaceMember = (
 
   const geometry = createTileData({
     resources,
+    onError: reportNetworkFailure,
     change: invalidate,
     byteLength: patchBytes,
     stage(key): LoadStage<SurfacePatch> {
@@ -225,6 +231,7 @@ export const createSurfaceMember = (
   const createOverlay = (source: RasterSource) =>
     createTileData({
       resources,
+      onError: reportNetworkFailure,
       change: invalidate,
       byteLength: (image: RasterImage) => image.pixels.byteLength,
       stage(key): LoadStage<RasterImage> {
@@ -234,10 +241,12 @@ export const createSurfaceMember = (
           lane: "network",
           url,
           async run(signal) {
-            const response = await fetch(url, { signal });
+            const response = await readTileTransport(url, () =>
+              fetch(url, { signal }),
+            );
             if (!response.ok)
               throw new TileResponseError("Imagery " + key, response.status);
-            const blob = await response.blob();
+            const blob = await readTileTransport(url, () => response.blob());
             return {
               next: {
                 lane: "decode",

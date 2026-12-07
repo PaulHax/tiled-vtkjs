@@ -2,7 +2,7 @@ import { volumeCorners } from "../../core/stream/tileVolume";
 import type { Vec3, Bounds } from "../../core/geometry";
 import type { SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
-import { TileResponseError } from "../../core/tileResponse";
+import { readTileTransport, TileResponseError } from "../../core/tileResponse";
 import { loadStages, type LoadStage } from "../../core/stream/loadStages";
 import type { RequestTicket } from "../../core/stream/requestQueue";
 import {
@@ -190,10 +190,14 @@ export const createTilesetStream = (
         lane: "network",
         url: contentUrl,
         async run(signal) {
-          const response = await read(contentUrl, { signal });
+          const response = await readTileTransport(contentUrl, () =>
+            read(contentUrl, { signal }),
+          );
           if (!response.ok)
             throw new TileResponseError("3D tile", response.status);
-          const content = await response.arrayBuffer();
+          const content = await readTileTransport(contentUrl, () =>
+            response.arrayBuffer(),
+          );
           return {
             next: {
               lane: "decode",
@@ -285,10 +289,14 @@ export const createTilesetStream = (
         lane: "network",
         url: request.url,
         async run(signal) {
-          const response = await readSubtree(request.url, { signal });
+          const response = await readTileTransport(request.url, () =>
+            readSubtree(request.url, { signal }),
+          );
           if (!response.ok)
             throw new TileResponseError("3D Tiles subtree", response.status);
-          const buffer = await response.arrayBuffer();
+          const buffer = await readTileTransport(request.url, () =>
+            response.arrayBuffer(),
+          );
           return {
             next: {
               lane: "decode",
@@ -318,10 +326,14 @@ export const createTilesetStream = (
       url: manifest,
       async run(signal) {
         const reader = options.fetchTileset ?? globalThis.fetch;
-        const response = await reader(manifest, { signal });
+        const response = await readTileTransport(manifest, () =>
+          reader(manifest, { signal }),
+        );
         if (!response.ok)
           throw new TileResponseError("3D tileset", response.status);
-        const document = await response.json();
+        const document = await readTileTransport(manifest, () =>
+          response.json(),
+        );
         return {
           next: {
             lane: "decode",

@@ -9,7 +9,7 @@
  */
 
 import { createReadStream, promises as fs } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { join, normalize, resolve, sep } from "node:path";
 
 const CONTENT_TYPES = new Map([
@@ -103,6 +103,10 @@ export const startStaticServer = async (
   files: Readonly<Record<string, string>> = {},
   network?: NetworkProfile,
   populate?: (urlPath: string, file: string) => Promise<void>,
+  statusOverride?: (
+    path: string,
+    headers: IncomingHttpHeaders,
+  ) => number | undefined,
 ): Promise<StaticServer> => {
   if (
     network !== undefined &&
@@ -149,6 +153,11 @@ export const startStaticServer = async (
       const urlPath = decodeURIComponent(
         new URL(request.url ?? "/", "http://localhost").pathname,
       );
+      const status = statusOverride?.(urlPath, request.headers);
+      if (status) {
+        response.writeHead(status, { "cache-control": "no-store" }).end();
+        return;
+      }
       const path = locate(urlPath);
       if (path === null) {
         response.writeHead(404).end("not found");

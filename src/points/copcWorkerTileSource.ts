@@ -1,3 +1,4 @@
+import { TileAttemptsExhausted } from "../core/retryPolicy";
 import type { CopcNodeEntry } from "./copcTileSource";
 import type {
   CopcWorkerError,
@@ -45,6 +46,11 @@ const abortReason = (signal: AbortSignal | undefined): unknown =>
   signal?.reason ?? new DOMException("The operation was aborted", "AbortError");
 
 const remoteError = (input: CopcWorkerError): Error => {
+  if (input.exhausted)
+    return new TileAttemptsExhausted(
+      input.exhausted.attempts,
+      input.exhausted.detail,
+    );
   const error = new Error(input.message);
   error.name = input.name;
   return error;

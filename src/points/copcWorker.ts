@@ -1,3 +1,4 @@
+import { TileAttemptsExhausted } from "../core/retryPolicy";
 import { createLazPerf } from "laz-perf/lib/worker";
 
 import {
@@ -26,7 +27,13 @@ type WorkerScope = {
 
 const serializedError = (error: unknown): CopcWorkerError =>
   error instanceof Error
-    ? { name: error.name, message: error.message }
+    ? {
+        name: error.name,
+        message: error.message,
+        ...(error instanceof TileAttemptsExhausted
+          ? { exhausted: { attempts: error.attempts, detail: error.detail } }
+          : {}),
+      }
     : { name: "Error", message: String(error) };
 
 const blobGetter =

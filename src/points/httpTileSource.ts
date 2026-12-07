@@ -1,3 +1,4 @@
+import { readTileTransport, TileResponseError } from "../core/tileResponse";
 /**
  * TileSource over the revision-scoped HTTP tile protocol:
  *
@@ -105,10 +106,12 @@ export const createHttpTileSource = (
     url: string,
     signal?: AbortSignal,
   ): Promise<Response> => {
-    const response = await fetchImpl(url, signal ? { signal } : undefined);
+    const response = await readTileTransport(url, () =>
+      fetchImpl(url, signal ? { signal } : undefined),
+    );
     if (response.status === 410) throw new RevisionGoneError(url);
     if (!response.ok) {
-      throw new Error(`Tile request failed (${response.status}): ${url}`);
+      throw new TileResponseError(url, response.status);
     }
     return response;
   };
@@ -117,18 +120,18 @@ export const createHttpTileSource = (
     metadata: () => metadata,
 
     async nodes(key: VoxelKey, opts?: LoadOptions): Promise<NodeInfo[]> {
-      const response = await request(
-        `${endpoint}/hierarchy/${keyToString(key)}.json`,
-        opts?.signal,
-      );
+      const url = `${endpoint}/hierarchy/${keyToString(key)}.json`;
+      const response = await request(url, opts?.signal);
       const body = (
         opts?.memory
           ? JSON.parse(
               new TextDecoder().decode(
-                await readMemoryResponse(response, opts.memory, opts.signal),
+                await readTileTransport(url, () =>
+                  readMemoryResponse(response, opts.memory, opts.signal),
+                ),
               ),
             )
-          : await response.json()
+          : await readTileTransport(url, () => response.json())
       ) as {
         nodes: Record<string, HierarchyEntryJson>;
       };
@@ -144,14 +147,10 @@ export const createHttpTileSource = (
 
     async loadTile(key: VoxelKey, opts?: LoadOptions): Promise<TileData> {
       const keyString = keyToString(key);
-      const response = await request(
-        `${endpoint}/tile/${keyString}.bin`,
-        opts?.signal,
-      );
-      const buffer = await readMemoryResponse(
-        response,
-        opts?.memory,
-        opts?.signal,
+      const url = `${endpoint}/tile/${keyString}.bin`;
+      const response = await request(url, opts?.signal);
+      const buffer = await readTileTransport(url, () =>
+        readMemoryResponse(response, opts?.memory, opts?.signal),
       );
       return orderTileForProgressiveDrawing(parsePct1(buffer), keyString);
     },

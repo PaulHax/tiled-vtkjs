@@ -8,6 +8,8 @@ import { lookAt } from "__PACKAGE__/webgpu";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const errors = [];
+const hiddenFailure = new URLSearchParams(location.search).has("hiddenFailure");
+let failWhileHidden = false;
 const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], {
   viewportCssPx: [128, 128],
   verticalFov: 2 * Math.atan(0.5),
@@ -17,7 +19,7 @@ const scene = await createStreamingScene({
   frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
   initialCamera: camera,
   background: [0, 0, 0],
-  memory: { cacheBytes: 72 * 1024 },
+  memory: { cacheBytes: hiddenFailure ? 32 * 1024 * 1024 : 72 * 1024 },
   onError: (error) => errors.push(String(error)),
 });
 
@@ -201,6 +203,7 @@ const meshConfig = {
       requestedChildren.add(file);
       await childGate.promise;
       signal.throwIfAborted();
+      if (failWhileHidden) throw new TypeError("Connection interrupted");
     }
     return {
       ok: true,
@@ -286,6 +289,17 @@ Object.assign(globalThis, {
         () =>
           requestedChildren.size === 2 || scene.stats().requests.pending === 0,
       );
+      return snapshot();
+    },
+    async hideAndResume() {
+      tiles.setVisible(false);
+      await repaint();
+      failWhileHidden = true;
+      childGate.resolve();
+      await until(() => scene.stats().requests.pending === 0);
+      failWhileHidden = false;
+      tiles.setVisible(true);
+      await repaint();
       return snapshot();
     },
     async refined() {

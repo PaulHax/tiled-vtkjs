@@ -1,4 +1,11 @@
-import { retryTileResponse } from "../tileResponse";
+import {
+  exhaustedTileRequest,
+  TILE_REQUEST_ATTEMPTS,
+  TILE_REQUEST_TIMEOUT_MS,
+  TileAttemptsExhausted,
+  tileRetryDelayMs,
+} from "../retryPolicy";
+import { retryTileResponse, TileTransportError } from "../tileResponse";
 
 export type RequestLane = "network" | "decode" | "sort";
 
@@ -38,7 +45,7 @@ type Entry<T = unknown> = {
   failures: number;
 };
 
-export class RequestTimeoutError extends Error {
+class RequestTimeoutError extends TileTransportError {
   constructor() {
     super("The streaming request timed out");
     this.name = "RequestTimeoutError";
@@ -48,9 +55,6 @@ export class RequestTimeoutError extends Error {
 const canceled = () =>
   new DOMException("Streaming request canceled", "AbortError");
 const http1 = /^http\/1(?:\.[01])?$/i;
-
-export const transientRequestFailure = (error: unknown): boolean =>
-  error instanceof RequestTimeoutError || retryTileResponse(error);
 
 export const createRequestQueue = (options: RequestQueueOptions) => {
   const limits = {
@@ -64,7 +68,7 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
         "Request lane slot counts must be positive integers",
       );
   }
-  const timeoutMs = options.timeoutMs ?? 30_000;
+  const timeoutMs = options.timeoutMs ?? TILE_REQUEST_TIMEOUT_MS;
   const grace = options.unwantedGraceMs ?? 1000;
   const now = options.now ?? (() => performance.now());
   const jobs = new Set<Entry>();
@@ -114,15 +118,16 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
     if (entry.state !== "running") return;
     release(entry);
     entry.state = "queued";
+    const retry = entry.job.lane === "network" && retryTileResponse(error);
     if (
-      entry.job.lane === "network" &&
-      transientRequestFailure(error) &&
-      entry.job.priority() >= 0
+      (retry || error instanceof TileAttemptsExhausted) &&
+      entry.job.priority() < 0
     ) {
-      entry.failures += 1;
-      entry.wakeAt = now() + Math.min(30_000, 250 * 2 ** (entry.failures - 1));
+      reject(entry, canceled());
+    } else if (retry && ++entry.failures < TILE_REQUEST_ATTEMPTS) {
+      entry.wakeAt = now() + tileRetryDelayMs(entry.failures);
     } else {
-      reject(entry, error);
+      reject(entry, retry ? exhaustedTileRequest(error) : error);
     }
     schedule();
   };

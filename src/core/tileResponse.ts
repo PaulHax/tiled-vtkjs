@@ -3,11 +3,37 @@ export class TileResponseError extends Error {
     message: string,
     readonly status: number,
   ) {
-    super(`${message} returned HTTP ${status}`);
+    super(message + " returned HTTP " + status);
+    this.name = "TileResponseError";
+  }
+}
+
+export class TileTransportError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "TileTransportError";
   }
 }
 
 export const retryTileResponse = (error: unknown): boolean =>
-  error instanceof TileResponseError
-    ? error.status === 408 || error.status === 429 || error.status >= 500
-    : error instanceof TypeError;
+  error instanceof TileTransportError ||
+  (error instanceof TileResponseError &&
+    (error.status === 408 || error.status === 429 || error.status >= 500));
+
+export const readTileTransport = async <T>(
+  description: string,
+  read: () => Promise<T>,
+): Promise<T> => {
+  try {
+    return await read();
+  } catch (cause) {
+    if (
+      cause instanceof TypeError ||
+      (cause instanceof Error && cause.name === "TimeoutError")
+    )
+      throw new TileTransportError(description + ": " + cause.message, {
+        cause,
+      });
+    throw cause;
+  }
+};
