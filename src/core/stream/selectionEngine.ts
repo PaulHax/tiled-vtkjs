@@ -116,8 +116,6 @@ export type SelectionEngineOptions = {
    * if it was not displayed before, so detail arrives coarse to fine.
    */
   readonly progressive?: boolean;
-  /** Observe visible target leaves before resolving displayed content. */
-  readonly onVisibleLeaf?: (node: StreamNode) => void;
   readonly contentState: (node: StreamNode) => ContentState;
   readonly now?: () => number;
 };
@@ -490,7 +488,6 @@ export const createSelectionEngine = (
         anyUsed ||= isUsed(children[i]!);
     if (!anyUsed) {
       s.leafPass = pass;
-      if (s.inFrustum) options.onVisibleLeaf?.(s.node);
       return;
     }
     for (let i = 0; i < children.length; i += 1) markLeaves(children[i]!);

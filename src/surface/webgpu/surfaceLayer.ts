@@ -26,6 +26,7 @@ import {
 import {
   latitudeToMercatorY,
   tileKey,
+  tileParent,
   type TileId,
 } from "../../core/webMercator";
 import {
@@ -165,15 +166,15 @@ export const createSurfaceLayer = (
       label,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-  const bytes = () =>
+  const geometryBytes = () =>
     buffers
       ? buffers.positions.size +
         buffers.uvs.size +
         buffers.records.size +
         buffers.indices.size +
-        buffers.clipping.size +
-        (raster?.bytes() ?? 0)
+        buffers.clipping.size
       : 0;
+  const bytes = () => geometryBytes() + (raster?.bytes() ?? 0);
 
   const release = () => {
     createBuffers?.();
@@ -445,9 +446,27 @@ export const createSurfaceLayer = (
         free.push(item.slot);
       }
       for (const entry of requested) stage(entry);
-      raster?.layers.forEach((layer, index) =>
-        layer.prepare(imagery[index] ?? [], context.frame),
-      );
+      if (raster?.layers.length) {
+        const covered = new Set<string>();
+        for (const patch of keep) {
+          for (
+            let tile: TileId | undefined = patch.tile;
+            tile;
+            tile = tileParent(tile)
+          ) {
+            const key = tileKey(tile);
+            if (covered.has(key)) break;
+            covered.add(key);
+          }
+        }
+        raster.layers.forEach((layer, index) =>
+          layer.prepare(
+            (imagery[index] ?? []).filter(({ tile }) =>
+              covered.has(tileKey(tile)),
+            ),
+          ),
+        );
+      }
     },
     commit(context) {
       if (!buffers || !raster) return;
@@ -505,7 +524,7 @@ export const createSurfaceLayer = (
         eyeLow,
         time,
       });
-      resources.cache.add(cacheKey, bytes(), 0, resources.frame);
+      resources.cache.add(cacheKey, geometryBytes(), 0, resources.frame);
     },
     residentBytes: bytes,
     releaseGraphicsResources: release,

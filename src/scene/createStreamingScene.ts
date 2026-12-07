@@ -242,6 +242,10 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
     },
     navigation: {
       ...camera,
+      fit(...args: Parameters<typeof camera.fit>) {
+        for (const state of members) state.mounted?.resetCameraHistory?.();
+        camera.fit(...args);
+      },
       flyTo(target: GeographicPosition | SceneExtent) {
         if ("center" in target) return camera.flyTo(target);
         const center = geodeticToScene(
