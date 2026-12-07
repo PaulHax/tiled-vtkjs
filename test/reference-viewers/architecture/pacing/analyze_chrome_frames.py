@@ -73,6 +73,7 @@ def score(prefix):
             "displayIntervalMs": stats([(b - a) / 1000 for a, b in zip(elapsed, elapsed[1:])]),
             "submissionIntervalMs": stats(delta),
             "surfacePublishAndCommitMs": stats([item["surfaceLayerMs"] for item in frames]),
+            "sharedUploadMs": stats([item["uploadMs"] for item in frames if "uploadMs" in item]),
             "mainThreadFrameMs": stats([item["cpu"] for item in frames]),
             "vtkGpuMs": stats([item["totalMs"] for item in route["gpuTimes"] if within(item)]),
             "pipelineCreations": [item for item in route["pipelineTimes"] if within(item)],
@@ -80,6 +81,14 @@ def score(prefix):
     return {
         "trace": route.get("trace"),
         "adapter": route.get("adapter"),
+        "largestSurfaceCut": max(
+            (item.get("surface", {}).get("drawnPatches", 0) for item in route["samples"]),
+            default=0,
+        ),
+        "loadToFirstFitLongTaskMs": [
+            ms for time, ms in route["longtasks"]
+            if time < next((event["t"] for event in route["pageEvents"] if event["label"] == "fitted"), 0)
+        ],
         "byPhase": phase,
     }
 

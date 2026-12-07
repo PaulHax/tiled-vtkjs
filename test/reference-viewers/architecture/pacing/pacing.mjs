@@ -14,6 +14,7 @@ const [port, outDir, route, repsArg = "3", variantsJson] =
   process.argv.slice(2);
 const variants = JSON.parse(variantsJson);
 const reps = Number(repsArg);
+const readbacksDuringInput = process.env.TILED_VTKJS_GPU_READBACKS !== "0";
 mkdirSync(outDir, { recursive: true });
 
 const ROUTES = {
@@ -33,14 +34,9 @@ const installSampler = () => {
   );
   const RAF = (globalThis.__raf = []);
   const F = (globalThis.__frames = []);
-  const LT = (globalThis.__longtasks = []);
   const E = (globalThis.__events = []);
   const epoch = () => performance.timeOrigin + performance.now();
   const depthOf = (id) => id.split("/").length - 1;
-  new PerformanceObserver((list) => {
-    for (const e of list.getEntries())
-      LT.push([performance.timeOrigin + e.startTime, e.duration]);
-  }).observe({ type: "longtask" });
   globalThis.__snapshot = () => {
     const c = host.diagnostics();
     const ga = p.gaussian.stats(p.renderer);
@@ -65,6 +61,7 @@ const installSampler = () => {
       inFlight: host.gpuTelemetry().framesInFlight,
       loopSkips: loop?.inFlightSkips ?? null,
       loopTicks: loop?.ticks ?? null,
+      surface: p.map.diagnostics(),
       cam: p.renderer.getActiveCamera().getPosition(),
     };
   };
@@ -79,6 +76,7 @@ const installSampler = () => {
         t: performance.timeOrigin + t,
         cpu: r.cpuPrepareMs + r.cpuSubmitMs,
         surfaceLayerMs: r.surfaceLayerMs,
+        uploadMs: r.uploadMs,
         wait: g.lastCompletionMs,
         inFlight: g.framesInFlight,
         up: r.uploadsPending,
@@ -170,6 +168,7 @@ const runOnce = async (browser, variant, outPrefix) => {
     url,
     route,
     variant: variant.name,
+    readbacksDuringInput,
     started: new Date().toISOString(),
     events: [],
     shots: [],
@@ -196,13 +195,16 @@ const runOnce = async (browser, variant, outPrefix) => {
   page.on("pageerror", (e) => console.log("pageerror", e.message));
   let stopTrace;
   try {
-    if (
-      process.env.TILED_VTKJS_GPU_TRACE === "1" &&
-      !outPrefix.includes("/warm-")
-    )
-      stopTrace = await startChromeTrace(context, page);
     await page.addInitScript(() => {
       globalThis.__pipelineTimes = [];
+      globalThis.__longtasks = [];
+      new PerformanceObserver((list) => {
+        for (const entry of list.getEntries())
+          globalThis.__longtasks.push([
+            performance.timeOrigin + entry.startTime,
+            entry.duration,
+          ]);
+      }).observe({ type: "longtask", buffered: true });
       for (const method of [
         "createRenderPipeline",
         "createRenderPipelineAsync",
@@ -283,7 +285,8 @@ const runOnce = async (browser, variant, outPrefix) => {
     const [fx, fy] = R.focus;
     const phase = async (name, gesture) => {
       await mark(`${name}-start`);
-      await page.evaluate((t) => globalThis.__grabEvery(t), name);
+      if (readbacksDuringInput)
+        await page.evaluate((t) => globalThis.__grabEvery(t), name);
       await gesture();
       await mark(`${name}-end`);
       await page.waitForTimeout(4000);
@@ -334,6 +337,11 @@ const runOnce = async (browser, variant, outPrefix) => {
     await page.waitForTimeout(800);
     await mark("fitted");
     await shot("fitted", false);
+    if (
+      process.env.TILED_VTKJS_GPU_TRACE === "1" &&
+      !outPrefix.includes("/warm-")
+    )
+      stopTrace = await startChromeTrace(context, page);
     if (route === "polish") {
       await phase("zoom", () => wheel(75, -40, 25));
       await phase("orbit", () => drag("right", 120, 0, 30, 33));
