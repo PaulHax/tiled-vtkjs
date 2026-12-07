@@ -145,7 +145,8 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
               placed: source.root.implicitTiling
                 ? undefined
                 : placeTileset(
-                    source.tileById,
+                    source.root,
+                    source.tileById.size,
                     message.request.tilesetToScene,
                     prepareTileset.geometricErrorScale,
                   ),
