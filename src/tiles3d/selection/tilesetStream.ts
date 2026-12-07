@@ -135,6 +135,7 @@ export const createTilesetStream = (
           new Map(
             [...subtreeRecords.values()].map(({ id, parsed }) => [id, parsed]),
           ),
+          (id) => subtreeRecords.state(selection.prefix + id) === "failed",
         )
       : undefined;
     unknownSubtrees = hierarchy?.unknownRequestByTileId ?? new Map();
@@ -158,6 +159,11 @@ export const createTilesetStream = (
   const shared = options.selection ?? createTilesetSelection();
   const { engine } = shared;
   const selection = shared.register((key) => {
+    if (
+      !tree?.tileOf(key)?.contentUrl &&
+      subtreeRecords.state(key) === "failed"
+    )
+      return "failed";
     const packed = contents.get(key);
     return packed
       ? options.isReady(packed)

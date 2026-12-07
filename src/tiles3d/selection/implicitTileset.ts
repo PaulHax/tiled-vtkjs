@@ -91,9 +91,11 @@ export const implicitHierarchy = (
   const proxy = (
     address: ImplicitTileAddress,
     boundingVolume: TilesetBoundingVolume,
+    pending: boolean,
   ): TilesetTile => {
     const id = implicitTileId(address);
-    unknownRequestByTileId.set(id, implicitRequest(descriptor, address));
+    if (pending)
+      unknownRequestByTileId.set(id, implicitRequest(descriptor, address));
     const tile = Object.freeze({
       id,
       geometricError: documentRoot.geometricError / 2 ** address.level,
@@ -113,7 +115,8 @@ export const implicitHierarchy = (
   ): TilesetTile => {
     const request = implicitRequest(descriptor, subtreeRoot);
     const parsed = subtrees?.get(request.id);
-    if (!parsed) return proxy(subtreeRoot, fallbackBounds);
+    if (!parsed)
+      return proxy(subtreeRoot, fallbackBounds, !unavailable?.(request.id));
 
     const buildTile = (
       localLevel: number,
@@ -181,11 +184,6 @@ export const implicitHierarchy = (
       return tile;
     };
 
-    // A failed selected entry remains an unknown boundary and is deliberately
-    // not converted to empty availability.
-    if (unavailable?.(request.id)) {
-      return proxy(subtreeRoot, fallbackBounds);
-    }
     return buildTile(0, 0, 0, subtreeRoot);
   };
 

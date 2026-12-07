@@ -534,7 +534,15 @@ export const createSelectionEngine = (
       return;
     }
     if (s.leafPass === pass) {
-      if (unconditional(s)) return;
+      if (contentState(s.node) === "failed") {
+        s.readyChildrenPass = pass;
+        return;
+      }
+      if (unconditional(s)) {
+        if (childrenKnown(s) && childrenOf(s).length === 0)
+          s.readyChildrenPass = pass;
+        return;
+      }
       s.activePass = pass;
       if (childrenKnown(s) && s.node.hasContent && !finished(s)) {
         const children = childrenOf(s);
@@ -545,14 +553,16 @@ export const createSelectionEngine = (
     }
     const children = s.children;
     let allReady = children.length > 0;
+    let hasReplacement = false;
     for (let i = 0; i < children.length; i += 1) {
       const child = children[i]!;
       markVisible(child);
       if (!isUsed(child)) continue;
       const ready = isActive(child) && childReady(child);
+      hasReplacement ||= ready || contentState(child.node) !== "failed";
       if (!ready && child.readyChildrenPass !== pass) allReady = false;
     }
-    if (allReady) s.readyChildrenPass = pass;
+    if (allReady && hasReplacement) s.readyChildrenPass = pass;
     else if (
       childReady(s) &&
       (wasActive(s) ||

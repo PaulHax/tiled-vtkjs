@@ -183,6 +183,8 @@ const checkBrowser = async (
   manifest,
   evidenceDirectory,
   hiddenFailure,
+  triangleBudget,
+  terminalChild,
 ) => {
   const output = join(consumer, "browser");
   const pageSource = (
@@ -249,9 +251,11 @@ const checkBrowser = async (
       if (response.status() >= 400)
         errors.push(`${response.status()} ${response.url()}`);
     });
-    await page.goto(
-      server.origin + "/index.html" + (hiddenFailure ? "?hiddenFailure=1" : ""),
-    );
+    const pageUrl = new URL("/index.html", server.origin);
+    if (hiddenFailure) pageUrl.searchParams.set("hiddenFailure", "1");
+    if (triangleBudget) pageUrl.searchParams.set("triangleBudget", "1");
+    if (terminalChild) pageUrl.searchParams.set("terminalChild", terminalChild);
+    await page.goto(pageUrl.href);
     if (hardware) {
       const adapter = await page.evaluate(async () => {
         const adapter = await navigator.gpu.requestAdapter();
@@ -295,6 +299,21 @@ const checkBrowser = async (
           clearTimeout(timer);
         }
       }, method);
+    if (triangleBudget) {
+      await call("root");
+      const otherLast = await call("budgetOtherLast");
+      await page.reload();
+      await page.locator("html[data-ready='true']").waitFor();
+      await call("root");
+      const otherFirst = await call("budgetOtherFirst");
+      assert.deepEqual(otherLast.during.pixels.mesh, [0, 255, 0, 255]);
+      assert.deepEqual(
+        otherLast.after.pixels.mesh,
+        otherFirst.after.pixels.mesh,
+      );
+      assert.deepEqual(otherFirst.after.pixels.mesh, [0, 255, 0, 255]);
+      return { budgetHistory: { otherLast, otherFirst } };
+    }
     const rootState = await call("root");
     assert.deepEqual(rootState.pixels.point, [255, 0, 0, 255]);
     assert.deepEqual(rootState.pixels.mesh, [0, 255, 0, 255]);
@@ -306,11 +325,16 @@ const checkBrowser = async (
         .screenshot({ path: join(evidenceDirectory, "packed-parent.png") });
 
     const waiting = await call("requestRefinement");
-    assert.deepEqual(waiting.requestedChildren, ["left.glb", "right.glb"]);
+    assert.deepEqual(
+      waiting.requestedChildren,
+      terminalChild === "empty" ? ["left.glb"] : ["left.glb", "right.glb"],
+    );
     assert.deepEqual(waiting.pixels.mesh, [0, 255, 0, 255]);
     if (hiddenFailure) await call("hideAndResume");
     const refined = await call("refined");
     assert.deepEqual(refined.pixels.mesh, [0, 0, 255, 255]);
+    if (terminalChild === "failed")
+      assert.match(refined.errors.join("\n"), /HTTP 404/);
     assert.deepEqual(refined.pixels.point, [255, 0, 0, 255]);
     assert.equal(refined.picks.point.status, "hit");
     assert.equal(refined.picks.mesh.status, "hit");
@@ -432,6 +456,8 @@ export const verifyPackedPackage = async ({
   evidenceDirectory = process.env.STREAMING_PACKAGE_EVIDENCE_DIR,
   browserValidation = true,
   hiddenFailure = false,
+  triangleBudget = false,
+  terminalChild = "",
 } = {}) => {
   const directory = await mkdtemp(join(tmpdir(), "streaming-package-"));
   try {
@@ -563,6 +589,8 @@ export const verifyPackedPackage = async ({
           manifest,
           evidenceDirectory,
           hiddenFailure,
+          triangleBudget,
+          terminalChild,
         )
       : null;
     const result = {
