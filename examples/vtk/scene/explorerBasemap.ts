@@ -9,7 +9,7 @@ import {
 } from "tiled-vtkjs/webgpu";
 import type { GeodeticRectangle } from "../../../src/core/webMercator";
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
-import { sampleLuxembourgTerrain } from "./luxembourgTerrain";
+import { loadLuxembourgTerrain } from "./luxembourgTerrain";
 import { AMSTERDAM } from "./places";
 import { AUTZEN, LUXEMBOURG_CITY } from "./pointPlaces";
 
@@ -141,7 +141,10 @@ export const createExplorerBasemap = async (
   onCoordinateMode: (mapped: boolean) => void,
   basemapEnabled: boolean,
 ) => {
-  const response = await fetch(new URL("./egm96-15.pgm", import.meta.url));
+  const [response, sampleLuxembourgTerrain] = await Promise.all([
+    fetch(new URL("./egm96-15.pgm", import.meta.url)),
+    loadLuxembourgTerrain(),
+  ]);
   if (!response.ok)
     throw new Error(`Elevation datum grid returned HTTP ${response.status}`);
   const geoid = decodeGeoidGrid(await response.arrayBuffer());
