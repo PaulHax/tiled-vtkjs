@@ -144,7 +144,7 @@ const run = async () => {
   }
 };
 
-const fade = async () => {
+const rasterFrames = async (lookAtSky: boolean) => {
   const host = createSceneHost({
     container: document.querySelector<HTMLElement>("#view")!,
   });
@@ -180,10 +180,25 @@ const fade = async () => {
     host.addLayer(layer);
     host.setCamera(camera(1000));
     await host.ready();
-    layer.setEntries([entry], [[image(240, 0)]]);
+    const original = image(240, 0);
+    layer.setEntries([entry], [[original]]);
     host.render({ timestamp: 0, intervalMs: null });
     host.render({ timestamp: 500, intervalMs: null });
     const before = await sample();
+    if (lookAtSky) {
+      layer.setEntries([], []);
+      host.setCamera(
+        lookAt([0, 0, 1000], [0, 0, 2000], [0, 1, 0], {
+          viewportCssPx: viewport,
+        }),
+      );
+      host.render({ timestamp: 1000, intervalMs: null });
+      const sky = await sample();
+      layer.setEntries([entry], [[original]]);
+      host.setCamera(camera(1000));
+      host.render({ timestamp: 1500, intervalMs: null });
+      return { before, sky, resumed: await sample() };
+    }
     layer.setEntries([entry], [[image(0, 240)]]);
     host.render({ timestamp: 1000, intervalMs: null });
     const start = await sample();
@@ -197,7 +212,11 @@ const fade = async () => {
   }
 };
 
-(new URLSearchParams(location.search).has("fade") ? fade() : run()).then(
+const scenario = new URLSearchParams(location.search);
+(scenario.has("fade") || scenario.has("sky")
+  ? rasterFrames(scenario.has("sky"))
+  : run()
+).then(
   (result) => {
     document.body.dataset.result = JSON.stringify(result);
   },

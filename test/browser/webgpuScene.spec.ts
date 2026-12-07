@@ -2564,6 +2564,62 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("paints raster detail while all coarser responses are held", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let releaseOverview!: () => void;
+    const overview = new Promise<void>((resolve) => {
+      releaseOverview = resolve;
+    });
+    const green = await sharp({
+      create: {
+        width: 128,
+        height: 128,
+        channels: 3,
+        background: { r: 15, g: 210, b: 45 },
+      },
+    })
+      .png()
+      .toBuffer();
+    try {
+      await page.addInitScript(() => {
+        const fetchTile = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          const url = new URL(
+            input instanceof Request ? input.url : input,
+            location.href,
+          );
+          if (url.pathname.endsWith("/webgpu-fixtures/imagery/4.png"))
+            document.body.dataset.rasterDetailRequested = "true";
+          return fetchTile(input, init);
+        };
+      });
+      await page.route(
+        /\/webgpu-fixtures\/imagery\/[0-4]\.png\?/,
+        async (route) => {
+          if (!new URL(route.request().url()).pathname.endsWith("4.png"))
+            await overview;
+          await route.fulfill({ body: green, contentType: "image/png" });
+        },
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=64",
+      );
+      await page.locator(`body[data-report*='"deepestZoom":4']`).waitFor();
+      expect(
+        await page.locator("body").getAttribute("data-raster-detail-requested"),
+      ).toBe("true");
+      await page.getByText(/^Imagery z4(?: loading)?$/).waitFor();
+      expect(rgb(await pixels(page), 320, 240)).toEqual([15, 210, 45]);
+    } finally {
+      releaseOverview();
+      await page.unrouteAll({ behavior: "wait" });
+      await page.close();
+    }
+  });
+
   it("keeps intermediate imagery while finer tiles cannot acquire a raster slot", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

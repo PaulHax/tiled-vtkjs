@@ -398,7 +398,7 @@ export const createSurfaceLayer = (
     },
     prepare(context) {
       const device = options.device();
-      if (!entries.length || !device) {
+      if (!device) {
         release();
         return;
       }
@@ -411,6 +411,7 @@ export const createSurfaceLayer = (
         previousEntries = entries;
         cameraForCull = context.camera;
       }
+      if (!requested.length) return;
       if (!buffers && !createBuffers) {
         createBuffers = resources.uploads.enqueue({
           priority: () => 4,
@@ -477,6 +478,13 @@ export const createSurfaceLayer = (
     commit(context) {
       transitioning = false;
       if (!buffers || !raster) return;
+      if (!requested.length) {
+        if (presented) mapper.setDrawState(null);
+        presented = null;
+        drawnPatches = [];
+        visibleCredits.clear();
+        return;
+      }
       const { camera, frame, timestamp } = context;
       raster.submit();
       for (const layer of raster.layers) layer.commit();
