@@ -32,18 +32,18 @@ Scenes stream terrain, imagery, 3D Tiles and point clouds into a vtk.js
 WebGPU view. Renderer-free code owns source data and selection. The surface
 renderer uses camera-relative geometry and texture-array pages.
 
-| Import                                     | Public API                                                                         |
-| ------------------------------------------ | ---------------------------------------------------------------------------------- |
-| `tiled-vtkjs/scene`                        | Streaming scene, navigation, sources and attribution                               |
-| `tiled-vtkjs/surface`                      | Renderer-free terrain and imagery                                                  |
-| `tiled-vtkjs/surface/webgpu`               | Surface render layer                                                               |
-| `tiled-vtkjs/assets`                       | Local decode-worker and codec URLs                                                 |
-| `tiled-vtkjs` or `tiled-vtkjs/core`        | Geometry and low-level scene contracts                                             |
-| `tiled-vtkjs/points`                       | Point sources, progressive ordering and picking contracts              |
-| `tiled-vtkjs/points/copc-worker`           | COPC module-worker endpoint                                                        |
-| `tiled-vtkjs/tiles3d`                      | Supported tileset profile/configuration, decoder pool/types and coordinate helpers |
-| `tiled-vtkjs/tiles3d/decode-worker`        | Executable classic decoder worker artifact                                         |
-| `tiled-vtkjs/tiles3d/codecs/*`             | Draco and Basis JavaScript/WASM assets                                             |
+| Import                              | Public API                                                                         |
+| ----------------------------------- | ---------------------------------------------------------------------------------- |
+| `tiled-vtkjs/scene`                 | Streaming scene, navigation, sources and attribution                               |
+| `tiled-vtkjs/surface`               | Renderer-free terrain and imagery                                                  |
+| `tiled-vtkjs/surface/webgpu`        | Surface render layer                                                               |
+| `tiled-vtkjs/assets`                | Local decode-worker and codec URLs                                                 |
+| `tiled-vtkjs` or `tiled-vtkjs/core` | Geometry and low-level scene contracts                                             |
+| `tiled-vtkjs/points`                | Point sources, progressive ordering and picking contracts                          |
+| `tiled-vtkjs/points/copc-worker`    | COPC module-worker endpoint                                                        |
+| `tiled-vtkjs/tiles3d`               | Supported tileset profile/configuration, decoder pool/types and coordinate helpers |
+| `tiled-vtkjs/tiles3d/decode-worker` | Executable classic decoder worker artifact                                         |
+| `tiled-vtkjs/tiles3d/codecs/*`      | Draco and Basis JavaScript/WASM assets                                             |
 
 These subpaths isolate browser bundles. A core bundle has no format, codec or
 VTK imports; each format's neutral entry excludes VTK and the other format.

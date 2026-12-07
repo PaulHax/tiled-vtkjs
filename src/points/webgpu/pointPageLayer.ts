@@ -64,7 +64,8 @@ export const createPointPageLayer = (options: Options) => {
   const prefix = "points:" + nextLayer++ + ":";
   let next = 0;
   let storage:
-    ReturnType<typeof vtkWebGPUPointPageStorage.newInstance> | undefined;
+    | ReturnType<typeof vtkWebGPUPointPageStorage.newInstance>
+    | undefined;
   let maxPages = 0;
   const records = new Map<PointPageTile, Resident>();
   const waiting = new Map<PointPageTile, number>();
