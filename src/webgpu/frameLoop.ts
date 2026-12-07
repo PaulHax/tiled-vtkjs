@@ -129,7 +129,7 @@ export const createFrameLoop = (options: FrameLoopOptions): FrameLoop => {
       ticks,
       renderedFrames,
       inFlightSkips,
-      running: handle !== 0,
+      running: waitingForDevice || handle !== 0,
     }),
     dispose() {
       disposed = true;

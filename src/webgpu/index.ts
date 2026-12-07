@@ -1,6 +1,7 @@
 export {
   createSceneHost,
   type FrameReport,
+  type GpuTelemetry,
   type SceneHost,
   type SceneHostOptions,
 } from "./sceneHost";
@@ -76,3 +77,10 @@ export {
 } from "../core/webMercator";
 
 export type { SurfaceFootprint } from "../core/surfaceClipping";
+
+export {
+  createFrameLoop,
+  type FrameLoop,
+  type FrameLoopOptions,
+  type RenderTick,
+} from "./frameLoop";

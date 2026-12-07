@@ -92,10 +92,11 @@ const installSampler = () => {
       camZ: cam[2],
     };
   };
-  const origRender = host.renderFrame;
-  host.renderFrame = async () => {
+  const origRender = host.render;
+  host.render = (tick) => {
     const start = epoch();
-    const report = await origRender();
+    const report = origRender(tick);
+    if (!report) return report;
     F.push({
       t: start,
       end: epoch(),
@@ -462,10 +463,11 @@ try {
       const p = globalThis.__probe;
       const host = p.map.host;
       const D = (globalThis.__drawStats = []);
-      const inner = host.renderFrame;
-      host.renderFrame = async () => {
+      const inner = host.render;
+      host.render = (tick) => {
         const before = { ...C };
-        const report = await inner();
+        const report = inner(tick);
+        if (!report) return report;
         const delta = {};
         for (const k in C) delta[k] = C[k] - before[k];
         D.push(delta);

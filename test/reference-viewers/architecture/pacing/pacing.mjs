@@ -73,21 +73,6 @@ const installSampler = () => {
       cam: p.renderer.getActiveCamera().getPosition(),
     };
   };
-  const origRF = host.renderFrame;
-  host.renderFrame = async () => {
-    const raf = document.timeline.currentTime;
-    const t = performance.now();
-    const r = await origRF();
-    F.push({
-      raf: performance.timeOrigin + raf,
-      t: performance.timeOrigin + t,
-      cpu: r.cpuPrepareMs + r.cpuSubmitMs,
-      wait: r.queueWaitMs,
-      up: r.uploadsPending,
-      mode: "serial",
-    });
-    return r;
-  };
   const origR = host.render;
   host.render = (tick) => {
     const t = performance.now();

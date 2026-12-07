@@ -1,4 +1,5 @@
 import {
+  createFrameLoop,
   createSceneFrame,
   createSceneHost,
   createSurfaceLayer,
@@ -187,73 +188,51 @@ export const createExplorerBasemap = async (
   >();
   const frames = new Set<(camera: SceneCamera, report: FrameReport) => void>();
   let paintCount = 0;
-  let scheduled = 0;
-  let drawing: Promise<void> | undefined;
-  let needsPaint = false;
   let interacting = false;
-  let disposed = false;
   let lastFrame = 0;
   let rendererName = "WebGPU";
-  const requestPaint = () => {
-    if (disposed || drawing || scheduled || (!needsPaint && !interacting))
-      return;
-    scheduled = requestAnimationFrame(() => {
-      scheduled = 0;
-      if (!needsPaint) {
-        // A camera update can arrive later in this refresh during an active gesture.
-        requestPaint();
-        return;
-      }
-      needsPaint = false;
-      const camera = navigation.camera();
-      host.setCamera(camera);
-      drawing = host
-        .renderFrame()
-        .then((report) => {
-          if (disposed) return;
-          paintCount = report.frame;
-          for (const listener of frames) listener(camera, report);
-          lastFrame =
-            report.cpuPrepareMs + report.cpuSubmitMs + report.queueWaitMs;
-          rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
-            .filter(Boolean)
-            .join(" · ");
-          if (basemapEnabled && toggle.checked && georeferenced) {
-            const { rasterLayers: layers } = member.drawSet();
-            status.setAttribute(
-              "aria-busy",
-              String(
-                member.governorInputs().work.operations > 0 ||
-                  report.uploadsPending,
-              ),
-            );
-            const label = layers?.some((images) => images.length)
-              ? ""
-              : "Loading basemap";
-            if (status.value !== label) status.value = label;
-          }
-          needsPaint ||= report.uploadsPending;
-        }, onError)
-        .finally(() => {
-          drawing = undefined;
-          requestPaint();
-        });
-    });
-  };
-  const scheduleRender = () => {
-    needsPaint = true;
-    requestPaint();
-  };
+  const scheduleRender = () => loop.invalidate();
   const host = createSceneHost({
     container,
     memory,
     scheduleRender,
     maxUploadBytesPerInteractionFrame: 256 * 1024,
     onFrameCadence: (timestamp, intervalMs) => {
-      if (!disposed)
-        for (const listener of presentation) listener(timestamp, intervalMs);
+      for (const listener of presentation) listener(timestamp, intervalMs);
     },
     translucency: "source-over",
+  });
+  let frameCamera: SceneCamera;
+  const loop = createFrameLoop({
+    host,
+    keepAlive: () => interacting,
+    beforeRender() {
+      frameCamera = navigation.camera();
+      host.setCamera(frameCamera);
+    },
+    afterRender(report) {
+      paintCount = report.frame;
+      for (const listener of frames) listener(frameCamera, report);
+      lastFrame = report.cpuPrepareMs + report.cpuSubmitMs;
+      rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
+        .filter(Boolean)
+        .join(" · ");
+      if (basemapEnabled && toggle.checked && georeferenced) {
+        const { rasterLayers: layers } = member.drawSet();
+        status.setAttribute(
+          "aria-busy",
+          String(
+            member.governorInputs().work.operations > 0 ||
+              report.uploadsPending,
+          ),
+        );
+        const label = layers?.some((images) => images.length)
+          ? ""
+          : "Loading basemap";
+        if (status.value !== label) status.value = label;
+      }
+    },
+    onError,
   });
   const capacity = 128;
   const segments = 32;
@@ -459,11 +438,12 @@ export const createExplorerBasemap = async (
       };
     },
     paintCount: () => paintCount,
+    frameLoopStats: loop.stats,
     scheduleRender,
     onPresentation: (
       listener: (timestamp: number, intervalMs: number | null) => void,
     ) => presentation.add(listener),
-    renderPending: () => drawing !== undefined || scheduled !== 0,
+    renderPending: () => loop.stats().running,
     lastFrameMs: () => lastFrame,
     diagnostics: () => ({
       residentBytes: layer.residentBytes(),
@@ -474,12 +454,10 @@ export const createExplorerBasemap = async (
     frameVisible,
     setRegion,
     dispose() {
-      disposed = true;
-      cancelAnimationFrame(scheduled);
+      loop.dispose();
       resize.disconnect();
       navigation.setEnabled(false);
-      if (drawing) void drawing.finally(() => host.dispose());
-      else host.dispose();
+      host.dispose();
     },
   };
 };
