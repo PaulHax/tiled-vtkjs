@@ -11,7 +11,7 @@ import {
   DEFAULT_SEGMENTS,
   describeFlatPatch,
   exaggerateHeight,
-  tessellatePatch,
+  samplePatchHeights,
   patchSampleHeight,
   type HeightExaggeration,
   type SurfacePatch,
@@ -185,39 +185,38 @@ export const createTerrainSurfaceSource = (
     finestError *
     2 ** Math.max(0, maxZoom - tile.z) *
     Math.max(1, source.exaggeration?.scale ?? 1);
-  const patchFor = (tile: TileId, dem: ElevationTile | undefined) =>
-    tessellatePatch(frame, tile, {
-      segments,
-      dataError: dataError(tile),
-      exaggeration: source.exaggeration,
-      horizonMinimumHeight: minimum,
-      height(longitude, latitude) {
-        const local = source.sampleOverlay?.(longitude, latitude);
-        if (local?.weight === 1) return local.height;
-        const raw = dem && sampleElevation(dem, longitude, latitude);
-        if (raw === undefined) return local?.height;
-        const offset =
-          source.reference.kind === "orthometric"
-            ? source.reference.geoidOffset(longitude, latitude)
-            : 0;
-        if (offset === undefined) return local?.height;
-        const base = raw + offset;
-        return local ? base + local.weight * (local.height - base) : base;
-      },
-    });
+  const optionsFor = (tile: TileId, dem: ElevationTile) => ({
+    segments,
+    dataError: dataError(tile),
+    exaggeration: source.exaggeration,
+    horizonMinimumHeight: minimum,
+    height(longitude: number, latitude: number) {
+      const local = source.sampleOverlay?.(longitude, latitude);
+      if (local?.weight === 1) return local.height;
+      const raw = sampleElevation(dem, longitude, latitude);
+      if (raw === undefined) return local?.height;
+      const offset =
+        source.reference.kind === "orthometric"
+          ? source.reference.geoidOffset(longitude, latitude)
+          : 0;
+      if (offset === undefined) return local?.height;
+      const base = raw + offset;
+      return local ? base + local.weight * (local.height - base) : base;
+    },
+  });
   return {
-    upsample(tile, ancestor) {
+    async upsample(tile, ancestor, preparation, signal) {
       const count = 2 ** ancestor.tile.z;
       const west = ancestor.tile.x / count;
       const east = (ancestor.tile.x + 1) / count;
       const north = ancestor.tile.y / count;
       const south = (ancestor.tile.y + 1) / count;
-      const patch = tessellatePatch(frame, tile, {
+      const { height, ...geometry } = {
         segments: ancestor.segments,
         dataError: ancestor.errors.data,
         exaggeration: ancestor.exaggeration,
         horizonMinimumHeight: minimum,
-        height(longitude, latitude) {
+        height(longitude: number, latitude: number) {
           const overlay = source.sampleOverlay?.(longitude, latitude);
           if (overlay?.weight === 1) return overlay.height;
           // A descendant includes its ancestor's shared boundary despite projection roundoff.
@@ -231,7 +230,17 @@ export const createTerrainSurfaceSource = (
           );
           return patchSampleHeight(ancestor, x, y) ?? overlay?.height;
         },
-      });
+      };
+      const heights = samplePatchHeights(tile, ancestor.segments, height);
+      const patch = await preparation.patch(
+        {
+          frame,
+          tile,
+          options: geometry,
+          heights,
+        },
+        signal,
+      );
       return {
         ...patch,
         elevationAncestor: ancestor.elevationAncestor ?? ancestor.tile,
@@ -272,7 +281,7 @@ export const createTerrainSurfaceSource = (
       metadata.set(key, description, 256);
       return description;
     },
-    request(tile): LoadStage<SurfacePatch> {
+    request(tile, preparation): LoadStage<SurfacePatch> {
       const url = rasterTileUrl(source, tile);
       return {
         lane: "network",
@@ -289,15 +298,24 @@ export const createTerrainSurfaceSource = (
             next: {
               lane: "decode",
               async run(signal) {
-                const elevation = await decodeElevationTile(
-                  body,
-                  tile,
-                  size,
-                  source.encoding,
-                  source.noDataAlpha,
+                const elevation = await preparation.elevation(
+                  {
+                    blob: body,
+                    tile,
+                    size,
+                    encoding: source.encoding,
+                    noDataAlpha: source.noDataAlpha,
+                  },
+                  signal,
                 );
-                signal.throwIfAborted();
-                return { value: patchFor(tile, elevation) };
+                const { height, ...geometry } = optionsFor(tile, elevation);
+                const heights = samplePatchHeights(tile, segments, height);
+                return {
+                  value: await preparation.patch(
+                    { frame, tile, options: geometry, heights },
+                    signal,
+                  ),
+                };
               },
             },
           };

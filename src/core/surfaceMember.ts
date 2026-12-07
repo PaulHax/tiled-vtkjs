@@ -1,6 +1,5 @@
 import { boxOccludee } from "./horizon";
 import {
-  decodeRasterImage,
   rasterTileUrl,
   type RasterImage,
   type RasterSource,
@@ -28,18 +27,30 @@ import {
 import {
   DEFAULT_SEGMENTS,
   describeFlatPatch,
-  tessellatePatch,
+  samplePatchHeights,
   type PatchOptions,
   type SurfacePatch,
 } from "./surfacePatch";
+import {
+  createSurfacePreparation,
+  type SurfacePreparation,
+} from "./surfacePreparation";
 import { TileResponseError } from "./tileResponse";
 import { tileKey, tileParent, type TileId } from "./webMercator";
 
 export type SurfaceGeometrySource = {
   readonly maxZoom?: number;
   describe(tile: TileId): SurfaceNode;
-  upsample?(tile: TileId, ancestor: SurfacePatch): SurfacePatch;
-  request(tile: TileId): LoadStage<SurfacePatch>;
+  upsample?(
+    tile: TileId,
+    ancestor: SurfacePatch,
+    preparation: SurfacePreparation,
+    signal: AbortSignal,
+  ): Promise<SurfacePatch>;
+  request(
+    tile: TileId,
+    preparation: SurfacePreparation,
+  ): LoadStage<SurfacePatch>;
 };
 
 export type SurfaceMemberOptions = {
@@ -103,6 +114,7 @@ export const createSurfaceMember = (
 ): SurfaceMember => {
   const { resources } = context;
   const source = options.source;
+  const preparation = createSurfacePreparation();
   const maxData =
     options.maximumDataZoom ?? source?.maxZoom ?? options.maximumZoom ?? 22;
   const rasterSources = [...(options.rasterLayers ?? [])];
@@ -128,17 +140,35 @@ export const createSurfaceMember = (
     byteLength: patchBytes,
     stage(key): LoadStage<SurfacePatch> {
       const tile = parseTileKey(key);
-      if (source && tile.z <= maxData) return source.request(tile);
+      if (source && tile.z <= maxData) return source.request(tile, preparation);
       return {
         lane: "decode",
-        run() {
+        async run(signal) {
           if (source?.upsample) {
             const ancestor = geometry.get(tileKey(keyAtZoom(tile, maxData)));
             if (!ancestor) throw new Error("Elevation ancestor is unavailable");
-            return { value: source.upsample(tile, ancestor) };
+            return {
+              value: await source.upsample(tile, ancestor, preparation, signal),
+            };
           }
+          const { height, ...geometryOptions } = options.geometry ?? {};
+          const heights =
+            height &&
+            samplePatchHeights(
+              tile,
+              geometryOptions.segments ?? DEFAULT_SEGMENTS,
+              height,
+            );
           return {
-            value: tessellatePatch(options.frame, tile, options.geometry),
+            value: await preparation.patch(
+              {
+                frame: options.frame,
+                tile,
+                options: geometryOptions,
+                heights,
+              },
+              signal,
+            ),
           };
         },
       };
@@ -164,13 +194,15 @@ export const createSurfaceMember = (
               next: {
                 lane: "decode",
                 async run(signal) {
-                  const value = await decodeRasterImage(
-                    blob,
-                    tile,
-                    source.tileSize,
-                    source.noDataRgb,
+                  const value = await preparation.raster(
+                    {
+                      blob,
+                      tile,
+                      size: source.tileSize,
+                      noDataRgb: source.noDataRgb,
+                    },
+                    signal,
                   );
-                  signal.throwIfAborted();
                   return { value };
                 },
               },
@@ -368,6 +400,7 @@ export const createSurfaceMember = (
     dispose() {
       disposed = true;
       geometry.dispose();
+      preparation.dispose();
       for (const { current } of overlays) current.dispose();
       selection = empty;
     },

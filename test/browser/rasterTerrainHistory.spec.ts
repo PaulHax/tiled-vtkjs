@@ -18,6 +18,7 @@ beforeAll(async () => {
   directory = await mkdtemp(resolve(tmpdir(), "raster-terrain-history-"));
   await build({
     configFile: false,
+    base: "./",
     logLevel: "silent",
     build: {
       outDir: directory,

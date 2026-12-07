@@ -135,6 +135,21 @@ const patchErrors = (data: number, sag: number, halfExtent: number) => {
   };
 };
 
+/** Snapshot application-owned height callbacks before preparing a mesh in a worker. */
+export const samplePatchHeights = (
+  tile: TileId,
+  segments: number,
+  height: HeightSampler,
+) => {
+  const { latitudes, longitudeAt } = patchGrid(tile, segments);
+  const values = new Float64Array((segments + 1) ** 2);
+  let index = 0;
+  for (const latitude of latitudes)
+    for (let i = 0; i <= segments; i += 1)
+      values[index++] = height(longitudeAt(i), latitude) ?? NaN;
+  return values;
+};
+
 export const tessellatePatch = (
   frame: SceneFrame,
   tile: TileId,
