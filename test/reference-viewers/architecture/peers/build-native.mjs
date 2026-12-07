@@ -93,6 +93,16 @@ const plugin = {
 
 await build({
   configFile: join(root, "examples/vtk/vite.config.ts"),
+  ...(diagnoseUploads
+    ? {
+        resolve: {
+          alias: {
+            "tiled-vtkjs/scene": join(root, "src/scene/index.ts"),
+            "tiled-vtkjs/webgpu": join(root, "src/webgpu/index.ts"),
+          },
+        },
+      }
+    : {}),
   build: { outDir, emptyOutDir: true, sourcemap: false },
   logLevel: "warn",
   plugins: [plugin],

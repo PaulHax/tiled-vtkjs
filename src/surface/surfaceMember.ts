@@ -286,6 +286,7 @@ export const createSurfaceMember = (
     return envelopes.get(patch) ?? undefined;
   };
   const finerCoverage = new Set<string>();
+  let targetRasterReady = true;
   const rasterReplacementReady = (tile: TileId) =>
     rasterSources.every((source, index) => {
       const raster = keyAtZoom(tile, source.maxZoom);
@@ -321,13 +322,14 @@ export const createSurfaceMember = (
           ),
         };
       }),
+    onVisibleLeaf: ({ tile }) => {
+      targetRasterReady &&= rasterReplacementReady(tile);
+    },
     contentState: ({ tile }) => {
       const key = tileKey(tile);
       if (!readyPatch(key)) return geometry.state(key);
-      // A coarser patch can replace detail once its overlays are available.
-      return finerCoverage.has(key) && !rasterReplacementReady(tile)
-        ? "loading"
-        : "ready";
+      // A zoom-out cut replaces presented detail only when its imagery is ready.
+      return finerCoverage.has(key) && !targetRasterReady ? "loading" : "ready";
     },
     heights: source ? elevationEnvelope : undefined,
   });
@@ -429,6 +431,7 @@ export const createSurfaceMember = (
             finerCoverage.add(tileKey(parent));
         }
       }
+      targetRasterReady = true;
       const updated = cut.update(camera, resources.frame);
       const engine = cut.engine;
       const wanted = new Map<string, TileDemand>();

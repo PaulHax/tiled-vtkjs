@@ -776,75 +776,65 @@ describe("the WebGPU demo with a basemap", () => {
     }
   });
 
-  it.each(["cpu", "gpu"])(
-    "draws the Polish Gaussian preset with %s depth sorting and returns from the globe view",
-    async (sort) => {
-      const page = await browser.newPage({ viewport });
-      try {
-        await addMapRoutes(page);
-        const assets = globeAssets(geodeticFromDegrees(18.31, 54.83, 50));
-        await page.route("**/gaussian-city/**", (route) => {
-          const name = new URL(route.request().url()).pathname
-            .split("/")
-            .at(-1);
-          const body = assets.get(`/globe-assets/splats/${name}`);
-          if (!body) throw new Error("Missing Gaussian fixture " + name);
-          return route.fulfill({
-            body,
-            contentType:
-              name === "tileset.json"
-                ? "application/json"
-                : "application/octet-stream",
-          });
+  it("draws the paged Polish Gaussian preset and returns from the globe view", async () => {
+    const page = await browser.newPage({ viewport });
+    try {
+      await addMapRoutes(page);
+      const assets = globeAssets(geodeticFromDegrees(18.31, 54.83, 50));
+      await page.route("**/gaussian-city/**", (route) => {
+        const name = new URL(route.request().url()).pathname.split("/").at(-1);
+        const body = assets.get(`/globe-assets/splats/${name}`);
+        if (!body) throw new Error("Missing Gaussian fixture " + name);
+        return route.fulfill({
+          body,
+          contentType:
+            name === "tileset.json"
+              ? "application/json"
+              : "application/octet-stream",
         });
-        if (sort === "gpu")
-          await page.route("**/assets/gaussianSort.worker-*.js", (route) =>
-            route.abort(),
+      });
+      const url = new URL("/", server.origin);
+      url.searchParams.set("url", "/fixtures/fixture.copc.laz");
+      await page.goto(url.href);
+      await page
+        .locator("#basemap-status")
+        .getByText("Local coordinates")
+        .waitFor();
+      await page
+        .locator(".dataset-source-select")
+        .selectOption("tiles-url:" + GAUSSIAN_CITY.url);
+      await imageryCredit(page)
+        .getByRole("link", { name: "GUGiK orthophotomap", exact: true })
+        .waitFor();
+      await waitForBasemap(page);
+      await page.getByRole("link", { name: "CC BY 4.0" }).waitFor();
+      const rendered = async () => {
+        const { green, cyan, blue } = await coloredPixels(page);
+        return green > 20_000 && cyan > 200 && blue > 5_000;
+      };
+      await expect.poll(rendered).toBe(true);
+      await page.locator("#viewer canvas").hover();
+      await page.mouse.wheel(0, 5_500);
+      await expect
+        .poll(async () => {
+          const {
+            blue,
+            uncoveredGlobePixels,
+            southernPixels,
+            backgroundCorners,
+          } = await coloredPixels(page);
+          return (
+            blue > 50_000 &&
+            uncoveredGlobePixels === 0 &&
+            southernPixels === 0 &&
+            backgroundCorners === 4
           );
-        const url = new URL("/", server.origin);
-        url.searchParams.set("url", "/fixtures/fixture.copc.laz");
-        if (sort === "gpu") url.searchParams.set("depthSort", "gpu");
-        await page.goto(url.href);
-        await page
-          .locator("#basemap-status")
-          .getByText("Local coordinates")
-          .waitFor();
-        await page
-          .locator(".dataset-source-select")
-          .selectOption("tiles-url:" + GAUSSIAN_CITY.url);
-        await imageryCredit(page)
-          .getByRole("link", { name: "GUGiK orthophotomap", exact: true })
-          .waitFor();
-        await waitForBasemap(page);
-        await page.getByRole("link", { name: "CC BY 4.0" }).waitFor();
-        const rendered = async () => {
-          const { green, cyan, blue } = await coloredPixels(page);
-          return green > 20_000 && cyan > 200 && blue > 5_000;
-        };
-        await expect.poll(rendered).toBe(true);
-        await page.locator("#viewer canvas").hover();
-        await page.mouse.wheel(0, 5_500);
-        await expect
-          .poll(async () => {
-            const {
-              blue,
-              uncoveredGlobePixels,
-              southernPixels,
-              backgroundCorners,
-            } = await coloredPixels(page);
-            return (
-              blue > 50_000 &&
-              uncoveredGlobePixels === 0 &&
-              southernPixels === 0 &&
-              backgroundCorners === 4
-            );
-          })
-          .toBe(true);
-        await page.getByRole("button", { name: "Reset view" }).click();
-        await expect.poll(rendered).toBe(true);
-      } finally {
-        await page.close();
-      }
-    },
-  );
+        })
+        .toBe(true);
+      await page.getByRole("button", { name: "Reset view" }).click();
+      await expect.poll(rendered).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
 });

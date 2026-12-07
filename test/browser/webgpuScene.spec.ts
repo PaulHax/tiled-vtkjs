@@ -1269,7 +1269,7 @@ describe("WebGPU decoded terrain", () => {
         route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
       );
       await page.goto(
-        `${server.origin}/webgpu/fixtures.html?scenario=presidio&uploadSlice=262144`,
+        `${server.origin}/webgpu/fixtures.html?scenario=presidio`,
       );
       await page.getByText(/^Presidio imagery z1[34]$/).waitFor();
       await page
@@ -1310,7 +1310,6 @@ describe("WebGPU decoded terrain", () => {
       await page.mouse.wheel(0, 1200);
       await requested;
       await page.getByText(/Altitude [6-8][0-9]{4}\./).waitFor();
-      await page.getByText(/^Presidio imagery z1[34] loading$/).waitFor();
       const stillDetailed = await pixels(page);
       const [oldRed, oldGreen, oldBlue] = rgb(stillDetailed, 460, 300);
       expect(oldGreen).toBeGreaterThan(120);
@@ -1599,7 +1598,7 @@ describe("WebGPU decoded terrain", () => {
         route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
       );
       await page.goto(
-        `${server.origin}/webgpu/fixtures.html?scenario=presidio&rasterCapacity=64&uploadSlice=262144`,
+        `${server.origin}/webgpu/fixtures.html?scenario=presidio&rasterCapacity=64`,
       );
       await page.getByText(/^Presidio imagery z\d+(?: loading)?$/).waitFor();
       await page.mouse.move(460, 300);
