@@ -1,4 +1,8 @@
-import { packMeshPages, MESH_VERTEX_STRIDE } from "../meshPageData";
+import {
+  meshTexturePreparationBytes,
+  packMeshPages,
+  MESH_VERTEX_STRIDE,
+} from "../meshPageData";
 import { packSplatPages, relightSplatPages } from "../splatPageData";
 import type { DecodedGaussianPrimitive, DecodedTileContent } from "./types";
 import { decodeTileContent } from "./decoder";
@@ -155,13 +159,15 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
             0,
           );
           if (bytes) {
-            await reserveMemory?.(bytes);
+            const textureBytes = meshTexturePreparationBytes(meshes);
+            await reserveMemory?.(bytes + textureBytes);
             result.meshPages = packMeshPages(
               meshes,
               result.origin,
               message.request.prepareMeshPages,
             );
             result.byteEstimate.geometry += bytes;
+            result.byteEstimate.textures += textureBytes;
           }
         }
         scope.postMessage(

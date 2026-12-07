@@ -30,7 +30,9 @@ const ecefPlacement = [
 ];
 const params = new URL(location.href).searchParams;
 const tuned = params.get("splatQuality") === "compact";
-const maximumSplats = 2_000_000;
+const maximumSplats = Number(params.get("splats") ?? 2_000_000);
+if (!Number.isSafeInteger(maximumSplats) || maximumSplats <= 0)
+  throw new RangeError("The benchmark splat budget must be a positive integer");
 const maximumSse = Number(params.get("sse") ?? 16);
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const errors: string[] = [];

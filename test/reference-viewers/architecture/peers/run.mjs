@@ -255,29 +255,42 @@ const installCommon = () => {
     }).observe({ type: "longtask", buffered: false });
   } catch {}
   globalThis.__drive = (trackJson, useInteraction) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const tr = JSON.parse(trackJson);
       const log = [];
+      const watchdog = setTimeout(
+        () =>
+          reject(
+            new Error("The camera route stopped producing animation frames"),
+          ),
+        tr.duration + 45_000,
+      );
       let t0 = null;
       let kind = "hold";
       const step = (ts) => {
-        const now = performance.timeOrigin + ts;
-        if (t0 === null) t0 = now;
-        const t = now - t0;
-        const at = globalThis.__track.poseAt(tr, Math.min(t, tr.duration));
-        if (useInteraction && at.kind !== kind) {
-          window.bench.interaction?.(at.kind === "gesture");
-          kind = at.kind;
+        try {
+          const now = performance.timeOrigin + ts;
+          if (t0 === null) t0 = now;
+          const t = now - t0;
+          const at = globalThis.__track.poseAt(tr, Math.min(t, tr.duration));
+          if (useInteraction && at.kind !== kind) {
+            window.bench.interaction?.(at.kind === "gesture");
+            kind = at.kind;
+          }
+          window.bench.setPose(at.pose);
+          log.push([now, t]);
+          if (t >= tr.duration) {
+            if (useInteraction && kind === "gesture")
+              window.bench.interaction?.(false);
+            clearTimeout(watchdog);
+            resolve({ t0, log });
+            return;
+          }
+          requestAnimationFrame(step);
+        } catch (error) {
+          clearTimeout(watchdog);
+          reject(error);
         }
-        window.bench.setPose(at.pose);
-        log.push([now, t]);
-        if (t >= tr.duration) {
-          if (useInteraction && kind === "gesture")
-            window.bench.interaction?.(false);
-          resolve({ t0, log });
-          return;
-        }
-        requestAnimationFrame(step);
       };
       requestAnimationFrame(step);
     });
