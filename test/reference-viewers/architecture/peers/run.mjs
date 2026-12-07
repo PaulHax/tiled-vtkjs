@@ -13,6 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
+import sharp from "sharp";
 import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
 import { createBenchServer, listen } from "./server.mjs";
 import { makeTrack, makeRecordedTrack } from "./track.mjs";
@@ -141,14 +142,13 @@ const installNative = (options) => {
   setInterval(() => {
     try {
       const d = m.host.diagnostics();
-      const g = d.governor;
       const ds = P.datasets()[0];
       const st = ds?.stats?.();
       telemetry.push([
         epoch(),
-        g.viewQualityFraction,
-        g.regime,
-        g.activity.workPending ? 1 : 0,
+        d.motion.moving ? "moving" : "idle",
+        d.workPending ? 1 : 0,
+        m.diagnostics().drawnPatches,
         st?.effectiveScreenSpaceErrorPx ?? null,
         st?.renderer?.drawnTiles ?? null,
         P.gaussian?.stats?.(P.renderer)?.displayedSplats ?? null,
@@ -199,8 +199,11 @@ const installNative = (options) => {
       };
     },
     idle() {
-      const g = m.host.diagnostics().governor;
-      return !m.renderPending() && !g.activity.workPending && P.loading() === 0;
+      return (
+        !m.renderPending() &&
+        !m.host.diagnostics().workPending &&
+        P.loading() === 0
+      );
     },
     gpuInfo() {
       const i = m.host.device()?.adapterInfo;
@@ -216,8 +219,9 @@ const installNative = (options) => {
         : null;
     },
     interaction(on) {
-      if (on) b.navigation.beginInteraction();
-      else b.navigation.endInteraction();
+      if (on) m.host.beginInteraction();
+      else m.host.endInteraction();
+      m.scheduleRender();
     },
     enableInput(on) {
       b.navigation.setEnabled(on);
@@ -449,7 +453,6 @@ async function settleShot(page, cdp, maxMs = 30_000) {
   let prev = null,
     stable = 0,
     shot = null;
-  const sharp = require("sharp");
   const grey = async (buf) =>
     new Uint8Array(
       await sharp(buf).greyscale().resize(320, 180).raw().toBuffer(),

@@ -1,3 +1,5 @@
+import { packSplatPages } from "../splatPageData";
+import type { DecodedGaussianPrimitive } from "./types";
 import { decodeTileContent } from "./decoder";
 import {
   TileDecodeError,
@@ -112,8 +114,22 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           });
         }
       : undefined;
-    void decodeTileContent(message.request, { reserveMemory }).then(
-      (result) => {
+    void decodeTileContent(message.request, { reserveMemory })
+      .then(async (result) => {
+        const prepare = message.request.prepareSplatPages;
+        if (prepare) {
+          const splats = result.primitives.filter(
+            (primitive): primitive is DecodedGaussianPrimitive =>
+              primitive.kind === "gaussian",
+          );
+          const bytes = splats.reduce(
+            (total, primitive) => total + (primitive.positions.length / 3) * 64,
+            0,
+          );
+          if (bytes) await reserveMemory?.(bytes);
+          result.splatPages = packSplatPages(splats, prepare);
+          result.byteEstimate.geometry += bytes;
+        }
         scope.postMessage(
           {
             kind: "complete",
@@ -122,8 +138,9 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           },
           buildTransferList(result),
         );
-      },
-      (error: unknown) => scope.postMessage(errorMessage(message, error)),
-    );
+      })
+      .catch((error: unknown) =>
+        scope.postMessage(errorMessage(message, error)),
+      );
   };
 };

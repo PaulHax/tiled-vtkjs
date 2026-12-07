@@ -59,5 +59,11 @@ export const buildTransferList = (
 ): ArrayBuffer[] => {
   const { geometry, textures } = collectContentBuffers(content.primitives);
   // A buffer shared by both buckets must still be transferred exactly once.
-  return [...new Set([...geometry, ...textures])];
+  return [
+    ...new Set([
+      ...geometry,
+      ...textures,
+      ...(content.splatPages?.pages.map(({ tuples }) => tuples.buffer) ?? []),
+    ]),
+  ];
 };
