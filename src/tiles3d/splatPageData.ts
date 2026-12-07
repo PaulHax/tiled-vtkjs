@@ -1,4 +1,4 @@
-import type { Vec3 } from "../core/geometry";
+import type { Bounds, Vec3 } from "../core/geometry";
 import type { DecodedGaussianPrimitive } from "./decode/types";
 import {
   createGaussianShapeWriter,
@@ -22,6 +22,7 @@ export type SplatColorUpdate = {
 export type SplatTilePages = {
   readonly id: string;
   readonly depth: number;
+  readonly bounds: Bounds;
   readonly appearance: {
     readonly eye: Vec3;
     readonly sources: readonly SplatLightingSource[];
@@ -42,6 +43,8 @@ export const packSplatPages = (
 ): SplatTilePages => {
   const pages: SplatTilePages["pages"][number][] = [];
   const sources: SplatLightingSource[] = [];
+  const min: [number, number, number] = [Infinity, Infinity, Infinity];
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   for (const primitive of primitives) {
     if (primitive.harmonicDegree)
       sources.push({ firstPage: pages.length, primitive });
@@ -77,9 +80,14 @@ export const packSplatPages = (
         const x = primitive.positions[p]! - x0;
         const y = primitive.positions[p + 1]! - y0;
         const z = primitive.positions[p + 2]! - z0;
-        for (let axis = 0; axis < 3; axis += 1)
-          tuples[at + axis] =
+        for (let axis = 0; axis < 3; axis += 1) {
+          const offset =
             matrix[axis]! * x + matrix[axis + 4]! * y + matrix[axis + 8]! * z;
+          tuples[at + axis] = offset;
+          const coordinate = origin[axis]! + tuples[at + axis]!;
+          min[axis] = Math.min(min[axis]!, coordinate);
+          max[axis] = Math.max(max[axis]!, coordinate);
+        }
         writeShape(splat, index);
         for (let axis = 0; axis < 3; axis += 1)
           tuples[at + 4 + axis] = scales[index * 3 + axis]!;
@@ -91,7 +99,13 @@ export const packSplatPages = (
       pages.push({ origin, tuples });
     }
   }
-  return { id, depth, pages, appearance: { eye, sources } };
+  return {
+    id,
+    depth,
+    bounds: { min, max },
+    pages,
+    appearance: { eye, sources },
+  };
 };
 
 export const relightSplatPages = (
