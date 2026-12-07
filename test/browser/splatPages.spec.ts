@@ -89,6 +89,33 @@ it("keeps visible splats through page growth, removal and device recreation", as
         await page.getByRole("button", { name: "Recreate device" }).click();
         await expectColors([16, 20, 28, 20, 205, 40]);
         expect(failures).toEqual([]);
+        await page.addInitScript(() => {
+          const createBuffer = GPUDevice.prototype.createBuffer;
+          GPUDevice.prototype.createBuffer = function (descriptor) {
+            if (descriptor.label === "gaussianKeysA") {
+              const { dataset } = document.body;
+              dataset.sortAllocations = String(
+                Number(dataset.sortAllocations ?? 0) + 1,
+              );
+            }
+            return createBuffer.call(this, descriptor);
+          };
+        });
+        await page.goto(server.origin + "/fixture/index.html?sort=scratch");
+        await output
+          .filter({ hasText: /^\d+,\d+,\d+ \/ \d+,\d+,\d+$/ })
+          .waitFor();
+        const [childFrame, parentFrame] = (await output.textContent())!
+          .split(" / ")
+          .map((sample) => sample.split(",").map(Number));
+        expect(childFrame![1]).toBeGreaterThan(200);
+        expect(parentFrame![0]).toBeGreaterThan(200);
+        expect(
+          Number(
+            await page.locator("body").getAttribute("data-sort-allocations"),
+          ),
+        ).toBe(2);
+
         const box = (x: number, width: number) => ({
           box: [x, 0, 0, width, 0, 0, 0, 0.3, 0, 0, 0, 0.3],
         });
@@ -132,6 +159,28 @@ it("keeps visible splats through page growth, removal and device recreation", as
               },
             }),
           );
+        await page.addInitScript(() => {
+          const send = Worker.prototype.postMessage;
+          Worker.prototype.postMessage = function (message: unknown, options?) {
+            if (
+              message &&
+              typeof message === "object" &&
+              "request" in message
+            ) {
+              const request = message.request;
+              if (
+                request &&
+                typeof request === "object" &&
+                "prepareTileset" in request &&
+                "contentUrl" in request &&
+                typeof request.contentUrl === "string" &&
+                request.contentUrl.endsWith("/pyramid/tileset.json")
+              )
+                document.body.dataset.manifestWorker = "true";
+            }
+            return Reflect.apply(send, this, [message, options]);
+          };
+        });
         await page.route("**/pyramid/tileset.json", (route) =>
           route.fulfill({
             json: {
@@ -167,6 +216,9 @@ it("keeps visible splats through page growth, removal and device recreation", as
             page.goto(server.origin + "/fixture/index.html?tileset=/pyramid"),
           ]);
           await expectColors([210, 30, 20, 210, 30, 20]);
+          expect(
+            await page.locator("body").getAttribute("data-manifest-worker"),
+          ).toBe("true");
           releaseRight();
           await page.waitForFunction(() => {
             const v = document

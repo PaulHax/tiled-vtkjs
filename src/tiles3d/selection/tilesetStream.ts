@@ -19,6 +19,7 @@ import { createTileData, type TileDemand } from "../../core/stream/tileData";
 import type {
   DecodeTileRequest,
   DecodeWorkerPoolHandle,
+  PreparedTileset,
   TextureCapabilities,
 } from "../decode/types";
 import {
@@ -29,7 +30,6 @@ import {
 import type { MeshTilePages } from "../meshPageData";
 import { parseSubtree, type ParsedSubtree } from "../subtree";
 import {
-  parseTileset,
   type GeometricErrorScale,
   type TilesetContentFetch,
   type TilesetFetch,
@@ -105,6 +105,7 @@ export const createTilesetStream = (
   const readSubtree = options.fetchSubtree ?? globalThis.fetch;
   const buildTree = createTilesetTreeBuilder();
   let scene: TilesetSource | undefined;
+  let placed: PreparedTileset["placed"];
   let tree: TilesetTree | undefined;
   let unknownSubtrees: ReadonlyMap<
     string,
@@ -142,6 +143,7 @@ export const createTilesetStream = (
     tree = buildTree({
       keyPrefix: selection.prefix,
       root: hierarchy?.root ?? root,
+      placed,
       modelMatrix: options.tilesetToScene,
       geometricErrorScale: options.geometricErrorScale,
       count: (tile) => counts.get(selection.prefix + tile.id) ?? 0,
@@ -326,7 +328,7 @@ export const createTilesetStream = (
       };
     },
   });
-  const source = loadStages<TilesetSource>(
+  const source = loadStages<PreparedTileset>(
     resources.requests,
     {
       lane: "network",
@@ -338,13 +340,47 @@ export const createTilesetStream = (
         );
         if (!response.ok)
           throw new TileResponseError("3D tileset", response.status);
-        const document = await readTileTransport(manifest, () =>
-          response.json(),
+        const body = await readTileTransport(manifest, async () =>
+          response.arrayBuffer
+            ? { content: await response.arrayBuffer() }
+            : { content: new ArrayBuffer(0), document: await response.json() },
         );
         return {
           next: {
             lane: "decode",
-            run: () => ({ value: parseTileset(document, endpoint) }),
+            canStart: () => options.workers.hasCapacity?.() ?? true,
+            async run(decodeSignal) {
+              const placement = Array.from(
+                options.tilesetToScene,
+              ) as DecodeTileRequest["tilesetToScene"];
+              const job = options.workers.decode({
+                content: body.content,
+                contentUrl: manifest,
+                revision: options.revision,
+                accumulatedTransform: placement,
+                tilesetToScene: placement,
+                textureCapabilities: {
+                  capabilityKey: "webgpu-rgba",
+                  compressedFormats: [],
+                },
+                prepareTileset: {
+                  endpoint,
+                  document: body.document,
+                  geometricErrorScale: options.geometricErrorScale ?? "maximum",
+                },
+              });
+              decodeSignal.addEventListener("abort", job.cancel, {
+                once: true,
+              });
+              try {
+                const { tileset } = await job.promise;
+                if (!tileset)
+                  throw new Error("The worker did not prepare the tileset");
+                return { value: tileset };
+              } finally {
+                decodeSignal.removeEventListener("abort", job.cancel);
+              }
+            },
           },
         };
       },
@@ -352,9 +388,10 @@ export const createTilesetStream = (
     () => 2,
   );
   void source.result.then(
-    (value) => {
+    ({ source, placed: placement }) => {
       if (disposed) return;
-      scene = value;
+      scene = source;
+      placed = placement;
       sourcePending = false;
       rebuild();
     },

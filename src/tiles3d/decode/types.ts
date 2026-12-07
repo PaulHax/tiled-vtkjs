@@ -1,4 +1,6 @@
 import type { MeshTilePages } from "../meshPageData";
+import type { PlacedTileset } from "../selection/tilesetTree";
+import type { GeometricErrorScale, TilesetSource } from "../tilesetSource";
 import type { Mat4 } from "../../core/mat4";
 import type { MemoryWork } from "../../core/memoryResources";
 import type { Vec3 } from "../../core/geometry";
@@ -194,7 +196,13 @@ export type DecodedGaussianPrimitive = {
 
 export type DecodedPrimitive = DecodedMeshPrimitive | DecodedGaussianPrimitive;
 
+export type PreparedTileset = {
+  readonly source: TilesetSource;
+  readonly placed?: PlacedTileset;
+};
+
 export type DecodedTileContent = {
+  tileset?: PreparedTileset;
   meshPages?: MeshTilePages;
   splatPages?: SplatTilePages;
   splatColors?: readonly SplatColorUpdate[];
@@ -230,6 +238,11 @@ export type BasisTargetTimingStats = {
 };
 
 export type DecodeTileRequest = {
+  prepareTileset?: {
+    readonly endpoint: string;
+    readonly document?: unknown;
+    readonly geometricErrorScale: GeometricErrorScale;
+  };
   prepareMeshPages?: { readonly id: string; readonly depth: number };
   prepareSplatPages?: SplatPagePreparation;
   relightSplatPages?: {

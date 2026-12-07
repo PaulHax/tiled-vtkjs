@@ -3441,6 +3441,51 @@ describe("WebGPU surface coverage", () => {
 });
 
 describe("WebGPU scene depth", () => {
+  it("reapplies the framebuffer pixel budget after a larger viewport", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      deviceScaleFactor: 3,
+    });
+    try {
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=0&geometryZoom=1",
+      );
+      await page.locator("body[data-frame]").waitFor();
+      const canvas = page.locator("#viewer canvas");
+      const dimensions = () =>
+        canvas.evaluate((element) => {
+          const { width, height } = element as HTMLCanvasElement;
+          return { width, height };
+        });
+      const small = await dimensions();
+      expect(small.width).toBe(VIEWPORT[0] * 2);
+      const viewer = page.locator("#viewer");
+      await page.setViewportSize({ width: 2000, height: 1300 });
+      await viewer.evaluate((element) => {
+        (element as HTMLElement).style.width = "2000px";
+        (element as HTMLElement).style.height = "1300px";
+      });
+      await page
+        .locator('#viewer canvas:not([width="' + small.width + '"])')
+        .waitFor();
+      const large = await dimensions();
+      expect(large.width).toBeGreaterThan(2000);
+      expect(large.width * large.height).toBeLessThanOrEqual(8_300_000);
+      await page.setViewportSize({ width: VIEWPORT[0], height: VIEWPORT[1] });
+      await viewer.evaluate((element) => {
+        (element as HTMLElement).style.removeProperty("width");
+        (element as HTMLElement).style.removeProperty("height");
+      });
+      await page
+        .locator('#viewer canvas[width="' + small.width + '"]')
+        .waitFor();
+      expect(await dimensions()).toEqual(small);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("keeps a surface 1 m above another in front of it from 10 km", async () => {
     const page = await open("scenario=depth");
     try {
