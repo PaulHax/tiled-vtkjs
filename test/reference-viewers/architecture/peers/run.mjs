@@ -195,6 +195,14 @@ const installNative = (options) => {
     setSceneCamera(camera) {
       b.navigation.setCamera(camera);
     },
+    pointsSettled() {
+      const points = window.bench.points();
+      return (
+        points.count > 0 &&
+        points.members.every(({ loadPending }) => loadPending === 0) &&
+        !m.host.resources.uploads.pending
+      );
+    },
     points() {
       const members = P.datasets()
         .filter(({ kind }) => kind === "points")
@@ -734,15 +742,15 @@ for (const viewer of viewers)
             (camera) => window.bench.setSceneCamera(camera),
             anchor,
           );
-          await waitIdle(v.page);
+          await v.page.waitForFunction(() => window.bench.pointsSettled());
           for (const index of order) {
-            await v.page.evaluate(
-              (camera) => window.bench.setSceneCamera(camera),
-              orbit[index],
-            );
-            const settledMs = await waitIdle(v.page);
-            if (settledMs === null)
-              throw new Error("Point pose did not settle");
+            const start = Date.now();
+            await v.page.evaluate(async (camera) => {
+              window.bench.setSceneCamera(camera);
+              await new Promise((resolve) => requestAnimationFrame(resolve));
+            }, orbit[index]);
+            await v.page.waitForFunction(() => window.bench.pointsSettled());
+            const settledMs = Date.now() - start;
             const observed = await v.page.evaluate(async () => {
               const baseline = window.bench.points();
               const stationary = [];
