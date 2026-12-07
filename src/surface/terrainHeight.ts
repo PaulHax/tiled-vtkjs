@@ -87,11 +87,42 @@ export const decodeElevationTile = async (
   return { tile, size, heights };
 };
 
+type ElevationEdges = {
+  readonly serial: number;
+  readonly size: number;
+  readonly bytes: number;
+  sample(column: number, row: number): number;
+};
+
+const elevationEdges = (
+  { size, heights }: ElevationTile,
+  serial: number,
+): ElevationEdges => {
+  const edges = new Float32Array(4 * size);
+  for (let i = 0; i < size; i += 1) {
+    edges[i] = heights[i]!;
+    edges[size + i] = heights[(size - 1) * size + i]!;
+    edges[2 * size + i] = heights[i * size]!;
+    edges[3 * size + i] = heights[i * size + size - 1]!;
+  }
+  return {
+    serial,
+    size,
+    bytes: edges.byteLength,
+    sample(column, row) {
+      if (row === 0) return edges[column]!;
+      if (row === size - 1) return edges[size + column]!;
+      if (column === 0) return edges[2 * size + row]!;
+      return edges[3 * size + row]!;
+    },
+  };
+};
+
 export const sampleElevation = (
   tile: ElevationTile,
   longitude: number,
   latitude: number,
-  neighbor?: (tile: TileId) => ElevationTile | undefined,
+  neighbor?: (tile: TileId) => ElevationTile | ElevationEdges | undefined,
 ): number | undefined => {
   const { size, tile: id } = tile;
   const world = 2 ** id.z;
@@ -115,8 +146,13 @@ export const sampleElevation = (
             y: neighborY,
           })
         : undefined;
-    if (adjacent?.size === size)
-      return adjacent.heights[(row - dy * size) * size + column - dx * size]!;
+    if (adjacent?.size === size) {
+      const col = column - dx * size;
+      const line = row - dy * size;
+      return "heights" in adjacent
+        ? adjacent.heights[line * size + col]!
+        : adjacent.sample(col, line);
+    }
     const clampedX = Math.max(0, Math.min(size - 1, column));
     const clampedY = Math.max(0, Math.min(size - 1, row));
     return tile.heights[clampedY * size + clampedX]!;
@@ -191,7 +227,11 @@ export const createTerrainSurfaceSource = (
     finestError *
     2 ** Math.max(0, maxZoom - tile.z) *
     Math.max(1, source.exaggeration?.scale ?? 1);
-  const optionsFor = (tile: TileId, dem: ElevationTile) => ({
+  const optionsFor = (
+    tile: TileId,
+    dem: ElevationTile,
+    neighbor: (tile: TileId) => ElevationTile | ElevationEdges | undefined,
+  ) => ({
     segments,
     dataError: dataError(tile),
     exaggeration: source.exaggeration,
@@ -199,7 +239,7 @@ export const createTerrainSurfaceSource = (
     height(longitude: number, latitude: number) {
       const local = source.sampleOverlay?.(longitude, latitude);
       if (local?.weight === 1) return local.height;
-      const raw = sampleElevation(dem, longitude, latitude);
+      const raw = sampleElevation(dem, longitude, latitude, neighbor);
       if (raw === undefined) return local?.height;
       const offset =
         source.reference.kind === "orthometric"
@@ -210,6 +250,61 @@ export const createTerrainSurfaceSource = (
       return local ? base + local.weight * (local.height - base) : base;
     },
   });
+  type PatchElevation = {
+    readonly serial: number;
+    readonly dem: ElevationTile;
+    readonly adjacent: ReadonlyMap<string, ElevationEdges>;
+  };
+  const samples = new WeakMap<SurfacePatch, PatchElevation>();
+  let nextSerial = 0;
+  const neighbors = (
+    tile: TileId,
+    lookup: ((tile: TileId) => SurfacePatch | undefined) | undefined,
+    previous: ReadonlyMap<string, ElevationEdges>,
+  ): ReadonlyMap<string, ElevationEdges> => {
+    if (!lookup) return previous;
+    const world = 2 ** tile.z;
+    let updated: Map<string, ElevationEdges> | undefined;
+    for (let dy = -1; dy <= 1; dy += 1) {
+      const y = tile.y + dy;
+      if (y < 0 || y >= world) continue;
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const x = (tile.x + dx + world) % world;
+        if (x === tile.x && y === tile.y) continue;
+        const neighbor = { z: tile.z, x, y };
+        const patch = lookup(neighbor);
+        const elevation = patch && samples.get(patch);
+        if (!elevation) continue;
+        const key = tileKey(neighbor);
+        if ((updated ?? previous).get(key)?.serial === elevation.serial)
+          continue;
+        updated ??= new Map(previous);
+        updated.set(key, elevationEdges(elevation.dem, elevation.serial));
+      }
+    }
+    return updated ?? previous;
+  };
+  const prepare = async (
+    tile: TileId,
+    elevation: PatchElevation,
+    preparation: Parameters<SurfaceGeometrySource["request"]>[1],
+    signal: AbortSignal,
+  ) => {
+    const id = tileKey(tile);
+    const { dem, adjacent } = elevation;
+    const { height, ...geometry } = optionsFor(tile, dem, (neighbor) => {
+      const key = tileKey(neighbor);
+      return key === id ? dem : adjacent.get(key);
+    });
+    const heights = samplePatchHeights(tile, segments, height);
+    const patch = await preparation.patch(
+      { frame, tile, options: geometry, heights },
+      signal,
+    );
+    samples.set(patch, elevation);
+    return patch;
+  };
+
   return {
     async upsample(tile, ancestor, preparation, signal) {
       const count = 2 ** ancestor.tile.z;
@@ -320,7 +415,33 @@ export const createTerrainSurfaceSource = (
       if (!envelope) metadata.set(key, description, 256);
       return description;
     },
-    request(tile, preparation): LoadStage<SurfacePatch> {
+    extraBytes(patch) {
+      const elevation = samples.get(patch);
+      if (!elevation) return 0;
+      let bytes = elevation.dem.heights.byteLength;
+      for (const edge of elevation.adjacent.values()) bytes += edge.bytes;
+      return bytes;
+    },
+    refresh(patch, preparation, lookup) {
+      const elevation = samples.get(patch);
+      if (!elevation) return;
+      const adjacent = neighbors(patch.tile, lookup, elevation.adjacent);
+      if (adjacent === elevation.adjacent) return;
+      return {
+        lane: "decode",
+        async run(signal) {
+          return {
+            value: await prepare(
+              patch.tile,
+              { ...elevation, adjacent },
+              preparation,
+              signal,
+            ),
+          };
+        },
+      };
+    },
+    request(tile, preparation, lookup): LoadStage<SurfacePatch> {
       const url = rasterTileUrl(source, tile);
       return {
         lane: "network",
@@ -349,11 +470,15 @@ export const createTerrainSurfaceSource = (
                   },
                   signal,
                 );
-                const { height, ...geometry } = optionsFor(tile, elevation);
-                const heights = samplePatchHeights(tile, segments, height);
                 return {
-                  value: await preparation.patch(
-                    { frame, tile, options: geometry, heights },
+                  value: await prepare(
+                    tile,
+                    {
+                      serial: nextSerial++,
+                      dem: elevation,
+                      adjacent: neighbors(tile, lookup, new Map()),
+                    },
+                    preparation,
                     signal,
                   ),
                 };

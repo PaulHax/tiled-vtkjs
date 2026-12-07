@@ -39,7 +39,7 @@ afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-it("renders a returning tile from the response delivered while its decoder was busy", async () => {
+const observe = async (slabs = false) => {
   const browser = await browserFor(
     process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
       ? "headless-gpu"
@@ -49,7 +49,9 @@ it("renders a returning tile from the response delivered while its decoder was b
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   try {
-    await page.goto(new URL("/fixture/index.html", server.origin).href);
+    const url = new URL("/fixture/index.html", server.origin);
+    if (slabs) url.searchParams.set("slabs", "");
+    await page.goto(url.href);
     const output = page.locator("output[data-ready=true]");
     await output.waitFor({ state: "attached" }).catch(async (cause) => {
       const phase = await page.locator("output").getAttribute("data-phase");
@@ -58,11 +60,21 @@ it("renders a returning tile from the response delivered while its decoder was b
         { cause },
       );
     });
-    expect(JSON.parse((await output.textContent())!)).toEqual({
-      deliveries: 1,
-      visible: true,
-    });
+    return JSON.parse((await output.textContent())!);
   } finally {
     await page.close();
   }
+};
+
+it("renders a returning tile from the response delivered while its decoder was busy", async () => {
+  expect(await observe()).toEqual({ deliveries: 1, visible: true });
+});
+
+it("returns unused mesh backing slabs after tile eviction while the scene stays mounted", async () => {
+  const { before, evicted, released } = await observe(true);
+  expect(before.visible).toBe(true);
+  expect(before.managed).toBeGreaterThan(0);
+  expect(before.slabs).toBeGreaterThan(before.managed);
+  expect(evicted).toEqual({ visible: false, managed: 0, slabs: 0 });
+  expect(released).toBe(0);
 });
