@@ -5,8 +5,8 @@ import type { Plane } from "../../src/core/sceneCamera";
 import {
   prepareSelectionCamera,
   type PreparedSelectionCamera,
-  type SelectionCamera,
 } from "../../src/core/selectionCamera";
+import type { SceneCamera } from "../../src/core/sceneCamera";
 import {
   IDENTITY,
   multiply,
@@ -32,12 +32,7 @@ import type {
 
 type ContentQueueEntrySnapshot = TileContentRequest & {
   readonly status:
-    | "queued"
-    | "fetching"
-    | "retrying"
-    | "ready"
-    | "blocked"
-    | "failed";
+    "queued" | "fetching" | "retrying" | "ready" | "blocked" | "failed";
   readonly attempt: number;
 };
 
@@ -50,11 +45,7 @@ export type SubtreeHierarchyState = {
 };
 
 export type TileReadiness =
-  | "unloaded"
-  | "loading"
-  | "decoded"
-  | "submitted"
-  | "failed";
+  "unloaded" | "loading" | "decoded" | "submitted" | "failed";
 
 export type PresentedTileCoverage = {
   readonly held: ReadonlySet<string>;
@@ -63,7 +54,7 @@ export type PresentedTileCoverage = {
 
 export type TilesetTraversalOptions = {
   readonly root: TilesetTile;
-  readonly camera: SelectionCamera;
+  readonly camera: SceneCamera;
   /** The finest threshold configured for this member. */
   readonly maximumScreenSpaceErrorPx: number;
   /** Caller-owned anchor × tileset-to-scene transform. */

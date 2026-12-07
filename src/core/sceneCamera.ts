@@ -1,4 +1,6 @@
-import type { Vec3 } from "./geometry";
+import type { Bounds, Vec3 } from "./geometry";
+import { transformPoint, type Mat16 } from "./mat4";
+import { finitePositive } from "./numeric";
 
 /**
  * A camera in the scene frame. The eye is kept in doubles and is
@@ -146,6 +148,24 @@ export const lookAt = (
   };
 };
 
+export const usableSceneCamera = (camera: SceneCamera): boolean => {
+  const {
+    fx,
+    fy,
+    cx,
+    cy,
+    viewport: [x, y, width, height],
+  } = camera.projection;
+  return (
+    [fx, fy, width, height, camera.near].every(finitePositive) &&
+    [x, y, cx, cy, ...camera.eye, ...camera.forward, ...camera.up].every(
+      Number.isFinite,
+    ) &&
+    (camera.far === undefined ||
+      (Number.isFinite(camera.far) && camera.far > camera.near))
+  );
+};
+
 export const cameraRight = (camera: SceneCamera): Vec3 =>
   cross(camera.forward, camera.up);
 
@@ -259,6 +279,35 @@ export const projectToCssPx = (
     left + cx + (fx * dot(v, cameraRight(camera))) / perspectiveDepth,
     top + cy - (fy * dot(v, camera.up)) / perspectiveDepth,
   ];
+};
+
+/** Conservative screen bounds, or null when a corner is behind the eye. */
+export const projectedBoundsCssPx = (
+  camera: SceneCamera,
+  bounds: Bounds,
+  matrix?: Mat16,
+): ImageViewport | null => {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const x of [bounds.min[0], bounds.max[0]]) {
+    for (const y of [bounds.min[1], bounds.max[1]]) {
+      for (const z of [bounds.min[2], bounds.max[2]]) {
+        const point: Vec3 = [x, y, z];
+        const p = projectToCssPx(
+          camera,
+          matrix ? transformPoint(matrix, point) : point,
+        );
+        if (!p || !p.every(Number.isFinite)) return null;
+        minX = Math.min(minX, p[0]);
+        minY = Math.min(minY, p[1]);
+        maxX = Math.max(maxX, p[0]);
+        maxY = Math.max(maxY, p[1]);
+      }
+    }
+  }
+  return [minX, minY, maxX - minX, maxY - minY];
 };
 
 /** Screen-space size in CSS pixels of a world-space error at a distance. */

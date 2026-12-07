@@ -33,8 +33,8 @@ import {
   prepareSelectionCamera,
   sameSelectionCamera,
   type PreparedSelectionCamera,
-  type SelectionCamera,
 } from "../selectionCamera";
+import type { SceneCamera } from "../sceneCamera";
 import { volumeDistance, volumeInFrustum, type TileVolume } from "./tileVolume";
 
 export type Refine = "replace" | "add";
@@ -158,7 +158,7 @@ export type SelectionEngine = {
    * Run a pass if the camera changed or `invalidate` was called since the
    * last one. Returns whether a pass ran.
    */
-  update(camera: SelectionCamera, frame: number): boolean;
+  update(camera: SceneCamera, frame: number): boolean;
   /** A node's content state or the tree changed. */
   invalidate(): void;
   setTrees(trees: readonly StreamTree[]): void;
@@ -280,7 +280,7 @@ export const createSelectionEngine = (
   const states = new Map<string, State>();
   let pass = 0;
   let dirty = true;
-  let lastCamera: SelectionCamera | null = null;
+  let lastCamera: SceneCamera | null = null;
   let view: PreparedSelectionCamera;
   let position: readonly [number, number, number] = [0, 0, 0];
 
