@@ -1,6 +1,6 @@
 import type { MeshTilePages } from "../meshPageData";
 import type { PlacedTileset } from "../selection/tilesetTree";
-import type { GeometricErrorScale, TilesetSource } from "../tilesetSource";
+import type { GeometricErrorScale } from "../tilesetSource";
 import type { Mat4 } from "../../core/mat4";
 import type { MemoryWork } from "../../core/memoryResources";
 import type { Vec3 } from "../../core/geometry";
@@ -197,7 +197,7 @@ export type DecodedGaussianPrimitive = {
 export type DecodedPrimitive = DecodedMeshPrimitive | DecodedGaussianPrimitive;
 
 export type PreparedTileset = {
-  readonly source: TilesetSource;
+  readonly tree: string;
   readonly placed?: PlacedTileset;
 };
 

@@ -227,7 +227,12 @@ host.addMember(member, layer, ({ wanted, displayed }) => {
   const cut: string[] = [];
   for (let i = 0; i < member.engine.used.size; i += 1) {
     const entry = member.engine.used.get(i);
-    if (entry.inFrustum && entry.leaf && entry.node.hasContent)
+    if (
+      entry.inFrustum &&
+      entry.leaf &&
+      entry.node.hasContent &&
+      member.engine.isUsed(entry.key)
+    )
       cut.push(entry.key.slice(entry.key.indexOf("\x00") + 1));
   }
   desired.push({
