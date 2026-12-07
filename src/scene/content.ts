@@ -40,6 +40,7 @@ export type MountedContent<Value> = StreamedWorkRegistration & {
   readonly engine?: SelectionEngine;
   readonly attributions?: () => readonly Attribution[];
   readonly setPointBudget?: (points: number) => void;
+  readonly resetCameraHistory?: () => void;
 };
 
 export type SceneContentContext = {
@@ -169,6 +170,7 @@ export const globe = ({
       ...registration,
       surface: layer,
       engine: member.engine,
+      resetCameraHistory: member.resetCameraHistory,
       value: {
         member,
         layer,
@@ -299,8 +301,7 @@ export const tileset3d = ({
 });
 
 export type CopcPointCloudOptions = (
-  | { readonly url: string | Blob }
-  | { readonly source: TileSource }
+  { readonly url: string | Blob } | { readonly source: TileSource }
 ) & {
   readonly errorTarget?: number;
   readonly placement?: { readonly crs: "EPSG:28992" | "EPSG:4978" } | Mat16;
