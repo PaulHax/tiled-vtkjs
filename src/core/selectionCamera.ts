@@ -119,6 +119,8 @@ export const prepareSelectionCamera = (
     cy,
   } = camera.projection;
   const center = rayThroughCssPixel(camera, left + width / 2, top + height / 2);
+  const [dx, dy, dz] = center.direction;
+  const [ox, oy, oz] = center.origin;
   const right = cameraRight(camera);
   const centerPlane = (axis: Vec3, slope: number): Plane => {
     const normal = axis.map(
@@ -136,10 +138,9 @@ export const prepareSelectionCamera = (
     screenSpaceError: (length, distance) =>
       projectedErrorCssPx(camera, length, distance),
     centerRayOffset(point) {
-      const x = point[0] - center.origin[0];
-      const y = point[1] - center.origin[1];
-      const z = point[2] - center.origin[2];
-      const [dx, dy, dz] = center.direction;
+      const x = point[0] - ox;
+      const y = point[1] - oy;
+      const z = point[2] - oz;
       const cross = Math.hypot(
         y * dz - z * dy,
         z * dx - x * dz,

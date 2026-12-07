@@ -4,6 +4,7 @@ import { IDENTITY } from "../mat4";
 import { lookAt, type SceneCamera } from "../sceneCamera";
 import {
   createSelectionEngine,
+  type BudgetGroup,
   type ContentState,
   type SelectionEngine,
   type StreamNode,
@@ -159,6 +160,51 @@ describe("createSelectionEngine", () => {
     }
   });
 
+  it("keeps the drawable parent when one replacement child fails permanently", () => {
+    const root = quadtree(2);
+    const engine = engineWith(
+      root,
+      (key) => (key === "root/0" ? "failed" : "ready"),
+      { progressive: true },
+    );
+    engine.update(views[1]!, 0);
+    expect(keys(engine.displayed)).toEqual(["root"]);
+    expect(keys(engine.wanted)).toEqual([]);
+  });
+
+  it("draws an ancestor while a lazily expanded subtree is unresolved", () => {
+    const full = quadtree(2);
+    const root = { ...full, children: null };
+    let children: typeof full.children = null;
+    let expansions = 0;
+    const engine = engineWith(root, () => "ready", {
+      trees: [
+        {
+          root,
+          expand(node) {
+            expansions += 1;
+            return node === root ? children : node.children;
+          },
+        },
+      ],
+    });
+    engine.update(views[1]!, 0);
+    expect(keys(engine.displayed)).toEqual(["root"]);
+    expect(keys(engine.pendingChildren)).toEqual(["root"]);
+    expect(expansions).toBe(1);
+    children = full.children;
+    engine.invalidate();
+    engine.update(views[1]!, 1);
+    expect(keys(engine.displayed)).toEqual([
+      "root/0",
+      "root/1",
+      "root/2",
+      "root/3",
+    ]);
+    expect(keys(engine.pendingChildren)).toEqual([]);
+    expect(expansions).toBe(2);
+  });
+
   it("keeps loaded children when an unloaded sibling becomes visible", () => {
     const tree = quadtree(2);
     const ready = new Set(["root", "root/0", "root/1", "root/2", "root/3"]);
@@ -295,5 +341,32 @@ describe("createSelectionEngine", () => {
     expect(total).toBeGreaterThan(30_000);
     expect(perTree.a).toBeGreaterThan(0);
     expect(perTree.b).toBeGreaterThan(0);
+  });
+  it("spends a count across trees in one group and leaves a separate group independent", () => {
+    const shared: BudgetGroup = { maxCount: 4000 };
+    const independent: BudgetGroup = { maxCount: 4000 };
+    const withPrefix = (node: StreamNode, prefix: string): StreamNode => ({
+      ...node,
+      key: prefix + node.key,
+      children:
+        node.children?.map((child) => withPrefix(child, prefix)) ?? null,
+    });
+    const trees = [
+      { root: withPrefix(quadtree(2), "near:"), budgetGroup: shared },
+      { root: withPrefix(quadtree(2), "far:"), budgetGroup: shared },
+      { root: withPrefix(quadtree(2), "separate:"), budgetGroup: independent },
+    ];
+    const engine = createSelectionEngine({
+      trees,
+      errorTargetPx: 1,
+      contentState: () => "ready",
+    });
+    engine.update(views[1]!, 0);
+    const cut = keys(engine.displayed);
+    expect(cut.filter((key) => !key.startsWith("separate:"))).toEqual([
+      "far:root",
+      "near:root",
+    ]);
+    expect(cut.filter((key) => key.startsWith("separate:"))).toHaveLength(4);
   });
 });
