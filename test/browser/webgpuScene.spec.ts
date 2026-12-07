@@ -59,13 +59,17 @@ const WEBGPU_ARGS = [
 let browser: Browser;
 let closeBrowser: (() => Promise<void>) | undefined;
 let server: StaticServer;
+let responseStatus: Parameters<typeof startStaticServer>[4];
 const requireHardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
 
 beforeAll(async () => {
-  server = await startStaticServer({
-    "/fixtures": FIXTURES,
-    "/": EXAMPLE_DIST,
-  });
+  server = await startStaticServer(
+    { "/fixtures": FIXTURES, "/": EXAMPLE_DIST },
+    {},
+    undefined,
+    undefined,
+    (path, headers) => responseStatus?.(path, headers),
+  );
   if (requireHardware) {
     const { launchHeadlessGpu } =
       await import("../reference-viewers/headless-gpu.mjs");
@@ -788,23 +792,17 @@ describe("WebGPU streamed points", () => {
     }
     let affected: string | undefined;
     let attempts = 0;
-    const fixture = await startStaticServer(
-      { "/fixtures": FIXTURES, "/": EXAMPLE_DIST },
-      {},
-      undefined,
-      undefined,
-      (path, headers) => {
-        const range = headers.range;
-        if (
-          path !== "/fixtures/multipage.copc.laz" ||
-          !range ||
-          !ranges.has(range)
-        )
-          return;
-        affected ??= range;
-        if (affected === range && ++attempts <= 3) return 503;
-      },
-    );
+    responseStatus = (path, headers) => {
+      const range = headers.range;
+      if (
+        path !== "/fixtures/multipage.copc.laz" ||
+        !range ||
+        !ranges.has(range)
+      )
+        return;
+      affected ??= range;
+      if (affected === range && ++attempts <= 3) return 503;
+    };
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
@@ -817,10 +815,12 @@ describe("WebGPU streamed points", () => {
           response.request().headers().range === affected &&
           response.status() === 206,
       );
-      await page.goto(
-        fixture.origin + "/webgpu/fixtures.html?scenario=points&format=copc",
-      );
-      await Promise.race([recovery, error.waitFor()]);
+      await Promise.all([
+        Promise.race([recovery, error.waitFor()]),
+        page.goto(
+          server.origin + "/webgpu/fixtures.html?scenario=points&format=copc",
+        ),
+      ]);
       await ready.or(error).first().waitFor();
       const shown = await error.isVisible();
       expect(shown, shown ? ((await error.textContent()) ?? "") : "").toBe(
@@ -833,7 +833,7 @@ describe("WebGPU streamed points", () => {
       expect(await page.locator("#hit").textContent()).toMatch(/^Point /);
     } finally {
       await page.close();
-      await fixture.close();
+      responseStatus = undefined;
     }
   });
 
