@@ -11,7 +11,8 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const [worktree, outDirArg] = process.argv.slice(2);
+const [worktree, outDirArg, mode] = process.argv.slice(2);
+const diagnoseUploads = mode === "--diagnose-uploads";
 if (!worktree || !outDirArg)
   throw new Error("usage: build-native.mjs <worktree> <outDir>");
 const root = resolve(worktree);
@@ -60,6 +61,31 @@ const plugin = {
         "bench-export",
       );
       next = replace(next, '"https://', '"/p/https/', "proxy-sources");
+    }
+    if (diagnoseUploads) {
+      if (id.endsWith("/src/core/stream/uploadQueue.ts")) {
+        next = replace(
+          next,
+          "  const queued = new Set<UploadJob>();",
+          `  const queued = new Set<UploadJob>();
+  (globalThis as any).__pendingUploads = () => {
+    const kinds = {};
+    for (const job of queued) {
+      const kind = (job as any).__kind ?? "unknown";
+      kinds[kind] = (kinds[kind] ?? 0) + 1;
+    }
+    return kinds;
+  };`,
+          "pending-upload-probe",
+        );
+      }
+      if (next.includes("resources.uploads.enqueue({")) {
+        const kind = id.split("/").at(-1)?.replace(".ts", "");
+        next = next.replaceAll(
+          "resources.uploads.enqueue({",
+          `resources.uploads.enqueue({ __kind: "${kind}",`,
+        );
+      }
     }
     return next === source ? undefined : next;
   },
