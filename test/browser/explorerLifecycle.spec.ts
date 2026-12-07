@@ -251,34 +251,25 @@ for (const kind of ["tiles", "points"] as const) {
             `${server.origin}/fixture/replacement.json`,
             "Latest dataset",
           );
+        const closed = [...workers]
+          .filter((worker) => worker.url().includes("copc.worker"))
+          .map(
+            (worker) =>
+              new Promise<void>((resolve) =>
+                worker.once("close", () => resolve()),
+              ),
+          );
         held.release();
-        await expect
-          .poll(() =>
-            page.evaluate(
-              () =>
-                (
-                  globalThis as unknown as {
-                    pointCloudScene: { stats(): { loading: number } };
-                  }
-                ).pointCloudScene.stats().loading,
-            ),
-          )
-          .toBe(0);
+        await page.locator('#scene-activity[data-state="settled"]').waitFor();
+        await Promise.all(closed);
         const cards = page.locator("#dataset-list > .dataset-card");
-        await expect
-          .poll(() => cards.count())
-          .toBe(action === "remove" ? 0 : 1);
-        await expect
-          .poll(
-            () =>
-              [...workers].filter((worker) =>
-                worker.url().includes("copc.worker"),
-              ).length,
-          )
-          .toBe(0);
-        await expect
-          .poll(() => page.locator("#message").textContent())
-          .not.toContain("insertBefore");
+        expect(await cards.count()).toBe(action === "remove" ? 0 : 1);
+        expect(
+          [...workers].filter((worker) => worker.url().includes("copc.worker")),
+        ).toHaveLength(0);
+        expect(await page.locator("#message").textContent()).not.toContain(
+          "insertBefore",
+        );
         if (action === "replace")
           expect(
             await cards
