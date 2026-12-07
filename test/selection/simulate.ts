@@ -231,6 +231,18 @@ export type RunMetrics = {
   readonly rootOnlyFrames: number;
 };
 
+export type FrameTrace = {
+  readonly frame: number;
+  readonly deficit: number;
+  readonly exact: boolean;
+  readonly uncovered: number;
+  readonly held: readonly { readonly tile: string; readonly deficit: number }[];
+  readonly queued: readonly string[];
+  readonly started: readonly string[];
+  readonly completed: readonly string[];
+  readonly active: readonly { readonly tile: string; readonly done: number }[];
+};
+
 export type SimulationInput = {
   readonly tileset: SimTileset;
   readonly path: CameraPath;
@@ -243,6 +255,7 @@ export type SimulationInput = {
   readonly unwantedGraceFrames?: number;
   /** Per-frame hook, for tests that inspect the drawn set. */
   readonly onFrame?: (frame: number, drawn: ReadonlySet<string>) => void;
+  readonly trace?: (sample: FrameTrace) => void;
 };
 
 const depthOfId = (id: string) => id.split("/").length - 1;
@@ -357,6 +370,7 @@ export const simulate = (input: SimulationInput): RunMetrics => {
     // Metrics.
     const ideal = geometry.ideal[frame]!;
     const weights = geometry.weight[frame]!;
+    const held = input.trace ? new Map<string, number>() : undefined;
     let exact = true,
       bare = 0,
       deficit = 0;
@@ -370,7 +384,15 @@ export const simulate = (input: SimulationInput): RunMetrics => {
           holeEvents += 1;
           holeArea += w;
         }
-      } else deficit += w * (ratio - 1);
+      } else {
+        const contribution = w * (ratio - 1);
+        deficit += contribution;
+        if (held && contribution > 0) {
+          const ancestor = drawnAncestor(id, drawn);
+          if (ancestor)
+            held.set(ancestor, (held.get(ancestor) ?? 0) + contribution);
+        }
+      }
     }
     let regressions = 0;
     for (const id of previousDrawn) {
@@ -426,6 +448,7 @@ export const simulate = (input: SimulationInput): RunMetrics => {
       unwantedSince.delete(id);
       aborted += 1;
     }
+    const startedThisFrame = input.trace ? ([] as string[]) : undefined;
     for (const id of wanted) {
       if (inFlight.size >= network.concurrency) break;
       if (inFlight.has(id)) continue;
@@ -433,7 +456,23 @@ export const simulate = (input: SimulationInput): RunMetrics => {
       attempts.set(id, attempt);
       inFlight.set(id, frame + latencyFrames(id, attempt));
       started += 1;
+      startedThisFrame?.push(id);
       if (everLoaded.has(id)) reloads += 1;
+    }
+    if (input.trace) {
+      input.trace({
+        frame,
+        deficit,
+        exact,
+        uncovered: bare,
+        held: [...held!]
+          .map(([tile, deficit]) => ({ tile, deficit }))
+          .sort((a, b) => b.deficit - a.deficit),
+        queued: wanted.filter((id) => !inFlight.has(id)),
+        started: startedThisFrame!,
+        completed: due.map(([id]) => id),
+        active: [...inFlight].map(([tile, done]) => ({ tile, done })),
+      });
     }
   }
   const counters = algorithm.counters();

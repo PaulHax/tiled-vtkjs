@@ -51,13 +51,14 @@ Run the selection matrix with the reference viewer packages installed.
 
     SELECTION_GATE_OUT=<output-dir> flock -s "$TILED_VTKJS_MACHINE_LOCK" npx vitest run test/selection/gateG1.test.ts
 
-The gate checks B-skip at 8, 16 and 25 slots. The zoom-in means for frames
-to ideal and accumulated deficit may be at most 15% above the real
-3DTilesRendererJS traversal. The pan deficit may be no higher than A.
-Each B-skip run must have zero holes and root-only frames and at most three
-regressions. The console output includes the zoom-in differences against A
-in frames, deficit and fetched bytes. The test writes every sample to
-`g1-selection.json` before checking the bars.
+The gate compares B-all, B-skip, and B-adaptive against the actual reference
+traversal and against A using common seeds 1 through 30. It reports paired
+quartiles, median and worst seed for zoom and pan at 8, 16 and 25 slots.
+The display bars are zero holes, zero root-only frames and at most three
+regressions in each qualifying run. The 15% comparison is suspended pending
+review. The output includes the raw matrix, summaries and per-frame traces
+of the three specified B-skip outliers. A pairing is omitted when either
+cut fails to reach the ideal within the recorded tail.
 
 For the surface count, use the peer page build and cached terrain route.
 

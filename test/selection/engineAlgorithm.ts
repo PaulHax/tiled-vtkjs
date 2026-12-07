@@ -8,6 +8,10 @@ import {
   type SelectionEngine,
   type SelectedNode,
 } from "../../src/core/stream/selectionEngine";
+import {
+  requestPriorityClass,
+  type RequestSchedule,
+} from "../../src/core/stream/requestPriority";
 import { createTileCache } from "../../src/core/stream/tileCache";
 import { createTilesetTreeBuilder } from "../../src/tiles3d/selection/tilesetTree";
 import type { AlgorithmSetup, SimAlgorithm } from "./algorithm";
@@ -23,7 +27,7 @@ export type EngineAlgorithmOptions = {
    * `all`: every used level, coarse first. `skip`: the leaves plus only the
    * nearest missing level below the displayed cut.
    */
-  readonly requests?: "leaves" | "all" | "skip";
+  readonly requests?: "leaves" | RequestSchedule;
   readonly rank?: (a: SelectedNode, b: SelectedNode) => number;
   /** Frames to publish a changed displayed set; the screen shows the last. */
   readonly publishFrames?: number;
@@ -114,25 +118,24 @@ export const createEngineAlgorithm = (
     drawn: () => screen,
     requests() {
       const list = [];
+      const schedule = options.requests;
       for (let i = 0; i < engine.wanted.size; i += 1) {
         const selected = engine.wanted.get(i);
         if (cache.has(selected.key)) continue;
-        if (
-          options.requests === "skip" &&
-          !selected.leaf &&
-          selected.belowDisplayed !== 1
-        )
-          continue;
-        list.push(selected);
+        const priority =
+          schedule && schedule !== "leaves"
+            ? requestPriorityClass(selected, schedule, cache.has)
+            : 1;
+        if (priority >= 0) list.push({ selected, priority });
       }
+      const rank =
+        options.rank ??
+        (schedule && schedule !== "leaves"
+          ? compareWantedCoarseFirst
+          : compareWanted);
       return list
-        .sort(
-          options.rank ??
-            (options.requests && options.requests !== "leaves"
-              ? compareWantedCoarseFirst
-              : compareWanted),
-        )
-        .map((s) => s.key);
+        .sort((a, b) => b.priority - a.priority || rank(a.selected, b.selected))
+        .map(({ selected }) => selected.key);
     },
     counters: () => ({
       passes: engine.stats.passes,
