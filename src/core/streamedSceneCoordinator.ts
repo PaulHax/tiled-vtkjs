@@ -71,6 +71,7 @@ export type StreamedSceneCoordinator = {
     options?: StreamedMemberRegistrationOptions,
   ): StreamedMemberRegistration;
   cameraChanged(): void;
+  motion(): MotionState;
   beginInteraction(): void;
   endInteraction(): void;
   prepareFrame(
@@ -416,6 +417,7 @@ export const createStreamedSceneCoordinator = (
     },
 
     cameraChanged: motion.cameraChanged,
+    motion: motion.state,
     beginInteraction() {
       if (disposed) return;
       motion.begin();

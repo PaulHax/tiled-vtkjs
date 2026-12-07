@@ -22,6 +22,10 @@ import {
   type StreamedMemberRegistrationOptions,
   type StreamedWorkRegistration,
 } from "../core/streamedSceneCoordinator";
+import {
+  createResourcePipeline,
+  type ResourcePipeline,
+} from "../core/stream/resourcePipeline";
 import type { SubmissionScheduler } from "../core/submissionScheduler";
 import type { RenderTick } from "./frameLoop";
 
@@ -60,6 +64,7 @@ export type SceneHost = {
   readonly renderer: ReturnType<typeof vtkRenderer.newInstance>;
   readonly submissions: SubmissionScheduler;
   readonly memory: MemoryPool;
+  readonly resources: ResourcePipeline;
   device(): GPUDevice | null;
   webGpuDevice(): vtkWebGPUDevice | null;
   memberContext(): StreamedMemberContext;
@@ -142,6 +147,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     options.memory ??
     createMemoryPool({ totalBytes: options.deviceProfile?.cacheBytes });
   const scheduleRender = options.scheduleRender ?? (() => {});
+  const resources = createResourcePipeline(
+    memory.stats().totalBytes,
+    scheduleRender,
+    navigator.hardwareConcurrency || 4,
+  );
   const coordinator = createStreamedSceneCoordinator({
     memory,
     scheduleRender,
@@ -162,6 +172,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const setBudgets = (next: DeviceBudgets) => {
     profile = next;
     memory.configure({ totalBytes: next.cacheBytes });
+    resources.cache.setMaxBytes(next.cacheBytes);
     scheduleRender();
   };
   const reduceBudgets = () => {
@@ -365,6 +376,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     renderer,
     submissions,
     memory,
+    resources,
     device,
     webGpuDevice,
     memberContext: () => ({
@@ -469,6 +481,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         deviceSeen = current;
       }
       frame += 1;
+      resources.beginFrame(frame);
       const dpr = pixelRatio();
       const context = {
         camera:
@@ -488,7 +501,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
           layer.prepare(context);
         }
       });
+      resources.submit(coordinator.motion().moving);
       for (const layer of layers) layer.commit(context);
+      resources.endFrame();
       applyCamera(context.camera);
       const ready = performance.now();
       renderWindow.render();
@@ -503,7 +518,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         cpuPrepareMs: ready - start,
         cpuSubmitMs: sent - ready,
         queueWaitMs: telemetry.lastCompletionMs,
-        uploadsPending: submissions.hasPending(),
+        uploadsPending:
+          submissions.hasPending() || resources.uploads.pending > 0,
         residentBytes: layers.reduce(
           (sum, layer) => sum + layer.residentBytes(),
           0,
@@ -544,6 +560,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       members.clear();
       actorMembers.clear();
       coordinator.dispose();
+      resources.dispose();
       renderWindow.delete();
       configuration.finalize();
       configuration.delete();
