@@ -65,7 +65,7 @@ async function mapLibre() {
   setWorkerUrl("/maplibre/maplibre-gl-worker.mjs");
   const map = new MLMap({
     container,
-    pixelRatio: 1,
+    pixelRatio: Number(params.get("dpr") ?? 1),
     attributionControl: false,
     centerClampedToGround: false,
     maxPitch: 85,
@@ -136,6 +136,16 @@ async function mapLibre() {
         (t, i) => t + e * east[i] + n * north[i] + u * up[i],
       );
       return { eye, target };
+    },
+    surfaceCounts() {
+      const { tileManager, meshSize } = map.terrain;
+      const renderTiles = tileManager._renderableTilesKeys.length;
+      return {
+        renderTiles,
+        imageryTiles: map.style.tileManagers.imagery.getRenderableIds().length,
+        meshSegments: meshSize,
+        pixelRatio: map.getPixelRatio(),
+      };
     },
     idle: () => map.loaded() && map.areTilesLoaded() && !map.isMoving(),
     gpuInfo: () =>

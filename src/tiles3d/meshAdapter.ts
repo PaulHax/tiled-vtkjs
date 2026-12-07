@@ -535,7 +535,7 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
           // polydata shaders do no output encoding, so requesting sRGB here
           // would decode the same texture differently depending on whether the
           // context supports compression — the same tileset visibly darker on
-          // hardware than in a software-GL run. Both paths stay linear until
+          // hardware than on a software adapter. Both paths stay linear until
           // the fork owns a real sRGB workflow end to end.
           srgb: false,
           levels: [...decoded.levels],

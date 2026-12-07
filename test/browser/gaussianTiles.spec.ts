@@ -2,12 +2,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
-import { chromium, type Browser, type Page } from "playwright";
+import type { Browser, Page } from "playwright";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { gaussianTilesFixture } from "../fixtures/gaussianTiles";
 import { DATASETS } from "../../examples/vtk/scene/gaussianDatasets";
+import { browserFor, closeBrowsers } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
 let browser: Browser;
@@ -27,11 +28,11 @@ beforeAll(async () => {
     "/fixture": directory,
     "/": resolve("examples/vtk/dist"),
   });
-  browser = await chromium.launch({ headless: true });
+  browser = await browserFor("software");
 });
 
 afterAll(async () => {
-  await browser?.close();
+  await closeBrowsers();
   await server?.close();
   if (directory) await rm(directory, { recursive: true, force: true });
 });

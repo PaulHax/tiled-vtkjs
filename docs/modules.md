@@ -100,12 +100,11 @@ The submission scheduler shares a time and byte allowance across views. CPU
 packing and dirty-range GPU transfers can run on the owning live view through
 `prepareWork(pageFrame)`. Use `prepareFrame(frameSerial, pageFrame)` immediately
 before rendering to commit staged coverage. Pass the same page frame to sibling
-coordinators that share an allowance. The VTK adapters use live OpenGL render
-windows to stage point ranges, mesh geometry, and Gaussian attribute and
-order ranges. Mesh texture payloads are prepared in scheduler jobs and
-uploaded by VTK during paint. Some allocations are indivisible, including
-texture storage allocation. Hosts without a live window resolver use each
-mapper's paint-time uploads.
+coordinators that share an allowance. Streamed vtk.js rendering uses WebGPU.
+Point and mesh adapters prepare payloads in scheduler jobs, and vtk.js uploads
+them during paint. The Gaussian adapter stages dirty ranges in WebGPU storage
+pages using the device supplied by the host. Texture storage allocation is
+indivisible.
 
 ## Memory policy
 
@@ -166,9 +165,9 @@ ownership can make the request feasible. Limit changes retry blocked work;
 intrinsically oversized work does not repeatedly decode under unchanged limits.
 Live demand and accepted coverage maintain their own references to immutable
 payloads. Evicting optional cache entries only affects later reuse. Errors retain
-their names and are delivered to `onError`. For WebGL context changes, hosts
-provide the current render window before draining staged work. Retained arrays
-remain available for reconstructing graphics resources in a new context.
+their names and are delivered to `onError`. When the host recreates its
+WebGPU device, retained arrays remain available to reconstruct graphics
+resources.
 
 These counters are accounting estimates, not total browser memory or physical
 VRAM measurements. Standard raster dimensions, accessor ranges, COPC records
@@ -226,8 +225,8 @@ references. `npm run verify:package` packs the built artifact, installs it into
 a separate consumer, checks public declarations and bundle graphs, and renders
 with the pinned VTK build in headless Chromium. The fixture exercises point
 rendering/picking, controlled mesh replacement, shared budgets/scheduling,
-actual GLB worker decoding, and disposal. It uses software WebGL for correctness;
-it is not GPU performance evidence.
+actual GLB worker decoding, and disposal. It runs headless WebGPU on a software
+adapter for correctness.
 
 The mesh reader remains limited to the [documented supported 3D Tiles
 profile](../README.md#supported-3d-tiles-profile). Scene-streaming naming does
