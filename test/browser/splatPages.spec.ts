@@ -220,6 +220,11 @@ it("keeps visible splats through page growth, removal and device recreation", as
         expect(midpoint![0]!).toBeGreaterThan(afterFade![0]! + 25);
         expect(midpoint![1]!).toBeGreaterThan(beforeFade![1]! + 25);
 
+        const interrupted = await readOverlap("interrupt");
+        expect(interrupted[0]!).toBeLessThan(25);
+        expect(interrupted[1]!).toBeGreaterThan(20);
+        expect(interrupted[2]!).toBeGreaterThan(30);
+
         const overlap = (a: boolean) =>
           Buffer.from(
             gaussianGlb({
