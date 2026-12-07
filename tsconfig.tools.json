@@ -10,5 +10,5 @@
     "allowJs": true,
     "types": ["node", "@webgpu/types"]
   },
-  "include": ["test/browser", "test/types", "scripts", "src"]
+  "include": ["test/browser", "test/selection", "test/types", "scripts", "src"]
 }
