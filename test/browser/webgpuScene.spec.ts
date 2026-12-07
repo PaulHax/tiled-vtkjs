@@ -842,63 +842,43 @@ const routeSplats = async (
 };
 
 describe("WebGPU streamed splats", () => {
-  it.each(["cpu", "gpu", "cpu fallback"])(
-    "draws and picks the last streamed page with %s depth sorting",
-    async (sort) => {
-      const page = await browser.newPage({
-        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
-      });
-      try {
-        const positions = new Float32Array(4_500 * 3);
-        for (let i = 0; i < positions.length; i += 3) positions[i + 1] = -2;
-        positions.set([3, 15, 0], positions.length - 3);
-        await routeSplats(page, "GLB", positions);
-        if (sort === "gpu") {
-          await page.route("**/assets/gaussianSort.worker-*.js", (route) =>
-            route.abort(),
-          );
-        } else if (sort === "cpu fallback") {
-          await page.addInitScript(() => {
-            const createComputePipeline =
-              GPUDevice.prototype.createComputePipeline;
-            GPUDevice.prototype.createComputePipeline = function (descriptor) {
-              if (descriptor.label?.startsWith("Gaussian sort:"))
-                throw new Error("Gaussian compute unavailable");
-              return createComputePipeline.call(this, descriptor);
-            };
-          });
-        }
-        await page.goto(
-          `${server.origin}/webgpu/fixtures.html?scenario=splats&uploadSlice=32000${sort === "cpu" ? "" : "&depthSort=gpu"}`,
+  it("draws and picks the last streamed page after a GPU sort", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const positions = new Float32Array(4_500 * 3);
+      for (let i = 0; i < positions.length; i += 3) positions[i + 1] = -2;
+      positions.set([3, 15, 0], positions.length - 3);
+      await routeSplats(page, "GLB", positions);
+      await page.goto(server.origin + "/webgpu/fixtures.html?scenario=splats");
+      const ready = page.getByText("Splats ready", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error(
+          (await error.textContent()) ?? "Splat streaming failed",
         );
-        const ready = page.getByText("Splats ready", { exact: true });
-        const error = page.getByRole("alert");
-        await ready.or(error).first().waitFor();
-        if (await error.isVisible())
-          throw new Error(
-            (await error.textContent()) ?? "Splat streaming failed",
+      await expect
+        .poll(async () => {
+          const image = await pixels(page);
+          const [red, green, blue] = rgb(image, 330, 190);
+          return (
+            red > 155 &&
+            green < 70 &&
+            blue > 75 &&
+            rgb(image, 230, 190)[0] < 135
           );
-        await expect
-          .poll(async () => {
-            const image = await pixels(page);
-            const [red, green, blue] = rgb(image, 330, 190);
-            return (
-              red > 155 &&
-              green < 70 &&
-              blue > 75 &&
-              rgb(image, 230, 190)[0] < 135
-            );
-          })
-          .toBe(true);
-        await page
-          .locator("#viewer canvas")
-          .click({ position: { x: 330, y: 190 } });
-        expect(await page.locator("#hit").textContent()).toBe("Splat 15.00 m");
-      } finally {
-        await page.close();
-      }
-    },
-  );
+        })
+        .toBe(true);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 330, y: 190 } });
+      expect(await page.locator("#hit").textContent()).toBe("Splat 15.00 m");
+    } finally {
+      await page.close();
+    }
+  });
 
   it.each(["GLB", "SPZ"] as const)(
     "loads %s Gaussian tiles and depth-tests them against terrain",
@@ -1906,6 +1886,9 @@ describe("WebGPU decoded terrain", () => {
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const ridge = await readFile(
+      join(EXAMPLE_DIST, "webgpu-fixtures/terrain/ridge.png"),
+    );
     try {
       await page.route(
         "**/webgpu-fixtures/terrain/flat.png?**",
@@ -1916,10 +1899,11 @@ describe("WebGPU decoded terrain", () => {
             (Number(q.get("x")) !== center.x || Number(q.get("y")) !== center.y)
           )
             await held;
-          const response = await route.fetch({
-            url: `${server.origin}/webgpu-fixtures/terrain/ridge.png`,
-          });
-          await route.fulfill({ response });
+          await route
+            .fulfill({ body: ridge, contentType: "image/png" })
+            .catch((error: unknown) => {
+              if (!page.isClosed()) throw error;
+            });
         },
       );
       await page.goto(
@@ -2432,6 +2416,9 @@ describe("WebGPU XYZ imagery", () => {
       expect(ancestor[2]).toBeLessThan(60);
       releaseHeld();
       await page.getByText("Imagery z1", { exact: true }).waitFor();
+      await expect
+        .poll(async () => rgb(await pixels(page), 420, 340))
+        .toEqual([20, 199, 233]);
       const detailed = await pixels(page);
       expect(attempts).toBe(2);
       expect(rgb(detailed, 420, 340)).toEqual([20, 199, 233]);
@@ -2477,7 +2464,7 @@ describe("WebGPU raster source availability", () => {
         });
       });
       await page.goto(
-        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=2&geometryZoom=0`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=2&geometryZoom=2`,
       );
       await expect
         .poll(async () => rgb(await pixels(page), 420, 340))
@@ -2684,7 +2671,9 @@ describe("WebGPU globe navigation", () => {
       const beforeWheel = await settled(page);
       await page.mouse.move(396, 278);
       await page.mouse.wheel(0, -850);
-      const beforePan = await settled(page, beforeWheel);
+      await settled(page, beforeWheel);
+      await page.locator("body[data-camera-animating=false]").waitFor();
+      const beforePan = await settled(page);
       const groundAt = (x: number) =>
         page.evaluate((px) => {
           document.querySelector("#viewer")!.dispatchEvent(
@@ -3009,57 +2998,6 @@ describe("WebGPU surface coverage", () => {
     }
   });
 
-  it.each([
-    { slots: 4, transition: 0, refines: false },
-    { slots: 5, transition: 0, refines: true },
-    { slots: 4, transition: 1, refines: true },
-  ])(
-    "shows the parent until children can replace it with $slots slots and transition allowance $transition",
-    async ({ slots, transition, refines }) => {
-      const page = await open(
-        `scenario=coverage-transition&slots=${slots}&transition=${transition}`,
-      );
-      try {
-        let frame = await settled(page);
-        for (let step = 0; step <= 4; step += 1) {
-          if (step > 0) {
-            await page.evaluate((index) => {
-              window.location.hash = `refined=1&step=${index}`;
-            }, step);
-            frame = await settled(page, frame);
-          }
-          const image = await pixels(page);
-          for (const [x, y] of [
-            [180, 100],
-            [420, 100],
-            [180, 360],
-            [420, 360],
-          ] as const) {
-            const color = rgb(image, x, y);
-            expect(isBackground(color), `frame ${step} at ${x}, ${y}`).toBe(
-              false,
-            );
-            expect(isBlue(color), `frame ${step} at ${x}, ${y}`).toBe(
-              step === 4 && refines,
-            );
-          }
-          await page
-            .locator("#viewer canvas")
-            .click({ position: { x: 420, y: 360 } });
-          expect(await page.locator("#hit").textContent()).toBe(
-            step === 4 && refines ? "Ground zoom 1" : "Ground zoom 0",
-          );
-        }
-        await page
-          .locator("#viewer canvas")
-          .click({ position: { x: 330, y: 70 } });
-        expect(await page.locator("#hit").textContent()).toBe("No ground");
-      } finally {
-        await page.close();
-      }
-    },
-  );
-
   it("keeps a calibrated overview while a surface response is held", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -3097,28 +3035,6 @@ describe("WebGPU surface coverage", () => {
       expect(await page.locator("#hit").textContent()).toBe("Ground zoom 1");
     } finally {
       releaseHeld();
-      await page.close();
-    }
-  });
-
-  it("hands shared GPU memory to a second layer and removes its draw", async () => {
-    const page = await open("scenario=shared-memory");
-    try {
-      const frame = await settled(page);
-      const [r, , b] = rgb(await pixels(page), 320, 240);
-      expect(r).toBeGreaterThan(128);
-      expect(b).toBeLessThan(100);
-      await page.evaluate(() => {
-        window.location.hash = "secondary=1";
-      });
-      const secondaryFrame = await settled(page, frame);
-      expect(isBlue(rgb(await pixels(page), 320, 240))).toBe(true);
-      await page.evaluate(() => {
-        window.location.hash = "secondary=1&remove=1";
-      });
-      await settled(page, secondaryFrame);
-      expect(rgb(await pixels(page), 320, 240)).toEqual([0, 0, 0]);
-    } finally {
       await page.close();
     }
   });

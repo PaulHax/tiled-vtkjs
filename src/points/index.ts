@@ -23,19 +23,6 @@ export {
   type PointPickResult,
 } from "./picking";
 
-export {
-  createLodController,
-  type LodController,
-  type LodControllerOptions,
-  type LodControllerStats,
-  type LodWorkInputs,
-  type LodSelectionStats,
-  type LodDrawPlanStats,
-  type TileDrawPlan,
-} from "./controller";
-
-export type { TileBatch } from "./payloadResidency";
-
 export type {
   AutoPointPresentation,
   FixedPointPresentation,
@@ -56,6 +43,5 @@ export {
 
 export {
   createCopcWorkerTileSource,
-  CopcWorkerCapacityError,
   type CopcWorkerTileSourceOptions,
 } from "./copcWorkerTileSource";

@@ -1,14 +1,17 @@
 import type { Mat16 } from "../../core/mat4";
 import { transformPoint, transformVector, IDENTITY } from "../../core/mat4";
 import type { Bounds } from "../../core/geometry";
-import type { SceneCamera } from "../../core/sceneCamera";
+import { projectedErrorCssPx, type SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
 import {
   createSelectionEngine,
   compareWantedCoarseFirst,
   type StreamNode,
 } from "../../core/stream/selectionEngine";
-import { selectionRequestRank } from "../../core/stream/requestPriority";
+import {
+  mayRequestUnderCacheLimit,
+  selectionRequestRank,
+} from "../../core/stream/requestPriority";
 import { createTileData, type TileDemand } from "../../core/stream/tileData";
 import { createTileVolume } from "../../core/stream/tileVolume";
 import type { SceneHost } from "../../webgpu/sceneHost";
@@ -35,7 +38,8 @@ type Dataset = {
   readonly id: string;
   readonly source: TileSource;
   readonly placement: Mat16;
-  readonly presentation: NormalizedPresentation;
+  presentation: NormalizedPresentation;
+  readonly errorTarget?: number;
   readonly onError?: (error: unknown) => void;
   active: boolean;
 };
@@ -191,7 +195,14 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       [...datasets.values()].flatMap((dataset) => {
         const key = namespaced(dataset.id, rootKey);
         return dataset.active && entries.has(key)
-          ? [{ root: makeNode(key), expand, budgetGroup: budget }]
+          ? [
+              {
+                root: makeNode(key),
+                expand,
+                errorTargetPx: dataset.errorTarget,
+                budgetGroup: budget,
+              },
+            ]
           : [];
       }),
     );
@@ -209,6 +220,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     resources,
     byteLength: (page) => page.nodes.length * 192,
     change: rebuild,
+    onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
       const dataset = datasetFor(key);
       const voxel = localKey(key);
@@ -231,6 +243,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     resources,
     byteLength: ({ data }) => tileBytes(data),
     change: changed,
+    onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
       const { dataset, info } = entries.get(key)!;
       return {
@@ -257,7 +270,6 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     setActive() {},
     beginInteraction() {},
     endInteraction() {},
-    applyAllocation() {},
     prepareFrame() {
       if (!camera) return;
       const updated = engine.update(camera, resources.frame);
@@ -288,7 +300,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       for (const [i, item] of ordered.entries()) {
         const tile = payloads.get(item.key);
         if (tile) waiting.push(tile);
-        else {
+        else if (mayRequestUnderCacheLimit(item, resources.saturated())) {
           const priority = selectionRequestRank(
             item,
             i,
@@ -305,21 +317,25 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const entry = engine.displayed.get(i);
         const tile = payloads.get(entry.key);
         if (!entry.inFrustum || !tile) continue;
-        const { dataset, info } = entries.get(entry.key)!;
+        const { dataset } = entries.get(entry.key)!;
         const presentation = dataset.presentation;
         const count = Math.min(remaining, tile.data.pointCount);
-        draw.push({
-          tile,
-          count,
-          diameterCssPx:
-            presentation.mode === "fixed"
-              ? presentation.diameterCssPx
-              : presentation.minDiameterCssPx,
-          worldSize:
-            presentation.mode === "fixed"
-              ? 0
-              : info.spacing * presentation.userScale,
-        });
+        const css =
+          presentation.mode === "fixed"
+            ? presentation.diameterCssPx
+            : Math.max(
+                presentation.minDiameterCssPx,
+                Math.min(
+                  presentation.maxDiameterCssPx,
+                  presentation.userScale *
+                    projectedErrorCssPx(
+                      camera,
+                      entry.node.geometricError,
+                      entry.distance,
+                    ),
+                ),
+              );
+        draw.push({ tile, count, diameterCssPx: css, worldSize: 0 });
         remaining -= count;
       }
       result = { load: waiting, draw };
@@ -337,12 +353,19 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       };
     },
     dispose() {
+      stopBudget();
+      stopPressure();
       pages.dispose();
       payloads.dispose();
       for (const { source } of datasets.values()) source.dispose?.();
       datasets.clear();
     },
   };
+  const stopPressure = resources.onCachePressure(changed);
+  const stopBudget = host.onBudgets(({ budgets }) => {
+    pointBudget = budgets.points;
+    changed();
+  });
   const registration = host.addMember(member, layer, ({ load, draw }) =>
     layer.setTiles(load, draw),
   );
@@ -356,7 +379,13 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         dataset.active = active;
         rebuild();
       },
+      setPresentation(value: PointPresentation) {
+        dataset.presentation = normalizePresentation(value);
+        changed();
+      },
       setPointBudget(points: number) {
+        if (!Number.isFinite(points) || points < 0)
+          throw new RangeError("Point budget must be finite and non-negative");
         pointBudget = points;
         changed();
       },
@@ -365,10 +394,24 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const visible = layer
           .presented()
           .filter(({ tile }) => tile.key.startsWith(stem));
+        let drawnPoints = 0;
+        let minDiameter = Infinity;
+        let maxDiameter = 0;
+        for (const { count, diameterCssPx } of visible) {
+          drawnPoints += count;
+          minDiameter = Math.min(minDiameter, diameterCssPx);
+          maxDiameter = Math.max(maxDiameter, diameterCssPx);
+        }
         return {
           kind: "points" as const,
+          pointBudget,
+          loadPending: pages.pendingFor(stem) + payloads.pendingFor(stem),
+          residentBytes: layer.residentBytes(),
           renderer: {
-            drawnPoints: visible.reduce((sum, { count }) => sum + count, 0),
+            drawnPoints,
+            diameterCssPx: visible.length
+              ? ([minDiameter, maxDiameter] as const)
+              : null,
             drawnTileIds: visible.map(({ tile }) =>
               tile.key.slice(stem.length),
             ),
@@ -411,6 +454,10 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
 
 const scenes = new WeakMap<SceneHost, ReturnType<typeof createPointScene>>();
 
+export type PagedPointStats = ReturnType<
+  ReturnType<typeof addPagedPointCloud>["stats"]
+>;
+
 export const addPagedPointCloud = (
   host: SceneHost,
   options: {
@@ -418,6 +465,7 @@ export const addPagedPointCloud = (
     source: TileSource;
     placement?: Mat16;
     presentation?: PointPresentation;
+    errorTarget?: number;
     onError?: (error: unknown) => void;
   },
 ) => {

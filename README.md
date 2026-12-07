@@ -11,12 +11,11 @@ notice.
 
 ## What it is
 
-A standalone LOD runtime for large point clouds and supported explicit or implicit
-3D Tiles 1.1 trees in vtk.js scenes. A shared scene coordinator governs frame time, memory,
-submission work, interaction, and cross-member quality while each format owns
-its traversal and renderer adapter. Only content relevant to the current camera
-is fetched, decoded, and submitted. Decoded CPU payloads, renderer/GPU
-residency, and active draw are separate lifecycle states.
+A WebGPU streaming runtime for terrain with imagery, COPC point clouds and
+3D Tiles 1.1 meshes and Gaussian splats in vtk.js. A scene owns the frame loop,
+selection, request lanes, residency cache and upload queue. Content providers
+supply tiles and their bounds. GPU layers draw the selected surface patches,
+indexed mesh ranges, point pages and splat pages.
 
 Previously published as `pointcloud-lod`; this repository uses the `tiled-vtkjs`
 identity and format-specific entry points.
@@ -40,12 +39,9 @@ renderer uses camera-relative geometry and texture-array pages.
 | `tiled-vtkjs/surface/webgpu`               | Surface render layer                                                               |
 | `tiled-vtkjs/assets`                       | Local decode-worker and codec URLs                                                 |
 | `tiled-vtkjs` or `tiled-vtkjs/core`        | Geometry and low-level scene contracts                                             |
-| `tiled-vtkjs/points`                       | Point sources, controller, progressive ordering and picking contracts              |
-| `tiled-vtkjs/points/vtk`                   | Point member and renderer adapter                                                  |
+| `tiled-vtkjs/points`                       | Point sources, progressive ordering and picking contracts              |
 | `tiled-vtkjs/points/copc-worker`           | COPC module-worker endpoint                                                        |
 | `tiled-vtkjs/tiles3d`                      | Supported tileset profile/configuration, decoder pool/types and coordinate helpers |
-| `tiled-vtkjs/tiles3d/vtk`                  | Tiles member, mesh and shared Gaussian adapters                                    |
-| `tiled-vtkjs/tiles3d/gaussian-sort-worker` | Executable Gaussian module sort worker artifact                                    |
 | `tiled-vtkjs/tiles3d/decode-worker`        | Executable classic decoder worker artifact                                         |
 | `tiled-vtkjs/tiles3d/codecs/*`             | Draco and Basis JavaScript/WASM assets                                             |
 
@@ -57,7 +53,7 @@ packages. Examples, fixtures and replay tooling stay in the repository; the
 published package excludes executable tooling and examples. The checked source
 contract fixture remains included for consumer validation.
 
-The VTK entries require `vtkPointSpriteMapper`, `vtkPointGaussianMapper` and compressed-texture support
+The WebGPU entry points require `vtkPointSpriteMapper`, `vtkPointGaussianMapper` and compressed-texture support
 from [the fork](https://github.com/PaulHax/vtk-js) at the exact revision in
 [`vtkjs-fork.env`](./vtkjs-fork.env). Build it and make its ESM package and native
 declarations available as `@kitware/vtk.js` in the consuming project:
@@ -139,325 +135,38 @@ an explicit `tilesetToScene` matrix. RD New placement uses the closest of the
 Rotterdam, Delft and Amsterdam survey anchors. Supply a model matrix for
 another projected site.
 
-```js
-import "@kitware/vtk.js/Rendering/Profiles/Geometry";
-import { createCopcTileSource, createLodController } from "tiled-vtkjs/points";
-import { createRendererAdapter } from "tiled-vtkjs/points/vtk";
+### Scene configuration
 
-// A coalescing render request the host owns (must not render synchronously
-// more than once per event-loop turn).
-let frameQueued = false;
-const scheduleRender = () => {
-  if (frameQueued) return;
-  frameQueued = true;
-  requestAnimationFrame(() => {
-    frameQueued = false;
-    renderWindow.render();
-  });
-};
-
-// 1. A tile source. COPC reads a static .copc.laz over HTTP Range requests,
-//    so any static file host works with no tile server:
-const source = await createCopcTileSource({
-  source: "https://host/cloud.copc.laz",
-});
-
-// 2. A renderer adapter turns tile batches into vtk.js actors in your renderer.
-const adapter = createRendererAdapter({ renderer, scheduleRender });
-
-// 3. The controller decides which octree nodes are resident for the camera
-//    and streams batches to the adapter.
-const controller = createLodController({
-  source,
-  onTiles: (batch) => adapter.applyBatch(batch),
-  onDrawPlan: (plan) => adapter.applyDrawPlan(plan),
-  onPointDiameterCssPx: (diameter) => adapter.setPointDiameterCssPx(diameter),
-  presentation: { mode: "auto", userScale: 1 },
-  scheduleRender,
-});
-
-// Feed the controller a plain camera description on every camera change. The
-// projection mode is explicit; an orthographic view carries `parallelScale`
-// (the world-space half-height of the viewport) instead of `fovY`:
-controller.setCamera({
-  projection: "perspective",
-  viewProj,
-  position,
-  fovY,
-  viewportWidthCssPx,
-  viewportHeightCssPx,
-});
-adapter.setDevicePixelRatio(window.devicePixelRatio);
-
-// Tear down when done. Both are idempotent, and BOTH are required: the
-// controller's teardown hands its tiles back as removals, which the adapter
-// answers by pooling those actors for reuse, so disposing only the controller
-// leaves GPU resources alive with nothing left to reclaim them.
-controller.dispose();
-adapter.dispose();
-source.dispose?.();
-```
-
-For servers that reproject or transform points per tile, use
-`createHttpTileSource({ endpoint, metadata })` instead of the COPC source; it
-speaks a compact binary tile protocol (`PCT1`).
-
-Every PCT1 tile is reordered client-side into progressive prefix order, into
-freshly allocated position and color buffers, so a host that wraps
-`createHttpTileSource` in a worker of its own can transfer both.
-
-In an interactive browser, put the COPC source behind one module worker. The
-worker owns its laz-perf instance, accepts concurrent range reads, and transfers
-decoded position/color buffers back without copying. For example, make the
-worker entry:
-
-```js
-// copc.worker.js
-import { serveCopcTileSourceWorker } from "tiled-vtkjs/points/copc-worker";
-
-serveCopcTileSourceWorker();
-```
-
-Then create the source from the main thread (serve `laz-perf.wasm` at the URL
-you provide):
-
-```js
-import { createCopcWorkerTileSource } from "tiled-vtkjs/points";
-
-const source = await createCopcWorkerTileSource({
-  source: "https://host/cloud.copc.laz", // Blob/File also works
-  createWorker: () =>
-    new Worker(new URL("./copc.worker.js", import.meta.url), {
-      type: "module",
-    }),
-  lazPerfWasmUrl: new URL("./laz-perf.wasm", document.baseURI).href,
-});
-```
-
-The source calls `createWorker` once per worker and owns every worker it
-makes; call `source.dispose()` after disposing its controller. The first worker
-reads the hierarchy, and every worker decodes tiles, since decoding is what
-bounds how fast a COPC view fills in. `workers` sets how many there are; it
-defaults to one fewer than the logical cores, from one to three. If the first
-worker fails the source fails; a decoder that fails is dropped, and the tiles it
-held fail and are retried on the workers left. Cancellation still settles only
-when a worker's physical read or decode ends, so controller concurrency remains
-bounded.
-
-### Application flows and primary controls
-
-The camera drives selection, streaming and frame submission. Point
-presentation can follow selected density or use a fixed CSS diameter.
-
-#### Camera, selection, streaming, and render
-
-```text
-camera or budget changes
-  → select a parent-closed set of visible octree nodes
-  → update Auto point diameter for the selected terminal density
-  → fetch missing hierarchy pages and tile payloads
-  → make each decoded tile resident
-  → recompute the ready terminal coverage frontier
-  → submit one batched renderer delta
-  → paint one coalesced frame
-```
-
-`setCamera()` is the normal entry point. It should receive the actual camera
-used for rendering, including the CSS viewport height. The first change
-selects immediately; repeated changes are rate-limited by `selectionDelayMs`
-and the last one still gets a trailing selection. Camera values are copied,
-so hosts may update and reuse their position arrays and view-projection matrices.
-
-Selection is parent-closed: a child adds points without replacing its parent.
-While a selected child is still loading, missing from the hierarchy, or
-excluded by the point budget, the closest ready ancestor continues to cover
-that region. At a same-level point-budget boundary, an already selected node
-keeps an eight-CSS-pixel-equivalent centre-cone advantage. This hysteresis
-prevents nearly tied tiles from trading places under tiny camera changes while
-allowing culling,
-refinement-cutoff transitions, and materially better candidates to take effect.
-Candidates are visited breadth-first and in concentric 3D cones around the
-camera's centre ray, with projected detail breaking ties. When the next
-candidate does not fit, that pass stops adding optional detail instead of
-spending the remainder on either a cheaper horizon tile or a deeper foreground
-child. The next budget increase therefore extends the current band before
-descending another level.
-
-The **ready terminal coverage frontier** is the set of ready nodes currently
-responsible for the ends of those visible branches. Some may be fine children
-while another is still a coarse parent, so its statistics describe exactly
-what is on screen while payloads stream.
-
-Auto presentation follows the corresponding **selected** terminal density. It
-projects each selected terminal's world-space point spacing into CSS pixels and
-uses the largest spacing as the common point diameter, after applying the
-configured bounds and `userScale`. Hierarchy- and budget-blocked branches retain
-their closest sampled parent. Tile readiness does not change the diameter: the
-selection adopts its completed density once, then newly decoded tiles add
-detail without shrinking every point already on screen.
-
-Tile arrivals and diameter changes can both request a render. `scheduleRender`
-must therefore coalesce requests, normally with `requestAnimationFrame`, and
-must not paint synchronously from either callback. That lets a newly resident
-tile, the frontier-derived diameter, and the renderer batch land before the
-same frame.
-
-#### Point budget
-
-For one cloud, a fixed budget can still be set directly:
-
-```js
-controller.setPointBudget(1_500_000);
-```
-
-The effective budget is still capped by the controller's memory-derived point
-ceiling. Selection also reserves each tile's logical payload bytes, including
-per-tile overhead. Before decoding it assumes position and RGB arrays; afterward
-it uses the decoded array sizes. Learned costs survive CPU-cache eviction, so
-an oversized payload is not repeatedly fetched under the same byte budget.
-A higher budget permits more selected detail; it does not require that every
-dataset contain that many useful visible points.
-
-#### Point-presentation flow: Auto or Fixed
-
-Auto presentation follows the density of the selected coverage:
-
-```js
-controller.setPresentation({
-  mode: "auto",
-  userScale: 1,
-  minDiameterCssPx: 1.25,
-  maxDiameterCssPx: 4,
-});
-```
-
-- `userScale` changes overlap without changing selection: 1 matches the full
-  estimated point spacing, above 1 overlaps footprints, and below 1 leaves
-  separation between them.
-- `minDiameterCssPx` prevents very dense detail from becoming sub-pixel.
-- `maxDiameterCssPx` limits how large coarse points may become.
-
-For a constant point footprint, use Fixed presentation. No frontier
-measurement changes it:
-
-```js
-controller.setPresentation({ mode: "fixed", diameterCssPx: 2 });
-```
-
-Keep CSS size separate from framebuffer density. Report display-density
-changes through `adapter.setDevicePixelRatio(window.devicePixelRatio)`.
-
-#### Direct controls and lifecycle
-
-These methods are useful when application policy lives outside the library:
-
-| Control                                              | Effect                                                                                                                                                                   |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `controller.setPointBudget(points)`                  | Set the visible-point target directly.                                                                                                                                   |
-| `controller.setPresentation(...)`                    | Switch live between Auto and Fixed point presentation.                                                                                                                   |
-| `controller.setRefinementCutoffPx(pixels)`           | Stop descending when a node's projected spacing is below this threshold. Lower values allow finer traversal; the point and memory budgets still apply.                   |
-| `controller.refresh()`                               | Force immediate reselection against the current camera, useful after external state changes that do not produce a new camera value.                                      |
-| `controller.beginInteraction()` / `endInteraction()` | Mark explicit camera interaction for controller diagnostics and immediate selection. Calls may be nested.                                                                |
-| `adapter.setPointDiameterCssPx(pixels)`              | Set point size outside the controller. Omit `onPointDiameterCssPx` when the application owns this value so two policies do not compete.                                  |
-| `adapter.setDevicePixelRatio(ratio)`                 | Update CSS-to-framebuffer scaling without changing selection or the CSS point diameter.                                                                                  |
-| `adapter.setResourceCeilingBytes(bytes)`             | Bound GPU resources retained in the adapter's actor-reuse pool. A host can feed it the controller's current `memoryBudgetBytes`.                                         |
-| `adapter.setVisible(false)`                          | Hide drawing only. Actors, GPU resources, selection, and streaming remain live for an immediate show.                                                                    |
-| `controller.setActive(false)`                        | Stop selection and tile fetches, emit removals that move actors into the bounded adapter pool, and retain decoded payloads in the bounded CPU cache.                     |
-| `controller.setSource(source)`                       | Replace the dataset or revision, dropping old hierarchy, residency, cache, and pending results before bootstrapping the new source.                                      |
-| `controller.governorInputs()`                        | Point-specific demand, importance, memory ceiling, and physical-operation inputs used by the point member. Prefer it to `stats()` on a per-frame path.                   |
-| `controller.setModelMatrix(matrix)`                  | The transform the tiles draw under, so cameras and picks are given in world coordinates. Must be a similarity; an unchanged matrix is a no-op, so forward it every pass. |
-| `adapter.setBaseMatrix(matrix)`                      | Apply or update the registration transform without rebuilding tile payloads. Pair it with `controller.setModelMatrix()` so selection and drawing agree.                  |
-
-The main dials and their tradeoffs are:
-
-| Dial                              | Primary effect                                             | Tune when                                                      |
-| --------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------- |
-| `pointBudget` or governor targets | Visible detail and render cost                             | First performance/quality control                              |
-| `presentation`                    | Point coverage and apparent density, not selected detail   | Points look porous or overly solid                             |
-| `refinementCutoffPx`              | How far hierarchy traversal is allowed to descend          | Storage has detail finer than the view needs                   |
-| `memory`                          | Logical resident payload ceiling, checked during selection | Multiple clouds compete for GPU memory                         |
-| `cacheBytes`                      | Decoded CPU payloads retained for fast reselection         | Revisiting views causes too much decoding or uses too much RAM |
-| `fetchConcurrency`                | Parallel tile fetch/decode work                            | The source is under-filled or decoding saturates the client    |
-| `hierarchyConcurrency`            | Parallel hierarchy-page work                               | Deep traversal stalls waiting for hierarchy                    |
-| `selectionDelayMs`                | Reselection rate and recent-read cancellation grace        | Camera motion causes selection or cancel/refetch churn         |
-| `interactionSettleMs`             | Governor delay for declaring the rendered camera stable    | Quality rises too early or too late after motion               |
-
-Visibility, activity, and disposal answer different questions:
-
-```text
-setVisible(false)  → draw nothing; keep actors and streaming
-setActive(false)   → stop tile fetches; pool submitted actors and cache payloads
-dispose both       → release controller state and every adapter-owned actor
-```
-
-Always dispose both the controller and adapter when the cloud is permanently
-removed.
+Set cache bytes and fixed primitive budgets when creating a scene. For example,
+give the scene 512 MiB of cache and 4 million points with
+`memory: { cacheBytes: 512 * 1024 ** 2 }, budgets: { points: 4_000_000 }`.
+Defaults depend on the WebGPU adapter and display. The point budget is shared
+across the scene's point clouds. Use a member's `ready` promise to access its
+controls, `setVisible()` to hide or show it, and `release()` to remove it.
+Call `scene.dispose()` to close the view.
 
 ### vtk.js examples
 
-The runnable app in [`examples/vtk`](./examples/vtk/) requires WebGPU for streamed content.
-Two use `createLodController` directly, which is all a single point cloud
-needs:
+The runnable app in [examples/vtk](./examples/vtk/) requires WebGPU for
+streamed content.
 
-- **Simple** (`/simple/`) is the integration starting point: one worker-backed
-  COPC source, one fixed-budget controller, one renderer adapter, and the
-  default vtk.js camera interaction. It intentionally has no governor,
-  performance chart, telemetry recorder, diagnostic table, or browser-test
-  API.
-- **Instrumented** (`/instrumented/`) demonstrates a fixed point budget,
-  point presentation, custom point-cloud camera interaction, local
-  telemetry, and the diagnostic hooks exercised by the browser suite.
+- **Dataset explorer** opens Luxembourg lidar and imagery over streamed
+  terrain. Load hosted point clouds, building meshes, and Gaussian splats
+  through **Add dataset**. **Reset view** frames the dataset.
+- **Simple** demonstrates mounting one worker-backed COPC cloud.
+- **Instrumented** adds point-size and budget controls, a frame chart, and
+  local gesture and telemetry recording.
+- **Mesh** streams 3DBAG buildings. **Combined** draws AHN4 lidar and 3DBAG
+  in a common ENU frame.
 
-Three more use the member API; `createStreamedSceneCoordinator` with
-`createTiles3dMember` and `createPointCloudMember`; which is what a scene of
-more than one streamed dataset needs, and are the reference for it:
-
-- **Dataset demo** (`/`) opens the Luxembourg lidar in an oblique WebGPU view.
-  The globe drapes global satellite and regional aerial imagery over streamed
-  [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/). The demo
-  approximates mean-sea-level heights in the composite DEM using the
-  [EGM96 geoid](https://geographiclib.sourceforge.io/C++/doc/geoid.html).
-  Local surveys can supply higher-resolution elevations with their own vertical
-  reference, including the [Luxembourg bare-earth survey](./examples/vtk/scene/LUXEMBOURG_TERRAIN.md).
-  The dataset picker and **Add
-  dataset** load the hosted point clouds, buildings, meshes, and Gaussian
-  splat tilesets. Zoom out to see global satellite imagery. The
-  **Reset view** button returns to the dataset. The diagnostics include GPU
-  allocations for the basemap and each dataset. Local datasets without
-  Earth coordinates can be framed on their own.
-  To open the Jastrzębia Góra Gaussian tileset with GPU distance sorting, use
-  `/?basemap=jastrzebia-gora&depthSort=gpu`. Omit `depthSort` to use the
-  default Float64 CPU order. Nearly equal depths can blend differently on the GPU.
-  [Data attribution and hosting](./examples/vtk/scene/GAUSSIAN_DATA.md)
-  describes its source and local proxy.
-  [Gaussian integration](./docs/gaussian-splats.md) describes the content
-  profile and resource accounting.
-  The synthetic WebGPU fixtures are available through `/webgpu/fixtures.html?scenario=globe`.
-
-- **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
-  LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.
-- **Combined** (`/combined/`) puts AHN4 lidar and 3DBAG buildings in one scene
-  panel shows each member's claimed share of the view beside the quality the
-  governor gave it back, which is the only place that negotiation is visible.
-
-Both meet in a local ENU frame whose Z is NAP: the mesh arrives in ECEF and is
-placed by `tilesetToScene`, the lidar arrives in RD New (EPSG:28992) and is placed
-by a model matrix, and `examples/vtk/scene/places.ts` derives both from one
-origin. Public data is rarely shaped the way a strict reader wants, and
-`examples/vtk/scene/` carries what that costs at the host boundary: resolving
-3DBAG's external tilesets on the `fetchTileset` seam, rotating bounding volumes
-into the frame its Y-up glTF content uses, and repairing colliding meshopt
-fallback-buffer offsets on the way past `fetchContent`. Each is commented where
-it lives.
-
-The dataset dropdown also offers **Freeman Alley · textured mesh (NYT)**,
-streamed on demand from the [New York Times tileset](https://int.nyt.com/data/3dscenes/ONA360/TILESET/0731_FREEMAN_ALLEY_10M_A_36x8K__10K-PN_50P_DB/tileset_tileset.json).
+See the [Gaussian content profile](./docs/gaussian-splats.md) and the
+[city dataset notes](./examples/vtk/scene/GAUSSIAN_DATA.md).
 
 ### Supported 3D Tiles profile
 
-The tiles member implements the following 3D Tiles 1.1 profile.
+The tileset source implements the following 3D Tiles 1.1 profile.
 
-- `REPLACE` refinement, affine transforms, oriented `box` bounding volumes,
+- `REPLACE` refinement, affine transforms, box, sphere, and region bounding volumes,
   and one glTF/GLB content per tile;
 - explicit trees, including contentless structural ancestors. Traversal uses
   each authored tile's `boundingVolume`. Optional per-content bounds are ignored.
@@ -470,297 +179,43 @@ The tiles member implements the following 3D Tiles 1.1 profile.
 - glTF required extensions `KHR_draco_mesh_compression`, `KHR_texture_basisu`,
   `KHR_materials_unlit`, `KHR_mesh_quantization`, and `EXT_meshopt_compression`. Other required extensions
   fail as `TileUnsupportedExtensionError` with tile URI and decode stage.
-- glTF `TRIANGLES` and `TRIANGLE_STRIP` primitive modes with the default mesh
-  adapter. The optional Gaussian adapter adds supported `POINTS` content.
+- glTF `TRIANGLES` and `TRIANGLE_STRIP` primitive modes for meshes and supported `POINTS` content.
   See [Gaussian reconstruction profiles](./docs/gaussian-splats.md#decoded-content).
 
-Retired mesh resources stay attached but invisible while pooled, preserving vtk
-render nodes and GPU buffers/textures across reuse. They are excluded from draws
-and picks. Eviction under the residency ceiling removes and deletes them.
+Implicit subtrees share the scene cache. Until an unknown subtree is loaded,
+the selector retains drawable ancestors for visible replacement groups.
 
-Implicit subtrees have a bounded revision-scoped cache independent of decoded
-mesh residency. Unknown visible boundaries request their subtree and hold the
-nearest submitted `REPLACE` ancestor; an unknown subtree is never interpreted
-as empty availability. Camera changes cancel fetches for culled boundaries,
-and configuration generations retire old hierarchy and content work together.
-
-Unsupported `OCTREE`, ADD refinement, regions/spheres, multiple contents,
+Unsupported `OCTREE`, ADD refinement, multiple contents,
 external subtree buffers or schemas, unsafe/absolute template paths, legacy
 content containers, and malformed metadata produce named
 `TilesetUnsupportedError` or `TilesetValidationError` values rather than a
 partially interpreted scene.
 
-### Streamed-scene coordinate semantics
+### Scene coordinates and picking
 
-`ScenePoint` is a branded tuple in canonical, unexaggerated scene coordinates;
-plain numeric tuples do not satisfy it. Mesh vertices are decoded and cached in
-that canonical frame. Registration placement and display-only vertical
-exaggeration are renderer matrices, so changing exaggeration does not invalidate
-decoded content or move data that the host has stored.
+Meshes and volumes use the scene frame and each tileset's placement. Vertex
+and point arrays remain relative to their tile origins. The WebGPU mappers
+use a stabilized scene origin to preserve precision at large coordinates.
 
-Picking tests only the member's exact drawn tile set. The ray and returned
-`rayDepth` use the displayed frame, including exaggeration, while the returned
-`scenePoint` is reconstructed in the canonical unexaggerated frame. Occlusion
-uses that same displayed-frame depth and exact draw set, so hidden, culled, or
-submitted-but-not-drawn geometry cannot pick or occlude.
-
-Both load either a local `.copc.laz` file (read through `Blob.slice()` in a
-source worker) or a COPC URL (HTTP Range from that worker), frame it
-automatically, and stream it through a controller and renderer adapter. The
-instrumented example also wires one view governor for the view.
-
-The instrumented example defaults to Auto presentation at `0.5×`, using half the
-estimated point spacing as its diameter. Its sidebar can switch to a constant
-Fixed CSS-pixel diameter when comparing presentation policies.
-
-Its controls are all runtime, so one build loads any dataset:
-
-- **Point budget**; `Adaptive` gives the number to a `ViewGovernor`; `Fixed`
-  gives it straight to `setPointBudget`.
-- **Point size**; `Fixed` directly controls the CSS-pixel diameter; `Auto`
-  controls the density-derived diameter's scale and defaults to `0.5×`.
-- **Moving / settled target**; the two regimes' frame-time targets. Changing
-  either replaces the governor, since the library fixes its options at
-  construction.
-- **Maximum budget**; the optional configured maximum. Blank leaves the
-  memory-derived ceiling as the only upper bound.
-- **Projection**; perspective or orthographic, preserving the world height the
-  viewport covers, so the only thing a toggle changes is the law selection
-  refines by (an orthographic zoom moves `parallelScale`, not the eye).
-
-The panel answers "why is it drawing N points" without reading internal state:
-regime and what is holding it, explicit versus inferred motion, target frame
-time, median interval and late-frame share, sample count, configured
-maximum, memory ceiling, aggregate view budget, this cloud's share, the last
-adjustment and its reason, the binding constraint, and the physical tile and
-hierarchy work counts; next to the controller's selection, decoded-memory,
-GPU-residency and frame-time statistics. The current moving, settling, or
-settled status is the first row of that budget chain.
-
-The page holds an explicit motion reference for the interactor's gestures and
-reports rendered-camera changes to the governor, which owns the single trailing
-stability timer. It uses displayed cadence and rejects capacity samples when
-streaming, decoding or renderer updates crossed the interval. The page repaints while `needsFrame()` is true.
-`window.pointCloudExample` exposes `stats()`, `setProjection()`,
-`setBudgetMode()` and `dispose()` for browser tests.
-
-Install a vtk.js build containing `vtkPointGaussianMapper` as described in
-[renderer requirements](#modules-and-renderer-requirements), then run:
-
-```bash
-npm run example
-```
-
-Vite serves the explorer at the printed root URL, and the others at
-`/instrumented/`, `/simple/`, `/mesh/` and `/combined/`. The streamed-scene pages decode in a
-classic worker built by `npm run build`, so build the package before serving
-them.
-
-If that vtk.js build is outside this package's `node_modules`, point the example
-at its ESM package directory:
-
-```bash
-VTK_JS_DIR=/path/to/vtk-js/dist/esm npm run example
-```
-
-To run the Presidio WebGPU example with a local tile corpus, set
-`TILED_VTKJS_PRESIDIO_DATA` to a directory containing 256-pixel XYZ imagery
-at `imagery/{z}/{x}/{y}.jpg`, Terrarium elevation at
-`terrain/{z}/{x}/{y}.png`, and the GeographicLib grid `egm96-15.pgm`.
-
-```sh
-TILED_VTKJS_PRESIDIO_DATA=/path/to/presidio-data npm run example
-```
-
-Open `/webgpu/fixtures.html?scenario=presidio`. The app displays the source
-credits. The dataset is supplied separately from the example. When a tile is
-missing from the local corpus, the demo server requests it from USGS imagery
-or Mapzen Terrain Tiles.
-
-A `?place=` query parameter opens the mesh and combined examples on a named
-place. A `?url=` query parameter loads a cloud on startup in either point-cloud
-example. On the
-instrumented example, add `&telemetry=1` to begin a local performance trace before
-that source opens.
-
-The **Local telemetry** controls record only in the current browser tab. Start,
-stop, clear, and download produce a bounded JSON trace; nothing is uploaded.
-The trace identifies the WebGPU adapter and records its software-renderer flag, viewport and device-pixel ratio, camera and control
-state, controller/adapter/governor statistics, rAF cadence, synchronous vtk
-time, long tasks, source/hierarchy/tile work, and renderer-batch handoff.
-
-Every source or renderer work transition increments a revision. A frame is
-`clean` only when that revision stayed unchanged across the complete interval
-since the previous presentation, no work remained pending, and the controller
-reported no queued, physical, or undecoded selected-tile work. This preserves
-the evidence needed to distinguish steady rendering capacity from a frame that
-overlapped streaming. The same controls are scriptable through
-`window.pointCloudExample.telemetry` (`start`, `stop`, `clear`, `environment`,
-`summary`, `trace`, `download`, and `mark`).
-
-Browser checks use SwiftShader by default and must not be treated as GPU
-benchmarks. On a WSLg machine with GPU forwarding, run the telemetry check in a
-headed hardware browser with:
-
-```bash
-TILED_VTKJS_BROWSER_GPU=1 npm run test:browser -- test/browser/telemetry.spec.ts
-```
-
-That mode asserts the reported renderer is not software, so a silent fallback
-cannot pass as a hardware measurement.
-
-To capture a repeatable initial load, picked ROI, rapid wheel zoom, long close
-orbit sweep, near-horizontal local pan, and return to overview, supply a cloud URL
-and optional artifact path:
-
-```bash
-TILED_VTKJS_TELEMETRY_URL='https://example.test/cloud.copc.laz' \
-TILED_VTKJS_TELEMETRY_OUT='artifacts/telemetry/cloud.json' \
-VTK_JS_DIR=/path/to/vtk-js/dist/esm \
-npm run telemetry:capture
-```
-
-The capture starts before the source opens and adds phase markers to the JSON,
-including the tight and restored broad views after each has settled.
-By default, the first run caches the complete COPC under
-`artifacts/telemetry/cache/`; later runs replay real range requests from that
-local file with deterministic 40 ms request latency and an 80 Mbps per-request
-transfer rate. This removes changing WAN conditions while preserving range
-traffic, concurrency, cancellation, decoding, and rendering. Adjust the replay
-with `TILED_VTKJS_TELEMETRY_LATENCY_MS` and
-`TILED_VTKJS_TELEMETRY_MBPS`, force a new download with
-`TILED_VTKJS_TELEMETRY_REFRESH=1`, or select the original remote behavior
-with `TILED_VTKJS_TELEMETRY_NETWORK=live`.
-
-Set the point budget before a capture with `TILED_VTKJS_TELEMETRY_POINT_BUDGET`.
-The default is 2,000,000 points.
-
-It rejects software rendering and checks that the trace is structurally usable;
-it deliberately does not turn machine-specific frame times into pass/fail
-thresholds. If no output path is supplied, the timestamped trace is written
-under `artifacts/telemetry/`. It is tagged `*.perf.spec.ts`, runs only through
-the opt-in `test:perf`/`telemetry:capture` commands, and is excluded from normal
-unit and browser test runs. If no URL is supplied, the capture skips.
-
-Remote URLs must allow cross-origin `Range` requests. Raw LAS/LAZ is not
-streamable by the COPC source; convert it with a proven native COPC writer
-PDAL's `writers.copc` or `untwine`; which is also what server-side preparation
-pipelines should run. No JavaScript/browser COPC writer is used or accepted
-here, not even as a development dependency: the one evaluated preserved the
-point count but silently rewrote RGB point format 7 as non-RGB format 6.
-
-## Picking
-
-`controller.pickPoint(view, cursorXCssPx, cursorYCssPx)` resolves a cursor to
-a point **on the cursor ray** at the support depth of the frontmost rendered
-sample near the cursor; it never snaps to the vertex itself. The query runs
-only over the tile set last submitted to the renderer (WYSIWYG: what is not
-drawn cannot be picked), and answers
-
-- `{ status: "hit", scenePoint, rayDepth, distancePx }` for a supported depth,
-- `{ status: "miss" }` for a valid sweep that found no sample within any
-  pick bucket, or
-- `null` when the query is unavailable (inactive/disposed controller, invalid
-  camera or viewport, singular view-projection, non-finite cursor); never to
-  be conflated with a miss.
-
-Candidates gather in escalating css-pixel buckets around the cursor; the
-smallest non-empty bucket wins, then its minimum-depth point. The bucket radii
-(`PICK_RADII_CSS_PX` = `DEFAULT_PICK_PIXEL_RADIUS` ×
-`DEFAULT_PICK_PIXEL_RADIUS_MULTIPLIERS` = 10 × (1, 2, 10) css px) mirror
-`DEFAULT_PICK_PIXEL_RADIUS` and `DEFAULT_PICK_PIXEL_RADIUS_MULTIPLIERS` in
-telesculptor-web's `scene/ray_depth.py`; keep the two definitions in lockstep
-so a pick one side accepts is never the other side's miss.
+Call `member.pick(scene.navigation.camera(), x, y)` on a mounted mesh, splat,
+or point dataset. The coordinates are CSS pixels within the canvas. A hit
+includes a point on the cursor ray in scene coordinates and its ray depth.
+Meshes respect the alpha mask for CPU-readable textures. Point picking
+uses the drawn point prefixes and chooses the nearest hit in the smallest
+screen-space radius with a sample.
 
 ## Architecture
 
-```
-TileSource  ──▶  LOD controller  ──▶  renderer adapter
-(hierarchy +     (frustum cull,       (vtkPolyData +
- tile payloads)   screen-space         vtkPointGaussianMapper
-                  error, point         per tile)
-                  budget, LRU)
-```
+The request queue assigns work to network, decode and sort lanes. A failed
+replacement keeps its drawable ancestor. Terrain geometry, rasters and
+tile decoding use workers. The shared upload queue realizes GPU data with a
+2 ms budget during motion and a 7 ms budget when settled. The exact time
+can run over the budget by one upload.
 
-- **TileSource**; abstract interface over an octree tile store: dataset
-  metadata, hierarchy pages with conservative render-space bounds and effective
-  spacing for every node, and per-node point payloads. Two
-  implementations ship:
-  - `createCopcTileSource` reads [COPC](https://copc.io/) files directly
-    over HTTP Range requests (via the `copc` package), so any static file
-    host works with no tile server at all;
-  - `createCopcWorkerTileSource` exposes the same contract while a small
-    pool of workers performs COPC I/O, LAZ decoding, and extraction; final
-    typed arrays transfer to the controller without a copy;
-  - `createHttpTileSource` speaks a small revision-scoped hierarchy/tile
-    HTTP protocol with a compact binary tile format (`PCT1`: Float64 tile
-    origin + tile-local Float32 positions + Uint8 RGB) for servers that
-    reproject or transform points per tile.
-- **LOD controller** (`createLodController`); decides which nodes are
-  resident: frustum culling, 3D centre-ray cone priority with projected-detail
-  tie-breaking, and a visible-point budget with a parent-closed selection
-  invariant (COPC hierarchies are
-  additive, so that invariant alone guarantees hole-free refinement),
-  coarse-first fetching with bounded concurrency and cancellation,
-  byte-budgeted LRU caching of deselected tiles, and batched delivery.
-  Tiles and hierarchy pages get separate ceilings (`fetchConcurrency`,
-  default 6, and `hierarchyConcurrency`, default 4) because a page unblocks
-  selection for a whole subtree and must not queue behind tile fetches that
-  cannot be chosen correctly until it lands. Both ceilings count _physical_
-  operations: cancellation is advisory wherever the underlying reader takes
-  no signal, so an abandoned read keeps its slot until its promise settles
-  and a look-away/look-back storm cannot multiply real I/O.
-  Fixed presentation keeps one CSS-pixel diameter; Auto presentation derives
-  the diameter from the largest projected spacing on the selected terminal
-  coverage frontier, clamped to the presentation's min/max and scaled by
-  `userScale`. Progressive drawing reserves coarse parent coverage, then gives
-  complete or partial nested prefixes to the highest projected-importance
-  branches. Auto sizing follows each terminal's effective prefix density, and
-  CPU picking examines the same per-tile plan the renderer draws. Two CSS
-  pixels is the seed before any selected frontier exists. Tiles arrive already
-  in progressive order; every source shuffles a tile once, deterministically,
-  as it decodes it, which for the worker-backed source is off the main thread,
-  keeping arbitrary COPC record order from biasing early prefixes.
-- **Renderer adapter** (`createRendererAdapter`); turns tile batches into
-  vtk.js actors, one `vtkPolyData` + `vtkPointGaussianMapper` per tile
-  (one gl.POINTS vertex per point, no cell topology), with an anchor base
-  matrix composed onto each tile's origin translation. The point adapter is
-  exported from `tiled-vtkjs/points/vtk`; the mesh adapter is exported from
-  `tiled-vtkjs/tiles3d/vtk`. Both import the pinned `@kitware/vtk.js` fork.
-  The `vtkPointGaussianMapper` the point adapter uses is
-  not yet in a released vtk.js; see [renderer requirements](#modules-and-renderer-requirements).
-  CSS diameter stays separate from framebuffer density: the adapter applies
-  device pixel ratio through the mapper at the final rendering boundary.
-  `applyDrawPlan` changes each mapper's draw count while its complete
-  point/color VBO remains resident.
-  The controller owns residency and the adapter owns actors: `setVisible` is
-  a draw switch that keeps every actor alive (batches still apply while
-  hidden, so showing again restores exactly the submitted set), while
-  releasing a hidden cloud's tiles is the controller's `setActive(false)`.
-
-Camera math is pure and renderer-agnostic: the controller takes a
-view-projection matrix and camera parameters as plain arrays, and requests
-renders only through an injected coalescing `scheduleRender` callback, so the
-host owns render pacing. Both projections are first class: a perspective view
-shrinks a node's projected spacing with distance, a parallel one is set purely
-by `parallelScale`, so an orthographic camera refines on zoom rather than on
-approach.
-
-### Point rendering contract
-
-Tile mappers explicitly select `vtkPointGaussianMapper` simple-point mode with
-`scaleFactor: 0`. CSS-pixel conversion uses the fork's `pointSizeScale`
-extension. Adaptive density uses `maximumPointCount` to submit a prefix without
-reuploading resident buffers. Gaussian rendering is not required or enabled.
-
-The adapter writes point size and `maximumPointCount` with vtk.js's
-`set(values, true, true)`, which skips `modified()`. vtk.js reads both at draw
-time, and a modified property or mapper makes it rebuild and rehash that tile's
-shader source, about 0.1 ms a tile, on every point-size or density change.
-
-Custom host integrations must keep `scaleFactor` at zero when applying device
-pixel ratio. Use `pointSizeScale` for that conversion; a nonzero `scaleFactor`
-requests Gaussian rendering and is rejected by the pinned vtk.js mapper.
+Reported cache usage combines retained CPU payloads and GPU residency.
+The cache evicts unused deep tiles first and retains content used in the
+current frame even when it exceeds the configured limit. The layer
+statistics report allocated GPU bytes, including reserved buffer capacity.
 
 ## License
 

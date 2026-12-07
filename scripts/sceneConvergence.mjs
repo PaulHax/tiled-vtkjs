@@ -1,6 +1,6 @@
 // @ts-check
 
-/** @typedef {Pick<import('../src/core/streamedSceneCoordinator').StreamedSceneCoordinatorStats, 'motion' | 'workPending' | 'submissions'>} Coordinator */
+/** @typedef {Pick<import('../src/core/streamedSceneCoordinator').StreamedSceneCoordinatorStats, 'motion' | 'workPending' | 'uploadsPending'>} Coordinator */
 
 /**
  * Shared by the live replay wait and the offline settle-marker check.
@@ -11,7 +11,7 @@ export const coordinatorConverged = (coordinator) => {
   return (
     coordinator.motion?.moving === false &&
     coordinator.workPending === false &&
-    coordinator.submissions.queuedJobs === 0
+    coordinator.uploadsPending === false
   );
 };
 

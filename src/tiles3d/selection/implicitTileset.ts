@@ -1,5 +1,5 @@
 import { IDENTITY } from "../../core/mat4";
-import type { TileContentRequest } from "../contentQueue";
+import type { TileContentRequest } from "../tilesetSource";
 import {
   quadtreeMortonIndex,
   subtreeTileIndex,

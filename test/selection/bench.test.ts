@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 
 import { createSelectionEngine } from "../../src/core/stream/selectionEngine";
 import { createTilesetTreeBuilder } from "../../src/tiles3d/selection/tilesetTree";
-import { createTilesetTraversal } from "../../src/tiles3d/traversal";
+import { createTilesetTraversal } from "./baselineTraversal";
 import { cameraPaths } from "./paths";
 import { syntheticCity } from "./tilesets";
 

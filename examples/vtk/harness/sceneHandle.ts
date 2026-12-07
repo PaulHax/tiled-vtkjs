@@ -14,8 +14,7 @@
  * datasets change while the harness is attached stays described by it.
  */
 
-import type { PointCloudMemberStats } from "../../../src/points/pointCloudMember";
-import type { Tiles3dMemberStats } from "../../../src/tiles3d/memberTypes";
+import type { MemberStats } from "../scene/diagnostics";
 import type { SceneCamera, Vec3 } from "../../../src/webgpu";
 import type { createExplorerBasemap } from "../scene/explorerBasemap";
 
@@ -45,7 +44,7 @@ export type HarnessDataset = {
   readonly kind: "points" | "tiles";
   readonly label: string;
   readonly controls: HarnessDatasetControls;
-  stats(): PointCloudMemberStats | Tiles3dMemberStats;
+  stats(): MemberStats;
   activity(): HarnessActivity;
 };
 
@@ -54,12 +53,7 @@ export type SceneHandle = {
   readonly preset: string;
   readonly view: Awaited<ReturnType<typeof createExplorerBasemap>>;
   readonly benchmarkCamera?: boolean;
-  memoryStats?: () => ReturnType<
-    import("../../../src/core").MemoryPool["stats"]
-  >;
-  gaussianStats?: () => ReturnType<
-    import("../../../src/tiles3d/gaussianAdapter").GaussianContentAdapterFactory["stats"]
-  >;
+  cacheStats?: () => { readonly bytes: number; readonly maxBytes: number };
   /** The element a gesture is aimed at; recorded coordinates are relative to it. */
   readonly viewer: HTMLElement;
   datasets(): readonly HarnessDataset[];
@@ -73,9 +67,14 @@ export type SceneHandle = {
 export const cameraPose = (camera: SceneCamera) => {
   const [x, y, z] = camera.eye;
   const [dx, dy, dz] = camera.forward;
+  const distance = camera.focusDistance ?? 1;
   return {
     position: camera.eye,
-    focalPoint: [x + dx, y + dy, z + dz] as Vec3,
+    focalPoint: [
+      x + dx * distance,
+      y + dy * distance,
+      z + dz * distance,
+    ] as Vec3,
     viewUp: camera.up,
     viewAngle:
       (2 *

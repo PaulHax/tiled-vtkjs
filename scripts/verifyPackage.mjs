@@ -14,7 +14,7 @@ import {
   copyFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
@@ -41,12 +41,9 @@ const entrypoints = [
   "./surface/webgpu",
   "./assets",
   "./points",
-  "./points/vtk",
   "./points/copc-worker",
   "./tiles3d",
-  "./tiles3d/vtk",
   "./tiles3d/decode-worker",
-  "./tiles3d/gaussian-sort-worker",
 ];
 
 const run = (command, args, cwd) =>
@@ -201,44 +198,6 @@ const checkBrowser = async (
     join(installed, manifest.exports["./tiles3d/decode-worker"].default),
     join(output, "tiles3dDecodeWorker.classic.js"),
   );
-  const workerRoot = resolve(installed, "dist");
-  const workerModules = new Set();
-  await build({
-    configFile: false,
-    root: consumer,
-    logLevel: "silent",
-    plugins: [
-      {
-        name: "record-packed-worker-imports",
-        moduleParsed(info) {
-          workerModules.add(info.id);
-        },
-      },
-    ],
-    build: {
-      write: false,
-      minify: false,
-      lib: {
-        entry: join(
-          installed,
-          manifest.exports["./tiles3d/gaussian-sort-worker"].default,
-        ),
-        formats: ["es"],
-      },
-    },
-  });
-  const sortWorkerAssets = [];
-  for (const module of workerModules) {
-    assert(
-      module.startsWith(workerRoot + sep),
-      `packed Gaussian worker dependency must be shipped in dist: ${module}`,
-    );
-    const asset = relative(workerRoot, module);
-    const destination = join(output, asset);
-    await mkdir(dirname(destination), { recursive: true });
-    await copyFile(module, destination);
-    sortWorkerAssets.push(asset.replaceAll(sep, "/"));
-  }
   await mkdir(join(output, "tiles3d-codecs"));
   for (const codec of codecs)
     await copyFile(
@@ -269,13 +228,6 @@ const checkBrowser = async (
     });
     const errors = [];
     const requests = [];
-    const sortWorkerClosures = [];
-    page.on("worker", (worker) => {
-      if (worker.url().endsWith("/gaussianSortWorker.js"))
-        sortWorkerClosures.push(
-          new Promise((done) => worker.once("close", done)),
-        );
-    });
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (message) => {
       if (message.type() === "error") errors.push(message.text());
@@ -302,7 +254,7 @@ const checkBrowser = async (
                 () =>
                   reject(
                     new Error(
-                      `packed fixture stalled at ${method}: ${JSON.stringify(window.packedScene.snapshot())}`,
+                      `packed fixture stalled at ${method}: ${JSON.stringify(window.packedScene.status())}`,
                     ),
                   ),
                 30_000,
@@ -314,25 +266,6 @@ const checkBrowser = async (
         }
       }, method);
     const rootState = await call("root");
-    assert.equal(rootState.sharedScheduler, true);
-    assert.equal(rootState.memory.memberCount, 2);
-    assert(
-      rootState.point.allocation.memoryBudgetBytes >=
-        rootState.point.renderer.gpuResidentBytes,
-    );
-    assert(
-      rootState.mesh.allocation.memoryBudgetBytes >=
-        rootState.mesh.renderer.residentBytes,
-    );
-    assert(
-      rootState.point.allocation.memoryBudgetBytes <
-        rootState.memory.totalBytes / 2,
-    );
-    assert(
-      rootState.point.allocation.memoryBudgetBytes +
-        rootState.mesh.allocation.memoryBudgetBytes <=
-        rootState.memory.totalBytes,
-    );
     assert.deepEqual(rootState.pixels.point, [255, 0, 0, 255]);
     assert.deepEqual(rootState.pixels.mesh, [0, 255, 0, 255]);
     assert.equal(rootState.picks.point.status, "hit");
@@ -345,31 +278,12 @@ const checkBrowser = async (
     const waiting = await call("requestRefinement");
     assert.deepEqual(waiting.mesh.renderer.drawnTileIds, ["root"]);
     assert.deepEqual(waiting.pixels.mesh, [0, 255, 0, 255]);
-    const queued = await call("releaseChildren");
-    assert(queued.coordinator.submissions.queuedJobs >= 3);
-    const blocked = await call("paint");
-    assert.equal(blocked.blockerRuns, 1);
-    assert.equal(blocked.coordinator.submissions.lastFrameAdmittedJobs, 1);
-    assert.equal(
-      blocked.coordinator.submissions.lastFrameAdmittedBytes,
-      blocked.coordinator.submissions.maxBytesPerFrame,
-    );
-    assert.deepEqual(blocked.mesh.renderer.drawnTileIds, ["root"]);
     const refined = await call("refined");
     assert.deepEqual(refined.mesh.renderer.drawnTileIds, ["root/0", "root/1"]);
     assert.deepEqual(refined.pixels.mesh, [0, 0, 255, 255]);
     assert.deepEqual(refined.pixels.point, [255, 0, 0, 255]);
     assert.equal(refined.picks.point.status, "hit");
     assert.equal(refined.picks.mesh.status, "hit");
-    assert(
-      refined.point.renderer.gpuResidentBytes +
-        refined.mesh.renderer.residentBytes <=
-        refined.memory.totalBytes,
-    );
-    assert(
-      refined.coordinator.submissions.peakFrameAdmittedBytes <=
-        refined.coordinator.submissions.maxBytesPerFrame,
-    );
     if (evidenceDirectory)
       await page
         .locator("canvas")
@@ -461,96 +375,21 @@ const checkBrowser = async (
       "codec decoding must stay on the staged consumer origin",
     );
     const released = await call("releasePoint");
-    assert.equal(released.memory.memberCount, 1);
-    assert(
-      released.mesh.allocation.memoryBudgetBytes >=
-        released.mesh.renderer.residentBytes,
-    );
-    assert(
-      released.mesh.allocation.memoryBudgetBytes <= released.memory.totalBytes,
-    );
-    assert.equal(released.memory.owners, 1);
     assert.deepEqual(released.pixels.point, [0, 0, 0, 255]);
     const disposed = await call("dispose");
-    assert.equal(disposed.actors, 0);
-    assert.equal(disposed.memory.memberCount, 0);
-    assert.equal(disposed.memory.owners, 0);
-    assert.equal(disposed.memory.rendererBytes, 0);
-    assert.equal(disposed.memory.cpuRetainedBytes, 0);
-    assert.equal(disposed.memory.cpuReservedBytes, 0);
-    assert.equal(disposed.memory.workReservedBytes, 0);
-    assert.equal(disposed.mesh.disposed, true);
-    assert.equal(disposed.coordinator.submissions.queuedJobs, 0);
     assert.deepEqual(disposed.pixels.mesh, [0, 0, 0, 255]);
     assert(
       requests.some((url) => url.endsWith("/tiles3dDecodeWorker.classic.js")),
       "default worker URL must reach the staged packed worker",
     );
-    const sharedTiles = await call("sharedTiles");
-    assert.equal(sharedTiles.contentReads, 1);
-    assert.equal(sharedTiles.completedDecodes, 1);
-    assert.deepEqual(sharedTiles.rendered, [
-      [0, 255, 0, 255],
-      [0, 0, 0, 255],
-      [0, 0, 0, 255],
-      [0, 255, 0, 255],
-    ]);
-    assert.deepEqual(sharedTiles.survivingPixel, [0, 255, 0, 255]);
-    assert.equal(sharedTiles.memory.rendererBytes, 0);
-    assert.equal(sharedTiles.memory.cpuRetainedBytes, 0);
-    assert.equal(sharedTiles.memory.workReservedBytes, 0);
-    const gaussian = await call("gaussian");
-    assert.equal(gaussian.ready.displayedSplats, 3);
-    assert(gaussian.ready.sortCount > 0);
-    assert.equal(gaussian.ready.pendingSort, false);
-    assert(gaussian.ready.orderUploadBytes > 0);
-    assert(gaussian.pixels.sorted[2] > gaussian.pixels.sorted[0] * 1.5);
-    assert(gaussian.pixels.sorted[0] > 20);
-    assert.deepEqual(gaussian.pixels.occluded, [0, 255, 0, 255]);
-    assert(gaussian.reversed.stats.sortCount > gaussian.ready.sortCount);
-    assert(
-      gaussian.reversed.stats.orderUploadBytes >
-        gaussian.ready.orderUploadBytes,
-    );
-    assert(gaussian.reversed.pixel[0] > gaussian.reversed.pixel[2] * 1.5);
-    assert(gaussian.reversed.pixel[2] > 20);
-    assert.equal(gaussian.disposed.actors, 0);
-    assert.equal(gaussian.disposed.stats, null);
-    assert.equal(gaussian.disposed.queuedJobs, 0);
-    assert.deepEqual(gaussian.disposed.pixel, [0, 0, 0, 255]);
-    assert.equal(sortWorkerClosures.length, 1);
-    let closeTimer;
-    try {
-      await Promise.race([
-        Promise.all(sortWorkerClosures),
-        new Promise((_, reject) => {
-          closeTimer = setTimeout(
-            () =>
-              reject(new Error("packed Gaussian sort worker did not close")),
-            30_000,
-          );
-        }),
-      ]);
-    } finally {
-      clearTimeout(closeTimer);
-    }
-    for (const asset of sortWorkerAssets)
-      assert(
-        requests.some((url) => url === `${server.origin}/${asset}`),
-        `default Gaussian worker must load packed module ${asset}`,
-      );
     assert.deepEqual(errors, []);
     return {
       root: rootState,
       waiting,
-      blocked,
       refined,
       released,
       disposed,
-      sharedTiles,
       codecResults,
-      gaussian,
-      sortWorkerAssets,
       requests,
     };
   } finally {
@@ -632,15 +471,13 @@ export const verifyPackedPackage = async ({
     await writeFile(
       join(consumer, "consumer.ts"),
       [
-        `import { createMemoryPool, createStreamedSceneCoordinator, type Bounds, type Vec3 } from ${JSON.stringify(name)};`,
+        `import { type Bounds, type Vec3 } from ${JSON.stringify(name)};`,
         `import { createHttpTileSource, type TileSource } from ${JSON.stringify(name + "/points")};`,
-        `import { createPointCloudMember } from ${JSON.stringify(name + "/points/vtk")};`,
         `import { serveCopcTileSourceWorker } from ${JSON.stringify(name + "/points/copc-worker")};`,
-        `import { DecodeWorkerPool, type Tiles3dMemberServices } from ${JSON.stringify(name + "/tiles3d")};`,
-        `import { createGaussianContentAdapterFactory, createTiles3dMember } from ${JSON.stringify(name + "/tiles3d/vtk")};`,
+        `import { DecodeWorkerPool } from ${JSON.stringify(name + "/tiles3d")};`,
         `const vector: Vec3 = [0, 0, 0]; const bounds: Bounds = { min: vector, max: vector };`,
-        `const source: TileSource | null = null; const services: Tiles3dMemberServices | null = null;`,
-        `void [createMemoryPool, createStreamedSceneCoordinator, bounds, source, services, createHttpTileSource, createPointCloudMember, serveCopcTileSourceWorker, DecodeWorkerPool, createGaussianContentAdapterFactory, createTiles3dMember];`,
+        `const source: TileSource | null = null;`,
+        `void [bounds, source, createHttpTileSource, serveCopcTileSourceWorker, DecodeWorkerPool];`,
       ].join("\n"),
     );
     await writeFile(
@@ -673,7 +510,7 @@ export const verifyPackedPackage = async ({
         'assert.throws(() => import.meta.resolve("@kitware/vtk.js"), { code: "ERR_MODULE_NOT_FOUND" });',
         'for (const old of ["vtk", "copc-worker", "tiles3d-decode-worker"]) assert.throws(() => import.meta.resolve(`${name}/${old}`), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });',
         "for (const entry of [name, `${name}/core`, `${name}/points`, `${name}/tiles3d`]) await import(entry);",
-        `const assets = ["tiles3d/decode-worker", "tiles3d/gaussian-sort-worker", ...${JSON.stringify(codecs)}.map((file) => "tiles3d/codecs/" + file)];`,
+        `const assets = ["tiles3d/decode-worker", ...${JSON.stringify(codecs)}.map((file) => "tiles3d/codecs/" + file)];`,
         "const resolved = [];",
         'for (const asset of assets) { const path = fileURLToPath(import.meta.resolve(`${name}/${asset}`)); await stat(path); resolved.push({ asset, filename: path.split("/").at(-1) }); }',
         "console.log(JSON.stringify(resolved));",

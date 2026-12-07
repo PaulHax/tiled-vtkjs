@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { perspectiveView } from "../../test/helpers";
-import { cursorRay, type PerspectiveCameraView } from "../core/camera";
+import { lookAt, rayThroughCssPixel } from "../core/sceneCamera";
 import { IDENTITY } from "../core/mat4";
 import type { Vec3 } from "../core/geometry";
 import {
@@ -15,42 +14,24 @@ import {
   type PointPickResult,
 } from "./picking";
 
-/**
- * Identity view-projection over a 200x100 viewport: world coordinates are NDC
- * directly, one NDC x unit is 100 css px, one NDC y unit is 50 css px, the
- * cursor ray under the center runs from (x, y, -1) along +z, and a point's
- * ray depth is `z + 1`.
- */
-const VIEW = perspectiveView({ viewportWidthCssPx: 200 });
+const VIEW = lookAt([0, 0, -1], [0, 0, 0], [0, -1, 0], {
+  viewportCssPx: [200, 100],
+  orthographic: { parallelScale: 1, far: 2 },
+  calibration: {
+    fx: 100,
+    fy: 50,
+    cx: 100,
+    cy: 50,
+    imageSizePx: [200, 100],
+    viewportCssPx: [0, 0, 200, 100],
+  },
+});
 const CENTER: [number, number] = [100, 50];
-
-/** Column-major perspective matrix (symmetric frustum, looking down -Z). */
-const perspective = (
-  fovY: number,
-  aspect: number,
-  near: number,
-  far: number,
-): number[] => {
-  const f = 1 / Math.tan(fovY / 2);
-  return [
-    f / aspect,
-    0,
-    0,
-    0,
-    0,
-    f,
-    0,
-    0,
-    0,
-    0,
-    (far + near) / (near - far),
-    -1,
-    0,
-    0,
-    (2 * far * near) / (near - far),
-    0,
-  ];
-};
+const PERSPECTIVE = lookAt([0, 0, 0], [0, 0, -1], [0, 1, 0], {
+  viewportCssPx: [800, 400],
+  verticalFov: Math.PI / 2,
+  near: 0.1,
+});
 
 const tile = (points: Vec3[], overrides?: Partial<PickTile>): PickTile => ({
   origin: [0, 0, 0],
@@ -79,9 +60,9 @@ describe("pick radii", () => {
 describe("pickPointInTiles", () => {
   it.each([
     { point: [-1.05, 0, 0] as Vec3, cursor: [0, 50] },
-    { point: [1.05, 0, 0] as Vec3, cursor: [200, 50] },
-    { point: [0, -1.05, 0] as Vec3, cursor: [100, 100] },
-    { point: [0, 1.05, 0] as Vec3, cursor: [100, 0] },
+    { point: [1.05, 0, 0] as Vec3, cursor: [199.99, 50] },
+    { point: [0, 1.05, 0] as Vec3, cursor: [100, 99.99] },
+    { point: [0, -1.05, 0] as Vec3, cursor: [100, 0] },
   ])(
     "rejects a clipped vertex near the viewport edge: %o",
     ({ point, cursor }) => {
@@ -193,17 +174,11 @@ describe("pickPointInTiles", () => {
     });
   });
 
-  it("rejects near/far/behind-camera points under a perspective view", () => {
-    const view: PerspectiveCameraView = {
-      ...VIEW,
-      viewProj: perspective(Math.PI / 2, 2, 0.1, 100),
-      viewportWidthCssPx: 800,
-      viewportHeightCssPx: 400,
-    };
+  it("rejects near and behind-camera points under a perspective view", () => {
     const at = (point: Vec3): PointPickResult | null =>
-      pickPointInTiles(view, 400, 200, [tile([point])]);
+      pickPointInTiles(PERSPECTIVE, 400, 200, [tile([point])]);
     expect(at([0, 0, -0.05])).toEqual({ status: "miss" }); // before near
-    expect(at([0, 0, -200])).toEqual({ status: "miss" }); // beyond far
+    expect(at([0, 0, -200])?.status).toBe("hit"); // Infinite far plane.
     expect(at([0, 0, 5])).toEqual({ status: "miss" }); // behind the camera
     const inFront = hit(at([0, 0, -10]));
     expect(inFront.scenePoint[2]).toBeCloseTo(-10);
@@ -253,12 +228,6 @@ describe("pickPointInTiles", () => {
   });
 
   it("keeps a tile with a behind-camera bounds corner unconditionally", () => {
-    const view: PerspectiveCameraView = {
-      ...VIEW,
-      viewProj: perspective(Math.PI / 2, 2, 0.1, 100),
-      viewportWidthCssPx: 800,
-      viewportHeightCssPx: 400,
-    };
     // The z = 0.5 corners sit behind the camera, so no screen AABB is
     // usable and the tile must stay a candidate outright. Dropping just the
     // bad corners would keep the survivors' AABB, whose far z = -6 corners
@@ -267,7 +236,7 @@ describe("pickPointInTiles", () => {
     const straddling = tile([[2.8, 0, -2]], {
       bounds: { min: [2, -1, -6], max: [4, 1, 0.5] },
     });
-    const result = hit(pickPointInTiles(view, 680, 200, [straddling]));
+    const result = hit(pickPointInTiles(PERSPECTIVE, 680, 200, [straddling]));
     expect(result.scenePoint[2]).toBeCloseTo(-2);
     expect(result.distancePx).toBeCloseTo(0);
   });
@@ -280,16 +249,19 @@ describe("pickPointInTiles", () => {
   });
 
   it("returns null, not miss, for an unusable query", () => {
-    const singular = { ...VIEW, viewProj: IDENTITY.map(() => 0) };
+    const singular = { ...VIEW, projection: { ...VIEW.projection, fx: 0 } };
     expect(pickPointInTiles(singular, ...CENTER, [tile([[0, 0, 0]])])).toBe(
       null,
     );
     const broken = {
       ...VIEW,
-      viewProj: [...IDENTITY.slice(0, 15), Number.NaN],
+      eye: [0, 0, Number.NaN] as Vec3,
     };
     expect(pickPointInTiles(broken, ...CENTER, [tile([[0, 0, 0]])])).toBe(null);
-    const flatViewport = { ...VIEW, viewportWidthCssPx: 0 };
+    const flatViewport = {
+      ...VIEW,
+      projection: { ...VIEW.projection, viewport: [0, 0, 0, 100] as const },
+    };
     expect(pickPointInTiles(flatViewport, ...CENTER, [tile([[0, 0, 0]])])).toBe(
       null,
     );
@@ -322,11 +294,11 @@ describe("sweepPickPoints", () => {
   });
 });
 
-describe("cursorRay and the sweep agree on the pick model", () => {
+describe("the scene camera ray and the sweep agree on the pick model", () => {
   it("keeps the hit on the ray the same helpers built", () => {
-    // Independently known under the identity view: the center ray runs from
+    // Independently known under the orthographic view: the center ray runs from
     // (0, 0, -1) along +z, and the vertex at z = 0.5 supports depth 1.5.
-    const ray = cursorRay(VIEW.viewProj, ...CENTER, 200, 100)!;
+    const ray = rayThroughCssPixel(VIEW, ...CENTER);
     expect(ray.origin[0]).toBeCloseTo(0);
     expect(ray.origin[1]).toBeCloseTo(0);
     expect(ray.origin[2]).toBeCloseTo(-1);

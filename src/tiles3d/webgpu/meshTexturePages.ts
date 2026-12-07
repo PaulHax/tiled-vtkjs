@@ -42,10 +42,10 @@ const samplerFor = (sampler: SerializableSampler): GPUSamplerDescriptor => {
 };
 
 const formats: Record<string, GPUTextureFormat> = {
-  "astc-4x4": "astc-4x4-unorm-srgb",
-  bc7: "bc7-rgba-unorm-srgb",
-  "etc2-rgba8": "etc2-rgba8unorm-srgb",
-  "s3tc-dxt5": "bc3-rgba-unorm-srgb",
+  "astc-4x4": "astc-4x4-unorm",
+  bc7: "bc7-rgba-unorm",
+  "etc2-rgba8": "etc2-rgba8unorm",
+  "s3tc-dxt5": "bc3-rgba-unorm",
 };
 
 export const createMeshTexturePages = (device: GPUDevice) => {
@@ -126,7 +126,11 @@ export const createMeshTexturePages = (device: GPUDevice) => {
               bytesPerRow: Math.ceil(width / 4) * 16,
               rowsPerImage: Math.ceil(height / 4),
             },
-            { width, height, depthOrArrayLayers: 1 },
+            {
+              width: Math.ceil(width / 4) * 4,
+              height: Math.ceil(height / 4) * 4,
+              depthOrArrayLayers: 1,
+            },
           );
         });
       } else {

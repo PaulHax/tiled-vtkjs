@@ -12,7 +12,7 @@
  * the gaps around it).
  */
 
-import { keyToString, type VoxelKey } from "./octree";
+import { keyToString, type VoxelKey } from "../../src/points/octree";
 
 export type HierarchyNode = {
   /** Points stored in this node (not cumulative over the subtree). */

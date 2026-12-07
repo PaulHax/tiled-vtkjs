@@ -14,7 +14,6 @@ import { keyFromString, keyToString, type VoxelKey } from "./octree";
 import { orderTileForProgressiveDrawing } from "./progressiveOrder";
 import { readMemoryResponse } from "../core/memoryResponse";
 import {
-  immutablePointSources,
   type LoadOptions,
   type NodeInfo,
   type TileData,
@@ -157,14 +156,5 @@ export const createHttpTileSource = (
       return orderTileForProgressiveDrawing(parsePct1(buffer), keyString);
     },
   };
-  if (!options.fetchImpl)
-    immutablePointSources.set(source, {
-      scope: fetchImpl,
-      key: JSON.stringify([
-        new URL(endpoint, globalThis.location?.href ?? "http://localhost/")
-          .href,
-        options.revision,
-      ]),
-    });
   return source;
 };

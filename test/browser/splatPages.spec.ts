@@ -143,7 +143,6 @@ it("keeps visible splats through page growth, removal and device recreation", as
         await page.route("**/pyramid/root.glb", (route) =>
           route.fulfill({ body: glb([-0.75, 0.75], [210, 30, 20]) }),
         );
-        const leftLoaded = page.waitForResponse("**/pyramid/left.glb");
         await page.route("**/pyramid/left.glb", (route) =>
           route.fulfill({ body: glb([-0.75, -0.75], [20, 40, 210], true) }),
         );
@@ -156,10 +155,10 @@ it("keeps visible splats through page growth, removal and device recreation", as
           await route.fulfill({ body: glb([0.75, 0.75], [20, 205, 40]) });
         });
         try {
-          await page.goto(
-            server.origin + "/fixture/index.html?tileset=/pyramid",
-          );
-          await leftLoaded;
+          await Promise.all([
+            page.waitForResponse("**/pyramid/left.glb"),
+            page.goto(server.origin + "/fixture/index.html?tileset=/pyramid"),
+          ]);
           await expectColors([210, 30, 20, 210, 30, 20]);
           releaseRight();
           await page.waitForFunction(() => {

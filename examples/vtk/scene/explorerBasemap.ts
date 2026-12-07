@@ -1,3 +1,4 @@
+import { decodeAssets } from "tiled-vtkjs/assets";
 import { createStreamingScene, globe, terrainRgb } from "tiled-vtkjs/scene";
 import { decodeGeoidGrid, type RasterSource } from "tiled-vtkjs/surface";
 import {
@@ -6,7 +7,6 @@ import {
   lookAt,
   type Vec3,
 } from "tiled-vtkjs/webgpu";
-import type { MemoryPool } from "../../../src/core/memoryPool";
 import type { GeodeticRectangle } from "../../../src/core/webMercator";
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 import { sampleLuxembourgTerrain } from "./luxembourgTerrain";
@@ -136,7 +136,7 @@ export const createExplorerBasemap = async (
     readonly origin?: Vec3;
   } | null,
   container: HTMLElement,
-  memory: MemoryPool,
+  cacheBytes: number | undefined,
   onError: (error: unknown) => void,
   onCoordinateMode: (mapped: boolean) => void,
   basemapEnabled: boolean,
@@ -182,7 +182,11 @@ export const createExplorerBasemap = async (
   const scene = await createStreamingScene({
     container,
     frame,
-    memoryPool: memory,
+    memory: cacheBytes === undefined ? undefined : { cacheBytes },
+    assets: decodeAssets({
+      base: window.location.origin + "/",
+      tilesetWorker: "tiles3d-decode-worker.js",
+    }),
     initialCamera,
     onError,
   });
@@ -307,6 +311,7 @@ export const createExplorerBasemap = async (
   };
   return {
     host,
+    add: scene.add,
     ecefToScene,
     camera: navigation.camera,
     setCamera(eye: Vec3, target: Vec3, up: Vec3) {

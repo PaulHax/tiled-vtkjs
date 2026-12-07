@@ -68,10 +68,6 @@
       "types": "./dist/points/index.d.ts",
       "import": "./dist/points.js"
     },
-    "./points/vtk": {
-      "types": "./dist/points/vtk.d.ts",
-      "import": "./dist/points-vtk.js"
-    },
     "./points/copc-worker": {
       "types": "./dist/points/copcWorker.d.ts",
       "import": "./dist/copcWorker.js"
@@ -80,15 +76,8 @@
       "types": "./dist/tiles3d/index.d.ts",
       "import": "./dist/tiles3d.js"
     },
-    "./tiles3d/vtk": {
-      "types": "./dist/tiles3d/vtk.d.ts",
-      "import": "./dist/tiles3d-vtk.js"
-    },
     "./tiles3d/decode-worker": {
       "default": "./dist/tiles3dDecodeWorker.classic.js"
-    },
-    "./tiles3d/gaussian-sort-worker": {
-      "default": "./dist/gaussianSortWorker.js"
     },
     "./tiles3d/codecs/*": {
       "default": "./dist/tiles3d-codecs/*"
@@ -106,7 +95,6 @@
     "example:build": "vite build --config examples/vtk/vite.config.ts",
     "test:browser": "npm run build && npm run example:build && vitest run --config vitest.browser.config.ts",
     "test:perf": "npm run example:build && vitest run --config vitest.perf.config.ts",
-    "telemetry:capture": "TILED_VTKJS_BROWSER_GPU=1 npm run test:perf -- test/browser/telemetry-capture.perf.spec.ts",
     "bench:replay": "npm run build && npm run example:build && TILED_VTKJS_BROWSER_GPU=1 vitest run --config vitest.perf.config.ts test/browser/replay.perf.spec.ts",
     "test:presidio": "npm run test:browser -- test/browser/webgpuScene.spec.ts -t \"geographically aligned z14|regional imagery\"",
     "bench:analyze": "node scripts/analyzeReplay.mjs",

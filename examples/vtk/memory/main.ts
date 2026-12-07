@@ -1,14 +1,7 @@
-import {
-  createMemoryPool,
-  defaultMemoryBudgetBytes,
-  type MemoryPool,
-  type MemoryPoolOptions,
-  type StreamedMember,
-} from "../../../src/core";
 import { IDENTITY } from "../../../src/core/mat4";
 import type { StreamedWorkRegistration } from "../../../src/core/streamedSceneCoordinator";
-import { createPointCloudMember } from "../../../src/points/vtk";
-import { createWebGpuTiles3dMember } from "../../../src/tiles3d/vtk";
+import { addPagedPointCloud } from "../../../src/points/webgpu/pointScene";
+import { addPagedTileset } from "../../../src/tiles3d/webgpu/tilesetPages";
 import {
   createFrameLoop,
   createSceneHost,
@@ -23,43 +16,13 @@ const assets = decodeAssets({
   tilesetWorker: "tiles3d-decode-worker.js",
 });
 const parameters = new URLSearchParams(location.search);
-const budget =
-  Number(parameters.get("budget") ?? defaultMemoryBudgetBytes() / 1048576) *
-  1048576;
-const allowances = JSON.parse(parameters.get("allowances") ?? "null") as
-  | number[]
-  | null;
-let registered = 0;
-const shared = createMemoryPool({
-  totalBytes: budget,
-  ...(parameters.has("work")
-    ? { workBytes: Number(parameters.get("work")) }
-    : {}),
-  ...(parameters.has("cpu") ? { cpuBytes: Number(parameters.get("cpu")) } : {}),
-  ...(parameters.has("transition")
-    ? { transitionBytes: Number(parameters.get("transition")) }
-    : {}),
-});
-const memory: MemoryPool =
-  allowances === null
-    ? shared
-    : {
-        ...shared,
-        register(onChange) {
-          const bytes = allowances[registered++]! * 1048576;
-          return { ...shared.register(onChange), budgetBytes: () => bytes };
-        },
-        memberCount: () => registered,
-      };
-if (allowances && allowances.reduce((a, b) => a + b, 0) * 1048576 > budget)
-  throw new Error("Fixture allowances exceed the aggregate budget");
+const budget = Number(parameters.get("budget") ?? 512) * 1048576;
 if (parameters.get("views") === "2")
   document.querySelector<HTMLElement>("#viewer")!.style.height = "45vh";
 const viewer = document.querySelector<HTMLElement>("#viewer")!;
 const errors: string[] = [];
 const timings: { cpu: number[] } = { cpu: [] };
 const workers = new DecodeWorkerPool({
-  admission: memory.admission,
   workerUrl: assets.tilesetWorker,
 });
 const createView = (container: HTMLElement) => {
@@ -67,7 +30,11 @@ const createView = (container: HTMLElement) => {
   let camera: SceneCamera;
   let paints = 0;
   const scheduleRender = () => loop.invalidate();
-  const view = createSceneHost({ container, memory, scheduleRender });
+  const view = createSceneHost({
+    container,
+    cacheBytes: budget,
+    scheduleRender,
+  });
   const loop = createFrameLoop({
     host: view,
     beforeRender() {
@@ -134,28 +101,19 @@ const delayed: (() => void)[] = [];
 const members: {
   id: string;
   asset: string;
-  member: Pick<StreamedMember<SceneCamera>, "pick" | "stats">;
+  member:
+    | ReturnType<typeof addPagedPointCloud>
+    | ReturnType<typeof addPagedTileset>;
   registration: StreamedWorkRegistration;
   view: number;
 }[] = [];
 const add = (asset: string, view = 0): string => {
   const ownerHost = hosts[view]!;
-  const context = ownerHost.view.memberContext();
-  const memberContext =
-    asset === "allocation-failure"
-      ? {
-          ...context,
-          renderer: {
-            addActor() {
-              throw new RangeError("Array buffer allocation failed (injected)");
-            },
-            removeActor() {},
-          },
-        }
-      : context;
+  const id = "asset-" + nextId++;
   const member =
     asset === "points" || asset === "delayed-points"
-      ? createPointCloudMember(memberContext, {
+      ? addPagedPointCloud(ownerHost.view, {
+          id,
           source: {
             metadata: () => ({ pointCount: 16 }),
             nodes: async () => [
@@ -185,32 +143,21 @@ const add = (asset: string, view = 0): string => {
             },
           },
 
-          pointBudget: 16,
-          selectionDelayMs: 0,
           presentation: { mode: "fixed", diameterCssPx: 16 },
         })
-      : createWebGpuTiles3dMember(
-          memberContext,
+      : addPagedTileset(
+          ownerHost.view,
           {
-            endpoint: new URL(
-              `/memory-fixtures/${asset === "allocation-failure" ? "large" : asset}`,
-              location.href,
-            ).href,
+            id,
+            endpoint: new URL(`/memory-fixtures/${asset}`, location.href).href,
             revision: asset,
             tilesetToScene: IDENTITY,
             wasm: assets.wasm,
-            ...(parameters.has("cache")
-              ? { cacheBytes: Number(parameters.get("cache")) }
-              : {}),
             onError: (error) => errors.push(String(error)),
           },
           workers,
         );
-  const id = `asset-${nextId++}`;
-  const registration = ownerHost.view.addActorMember(member, {
-    id,
-  });
-  members.push({ id, asset, member, registration, view });
+  members.push({ id, asset, member, registration: member, view });
   ownerHost.scheduleRender();
   return id;
 };
@@ -225,36 +172,25 @@ for (const asset of parameters.getAll("asset")) add(asset);
 const started = performance.now();
 let firstDrawMs: number | null = null;
 const snapshot = () => {
-  const stats = members.map(
-    ({ member }) => member.stats() as Record<string, any>,
-  );
+  const stats = members.map(({ member }) => member.stats());
   const drawn = stats.reduce(
-    (sum, value) =>
-      sum +
-      (value.renderer.drawnTiles ?? (value.renderer.drawnPoints > 0 ? 1 : 0)),
+    (sum, value) => sum + value.renderer.drawnTileIds.length,
     0,
   );
   if (drawn > 0 && firstDrawMs === null)
     firstDrawMs = performance.now() - started;
   const settled =
     stats.length > 0 &&
-    stats.every(
-      (value) =>
-        value.active === false ||
-        ((value.kind === "pointCloud"
-          ? !value.controller.workPending
-          : value.sourceState === "ready" || value.sourceState === "failed") &&
-          !value.queue?.workPending &&
-          (value.renderer.pendingJobs ?? 0) === 0 &&
-          (value.irreducibleBudget ||
-            (value.renderer.drawnTiles ?? value.renderer.drawnPoints) > 0 ||
-            value.resourceState?.status === "blocked" ||
-            value.errorCount > 0)),
+    stats.every((value) =>
+      value.kind === "points" ? value.loadPending === 0 : value.pending === 0,
     );
   return {
     stats,
     members: members.map(({ id, asset, view }) => ({ id, asset, view })),
-    memory: shared.stats(),
+    memory: {
+      bytes: host.view.resources.cache.bytes,
+      cap: host.view.resources.cache.maxBytes,
+    },
     settled,
     drawn,
     budget,
@@ -282,8 +218,10 @@ Object.assign(window, {
     setActive(id: string, active: boolean) {
       members.find((entry) => entry.id === id)?.registration.setActive(active);
     },
-    configure(options: MemoryPoolOptions) {
-      shared.configure(options);
+    configure(options: { readonly totalBytes?: number }) {
+      for (const item of hosts)
+        if (options.totalBytes != null)
+          item.view.resources.cache.setMaxBytes(options.totalBytes);
       for (const item of hosts) item.scheduleRender();
     },
     pick(x: number, y: number, view = 0) {
@@ -312,10 +250,9 @@ document.querySelector("#remove")!.addEventListener("click", () => {
   if (last) remove(last.id);
 });
 document.querySelector("#apply-budget")!.addEventListener("click", () => {
-  shared.configure({
-    totalBytes: Number(
-      document.querySelector<HTMLInputElement>("#budget")!.value,
-    ),
-  });
+  const bytes = Number(
+    document.querySelector<HTMLInputElement>("#budget")!.value,
+  );
+  for (const item of hosts) item.view.resources.cache.setMaxBytes(bytes);
   for (const item of hosts) item.scheduleRender();
 });

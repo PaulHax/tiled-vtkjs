@@ -94,15 +94,12 @@ describe("vtk glTF alpha realization", () => {
             .waitFor({ timeout: 10_000 });
         } catch (error) {
           throw new Error(
-            `VTK alpha fixture did not initialize:\n${browserErrors.join("\n")}`,
+            `Mesh alpha fixture did not initialize:\n${browserErrors.join("\n")}`,
             { cause: error },
           );
         }
 
         const image = await page.locator("canvas").screenshot();
-        const stats = JSON.parse(
-          (await page.locator("html").getAttribute("data-stats")) ?? "null",
-        );
         const adapterErrors = JSON.parse(
           (await page.locator("html").getAttribute("data-adapter-errors")) ??
             "null",
@@ -126,12 +123,6 @@ describe("vtk glTF alpha realization", () => {
 
         expect(browserErrors).toEqual([]);
         expect(adapterErrors).toEqual([]);
-        expect(stats).toMatchObject({
-          pendingTiles: 0,
-          submittedTiles: 2,
-          drawnTiles: 2,
-          drawnActors: 2,
-        });
 
         if (alphaMode === "MASK") {
           expect(left[2]).toBeGreaterThan(220);
@@ -244,9 +235,6 @@ describe("vtk glTF alpha realization", () => {
         .locator("html[data-ready='true']")
         .waitFor({ timeout: 10_000 });
       const image = await page.locator("canvas").screenshot();
-      const stats = JSON.parse(
-        (await page.locator("html").getAttribute("data-stats")) ?? "null",
-      );
       const adapterErrors = JSON.parse(
         (await page.locator("html").getAttribute("data-adapter-errors")) ??
           "null",
@@ -270,12 +258,6 @@ describe("vtk glTF alpha realization", () => {
 
       expect(browserErrors).toEqual([]);
       expect(adapterErrors).toEqual([]);
-      expect(stats).toMatchObject({
-        pendingTiles: 0,
-        submittedTiles: 2,
-        drawnTiles: 2,
-        drawnActors: 3,
-      });
       expect(left[0]).toBeGreaterThan(220);
       expect(left[1]).toBeLessThan(30);
       expect(left[2]).toBeLessThan(30);

@@ -17,7 +17,7 @@ describe("settled snapshot", () => {
     reason: "marker:settled-after-replay",
     state: {
       coordinator: {
-        submissions: { queuedJobs: 0 },
+        uploadsPending: false,
         motion: { moving: false, held: false },
         workPending,
       },
@@ -29,7 +29,7 @@ describe("settled snapshot", () => {
   });
   it("does not finish while render submissions remain queued", () => {
     const pending = marker(false);
-    pending.state.coordinator.submissions.queuedJobs = 1;
+    pending.state.coordinator.uploadsPending = true;
     expect(settledDetailOf({ events: [pending] }).confirmed).toBe(false);
   });
   it("does not call a refining frame settled", () => {

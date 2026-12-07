@@ -1660,7 +1660,11 @@ const decodeKtx2Texture = async (
   await context.options.reserveMemory?.(
     metadata.width * metadata.height * 4 * 2,
   );
-  const target = capabilityTarget(context.request.textureCapabilities);
+  const target =
+    context.request.prepareMeshPages &&
+    (metadata.width % 4 || metadata.height % 4)
+      ? "rgba"
+      : capabilityTarget(context.request.textureCapabilities);
   const levels = await transcodeBasisLevels(bytes, metadata, target, context);
   const sourceColorSpace = metadata.srgb ? "srgb" : "linear";
   if (target === "rgba") {

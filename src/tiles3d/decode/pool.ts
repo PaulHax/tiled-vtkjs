@@ -1,7 +1,3 @@
-import {
-  getPageRequestAdmission,
-  type RequestAdmission,
-} from "../../core/requestAdmission";
 import type {
   DecodeJob,
   DecodeTileRequest,
@@ -90,7 +86,6 @@ export type DecodeWorkerPoolOptions = {
   size?: number;
   workerFactory?: (index: number) => DecodeWorkerLike;
   workerUrl?: string | URL;
-  admission?: RequestAdmission;
 };
 
 type JobRecord = {
@@ -105,7 +100,6 @@ type JobRecord = {
 
 type WorkerSlot = {
   worker: DecodeWorkerLike;
-  readonly release: () => void;
   active: JobRecord | null;
 };
 
@@ -151,7 +145,6 @@ export class DecodeWorkerError extends Error {
 export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
   readonly #size: number;
   readonly #factory: (index: number) => DecodeWorkerLike;
-  readonly #admission: RequestAdmission;
   #slots: (WorkerSlot | undefined)[];
   #nextJobId = 1;
   #disposed = false;
@@ -177,16 +170,13 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
         import.meta.url,
       );
     this.#factory = options.workerFactory ?? defaultWorkerFactory(workerUrl);
-    this.#admission = options.admission ?? getPageRequestAdmission();
     this.#slots = Array.from({ length: this.#size });
   }
 
   hasCapacity(): boolean {
     if (this.#disposed) return false;
-    return (
-      this.#slots.some((slot) => slot?.active === null) ||
-      (this.#slots.includes(undefined) &&
-        this.#admission.canAcquireWorker("decode"))
+    return this.#slots.some(
+      (slot) => slot === undefined || slot.active === null,
     );
   }
 
@@ -279,29 +269,14 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
   }
 
   #makeSlot(index: number): WorkerSlot {
-    let slot: WorkerSlot | undefined;
-    const release = this.#admission.acquireWorker("decode", {
-      idle: () => slot?.active === null,
-      retire: () => {
-        if (slot) this.#retire(slot);
-      },
-    });
-    if (!release)
-      throw new DecodeWorkerError("Page decode worker capacity is occupied");
-    try {
-      slot = { worker: this.#factory(index), release, active: null };
-      const next = slot;
-      next.worker.onmessage = (event) => this.#onMessage(next, event.data);
-      next.worker.onerror = (event) =>
-        this.#onWorkerFailure(
-          next,
-          new DecodeWorkerError(event.message || "decode worker failed"),
-        );
-      return next;
-    } catch (error) {
-      release();
-      throw error;
-    }
+    const slot: WorkerSlot = { worker: this.#factory(index), active: null };
+    slot.worker.onmessage = (event) => this.#onMessage(slot, event.data);
+    slot.worker.onerror = (event) =>
+      this.#onWorkerFailure(
+        slot,
+        new DecodeWorkerError(event.message || "decode worker failed"),
+      );
+    return slot;
   }
 
   #retire(slot: WorkerSlot): void {
@@ -310,7 +285,6 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
     slot.worker.onmessage = null;
     slot.worker.onerror = null;
     slot.worker.terminate();
-    slot.release();
   }
 
   #onMessage(slot: WorkerSlot, value: unknown): void {
@@ -456,7 +430,6 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
         this.#reject(active, decodeError);
       }
     }
-    this.#admission.wake();
   }
 
   #onWorkerFailure(slot: WorkerSlot, error: DecodeWorkerError): void {
