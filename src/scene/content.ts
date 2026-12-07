@@ -19,11 +19,13 @@ import {
 } from "../surface/terrainHeight";
 import { tileKey } from "../core/webMercator";
 import { createCopcWorkerTileSource } from "../points/copcWorkerTileSource";
-import { createPointCloudMember } from "../points/pointCloudMember";
+import { addPagedPointCloud } from "../points/webgpu/pointScene";
 import type { PointPresentation } from "../points/pointPresentation";
 import type { DecodeWorkerPoolHandle } from "../tiles3d/decode";
-import type { Tiles3dMemberConfig } from "../tiles3d/memberTypes";
-import { createWebGpuTiles3dMember } from "../tiles3d/webgpuTiles3d";
+import {
+  addPagedTileset,
+  type PagedTilesetOptions,
+} from "../tiles3d/webgpu/tilesetPages";
 import type { SceneHost } from "../webgpu/sceneHost";
 import {
   createSurfaceLayer,
@@ -252,7 +254,7 @@ const rdMatrix = (frame: SceneFrame): Mat16 => {
 };
 
 export type TilesetOptions = Partial<
-  Omit<Tiles3dMemberConfig, "endpoint" | "wasm">
+  Omit<PagedTilesetOptions, "id" | "endpoint" | "wasm" | "active">
 > & {
   readonly url: string;
   readonly attribution?: Attribution;
@@ -271,10 +273,11 @@ export const tileset3d = ({
     tilesetWorkers,
     onError,
   }: SceneContentContext) {
-    const member = createWebGpuTiles3dMember(
-      host.memberContext(),
+    const member = addPagedTileset(
+      host,
       {
         ...options,
+        id,
         endpoint: url,
         revision: options.revision ?? url,
         tilesetToScene: options.tilesetToScene ?? ecefMatrix(frame),
@@ -284,7 +287,9 @@ export const tileset3d = ({
       tilesetWorkers(),
     );
     return {
-      ...host.addActorMember(member, { id }),
+      setActive: member.setActive,
+      release: member.release,
+      engine: member.engine,
       value: member,
       attributions: () =>
         attribution && member.stats().renderer.drawnTiles ? [attribution] : [],
@@ -322,25 +327,25 @@ export const copcPointCloud = ({
     });
     try {
       signal.throwIfAborted();
-      const config = {
-        source,
-        presentation,
-        onError,
-        pointBudget: host.budgets()?.budgets.points,
-      };
-      const member = createPointCloudMember(host.memberContext(), config);
       const matrix =
         placement && "crs" in placement
           ? placement.crs === "EPSG:28992"
             ? rdMatrix(frame)
             : ecefMatrix(frame)
           : (placement ?? IDENTITY);
-      member.setModelMatrix(matrix);
+      const member = addPagedPointCloud(host, {
+        id,
+        source,
+        placement: matrix,
+        presentation,
+        onError,
+      });
       return {
-        ...host.addActorMember(member, { id }),
+        setActive: member.setActive,
+        release: member.release,
+        engine: member.engine,
         value: member,
-        setPointBudget: (pointBudget: number) =>
-          member.setConfig({ ...config, pointBudget }),
+        setPointBudget: member.setPointBudget,
         attributions: () =>
           attribution && member.stats().renderer.drawnPoints
             ? [attribution]

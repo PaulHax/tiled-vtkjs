@@ -47,7 +47,10 @@ for (const module of modules) {
         );
         const owner = target.split("/")[0];
         assert(
-          owner === module || dependencies[module].includes(owner),
+          owner === module ||
+            dependencies[module].includes(owner) ||
+            (owner === "webgpu" &&
+              location.startsWith("src/" + module + "/webgpu/")),
           `${location} crosses its module boundary: ${specifier}`,
         );
       } else {
@@ -56,7 +59,7 @@ for (const module of modules) {
           // The WebGPU backend is VTK-specific throughout.
           assert(
             module === "webgpu" ||
-              path.includes("/src/surface/webgpu/") ||
+              /\/src\/(?:points|surface|tiles3d)\/webgpu\//.test(path) ||
               /\/(rendererAdapter|meshAdapter|gaussianAdapter|gaussianPresentation|webgpuGaussianPages)\.ts$/.test(
                 path,
               ),

@@ -5,6 +5,7 @@ export type RequestLane = "network" | "decode" | "sort";
 export type RequestJob<T> = {
   readonly lane: RequestLane;
   readonly priority: () => number;
+  readonly canStart?: () => boolean;
   readonly run: (signal: AbortSignal) => Promise<T>;
   readonly origin?: string;
   readonly protocol?: string;
@@ -200,6 +201,7 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
       for (const entry of jobs) {
         if (entry.state !== "queued" || entry.wakeAt > time) continue;
         if (slots[entry.job.lane] >= limits[entry.job.lane]) continue;
+        if (entry.job.canStart && !entry.job.canStart()) continue;
         const origin = originOf(entry);
         if (
           origin &&
@@ -217,6 +219,11 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
       start(best, time);
       if (best.job.lane === "network")
         nextWake = Math.min(nextWake, time + timeoutMs);
+      if (best.job.canStart) {
+        // Let this job claim its worker before another admission checks capacity.
+        schedule();
+        break;
+      }
     }
     if (Number.isFinite(nextWake))
       wake = setTimeout(pump, Math.max(0, nextWake - time));

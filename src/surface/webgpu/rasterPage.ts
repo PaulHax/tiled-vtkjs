@@ -5,7 +5,7 @@ import {
   encodeRasterMipmaps,
   rasterMipCount,
   rasterTileBytes,
-} from "./rasterMipmaps";
+} from "../../webgpu/rasterMipmaps";
 
 export type RasterPageOptions = {
   readonly tileSize: number;

@@ -1,7 +1,10 @@
+import { volumeCorners } from "../../core/stream/tileVolume";
+import type { Vec3, Bounds } from "../../core/geometry";
 import type { SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
 import { TileResponseError } from "../../core/tileResponse";
 import { loadStages, type LoadStage } from "../../core/stream/loadStages";
+import type { RequestTicket } from "../../core/stream/requestQueue";
 import { selectionRequestRank } from "../../core/stream/requestPriority";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import {
@@ -14,20 +17,36 @@ import { createTileData, type TileDemand } from "../../core/stream/tileData";
 import type {
   DecodeTileRequest,
   DecodeWorkerPoolHandle,
+  TextureCapabilities,
 } from "../decode/types";
-import { SPLAT_TUPLE_FLOATS, type SplatTilePages } from "../splatPageData";
+import {
+  SPLAT_TUPLE_FLOATS,
+  type SplatColorUpdate,
+  type SplatTilePages,
+} from "../splatPageData";
+import type { MeshTilePages } from "../meshPageData";
+import type { SubmittedMeshTile } from "../meshPicking";
+import type { GeometricErrorScale } from "../memberTypes";
+import type { ContentQueueFetch } from "../contentQueue";
 import { parseSubtree, type ParsedSubtree } from "../subtree";
 import {
   parseTileset,
   type TilesetFetch,
   type TilesetSource,
 } from "../tilesetSource";
-import { implicitHierarchy, implicitTileId } from "../traversal";
+import { implicitHierarchy, implicitTileId } from "./implicitTileset";
 import { createTilesetTreeBuilder, type TilesetTree } from "./tilesetTree";
 
-export type SplatDrawSet = {
-  readonly wanted: readonly SplatTilePages[];
-  readonly displayed: readonly SplatTilePages[];
+export type TilesetPageTile = {
+  readonly mesh?: MeshTilePages;
+  readonly meshPick?: SubmittedMeshTile;
+  readonly splat?: SplatTilePages;
+  readonly bytes: number;
+};
+
+export type TilesetDrawSet = {
+  readonly wanted: readonly TilesetPageTile[];
+  readonly displayed: readonly TilesetPageTile[];
 };
 
 type Options = {
@@ -35,28 +54,44 @@ type Options = {
   readonly revision: string;
   readonly tilesetToScene: readonly number[];
   readonly workers: DecodeWorkerPoolHandle;
+  readonly geometricErrorScale?: GeometricErrorScale;
+  readonly textureCapabilities?: () => TextureCapabilities;
   readonly wasm?: DecodeTileRequest["wasm"];
   readonly maximumErrorCssPx?: number;
   readonly budget: BudgetGroup;
   readonly resources: ResourcePipeline;
-  readonly isReady: (data: SplatTilePages) => boolean;
+  readonly isReady: (data: TilesetPageTile) => boolean;
+  readonly applyColors?: (
+    data: SplatTilePages,
+    updates: readonly SplatColorUpdate[],
+  ) => void;
   readonly fetchTileset?: TilesetFetch;
-  readonly fetchContent?: typeof fetch;
+  readonly fetchContent?: ContentQueueFetch;
+  readonly fetchSubtree?: ContentQueueFetch;
   readonly onError?: (error: unknown) => void;
 };
 
-const empty: SplatDrawSet = { wanted: [], displayed: [] };
+const empty: TilesetDrawSet = { wanted: [], displayed: [] };
+const sameEye = (a: Vec3 | undefined, b: Vec3) =>
+  !!a && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 
-export const createSplatTilesetMember = (
+export const createTilesetStream = (
   options: Options,
-): SceneStreamedMember<SplatDrawSet> & {
+): SceneStreamedMember<TilesetDrawSet> & {
   readonly engine: SelectionEngine;
   changed(): void;
+  setErrorTarget(value: number): void;
+  sceneBounds(): Bounds | undefined;
 } => {
   const { resources } = options;
   const endpoint = options.endpoint.replace(/\/$/, "");
+  const absoluteEndpoint = new URL(
+    endpoint,
+    globalThis.location?.href ?? "http://localhost/",
+  ).href;
   const manifest = endpoint + "/tileset.json";
   const read = options.fetchContent ?? globalThis.fetch;
+  const readSubtree = options.fetchSubtree ?? globalThis.fetch;
   const buildTree = createTilesetTreeBuilder();
   let scene: TilesetSource | undefined;
   let tree: TilesetTree | undefined;
@@ -70,6 +105,10 @@ export const createSplatTilesetMember = (
   let active = true;
   let disposed = false;
   let progress = 0;
+  let moving = false;
+  let lastEye: Vec3 | undefined;
+  let relighting: RequestTicket<readonly SplatColorUpdate[]> | undefined;
+  const coloredFrom = new WeakMap<SplatTilePages, Vec3>();
 
   const changed = () => {
     progress += 1;
@@ -80,26 +119,32 @@ export const createSplatTilesetMember = (
     if (!scene) return;
     const { root } = scene;
     const hierarchy = root.implicitTiling
-      ? implicitHierarchy(root, {
-          revision: options.revision,
-          configGeneration: 0,
-          entries: [],
-          subtreeById: new Map(
+      ? implicitHierarchy(
+          root,
+          new Map(
             [...subtreeRecords.values()].map(({ id, parsed }) => [id, parsed]),
           ),
-        })
+        )
       : undefined;
     unknownSubtrees = hierarchy?.unknownRequestByTileId ?? new Map();
     tree = buildTree({
       root: hierarchy?.root ?? root,
       modelMatrix: options.tilesetToScene,
+      geometricErrorScale: options.geometricErrorScale,
       count: (tile) => counts.get(tile.id) ?? 0,
       childrenPending: (tile) => unknownSubtrees.has(tile.id),
     });
-    engine.setTrees([{ root: tree.root, budgetGroup: options.budget }]);
+    engine.setTrees([
+      {
+        root: tree.root,
+        errorTargetPx: errorTarget,
+        budgetGroup: options.budget,
+      },
+    ]);
     changed();
   };
 
+  let errorTarget = options.maximumErrorCssPx ?? 16;
   const counts = new Map<string, number>();
   const engine = createSelectionEngine({
     trees: [],
@@ -111,30 +156,34 @@ export const createSplatTilesetMember = (
       return contents.state(key);
     },
   });
-  const contents = createTileData<SplatTilePages>({
+  const contents = createTileData<TilesetPageTile>({
     resources,
-    byteLength: ({ pages }) =>
-      pages.reduce((sum, { tuples }) => sum + tuples.byteLength, 0),
-    change: rebuild,
+    byteLength: ({ bytes }) => bytes,
+    onError: options.onError,
+    change: changed,
     stage(key) {
       const tile = tree?.tileOf(key);
       const contentUrl = tile?.contentUrl;
-      if (!tile || !contentUrl) throw new Error("Missing Gaussian tile " + key);
+      if (!tile || !contentUrl) throw new Error("Missing 3D tile " + key);
       return {
         lane: "network",
         url: contentUrl,
         async run(signal) {
           const response = await read(contentUrl, { signal });
           if (!response.ok)
-            throw new TileResponseError("Gaussian tile", response.status);
+            throw new TileResponseError("3D tile", response.status);
           const content = await response.arrayBuffer();
           return {
             next: {
               lane: "decode",
+              canStart: () => options.workers.hasCapacity?.() ?? true,
               async run(signal) {
+                const depth =
+                  tile.implicitAddress?.level ?? key.split("/").length - 1;
                 const job = options.workers.decode({
                   content,
-                  contentUrl,
+                  contentUrl: new URL(contentUrl, absoluteEndpoint).href,
+                  dependencyRootUrl: absoluteEndpoint,
                   revision: options.revision,
                   accumulatedTransform: Array.from(
                     tile.worldTransform,
@@ -142,39 +191,91 @@ export const createSplatTilesetMember = (
                   tilesetToScene: Array.from(
                     options.tilesetToScene,
                   ) as DecodeTileRequest["tilesetToScene"],
-                  textureCapabilities: {
+                  textureCapabilities: options.textureCapabilities?.() ?? {
                     capabilityKey: "webgpu-rgba",
                     compressedFormats: [],
                   },
                   gaussianColorSpaces: ["srgb_rec709_display"],
                   wasm: options.wasm,
+                  prepareMeshPages: { id: key, depth },
                   prepareSplatPages: {
                     id: key,
-                    depth:
-                      tile.implicitAddress?.level ?? key.split("/").length - 1,
+                    depth,
                     eye: camera?.eye ?? [0, 0, 0],
                   },
                 });
                 signal.addEventListener("abort", job.cancel, { once: true });
                 try {
                   const result = await job.promise;
-                  const packed = result.splatPages;
-                  if (
-                    !packed?.pages.length ||
-                    result.primitives.some(({ kind }) => kind === "mesh")
-                  )
-                    throw new Error(
-                      "The tileset contains content other than Gaussian splats",
-                    );
+                  const splat = result.splatPages?.pages.length
+                    ? result.splatPages
+                    : undefined;
+                  const mesh = result.meshPages;
+                  const meshes = result.primitives.filter(
+                    (primitive) => primitive.kind === "mesh",
+                  );
+                  if (!splat && !mesh)
+                    throw new Error("Tile contains no supported geometry");
                   counts.set(
                     key,
-                    packed.pages.reduce(
+                    splat?.pages.reduce(
                       (sum, page) =>
                         sum + page.tuples.length / SPLAT_TUPLE_FLOATS,
                       0,
-                    ),
+                    ) ?? 0,
                   );
-                  return { value: packed };
+                  const meshPick = mesh && {
+                    id: key,
+                    origin: mesh.origin,
+                    primitives: meshes.map(
+                      ({ positions, indices, uvs, material, colors }) => {
+                        if (material.raw.alphaMode !== "MASK")
+                          return { positions, indices, uvs };
+                        const source = material.baseColorTexture;
+                        const mask = {
+                          cutoff: material.raw.alphaCutoff,
+                          factorAlpha: material.baseColorFactor[3],
+                          vertexColors: colors,
+                        };
+                        if (source?.kind === "compressed")
+                          return {
+                            positions,
+                            indices,
+                            uvs,
+                            alphaMask: { ...mask, kind: "unknown" as const },
+                          };
+                        const texture = source && {
+                          width: source.width,
+                          height: source.height,
+                          sampler: source.sampler,
+                          alpha: Uint8Array.from(
+                            { length: source.width * source.height },
+                            (_, i) => source.rgba[i * 4 + 3]!,
+                          ),
+                        };
+                        return {
+                          positions,
+                          indices,
+                          uvs,
+                          alphaMask: {
+                            ...mask,
+                            kind: "known" as const,
+                            texture,
+                          },
+                        };
+                      },
+                    ),
+                  };
+                  return {
+                    value: {
+                      mesh,
+                      meshPick,
+                      splat,
+                      bytes:
+                        result.byteEstimate.geometry +
+                        result.byteEstimate.textures,
+                    },
+                  };
                 } finally {
                   signal.removeEventListener("abort", job.cancel);
                 }
@@ -182,7 +283,7 @@ export const createSplatTilesetMember = (
             },
           };
         },
-      } satisfies LoadStage<SplatTilePages>;
+      } satisfies LoadStage<TilesetPageTile>;
     },
   });
 
@@ -193,6 +294,7 @@ export const createSplatTilesetMember = (
   }>({
     resources,
     change: rebuild,
+    onError: options.onError,
     byteLength: (record) => record.bytes,
     stage(key) {
       const request = unknownSubtrees.get(key)!;
@@ -201,9 +303,9 @@ export const createSplatTilesetMember = (
         lane: "network",
         url: request.url,
         async run(signal) {
-          const response = await read(request.url, { signal });
+          const response = await readSubtree(request.url, { signal });
           if (!response.ok)
-            throw new TileResponseError("Gaussian subtree", response.status);
+            throw new TileResponseError("3D Tiles subtree", response.status);
           const buffer = await response.arrayBuffer();
           return {
             next: {
@@ -236,7 +338,7 @@ export const createSplatTilesetMember = (
         const reader = options.fetchTileset ?? globalThis.fetch;
         const response = await reader(manifest, { signal });
         if (!response.ok)
-          throw new TileResponseError("Gaussian tileset", response.status);
+          throw new TileResponseError("3D tileset", response.status);
         const document = await response.json();
         return {
           next: {
@@ -263,9 +365,103 @@ export const createSplatTilesetMember = (
     },
   );
 
+  const updateColors = (eye: Vec3) => {
+    if (!options.applyColors || moving || relighting) return;
+    if (!sameEye(lastEye, eye)) {
+      lastEye = eye;
+      if (
+        current.displayed.some(({ splat }) => splat?.appearance.sources.length)
+      )
+        resources.invalidate();
+      return;
+    }
+    const tile = current.displayed.find(
+      ({ splat }) =>
+        splat?.appearance.sources.length &&
+        !sameEye(coloredFrom.get(splat) ?? splat.appearance.eye, eye),
+    )?.splat;
+    if (!tile) return;
+    const ticket = resources.requests.enqueue({
+      lane: "decode",
+      priority: () => (active ? 0 : -1),
+      canStart: () => options.workers.hasCapacity?.() ?? true,
+      async run(signal) {
+        const job = options.workers.decode({
+          content: new ArrayBuffer(0),
+          contentUrl: manifest,
+          revision: options.revision,
+          accumulatedTransform: Array.from(
+            options.tilesetToScene,
+          ) as DecodeTileRequest["accumulatedTransform"],
+          tilesetToScene: Array.from(
+            options.tilesetToScene,
+          ) as DecodeTileRequest["tilesetToScene"],
+          textureCapabilities: {
+            capabilityKey: "webgpu-rgba",
+            compressedFormats: [],
+          },
+          relightSplatPages: { eye, sources: tile.appearance.sources },
+        });
+        signal.addEventListener("abort", job.cancel, { once: true });
+        try {
+          return (await job.promise).splatColors ?? [];
+        } finally {
+          signal.removeEventListener("abort", job.cancel);
+        }
+      },
+    });
+    relighting = ticket;
+    void ticket.result.then(
+      (colors) => {
+        relighting = undefined;
+        if (disposed) return;
+        if (current.displayed.some(({ splat }) => splat === tile)) {
+          coloredFrom.set(tile, eye);
+          options.applyColors?.(tile, colors);
+        }
+        resources.invalidate();
+      },
+      (error: unknown) => {
+        relighting = undefined;
+        if (disposed) return;
+        if (!(error instanceof Error) || error.name !== "AbortError") {
+          coloredFrom.set(tile, eye);
+          options.onError?.(error);
+        }
+        resources.invalidate();
+      },
+    );
+  };
+
   return {
     engine,
     changed,
+    setErrorTarget(value) {
+      if (!Number.isFinite(value) || value <= 0)
+        throw new RangeError("Tile screen-space error must be positive");
+      errorTarget = value;
+      if (tree)
+        engine.setTrees([
+          {
+            root: tree.root,
+            errorTargetPx: errorTarget,
+            budgetGroup: options.budget,
+          },
+        ]);
+      changed();
+    },
+    sceneBounds() {
+      if (!tree) return;
+      const corners = volumeCorners(tree.root.volume, new Float64Array(24));
+      const min: [number, number, number] = [Infinity, Infinity, Infinity];
+      const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < corners.length; i += 1) {
+        const axis = i % 3;
+        min[axis] = Math.min(min[axis]!, corners[i]!);
+        max[axis] = Math.max(max[axis]!, corners[i]!);
+      }
+      return { min, max };
+    },
     setSceneCamera(next) {
       camera = next;
     },
@@ -277,6 +473,13 @@ export const createSplatTilesetMember = (
         subtreeRecords.update(new Map());
       }
       changed();
+    },
+    beginInteraction() {
+      moving = true;
+    },
+    endInteraction() {
+      moving = false;
+      resources.invalidate();
     },
     prepareFrame() {
       if (!active || disposed || !camera || !tree) return;
@@ -303,7 +506,10 @@ export const createSplatTilesetMember = (
           subtreeRecords.use(implicitTileId({ level, x, y }));
         }
       }
-      if (!updated) return;
+      if (!updated) {
+        updateColors(camera.eye);
+        return;
+      }
       const subtreeDemand = new Map<string, TileDemand>();
       for (let index = 0; index < engine.pendingChildren.size; index += 1) {
         const { key, depth } = engine.pendingChildren.get(index);
@@ -312,7 +518,7 @@ export const createSplatTilesetMember = (
       subtreeRecords.update(subtreeDemand);
 
       const tileDemand = new Map<string, TileDemand>();
-      const wanted: SplatTilePages[] = [];
+      const wanted: TilesetPageTile[] = [];
       const ordered = Array.from({ length: engine.wanted.size }, (_, index) =>
         engine.wanted.get(index),
       );
@@ -331,17 +537,16 @@ export const createSplatTilesetMember = (
         }
       }
       contents.update(tileDemand);
-      const displayed: SplatTilePages[] = [];
+      const displayed: TilesetPageTile[] = [];
       for (let index = 0; index < engine.displayed.size; index += 1) {
         const entry = engine.displayed.get(index);
         const data = contents.get(entry.key);
         if (entry.inFrustum && data) displayed.push(data);
       }
       current = { wanted, displayed };
+      updateColors(camera.eye);
     },
     drawSet: () => current,
-    beginInteraction() {},
-    endInteraction() {},
     applyAllocation() {},
     workInputs() {
       return {
@@ -351,7 +556,10 @@ export const createSplatTilesetMember = (
           Number(sourcePending) + subtreeRecords.pending,
         work: {
           operations:
-            Number(sourcePending) + subtreeRecords.pending + contents.pending,
+            Number(sourcePending) +
+            subtreeRecords.pending +
+            contents.pending +
+            Number(Boolean(relighting)),
           progressSerial: progress,
         },
       };
@@ -359,6 +567,7 @@ export const createSplatTilesetMember = (
     dispose() {
       disposed = true;
       source.cancel();
+      relighting?.cancel();
       contents.dispose();
       subtreeRecords.dispose();
       current = empty;
