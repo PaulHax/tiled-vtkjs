@@ -120,6 +120,7 @@ const rasterSource = (path: string): RasterSource => ({
   tileSize: rasterTileSize,
   maxZoom: rasterZoom,
   maximumTiles: rasterCapacity,
+  targetTexelSize: Number(params.get("texelSize") ?? 1),
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
 const rasterProtocol = params.get("rasterProtocol");
@@ -1026,7 +1027,7 @@ const surface = manualSurface
               ? {}
               : {
                   maximumZoom: Number(params.get("geometryZoom") ?? rasterZoom),
-                  maximumErrorCssPx: 0.01,
+                  maximumErrorCssPx: Number(params.get("surfaceError") ?? 0.01),
                 }),
             rasterLayers: rasterSources,
           }

@@ -503,7 +503,7 @@ export const createSurfaceMember = (
           (key) => geometry.state(key) === "ready",
         );
         if (rank < 0) continue;
-        if (source?.upsample && overlays.length && entry.leaf) {
+        if (source?.upsample && entry.leaf) {
           for (let parent = entry.parent; parent; parent = parent.parent) {
             const base = geometry.get(parent.key);
             if (!base) continue;
