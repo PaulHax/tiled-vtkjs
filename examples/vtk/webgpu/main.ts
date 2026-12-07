@@ -1286,7 +1286,9 @@ if (showRaster && params.get("resetDevice") === "1") {
 let pending: { hash: string; value: ReturnType<typeof prepare> };
 loop = createFrameLoop({
   host,
-  beforeRender() {
+  keepAlive: () => navigation?.animating() ?? false,
+  beforeRender(now) {
+    navigation?.advance(now);
     pending = { hash: window.location.hash, value: prepare() };
     const { camera, entries, imagery } = pending.value;
     host.setCamera(camera);
@@ -1482,6 +1484,7 @@ loop = createFrameLoop({
       resetDeviceButton.disabled = false;
       resetDeviceButton.textContent = "Renderer recreated";
     }
+    document.body.dataset.animating = String(navigation?.animating() ?? false);
     document.body.dataset.frame = String(result.frame);
     document.body.dataset.hash = hash;
   },

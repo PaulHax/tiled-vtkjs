@@ -115,6 +115,7 @@ const settled = async (page: Page, previous?: string) => {
     (prev) =>
       document.body.dataset.error ||
       (document.body.dataset.frame &&
+        document.body.dataset.animating !== "true" &&
         document.body.dataset.frame !== prev &&
         document.body.dataset.hash === window.location.hash),
     previous,
@@ -3096,7 +3097,19 @@ describe("WebGPU globe navigation", () => {
       const hit = page.locator("#hit");
       const canvas = page.locator("#viewer canvas");
       const readGround = async (x: number, y: number) => {
-        await canvas.click({ position: { x, y } });
+        await canvas.evaluate(
+          (element, { x, y }) => {
+            const bounds = element.getBoundingClientRect();
+            element.dispatchEvent(
+              new MouseEvent("click", {
+                bubbles: true,
+                clientX: bounds.left + x,
+                clientY: bounds.top + y,
+              }),
+            );
+          },
+          { x, y },
+        );
         const text = await hit.textContent();
         const match = text?.match(/^Ground (-?[0-9.]+), (-?[0-9.]+)/);
         expect(match).toBeTruthy();
@@ -3106,11 +3119,11 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.move(408, 255);
       await page.mouse.down();
       await page.mouse.move(463, 291, { steps: 4 });
-      await page.mouse.up();
       const pannedFrame = await settled(page, frame);
       const moved = await readGround(463, 291);
       expect(Math.abs(moved[0] - origin[0])).toBeLessThan(0.0002);
       expect(Math.abs(moved[1] - origin[1])).toBeLessThan(0.0002);
+      await page.mouse.up();
 
       await page.mouse.move(463, 291);
       await page.mouse.wheel(0, -300);
@@ -3122,7 +3135,6 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.move(463, 291);
       await page.mouse.down({ button: "right" });
       await page.mouse.move(511, 234, { steps: 4 });
-      await page.mouse.up({ button: "right" });
       await settled(page, zoomedFrame);
       const rotated = await readGround(463, 291);
       const latitude = rotated[0] - zoomed[0];
@@ -3142,6 +3154,7 @@ describe("WebGPU globe navigation", () => {
           centerAfterOrbit[1] - centerBeforeOrbit[1],
         ),
       ).toBeGreaterThan(10 * Math.hypot(rightLat, rightLon));
+      await page.mouse.up({ button: "right" });
     } finally {
       await page.close();
     }

@@ -66,10 +66,28 @@ describe("drag inertia", () => {
   });
 
   it("caps the release speed", () => {
-    const fast = [0, 10].map((t) => ({ t, x: t * 20, y: 0 }));
-    const inertia = inertiaFromSamples(fast, 10)!;
-    const [x1] = inertiaPointAt(inertia, 11);
-    expect(x1 - 200).toBeLessThanOrEqual(1.4 + 1e-6);
+    const fast = [0, 20].map((t) => ({ t, x: t * 20, y: 0 }));
+    const inertia = inertiaFromSamples(fast, 20)!;
+    const [x1] = inertiaPointAt(inertia, 21);
+    expect(x1 - 400).toBeLessThanOrEqual(1.4 + 1e-6);
+  });
+
+  it("rejects a one-pixel twitch and caps travel relative to the drag", () => {
+    expect(
+      inertiaFromSamples(
+        [
+          { t: 0, x: 0, y: 0 },
+          { t: 1, x: 1, y: 0 },
+        ],
+        1,
+      ),
+    ).toBeNull();
+    const samples = [
+      { t: 0, x: 0, y: 0 },
+      { t: 16, x: 20, y: 0 },
+    ];
+    const glide = inertiaFromSamples(samples, 16)!;
+    expect(glide.dx).toBeCloseTo(38);
   });
 
   it("does not glide after the pointer rested before release", () => {
