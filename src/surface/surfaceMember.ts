@@ -1,12 +1,16 @@
 import { TileAttemptsExhausted } from "../core/retryPolicy";
 import { boxOccludee, isBelowHorizon } from "../core/horizon";
-import { boxIntersectsPlanes } from "../core/orientedBox";
+import { boxIntersectsPlanes, distanceToBox } from "../core/orientedBox";
 import {
   rasterTileUrl,
   type RasterImage,
   type RasterSource,
 } from "./rasterImagery";
-import { cullingPlanes, type SceneCamera } from "../core/sceneCamera";
+import {
+  cullingPlanes,
+  projectedErrorCssPx,
+  type SceneCamera,
+} from "../core/sceneCamera";
 import { sceneToEcef, type SceneFrame } from "../core/sceneFrame";
 import type { LoadStage } from "../core/stream/loadStages";
 import { leavesViewportBeforeLoad } from "../core/stream/requestVisibility";
@@ -19,6 +23,7 @@ import {
   compareWantedCoarseFirst,
   type SelectedNode,
   type SelectionEngine,
+  type StreamNode,
 } from "../core/stream/selectionEngine";
 import { createTileData, type TileDemand } from "../core/stream/tileData";
 import type { SceneStreamedMember } from "../core/streamedMember";
@@ -145,6 +150,7 @@ export const createSurfaceMember = (
   };
   const source = options.source;
   const preparation = createSurfacePreparation();
+  const maximumPatches = options.maximumPatches ?? 384;
   const maxData =
     options.maximumDataZoom ?? source?.maxZoom ?? options.maximumZoom ?? 22;
   const rasterSources = [...(options.rasterLayers ?? [])];
@@ -336,9 +342,128 @@ export const createSurfaceMember = (
       return state === "ready" || state === "failed";
     });
 
+  const holdsForImagery = (tile: TileId, key: string) =>
+    finerCoverage.has(key) && !rasterReplacementReady(tile);
+
+  const fitDrawCut = (
+    drawn: readonly SurfacePatch[],
+    held: readonly SelectedNode[],
+    regions: Map<string, TileId>,
+    view: SceneCamera,
+  ) => {
+    if (!held.length && drawn.length <= maximumPatches) return drawn;
+    type Replacement = {
+      readonly key: string;
+      readonly patch: SurfacePatch;
+      readonly descendants: Set<SurfacePatch>;
+      readonly hold?: SelectedNode;
+    };
+    const groups = new Map<string, Replacement>();
+    const selected = new Set(drawn);
+    const drawnKeys = new Set(drawn.map((patch) => tileKey(patch.tile)));
+    const shownBranches = new Set<string>();
+    for (const node of held) {
+      const patch = readyPatch(node.key);
+      if (patch && !drawnKeys.has(node.key)) {
+        groups.set(node.key, {
+          key: node.key,
+          patch,
+          descendants: new Set(),
+          hold: node,
+        });
+      }
+    }
+    for (const patch of drawn) {
+      for (let tile = tileParent(patch.tile); tile; tile = tileParent(tile)) {
+        const key = tileKey(tile);
+        shownBranches.add(key);
+        let group = groups.get(key);
+        if (!group) {
+          if (drawnKeys.has(key)) continue;
+          const ancestor = readyPatch(key);
+          if (!ancestor) continue;
+          group = { key, patch: ancestor, descendants: new Set() };
+          groups.set(key, group);
+        }
+        group.descendants.add(patch);
+      }
+    }
+    const planes = cullingPlanes(view);
+    const eye = sceneToEcef(options.frame, view.eye);
+    const covered = (node: StreamNode): boolean => {
+      if (drawnKeys.has(node.key)) return true;
+      const { bounds, occludee } =
+        readyPatch(node.key) ?? surfaceDescription(node);
+      if (
+        !boxIntersectsPlanes(bounds, planes) ||
+        (occludee && isBelowHorizon(eye, occludee))
+      )
+        return true;
+      return (
+        shownBranches.has(node.key) && !!cut.childrenOf(node)?.every(covered)
+      );
+    };
+    const replace = (
+      group: Replacement,
+      descendants: readonly SurfacePatch[],
+    ) => {
+      for (const patch of descendants) selected.delete(patch);
+      selected.add(group.patch);
+      regions.set(group.key, group.patch.tile);
+      markUsed(group.key);
+      for (
+        let tile = tileParent(group.patch.tile);
+        tile;
+        tile = tileParent(tile)
+      )
+        groups.get(tileKey(tile))?.descendants.add(group.patch);
+    };
+    // A wider frame can reveal a sibling outside the previous cut. Keep the
+    // ready ancestor in that case so retaining detail cannot expose a hole.
+    for (const group of groups.values()) {
+      if (group.hold && !covered(group.hold.node)) {
+        replace(group, [...group.descendants]);
+        groups.delete(group.key);
+      }
+    }
+    if (selected.size > maximumPatches) {
+      const ordered = [...groups.values()]
+        .filter((group) => group.descendants.size > 1)
+        .map((group) => {
+          const bounds = group.patch.surfaceBounds;
+          return {
+            group,
+            size: projectedErrorCssPx(
+              view,
+              Math.max(...bounds.halfExtents),
+              distanceToBox(bounds, view.eye),
+            ),
+          };
+        })
+        .sort(
+          (a, b) =>
+            Number(!!b.group.hold) - Number(!!a.group.hold) || a.size - b.size,
+        );
+      for (const { group } of ordered) {
+        const descendants = [...group.descendants].filter((patch) =>
+          selected.has(patch),
+        );
+        if (descendants.length < 2) continue;
+        replace(group, descendants);
+        if (selected.size <= maximumPatches) break;
+      }
+    }
+    if (
+      selected.size === drawn.length &&
+      drawn.every((patch) => selected.has(patch))
+    )
+      return drawn;
+    return [...selected];
+  };
+
   const cut = createSurfaceCut({
     frame: options.frame,
-    maximumPatches: options.maximumPatches ?? 384,
+    maximumPatches,
     maximumZoom: options.maximumZoom ?? 22,
     maximumDataZoom: maxData,
     maximumErrorCssPx: options.maximumErrorCssPx ?? 1,
@@ -365,10 +490,7 @@ export const createSurfaceMember = (
     contentState: ({ tile }) => {
       const key = tileKey(tile);
       if (!readyPatch(key)) return geometry.state(key);
-      // Preserve detail until the imagery for a wider view is available.
-      return awaitingWiderImagery && finerCoverage.has(key)
-        ? "loading"
-        : "ready";
+      return holdsForImagery(tile, key) ? "loading" : "ready";
     },
     heights: source ? elevationEnvelope : undefined,
   });
@@ -517,7 +639,7 @@ export const createSurfaceMember = (
       const temporary = new Map<string, TileDemand>();
       const regions = new Map<string, TileId>();
       const drawn: SurfacePatch[] = [];
-      let targetImageryReady = true;
+      const held: SelectedNode[] = [];
       for (let i = 0; i < engine.used.size; i += 1) {
         const state = engine.used.get(i);
         const { tile } = surfaceDescription(state.node);
@@ -525,7 +647,8 @@ export const createSurfaceMember = (
         if (state.leaf) {
           if (state.inFrustum) {
             regions.set(state.key, tile);
-            targetImageryReady &&= rasterReplacementReady(tile);
+            if (holdsForImagery(tile, state.key) && readyPatch(state.key))
+              held.push(state);
           }
           if (!geometry.get(state.key)) needed.set(state.key, state);
           else {
@@ -625,16 +748,21 @@ export const createSurfaceMember = (
       }
       geometry.update(wanted, refreshed);
       if (deferred) resources.invalidate();
+      const fitted = fitDrawCut(drawn, held, regions, camera);
       const layers = overlays.map((_, index) =>
         updateOverlay(index, [...regions.values()]),
       );
-      if (awaitingWiderImagery && targetImageryReady) {
-        awaitingWiderImagery = false;
+      if (!held.length) awaitingWiderImagery = false;
+      if (
+        fitted !== drawn &&
+        (fitted.length !== selection.drawn.length ||
+          fitted.some((patch, index) => patch !== selection.drawn[index]))
+      ) {
         cut.engine.invalidate();
         resources.invalidate();
       }
       selection = {
-        drawn,
+        drawn: fitted,
         visited: engine.stats.lastNodesVisited,
         rasterLayers: layers,
         rasterPending: overlays.some(({ current }) => current.pending > 0),

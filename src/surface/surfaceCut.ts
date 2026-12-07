@@ -205,6 +205,7 @@ export const createSurfaceCut = (options: {
   });
   return {
     engine,
+    childrenOf: (node: StreamNode) => children.get(node),
     descriptionPending: () => deferred,
     update(view: SceneCamera, frame: number) {
       if (!camera || camera !== view) {
