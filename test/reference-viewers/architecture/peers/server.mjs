@@ -40,6 +40,9 @@ export function createBenchServer({
 }) {
   const net = { latencyMs, mbps };
   let log = [];
+  const deliveryDone = new WeakMap();
+  const waitForRequests = () =>
+    Promise.all(log.map((record) => deliveryDone.get(record)));
   const requests = (clear = false) => {
     const current = log;
     if (clear) log = [];
@@ -226,10 +229,16 @@ export function createBenchServer({
       response.on("finish", () => {
         finished = true;
       });
-      response.on("close", () => {
-        record.t1 = epoch();
-        if (!finished) record.aborted = true;
-      });
+      deliveryDone.set(
+        record,
+        new Promise((resolve) => {
+          response.once("close", () => {
+            record.t1 = epoch();
+            if (!finished) record.aborted = true;
+            resolve();
+          });
+        }),
+      );
       try {
         const entry = await cached(upstream);
         record.hit = entry.hit;
@@ -267,7 +276,7 @@ export function createBenchServer({
     response.writeHead(404);
     response.end();
   };
-  return { handler, net, roots, requests };
+  return { handler, net, roots, requests, waitForRequests };
 }
 
 // HTTP/2 over TLS, so the browser is not limited to six connections per host

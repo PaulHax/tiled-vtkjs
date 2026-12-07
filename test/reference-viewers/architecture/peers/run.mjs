@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright";
 import sharp from "sharp";
+import { isPublishedIdle, waitForPublishedIdle } from "../browserWaits.mjs";
 import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
 import { createBenchServer, listen } from "./server.mjs";
 import {
@@ -39,7 +40,7 @@ const { values: args } = parseArgs({
     net: { type: "string", default: "warm" },
     "native-dist": {
       type: "string",
-      default: join(EVIDENCE, "builds/native-15bcc0b"),
+      default: join(EVIDENCE, "builds/native-current"),
     },
     "native-url": { type: "string" },
     "native-query": { type: "string", default: "" },
@@ -259,6 +260,9 @@ const installNative = (options) => {
     },
     setPose(p, poseTime = null) {
       const c = T.poseToEcef(p, 0);
+      const viewer = document.querySelector("#viewer");
+      if (viewer.dataset.scenePending === "false")
+        viewer.dataset.scenePending = "true";
       const eye = toScene(c.eye),
         target = toScene(c.target);
       const upTip = toScene(c.eye.map((v, i) => v + c.up[i] * 10));
@@ -291,13 +295,6 @@ const installNative = (options) => {
         forward: ahead.map((v, i) => (v - eye[i]) / 100),
         up: top.map((v, i) => (v - eye[i]) / 100),
       };
-    },
-    idle() {
-      return (
-        !m.renderPending() &&
-        !m.host.diagnostics().workPending &&
-        P.loading() === 0
-      );
     },
     gpuInfo() {
       const i = m.host.device()?.adapterInfo;
@@ -553,31 +550,8 @@ async function openViewer(gpu, viewer, layout, traceStartup = false) {
     loadStart,
     stopTrace,
     gpuWarmup,
+    observePixels: viewer.split("-")[0] === "three",
   };
-}
-
-async function waitIdle(
-  page,
-  { minMs = 1500, idleMs = 1000, maxMs = 60_000 } = {},
-) {
-  const t0 = Date.now();
-  let since = null;
-  while (Date.now() - t0 < maxMs) {
-    const idle = await page.evaluate(() => {
-      try {
-        return window.bench.idle();
-      } catch {
-        return false;
-      }
-    });
-    if (idle) {
-      since ??= Date.now();
-      if (Date.now() - since >= idleMs && Date.now() - t0 >= minMs)
-        return Date.now() - t0;
-    } else since = null;
-    await page.waitForTimeout(100);
-  }
-  return null;
 }
 
 const jpeg = async (cdp) =>
@@ -587,37 +561,116 @@ const jpeg = async (cdp) =>
     "base64",
   );
 
-// Settled when the viewer reports idle and three consecutive screenshots
-// 250 ms apart agree within 0.4 grey levels on average (sampled bytes).
-async function settleShot(page, cdp, maxMs = 30_000) {
-  const t0 = Date.now();
-  let prev = null,
-    stable = 0,
-    shot = null;
+// The 250 ms screenshot interval and pixel threshold define this measurement.
+async function settleShot(
+  view,
+  { minMs = 0, idleMs = 0, maxMs = 30_000 } = {},
+) {
+  const start = Date.now();
+  let previous;
+  let stableSince;
+  let stable = 0;
+  let shot;
   const grey = async (buf) =>
     new Uint8Array(
       await sharp(buf).greyscale().resize(320, 180).raw().toBuffer(),
     );
-  while (Date.now() - t0 < maxMs) {
-    await page.waitForTimeout(250);
-    const idle = await page.evaluate(() => {
-      try {
-        return window.bench.idle();
-      } catch {
-        return false;
-      }
-    });
-    shot = await jpeg(cdp);
-    const g = await grey(shot);
-    if (prev && g.length === prev.length) {
-      let sum = 0;
-      for (let i = 0; i < g.length; i++) sum += Math.abs(g[i] - prev[i]);
-      stable = idle && sum / g.length < 0.4 ? stable + 1 : 0;
+  while (Date.now() - start < maxMs) {
+    await view.page.waitForTimeout(250);
+    shot = await jpeg(view.cdp);
+    const greyPixels = await grey(shot);
+    const now = Date.now();
+    const idle =
+      view.observePixels || (await view.page.evaluate(isPublishedIdle));
+    let same = false;
+    if (idle && previous?.pixels.length === greyPixels.length) {
+      let difference = 0;
+      for (let i = 0; i < greyPixels.length; i++)
+        difference += Math.abs(greyPixels[i] - previous.pixels[i]);
+      same = difference / greyPixels.length < 0.4;
     }
-    prev = g;
-    if (stable >= 3) return { shot, ms: Date.now() - t0, settled: true };
+    if (same) {
+      stableSince ??= now;
+      stable += 1;
+      if (stable >= 3 && now - stableSince >= idleMs && now - start >= minMs)
+        return { shot, ms: now - start, settled: true };
+    } else {
+      stableSince = undefined;
+      stable = 0;
+    }
+    previous = { pixels: greyPixels };
   }
-  return { shot, ms: Date.now() - t0, settled: false };
+  return { shot, ms: Date.now() - start, settled: false };
+}
+
+async function waitIdle(
+  view,
+  { minMs = 1500, idleMs = 1000, maxMs = 60_000 } = {},
+) {
+  if (!view.observePixels)
+    return waitForPublishedIdle(view.page, { minMs, idleMs, maxMs });
+  const result = await settleShot(view, { minMs, idleMs, maxMs });
+  return result.settled ? result.ms : null;
+}
+
+async function startScreencast(cdp, frames) {
+  let resolveFirst;
+  const first = new Promise((resolve) => {
+    resolveFirst = resolve;
+  });
+  let failure;
+  const pendingAcks = new Set();
+  const receive = ({ data, metadata, sessionId }) => {
+    frames.push({ ts: metadata.timestamp * 1000, data });
+    const ack = cdp
+      .send("Page.screencastFrameAck", { sessionId })
+      .catch((error) => {
+        failure ??= error;
+      });
+    pendingAcks.add(ack);
+    void ack.then(() => {
+      pendingAcks.delete(ack);
+      resolveFirst();
+    });
+  };
+  cdp.on("Page.screencastFrame", receive);
+  const stop = async () => {
+    try {
+      await cdp.send("Page.stopScreencast");
+    } finally {
+      cdp.off("Page.screencastFrame", receive);
+      await Promise.all(pendingAcks);
+    }
+    if (failure) throw failure;
+  };
+
+  let started = false;
+  let timeout;
+  try {
+    await cdp.send("Page.startScreencast", {
+      format: "jpeg",
+      quality: 80,
+      maxWidth: W,
+      maxHeight: H,
+      everyNthFrame: 1,
+    });
+    started = true;
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error("Screencast sent no frame")),
+        30_000,
+      );
+    });
+    await Promise.race([first, deadline]);
+    if (failure) throw failure;
+    return stop;
+  } catch (error) {
+    if (started) await stop().catch(() => {});
+    else cdp.off("Page.screencastFrame", receive);
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 const layoutPath = join(EVIDENCE, `layout-${args.scene}.json`);
@@ -693,45 +746,37 @@ for (const viewer of viewers)
           (p) => window.bench.setPose(p),
           track.segments[0].from,
         );
-        record.initialSettleMs = await waitIdle(v.page, {
+        record.initialSettleMs = await waitIdle(v, {
           minMs: 2000,
           idleMs: 1500,
           maxMs: 90_000,
         });
         record.loadToSettledMs = Date.now() - v.loadStart;
-        await v.page.waitForTimeout(500);
+        await bench.waitForRequests();
         await serverLog(true);
         const frames = [];
-        if (capture) {
-          v.cdp.on("Page.screencastFrame", ({ data, metadata, sessionId }) => {
-            frames.push({ ts: metadata.timestamp * 1000, data });
-            v.cdp
-              .send("Page.screencastFrameAck", { sessionId })
-              .catch(() => {});
-          });
-          await v.cdp.send("Page.startScreencast", {
-            format: "jpeg",
-            quality: 80,
-            maxWidth: W,
-            maxHeight: H,
-            everyNthFrame: 1,
-          });
-          await v.page.waitForTimeout(300);
-        }
-        record.clock = await v.page.evaluate(() => ({
-          page: performance.timeOrigin + performance.now(),
-          date: Date.now(),
-        }));
-        const marks = await v.page.evaluate(
-          (json) =>
-            globalThis
-              .__drive(json, true)
-              .then((r) => ({ t0: r.t0, poses: r.log })),
-          JSON.stringify(track),
-        );
-        if (capture) {
-          await v.page.waitForTimeout(200);
-          await v.cdp.send("Page.stopScreencast");
+        const stopScreencast = capture
+          ? await startScreencast(v.cdp, frames)
+          : undefined;
+        let marks;
+        try {
+          record.clock = await v.page.evaluate(() => ({
+            page: performance.timeOrigin + performance.now(),
+            date: Date.now(),
+          }));
+          marks = await v.page.evaluate(
+            (json) =>
+              globalThis
+                .__drive(json, true)
+                .then((r) => ({ t0: r.t0, poses: r.log })),
+            JSON.stringify(track),
+          );
+          if (capture) {
+            // Keep the measured capture tail after the camera route ends.
+            await v.page.waitForTimeout(200);
+          }
+        } finally {
+          await stopScreencast?.();
         }
         Object.assign(record, marks);
         record.requests = await serverLog(true);
@@ -762,7 +807,7 @@ for (const viewer of viewers)
         });
         record.track = track;
       } else if (args.mode === "point-history") {
-        record.initialSettleMs = await waitIdle(v.page, {
+        record.initialSettleMs = await waitIdle(v, {
           minMs: 1500,
           idleMs: 1000,
           maxMs: 90_000,
@@ -860,7 +905,7 @@ for (const viewer of viewers)
       } else if (args.mode === "startup") {
         record.gpuChannel = gpuChannel;
         record.gpuWarmup = v.gpuWarmup;
-        record.initialSettleMs = await waitIdle(v.page, {
+        record.initialSettleMs = await waitIdle(v, {
           minMs: 1500,
           idleMs: 1000,
           maxMs: 90_000,
@@ -885,7 +930,7 @@ for (const viewer of viewers)
         record.fixed = [];
         for (const [name, pose] of fixed) {
           await v.page.evaluate((p) => window.bench.setPose(p), pose);
-          const settledMs = await waitIdle(v.page, {
+          const settledMs = await waitIdle(v, {
             minMs: 500,
             idleMs: 1000,
             maxMs: 90_000,
@@ -916,6 +961,7 @@ for (const viewer of viewers)
           (p) => window.bench.setPose(p),
           track.refs[1].pose,
         );
+        // Debug mode records a fixed-age sample from the diagnostic pose.
         await v.page.waitForTimeout(6000);
         console.log(
           viewer,
@@ -933,14 +979,14 @@ for (const viewer of viewers)
           (p) => window.bench.setPose(p),
           track.segments[0].from,
         );
-        record.initialSettleMs = await waitIdle(v.page, {
+        record.initialSettleMs = await waitIdle(v, {
           minMs: 2000,
           idleMs: 1500,
           maxMs: 90_000,
         });
         for (const ref of track.refs) {
           await v.page.evaluate((p) => window.bench.setPose(p), ref.pose);
-          const s = await settleShot(v.page, v.cdp, 40_000);
+          const s = await settleShot(v, { maxMs: 40_000 });
           writeFileSync(join(dir, ref.name + ".jpg"), s.shot);
           record.refs.push({
             name: ref.name,
@@ -956,12 +1002,11 @@ for (const viewer of viewers)
       } else if (args.mode === "record") {
         // The route/route.mjs gestures, on the explorer's own fitted view.
         const ZOOM_AT = JSON.parse(process.env.ZOOM_AT ?? "[455,365]");
-        record.initialSettleMs = await waitIdle(v.page, {
+        record.initialSettleMs = await waitIdle(v, {
           minMs: 3000,
           idleMs: 2000,
           maxMs: 120_000,
         });
-        await v.page.waitForTimeout(1000);
         const now = () =>
           v.page.evaluate(() => performance.timeOrigin + performance.now());
         const marks = [];
@@ -976,7 +1021,7 @@ for (const viewer of viewers)
         }
         await mark("zoom-end");
         await v.page.waitForTimeout(6000);
-        record.zoomSettleMs = await waitIdle(v.page, {
+        record.zoomSettleMs = await waitIdle(v, {
           minMs: 0,
           idleMs: 3000,
           maxMs: 60_000,
@@ -1021,7 +1066,7 @@ for (const viewer of viewers)
       } else if (args.mode === "input") {
         const start = track.input.start;
         await v.page.evaluate((p) => window.bench.setPose(p), start);
-        record.initialSettleMs = await waitIdle(v.page, {
+        record.initialSettleMs = await waitIdle(v, {
           minMs: 2000,
           idleMs: 1500,
           maxMs: 60_000,
@@ -1030,7 +1075,6 @@ for (const viewer of viewers)
         const cx = v.rect.x + v.rect.width / 2,
           cy = v.rect.y + v.rect.height / 2;
         await v.page.mouse.move(cx, cy);
-        await v.page.waitForTimeout(300);
         const phases = [];
         const sample = (ms) =>
           v.page.evaluate((ms) => globalThis.__sampleCamera(ms), ms);

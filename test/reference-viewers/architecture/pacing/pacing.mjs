@@ -7,6 +7,11 @@
 import { writeFileSync, mkdirSync, existsSync } from "node:fs";
 
 import { chromium } from "playwright";
+import {
+  installPeriodicReadbacks,
+  waitForExplorerDataset,
+  waitForPublishedIdle,
+} from "../browserWaits.mjs";
 import { startChromeTrace } from "./chromeTrace.mjs";
 import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
 
@@ -132,35 +137,11 @@ const installSampler = () => {
       bin += String.fromCharCode.apply(null, rgb.subarray(i, i + 0x8000));
     G.push({ t, done: epoch(), tag, w, h, b64: btoa(bin) });
   };
-  let grabTimer = null;
-  globalThis.__grabEvery = (tag) => {
-    clearTimeout(grabTimer);
-    const start = epoch();
-    let busy = false;
-    const tick = async () => {
-      if (!busy) {
-        busy = true;
-        try {
-          await globalThis.__grab(tag);
-        } catch (e) {
-          G.push({ t: epoch(), tag, err: String(e) });
-        }
-        busy = false;
-      }
-      grabTimer = setTimeout(tick, epoch() - start < 9000 ? 250 : 1000);
-    };
-    tick();
-  };
-  globalThis.__grabStop = () => clearTimeout(grabTimer);
   globalThis.__takeGrabs = () => G.splice(0, G.length);
   globalThis.__mark = (label) => {
     performance.mark("route:" + label);
     E.push({ t: epoch(), label });
     return epoch();
-  };
-  globalThis.__settled = () => {
-    const s = globalThis.__snapshot();
-    return s.ops === 0 && !s.uploadJobsPending && !s.moving && !s.inputActive;
   };
 };
 
@@ -242,13 +223,7 @@ const runOnce = async (context, variant, outPrefix) => {
         ua: navigator.userAgent,
       };
     });
-    await page.waitForFunction(
-      () =>
-        globalThis.__probe?.datasets().length > 0 &&
-        globalThis.__probe.loading() === 0,
-      null,
-      { timeout: 90_000 },
-    );
+    await waitForExplorerDataset(page, 90_000);
     await page.evaluate(
       (crop) => {
         globalThis.__crop = crop;
@@ -256,6 +231,7 @@ const runOnce = async (context, variant, outPrefix) => {
       { cx: R.focus[0], cy: R.focus[1], w: 480, h: 320 },
     );
     await page.evaluate(installSampler);
+    await page.evaluate(installPeriodicReadbacks);
     const mark = async (label) => {
       const t = await page.evaluate((l) => globalThis.__mark(l), label);
       result.events.push({ t, label, node: Date.now() });
@@ -268,25 +244,8 @@ const runOnce = async (context, variant, outPrefix) => {
       await page.evaluate(([t, f]) => globalThis.__grab(t, f), [tag, full]);
       await flush();
     };
-    const waitSettled = async (maxMs, stableMs) => {
-      const t0 = Date.now();
-      let since = null;
-      while (Date.now() - t0 < maxMs) {
-        const ok = await page.evaluate(() => {
-          try {
-            return globalThis.__settled();
-          } catch {
-            return false;
-          }
-        });
-        if (ok) {
-          since ??= Date.now();
-          if (Date.now() - since >= stableMs) return Date.now() - t0;
-        } else since = null;
-        await page.waitForTimeout(100);
-      }
-      return null;
-    };
+    const waitSettled = (maxMs, idleMs = 1500) =>
+      waitForPublishedIdle(page, { maxMs, idleMs });
     const [fx, fy] = R.focus;
     const phase = async (name, gesture) => {
       await mark(`${name}-start`);
@@ -297,16 +256,13 @@ const runOnce = async (context, variant, outPrefix) => {
       await page.waitForTimeout(4000);
       result[`${name}SettleMs`] = await waitSettled(40_000, 2500);
       await page.evaluate(() => globalThis.__grabStop());
-      await page.waitForTimeout(300);
       await flush();
-      await page.waitForTimeout(500);
       await mark(`${name}-ref`);
       await shot(`${name}ref`, false);
       await shot(`${name}full`, true);
     };
     const wheel = async (steps, delta, gap) => {
       await page.mouse.move(fx, fy);
-      await page.waitForTimeout(200);
       for (let i = 0; i < steps; i++) {
         await page.mouse.wheel(0, delta);
         await page.waitForTimeout(gap);
@@ -339,7 +295,6 @@ const runOnce = async (context, variant, outPrefix) => {
       await page.mouse.up({ button: "right" });
     };
     result.initialSettleMs = await waitSettled(90_000, 2000);
-    await page.waitForTimeout(800);
     await mark("fitted");
     await shot("fitted", false);
     if (
