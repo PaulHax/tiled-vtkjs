@@ -1,5 +1,5 @@
 /**
- * Whether a WebGL renderer string names a software rasterizer.
+ * Whether a renderer string names a software rasterizer.
  *
  * Outside `harness/` because the scene host itself asks: a software context
  * reports compressed texture formats it would transcode on the CPU, so the

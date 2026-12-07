@@ -114,7 +114,7 @@ const checkExampleBundle = () => {
     (chunk) => chunk.src === "simple/index.html",
   );
   const webgpuEntry = entries.find(
-    (chunk) => chunk.src === "webgpu/index.html",
+    (chunk) => chunk.src === "webgpu/fixtures.html",
   );
   if (!explorerEntry || !simpleEntry || !webgpuEntry) {
     fail(

@@ -62,8 +62,7 @@ export const browserFor = async (mode: RenderMode): Promise<Browser> => {
       ? { headless: false, args: ["--disable-dev-shm-usage"] }
       : {
           args: [
-            // SwiftShader rasterises WebGL in software. Recent builds require
-            // the opt-in to create a WebGL context with it.
+            // Select SwiftShader explicitly for headless WebGPU correctness runs.
             "--enable-unsafe-webgpu",
             "--enable-features=Vulkan",
             "--use-vulkan=swiftshader",

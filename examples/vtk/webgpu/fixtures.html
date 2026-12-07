@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebGPU scene</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: #000;
+        overflow: hidden;
+      }
+      #error,
+      #hit {
+        position: absolute;
+        inset: 0 auto auto 0;
+        margin: 1rem;
+        color: white;
+        font:
+          1rem system-ui,
+          sans-serif;
+      }
+      #surface-status,
+      #navigation-status {
+        position: absolute;
+        inset: 0 0 auto auto;
+        margin: 1rem;
+        color: white;
+        font:
+          1rem system-ui,
+          sans-serif;
+      }
+      #scene-controls {
+        position: absolute;
+        inset: auto 1rem 1rem 1rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        pointer-events: none;
+      }
+      #scene-controls button,
+      #scene-controls select {
+        pointer-events: auto;
+      }
+      #raster-source-controls {
+        color: white;
+        font:
+          1rem system-ui,
+          sans-serif;
+      }
+      #camera-mode {
+        margin-left: 0.5rem;
+        color: white;
+        font:
+          1rem system-ui,
+          sans-serif;
+      }
+      #reset-device,
+      #clip-terrain {
+        position: absolute;
+        inset: auto 1rem 1rem auto;
+      }
+      #viewer.presidio {
+        width: 100vw;
+        height: 100dvh;
+      }
+      #presidio-credits,
+      #globe-assets-credits {
+        position: absolute;
+        left: 0.75rem;
+        bottom: 0.75rem;
+        padding: 0.35rem 0.5rem;
+        background: #111d;
+        color: white;
+        font:
+          0.75rem system-ui,
+          sans-serif;
+      }
+      #presidio-credits a,
+      #globe-assets-credits a {
+        color: inherit;
+      }
+      .globe-assets-page #scene-controls {
+        inset: 0.75rem auto auto 0.75rem;
+        max-width: calc(100% - 1.5rem);
+        align-items: flex-start;
+        flex-direction: column;
+      }
+      .globe-assets-page #navigation-controls:not([hidden]) {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+      }
+      .globe-assets-page #navigation-controls button,
+      .globe-assets-page #dataset-explorer {
+        background: #151b24ed;
+        color: #fafafa;
+        padding: 0.4rem 0.65rem;
+        border: 1px solid #ffffff52;
+        border-radius: 0.35rem;
+        text-decoration: none;
+        font:
+          0.8rem system-ui,
+          sans-serif;
+        pointer-events: auto;
+      }
+      #globe-diagnostics {
+        max-width: min(28rem, 90vw);
+        max-height: min(60vh, 29rem);
+        overflow: auto;
+        padding: 0.45rem 0.7rem;
+        color: #fafafa;
+        background: #151b24ed;
+        border-radius: 0.35rem;
+        font:
+          0.8rem system-ui,
+          sans-serif;
+        pointer-events: auto;
+      }
+      #globe-diagnostics dd {
+        margin: 0 0 0.35rem 1rem;
+      }
+      #viewer {
+        width: 640px;
+        height: 480px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="viewer"></div>
+    <p id="error" role="alert" hidden></p>
+    <output id="hit" hidden></output>
+    <output id="surface-status" hidden></output>
+    <output id="navigation-status" hidden></output>
+    <aside id="presidio-credits" aria-label="Data credits" hidden>
+      Imagery from
+      <a
+        href="https://www.usgs.gov/programs/national-geospatial-program/national-map"
+        >USGS National Geospatial Program</a
+      >, USDA NAIP, NASA Blue Marble and Landsat. Terrain from
+      <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md"
+        >Mapzen Terrain Tiles</a
+      >, USGS and NOAA. Geoid from
+      <a href="https://geographiclib.sourceforge.io/html/GeoidEval.1.html"
+        >NGA EGM96 via GeographicLib</a
+      >.
+    </aside>
+    <aside id="globe-assets-credits" aria-label="Data credits" hidden>
+      Imagery from
+      <a
+        href="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer"
+        >USGS The National Map</a
+      >. Mesh, point cloud, and splat samples are synthetic.
+    </aside>
+    <button id="clip-terrain" hidden type="button">Clip terrain</button>
+    <button id="reset-device" hidden type="button">Recreate renderer</button>
+    <div id="scene-controls">
+      <div id="navigation-controls" hidden>
+        <button id="fly-site" type="button">Fly to site</button>
+        <button id="fit-site" type="button">Fit site</button>
+        <a id="dataset-explorer" href="../" hidden>Dataset explorer</a>
+      </div>
+      <details id="globe-diagnostics" hidden>
+        <summary>Memory and streaming</summary>
+        <output id="globe-memory-summary"></output>
+        <div id="globe-memory-stats"></div>
+        <section>
+          <h2>Mesh tiles</h2>
+          <div id="globe-mesh-stats"></div>
+        </section>
+        <section>
+          <h2>Point cloud</h2>
+          <div id="globe-points-stats"></div>
+        </section>
+        <section>
+          <h2>Gaussian splats</h2>
+          <div id="globe-splats-stats"></div>
+        </section>
+      </details>
+      <label id="raster-source-controls" hidden>
+        Imagery source
+        <select>
+          <option value="original">Original</option>
+          <option value="alternate">Alternate</option>
+          <option value="survey">Survey</option>
+        </select>
+      </label>
+      <div id="camera-controls">
+        <button id="camera-mode-toggle" hidden type="button">
+          Use calibrated camera
+        </button>
+        <output id="camera-mode" hidden></output>
+      </div>
+    </div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

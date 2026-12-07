@@ -106,25 +106,17 @@ view. When the member renderer is wrapped for per-layer mesh appearance, set
 Meshes continue to use their layer renderer while Gaussian attachment and global
 ordering share the physical renderer. The adapter supports complete SH degrees
 0 through 3, affine covariance transformation and explicit XYZW-to-mapper
-quaternion conversion. Gaussian picking is unavailable.
+quaternion conversion. WebGPU Gaussian picking uses the submitted draw set.
 
-Install `createGaussianAlphaPass` as the host ForwardPass's translucent pass.
-Opaque geometry populates depth first. The shared Gaussian actor uses
-premultiplied alpha and depth testing without depth writes. The pass preserves
-straight-alpha blending for other actors. It does not depth-sort those actors
-together with individual splats. The shared tile adapter rejects `BLEND`
-triangle content when it would coexist with Gaussians.
+Supply the host's current vtk.js WebGPU device with
+`getWebGpuDevice` when creating the factory. Opaque geometry populates
+depth first. The Gaussian actor uses premultiplied alpha and depth testing
+without depth writes. Gaussian order is shared across streaming members.
 
-Attributes occupy stable, reusable ranges. The view's submission scheduler
-slices covariance reconstruction, order remapping, SH color evaluation and
-dirty-range texture transfers. With a live `getOpenGLRenderWindow` resolver,
-bind the context before draining work and call the factory's `noteContext` for
-that renderer. The adapter stages geometry in one texture bank per atlas and
-stages color and order for the next draw separately from the accepted draw.
-Degree-zero camera updates skip geometry and reuse colors already written to
-that draw bank. A new atlas or context requires writing every range in its
-first presentation. The VTK mapper handles texture updates during paint when
-the host omits the live window resolver.
+Attributes occupy stable ranges in WebGPU storage pages. The submission
+scheduler slices covariance reconstruction, order remapping, SH color
+evaluation and range transfers. Staged ranges and order remain separate from
+the accepted draw until publication.
 
 A completed transfer publishes coverage, the order and mesh picking together
 at paint. A compatible region can advance while another region retains its
@@ -141,8 +133,7 @@ charges source buffers, storage capacity, overlapping presentations, worker
 copies and sort workspace. Per-member grants constrain demand. The factory's
 `resourceBudgetBytes` configures its pool when used without an injected pool.
 Final residency and available transition headroom can require different
-coverage choices. The logical byte estimates exclude texture allocator and
-driver overhead.
+coverage choices. The logical byte estimates exclude driver overhead.
 
 The sort endpoint is an ES module with shared module dependencies. Hosts bundling
 the library must stage its complete emitted module graph at the worker URL, or

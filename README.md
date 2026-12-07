@@ -414,7 +414,7 @@ more than one streamed dataset needs, and are the reference for it:
   describes its source and local proxy.
   [Gaussian integration](./docs/gaussian-splats.md) describes the content
   profile and resource accounting.
-  The synthetic WebGPU fixtures are available through `/webgpu/?scenario=globe`.
+  The synthetic WebGPU fixtures are available through `/webgpu/fixtures.html?scenario=globe`.
 
 - **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
   LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.
@@ -555,7 +555,7 @@ at `imagery/{z}/{x}/{y}.jpg`, Terrarium elevation at
 TILED_VTKJS_PRESIDIO_DATA=/path/to/presidio-data npm run example
 ```
 
-Open `/webgpu/index.html?scenario=presidio`. The app displays the source
+Open `/webgpu/fixtures.html?scenario=presidio`. The app displays the source
 credits. The dataset is supplied separately from the example. When a tile is
 missing from the local corpus, the demo server requests it from USGS imagery
 or Mapzen Terrain Tiles.

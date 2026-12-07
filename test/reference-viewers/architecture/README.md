@@ -44,3 +44,30 @@ the peer driver.
 
 The driver locks each viewer run independently. Run the scorer on the folder
 containing the refs/ and route/ outputs.
+
+## Selection and surface gates
+
+Run the selection matrix with the reference viewer packages installed.
+
+    SELECTION_GATE_OUT=<output-dir> flock -s "$TILED_VTKJS_MACHINE_LOCK" npx vitest run test/selection/gateG1.test.ts
+
+The gate compares B-all, B-skip, and B-adaptive against the actual reference
+traversal and against A using common seeds 1 through 30. It reports paired
+quartiles, median and worst seed for zoom and pan at 8, 16 and 25 slots.
+The display bars are zero holes, zero root-only frames and at most three
+regressions in each qualifying run. The 15% comparison is suspended pending
+review. The output includes the raw matrix, summaries and per-frame traces
+of the three specified B-skip outliers. A pairing is omitted when either
+cut fails to reach the ideal within the recorded tail.
+
+For the surface count, use the peer page build and cached terrain route.
+
+    node test/reference-viewers/architecture/surface/count.mjs <peer-build> <cache-dir> <output-json>
+
+This compares the aligned grid with the MapLibre render-to-texture tile list
+at the 17 terrain route poses, with pitch set to 0 or 60 degrees and pixel
+ratio set to 1 or 2. The prototype uses the route target elevation as a flat
+surface and the current source error and imagery limits. It reports the
+default CSS-pixel cut and a device-pixel sensitivity case. Counts are
+untimed. The optional countHeadless.mjs uses the same flat height on both
+sides and calls MapLibre's terrain tile cover without starting a browser.
