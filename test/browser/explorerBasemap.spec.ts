@@ -816,7 +816,8 @@ describe("the WebGPU demo with a basemap", () => {
       expect(backgroundCorners).toBe(4);
       const beforeReset = await paintedFrame(page);
       await page.getByRole("button", { name: "Reset view" }).click();
-      await waitForSceneFrame(page, beforeReset);
+      await waitForSceneFrame(page, beforeReset, false);
+      await waitForBasemap(page);
       expect(await rendered()).toBe(true);
     } finally {
       await page.close();

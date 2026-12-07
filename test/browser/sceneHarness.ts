@@ -149,7 +149,18 @@ type SceneWindow = {
 const benchmarkBrowser = (headless: boolean): Promise<Browser> =>
   browserFor(headless ? "software" : "gpu");
 
-export const closeBenchmarkBrowser = closeBrowsers;
+const fixtureRoots = { "/fixtures": FIXTURES, "/": EXAMPLE_DIST };
+let fixtureServer: Promise<StaticServer> | undefined;
+
+export const closeBenchmarkBrowser = async () => {
+  try {
+    await closeBrowsers();
+  } finally {
+    const running = fixtureServer;
+    fixtureServer = undefined;
+    if (running) await (await running).close();
+  }
+};
 
 /**
  * The path and query of a recorded page, moved onto the server serving the
@@ -191,10 +202,13 @@ export const openScene = async (options: {
     throw new Error(
       "A local COPC override requires a recorded url query pointing to COPC",
     );
-  const server: StaticServer = await startStaticServer(
-    { "/fixtures": FIXTURES, "/": EXAMPLE_DIST },
-    options.localCopc ? { "/recording.copc.laz": options.localCopc } : {},
-  );
+  // Windows Chrome reaches the WSL port through the loopback relay. Keep
+  // one fixture origin alive across contexts instead of reopening that relay.
+  const server = options.localCopc
+    ? await startStaticServer(fixtureRoots, {
+        "/recording.copc.laz": options.localCopc,
+      })
+    : await (fixtureServer ??= startStaticServer(fixtureRoots));
   const browser = options.hardware
     ? await browserFor("headless-gpu")
     : await benchmarkBrowser(options.headless ?? false);
@@ -389,7 +403,7 @@ export const openScene = async (options: {
     settle: () => waitForExplorerScene(page),
     close: async () => {
       await context.close();
-      await server.close();
+      if (options.localCopc) await server.close();
     },
   };
 

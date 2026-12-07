@@ -2707,14 +2707,17 @@ describe("WebGPU XYZ imagery", () => {
         exact: true,
       });
       await intermediate.waitFor();
+      await waitForSurface(page);
+      expect(rgb(await pixels(page), 320, 240)).toEqual(colors[1]);
+
+      const heldFrame = await fixtureFrame(page);
       release();
-      const settled = page.getByText(/^Imagery z[0-9]+$/);
-      await settled.waitFor();
+      await waitForFixtureIdle(page, heldFrame);
       expect(await page.locator("#surface-status").textContent()).toBe(
         "Imagery z3",
       );
-      await waitForSurface(page);
-      expect(rgb(await pixels(page), 320, 240)).toEqual(colors[1]);
+      const center = rgb(await pixels(page), 320, 240);
+      expect(colors.slice(1)).toContainEqual(center);
     } finally {
       release();
       await page.unrouteAll({ behavior: "wait" });
