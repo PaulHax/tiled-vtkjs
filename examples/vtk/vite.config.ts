@@ -284,6 +284,7 @@ export default defineConfig({
         memory: resolve(exampleRoot, "memory/index.html"),
         combined: resolve(exampleRoot, "combined/index.html"),
         webgpu: resolve(exampleRoot, "webgpu/index.html"),
+        webgpuFixtures: resolve(exampleRoot, "webgpu/fixtures.html"),
       },
     },
   },

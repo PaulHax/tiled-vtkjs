@@ -76,7 +76,7 @@ beforeAll(async () => {
     });
     try {
       await probe.goto(
-        `${server.origin}/webgpu/index.html?scenario=source-over`,
+        `${server.origin}/webgpu/fixtures.html?scenario=source-over`,
       );
       await settled(probe);
       const adapter = await probe.evaluate(
@@ -170,7 +170,7 @@ const open = async (query: string) => {
   const page = await browser.newPage({
     viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
   });
-  await page.goto(`${server.origin}/webgpu/index.html?${query}`);
+  await page.goto(`${server.origin}/webgpu/fixtures.html?${query}`);
   return page;
 };
 
@@ -502,7 +502,7 @@ describe("WebGPU streamed meshes", () => {
         await page.route("**/mesh-fixture/model.gltf", (route) =>
           route.fulfill({ json: content }),
         );
-        await page.goto(`${server.origin}/webgpu/index.html?scenario=mesh`);
+        await page.goto(`${server.origin}/webgpu/fixtures.html?scenario=mesh`);
         const ready = page.getByText("Mesh ready (1 tile)", { exact: true });
         const error = page.getByRole("alert");
         await ready.or(error).first().waitFor();
@@ -592,7 +592,7 @@ describe("WebGPU streamed meshes", () => {
         meshSse: "0.1",
         meshFootprint: "-88,-39,-47,-2",
       });
-      await page.goto(`${server.origin}/webgpu/index.html?${query}`);
+      await page.goto(`${server.origin}/webgpu/fixtures.html?${query}`);
       const error = page.getByRole("alert");
       const parent = page.getByText("Mesh ready (1 tile)", { exact: true });
       await parent.or(error).first().waitFor();
@@ -679,7 +679,7 @@ describe("WebGPU streamed points", () => {
     try {
       await routePct1(page);
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=points&format=pct1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=points&format=pct1`,
       );
       const ready = page.getByText("25 points", { exact: true });
       const error = page.getByRole("alert");
@@ -718,7 +718,7 @@ describe("WebGPU streamed points", () => {
           usedRange = true;
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=points&format=copc`,
+        `${server.origin}/webgpu/fixtures.html?scenario=points&format=copc`,
       );
       const ready = page.getByText(/^(2[5-9][0-9]{2}|3000) points$/);
       const error = page.getByRole("alert");
@@ -868,7 +868,7 @@ describe("WebGPU streamed splats", () => {
           });
         }
         await page.goto(
-          `${server.origin}/webgpu/index.html?scenario=splats&uploadSlice=32000${sort === "cpu" ? "" : "&depthSort=gpu"}`,
+          `${server.origin}/webgpu/fixtures.html?scenario=splats&uploadSlice=32000${sort === "cpu" ? "" : "&depthSort=gpu"}`,
         );
         const ready = page.getByText("Splats ready", { exact: true });
         const error = page.getByRole("alert");
@@ -911,7 +911,9 @@ describe("WebGPU streamed splats", () => {
           format,
           Float32Array.of(-3, 15, 0, 3, 15, 0, 0, -2, 0),
         );
-        await page.goto(`${server.origin}/webgpu/index.html?scenario=splats`);
+        await page.goto(
+          `${server.origin}/webgpu/fixtures.html?scenario=splats`,
+        );
         const ready = page.getByText("Splats ready", { exact: true });
         const error = page.getByRole("alert");
         await ready.or(error).first().waitFor();
@@ -1036,7 +1038,7 @@ describe("WebGPU mixed site", () => {
         route.fulfill({ json: mesh }),
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=site&dem=flat&rasterZoom=3&splats=1&resetDevice=1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=site&dem=flat&rasterZoom=3&splats=1&resetDevice=1`,
       );
       const ready = page.getByText("Site ready", { exact: true });
       const error = page.getByRole("alert");
@@ -1160,7 +1162,7 @@ describe("WebGPU decoded terrain", () => {
         (route) => route.fulfill({ body: tile, contentType: "image/png" }),
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=terrain&dem=bathymetry`,
+        `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=bathymetry`,
       );
       await page.getByText("Terrain z10", { exact: true }).waitFor();
       const image = await pixels(page);
@@ -1286,7 +1288,7 @@ describe("WebGPU decoded terrain", () => {
         route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=presidio&uploadSlice=262144`,
+        `${server.origin}/webgpu/fixtures.html?scenario=presidio&uploadSlice=262144`,
       );
       await page.getByText(/^Presidio imagery z1[34]$/).waitFor();
       await page
@@ -1497,7 +1499,9 @@ describe("WebGPU decoded terrain", () => {
         }
         await route.fulfill({ body, contentType: "image/png" });
       });
-      await page.goto(`${server.origin}/webgpu/index.html?scenario=presidio`);
+      await page.goto(
+        `${server.origin}/webgpu/fixtures.html?scenario=presidio`,
+      );
       await settled(page);
       // Establish a coarse terrain cut without warming the fine DEM or imagery.
       await page.mouse.move(320, 240);
@@ -1626,7 +1630,7 @@ describe("WebGPU decoded terrain", () => {
         await route.fulfill({ body, contentType: "image/png" });
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=presidio&rasterCapacity=2`,
+        `${server.origin}/webgpu/fixtures.html?scenario=presidio&rasterCapacity=2`,
       );
       await settled(page);
       await page.mouse.move(center.x, center.y);
@@ -1734,7 +1738,7 @@ describe("WebGPU decoded terrain", () => {
         route.fulfill({ body: geoid, contentType: "application/octet-stream" }),
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=presidio&rasterCapacity=2&uploadSlice=262144`,
+        `${server.origin}/webgpu/fixtures.html?scenario=presidio&rasterCapacity=2&uploadSlice=262144`,
       );
       await page.getByText(/^Presidio imagery z0 loading$/).waitFor();
       await page.mouse.move(460, 300);
@@ -1799,7 +1803,7 @@ describe("WebGPU decoded terrain", () => {
       );
       await page.goto(
         server.origin +
-          "/webgpu/index.html?scenario=presidio&rasterZoom=18&rasterCapacity=8",
+          "/webgpu/fixtures.html?scenario=presidio&rasterZoom=18&rasterCapacity=8",
       );
       await page.getByText(/^Presidio imagery z\d+$/).waitFor();
       await page.mouse.move(320, 240);
@@ -1841,7 +1845,7 @@ describe("WebGPU decoded terrain", () => {
         return route.fulfill({ body: Buffer.concat([header, raster]) });
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=terrain&dem=ridge&markerHeight=60&geoid=fixture-geoid.pgm`,
+        `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=ridge&markerHeight=60&geoid=fixture-geoid.pgm`,
       );
       await page.getByText("Terrain z16", { exact: true }).waitFor();
       const center = rgb(await pixels(page), 320, 240);
@@ -1955,7 +1959,7 @@ describe("WebGPU decoded terrain", () => {
         route.fulfill({ body: dem, contentType: "image/png" }),
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=terrain&dem=clearance&navigation=1&markerHeight=-5`,
+        `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=clearance&navigation=1&markerHeight=-5`,
       );
       await page.getByText("Terrain z16", { exact: true }).waitFor();
       const initial = await pixels(page);
@@ -2065,7 +2069,7 @@ describe("WebGPU decoded terrain", () => {
       );
       await page.goto(
         server.origin +
-          "/webgpu/index.html?scenario=terrain&dem=flat&navigation=1",
+          "/webgpu/fixtures.html?scenario=terrain&dem=flat&navigation=1",
       );
       await page.getByText("Terrain z0", { exact: true }).waitFor();
       const status = page.locator("#navigation-status");
@@ -2114,7 +2118,7 @@ describe("WebGPU decoded terrain", () => {
         },
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=terrain&dem=flat`,
+        `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=flat`,
       );
       await page.getByText("Terrain z16", { exact: true }).waitFor();
       await page
@@ -2171,7 +2175,7 @@ describe("WebGPU decoded terrain", () => {
         },
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=terrain&dem=seam`,
+        `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=seam`,
       );
       await retry;
       await page.getByText("Terrain z16", { exact: true }).waitFor();
@@ -2281,7 +2285,7 @@ describe("WebGPU XYZ imagery", () => {
             : route.fulfill({ status: 400 });
         });
         await page.goto(
-          `${server.origin}/webgpu/index.html?scenario=raster&rasterProtocol=${protocol}&lon=45&lat=45&alt=400&geometryZoom=8&dataError=10`,
+          `${server.origin}/webgpu/fixtures.html?scenario=raster&rasterProtocol=${protocol}&lon=45&lat=45&alt=400&geometryZoom=8&dataError=10`,
         );
         await expect
           .poll(async () => rgb(await pixels(page), 320, 240))
@@ -2326,7 +2330,7 @@ describe("WebGPU XYZ imagery", () => {
         });
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=4&lat=2&alt=400&rasterZoom=14&geometryZoom=14&rasterCapacity=2&dataError=10`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=4&lat=2&alt=400&rasterZoom=14&geometryZoom=14&rasterCapacity=2&dataError=10`,
       );
       await page.getByText("Imagery z0 loading", { exact: true }).waitFor();
       const overview = await pixels(page);
@@ -2388,7 +2392,7 @@ describe("WebGPU XYZ imagery", () => {
       );
       await page.goto(
         server.origin +
-          "/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=340000000&rasterZoom=0",
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=340000000&rasterZoom=0",
       );
       await page.getByText("Imagery z0", { exact: true }).waitFor();
       const rendered = await pixels(page);
@@ -2431,7 +2435,7 @@ describe("WebGPU XYZ imagery", () => {
       });
       await page.goto(
         server.origin +
-          "/webgpu/index.html?scenario=raster&lon=0&lat=5&alt=240000&rasterZoom=1&geometryZoom=0&rasterCapacity=5&rasterPageSlots=1",
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=5&alt=240000&rasterZoom=1&geometryZoom=0&rasterCapacity=5&rasterPageSlots=1",
       );
       await expect
         .poll(async () => rgb(await pixels(page), 350, 240))
@@ -2501,7 +2505,7 @@ describe("WebGPU XYZ imagery", () => {
         });
         await page.goto(
           server.origin +
-            `/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1800&rasterZoom=18&geometryZoom=17&navigation=1&dataError=10&rasterCapacity=128&rasterPageSlots=${slotsPerPage}`,
+            `/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1800&rasterZoom=18&geometryZoom=17&navigation=1&dataError=10&rasterCapacity=128&rasterPageSlots=${slotsPerPage}`,
         );
         const imageryReady = page.getByText(/^Imagery z[0-9]+$/);
         const foreground = async () => rgb(await pixels(page), 360, 280);
@@ -2554,7 +2558,7 @@ describe("WebGPU XYZ imagery", () => {
         await route.fulfill({ contentType: "image/png", body: images[index]! });
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=3000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1&resetDevice=1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=3000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1&resetDevice=1`,
       );
       await page.getByText("Imagery z1", { exact: true }).waitFor();
       const comparePages = async () => {
@@ -2632,7 +2636,7 @@ describe("WebGPU XYZ imagery", () => {
         },
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&sources=1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&sources=1`,
       );
       await page.getByText("Imagery z0", { exact: true }).waitFor();
       const original = rgb(await pixels(page), 350, 270);
@@ -2678,7 +2682,7 @@ describe("WebGPU XYZ imagery", () => {
     });
     try {
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&overlay=1&resetDevice=1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&overlay=1&resetDevice=1`,
       );
       await page.getByText("Imagery z0", { exact: true }).waitFor();
       const before = await pixels(page);
@@ -2734,7 +2738,7 @@ describe("WebGPU XYZ imagery", () => {
       try {
         const choice = rule ? "&levelRule=" + rule : "";
         await page.goto(
-          `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&texels=${texels}${choice}`,
+          `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=0&texels=${texels}${choice}`,
         );
         await page.getByText(`Imagery z${zoom}`, { exact: true }).waitFor();
         const color = rgb(await pixels(page), 340 * dpr, 260 * dpr);
@@ -2787,7 +2791,7 @@ describe("WebGPU XYZ imagery", () => {
         }
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=0&rasterPageSlots=1`,
       );
       await retried;
       await page.getByText("Imagery z0 loading", { exact: true }).waitFor();
@@ -2843,7 +2847,7 @@ describe("WebGPU raster source availability", () => {
         });
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=2&geometryZoom=0`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=2&geometryZoom=0`,
       );
       await expect
         .poll(async () => rgb(await pixels(page), 420, 340))
@@ -2922,7 +2926,7 @@ describe("Tiled VTK.js globe demo", () => {
         },
       );
       await page.goto(
-        server.origin + "/webgpu/index.html?scenario=globe-assets",
+        server.origin + "/webgpu/fixtures.html?scenario=globe-assets",
       );
       await page.getByText("Site ready", { exact: true }).waitFor();
       await expect
@@ -3311,7 +3315,7 @@ describe("WebGPU startup", () => {
                   },
           });
         }, failure);
-        await page.goto(`${server.origin}/webgpu/index.html?scenario=globe`);
+        await page.goto(`${server.origin}/webgpu/fixtures.html?scenario=globe`);
         const alert = page.getByRole("alert");
         await alert.waitFor({ state: "visible" });
         expect(await alert.textContent()).toMatch(/WebGPU is unavailable/);
@@ -3336,7 +3340,7 @@ describe("WebGPU surface coverage", () => {
     const revisedWest = [170, 42, 206];
     try {
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=coverage-transition&raster=1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=coverage-transition&raster=1`,
       );
       await expect
         .poll(async () => (await readFrames()).at(-1)?.pixels)
@@ -3443,7 +3447,7 @@ describe("WebGPU surface coverage", () => {
         await route.fulfill({ body, contentType: "image/png" });
       });
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=raster&navigation=1&lon=0&lat=0&alt=2400&rasterZoom=14&geometryZoom=14&rasterCapacity=5&dataError=10&uploadSlice=65536`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&navigation=1&lon=0&lat=0&alt=2400&rasterZoom=14&geometryZoom=14&rasterCapacity=5&dataError=10&uploadSlice=65536`,
       );
       await page.getByText("Imagery z14", { exact: true }).waitFor();
       await waitFor(initial);
@@ -3611,7 +3615,7 @@ describe("WebGPU surface coverage", () => {
         isHeldTile(request.url()),
       );
       await page.goto(
-        `${server.origin}/webgpu/index.html?scenario=streamed-surface`,
+        `${server.origin}/webgpu/fixtures.html?scenario=streamed-surface`,
       );
       await requested;
       await page.getByText("Surface overview", { exact: true }).waitFor();
