@@ -327,24 +327,24 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
           (a, b) =>
             a.depth - b.depth ||
             b.error - a.error ||
-            a.centerOffset - b.centerOffset ||
-            (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+            a.centerOffset - b.centerOffset,
         );
         let count = 0;
         let keep = 0;
         for (const item of visible) {
+          if (count >= pointBudget) break;
           const gpuBytes = pointPageBytes(item.node.count);
-          if (item.node.bytes > bytesLeft || gpuBytes > gpuBytesLeft) break;
+          if (item.node.bytes > bytesLeft || gpuBytes > gpuBytesLeft) {
+            memoryLimited = true;
+            pointBudget = count;
+            break;
+          }
           keep += 1;
           count += item.node.count;
           bytesLeft -= item.node.bytes;
           gpuBytesLeft -= gpuBytes;
         }
-        if (keep < visible.length) {
-          memoryLimited = true;
-          pointBudget = Math.min(pointBudget, count);
-          visible.length = keep;
-        }
+        visible.length = keep;
         desired = visible;
       }
 

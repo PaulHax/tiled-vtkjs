@@ -5,7 +5,12 @@ import {
   makeSubtreeFixture,
   SUBTREE_METADATA_SCHEMA,
 } from "../../test/fixtures/subtreeFixture";
-import { parseSubtree, quadtreeMortonIndex, subtreeTileIndex } from "./subtree";
+import {
+  parseSubtree,
+  quadtreeMortonIndex,
+  subtreeAvailable,
+  subtreeTileIndex,
+} from "./subtree";
 import { parseTileset } from "./tilesetSource";
 
 describe("binary subtree reader", () => {
@@ -49,10 +54,12 @@ describe("binary subtree reader", () => {
     );
 
     expect(
-      [...Array(5).keys()].map(parsed.tileAvailability.isAvailable),
+      [...Array(5).keys()].map((index) =>
+        subtreeAvailable(parsed.tileAvailability, index),
+      ),
     ).toEqual([true, true, false, true, false]);
-    expect(parsed.contentAvailability.isAvailable(3)).toBe(true);
-    expect(parsed.childSubtreeAvailability.isAvailable(9)).toBe(true);
+    expect(subtreeAvailable(parsed.contentAvailability, 3)).toBe(true);
+    expect(subtreeAvailable(parsed.childSubtreeAvailability, 9)).toBe(true);
     expect(parsed.tileBoundingBoxes.map((box) => box?.center[0])).toEqual([
       0,
       1,

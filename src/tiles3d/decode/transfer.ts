@@ -86,6 +86,15 @@ export const buildTransferList = (
       ...(content.splatPages?.pages.map(({ tuples }) => tuples.buffer) ?? []),
       ...(content.splatColors?.map(({ colors }) => colors.buffer) ?? []),
       ...(content.tileset?.placed ? [content.tileset.placed.buffer] : []),
+      ...(content.subtree
+        ? [
+            content.subtree.tileAvailability,
+            content.subtree.contentAvailability,
+            content.subtree.childSubtreeAvailability,
+          ].flatMap(({ bits }) =>
+            typeof bits === "boolean" ? [] : [bits.buffer],
+          )
+        : []),
     ]),
   ];
 };
