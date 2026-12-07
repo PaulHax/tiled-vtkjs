@@ -1,6 +1,6 @@
 import { createDatasetOperations } from "./datasetOperations";
 import { createFreemanSource, FREEMAN_URL } from "./freeman";
-import type { Bounds, StreamedMemberRegistration } from "../../../src";
+import type { Bounds } from "../../../src";
 import type { StreamedWorkRegistration } from "../../../src/core/streamedSceneCoordinator";
 import type { SceneWorkMember } from "../../../src/core/streamedMember";
 import {
@@ -14,9 +14,7 @@ import {
 } from "../../../src/tiles3d";
 import { createPointCloudMember } from "../../../src/points/vtk";
 import {
-  createGaussianAlphaPass,
   createGaussianContentAdapterFactory,
-  createTiles3dMember,
   createWebGpuTiles3dMember,
 } from "../../../src/tiles3d/vtk";
 import {
@@ -46,7 +44,6 @@ import { renderExplorerShell, type ExplorerPreset } from "./explorerShell";
 import { createFrameRateMonitor } from "./frameRate";
 import { harnessRequested } from "../harness/requested";
 import type { HarnessDatasetControls } from "../harness/sceneHandle";
-import { createSceneHost } from "./host";
 import { createExplorerBasemap, type MapRegion } from "./explorerBasemap";
 import { createLocalTilesSource } from "./localTiles";
 import {
@@ -73,10 +70,7 @@ type Dataset = {
   readonly label: string;
   readonly card: HTMLDetailsElement;
   readonly statsElement: HTMLElement;
-  readonly registration: StreamedWorkRegistration &
-    Partial<
-      Pick<StreamedMemberRegistration, "setCamera" | "setDevicePixelRatio">
-    >;
+  readonly registration: StreamedWorkRegistration;
   readonly source?: TileSource;
   readonly region?: MapRegion;
   visible: boolean;
@@ -500,6 +494,9 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
 
 const openSceneExplorer = async (preset: ExplorerPreset) => {
   renderExplorerShell(preset);
+  if (!(await navigator.gpu?.requestAdapter())) {
+    throw new Error("WebGPU required. No WebGPU adapter is available.");
+  }
   const parameters = new URLSearchParams(window.location.search);
   const benchmarkParams = harnessRequested() ? parameters : null;
   const benchmarkMemoryMiB = benchmarkParams?.get("benchmarkMemoryMiB") ?? null;
@@ -561,35 +558,34 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     mappedMode = mapped;
     for (const dataset of datasets) applyVisibility(dataset);
   };
-  const map = benchmarkParams
-    ? null
-    : await createExplorerBasemap(
-        initialLocation,
-        viewer,
-        memory,
-        reportSceneError,
-        setCoordinateMode,
-      );
-  const host = map ? null : createSceneHost(viewer, memory);
-  const viewHost = map ?? host!;
-  const renderer = map?.host.renderer ?? host!.renderer;
-  const webGpuWorkers = map ? createDecodeWorkers(memory.admission) : null;
+  const viewHost = await createExplorerBasemap(
+    benchmarkParams ? null : initialLocation,
+    viewer,
+    memory,
+    reportSceneError,
+    setCoordinateMode,
+    !benchmarkParams,
+  );
+  const map = benchmarkParams ? null : viewHost;
+  const { host } = viewHost;
+  const { renderer } = host;
+  const webGpuWorkers = createDecodeWorkers(memory.admission);
   const registerMapped = (
     member: SceneWorkMember & { setConfig(config: object): void },
     id: string,
     region: MapRegion | undefined,
   ) => ({
-    ...map!.host.addActorMember(member, {
+    ...host.addActorMember(member, {
       id,
       qualityManaged: true,
-      active: mappedMode === !!region,
+      active: !map || mappedMode === !!region,
     }),
     setConfig(config: object) {
       member.setConfig(config);
       viewHost.scheduleRender();
     },
   });
-  if (host && cameraParam != null) {
+  if (cameraParam != null) {
     const pose = JSON.parse(cameraParam) as {
       position?: unknown;
       target?: unknown;
@@ -603,14 +599,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       throw new RangeError(
         "The benchmark camera requires finite position, target and up vectors",
       );
-    host.camera.setPosition(...pose.position);
-    host.camera.setFocalPoint(...pose.target);
-    host.camera.setViewUp(...pose.up);
-    // A distant initial target must be inside the frustum before the first tile supplies bounds.
-    const [near, far] = host.camera.getClippingRange();
-    const distance = host.camera.getDistance();
-    if (distance >= far) host.camera.setClippingRange(near, 2 * distance);
-    viewHost.scheduleRender();
+    viewHost.setCamera(pose.position, pose.target, pose.up);
   }
   let pendingPaint: Record<string, unknown> | undefined;
   const trace = benchmarkParams?.has("benchmarkTrace")
@@ -619,11 +608,11 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         if (stage === "commit") pendingPaint = detail;
       }
     : undefined;
-  if (trace && host) {
+  if (trace) {
     performance.setResourceTimingBufferSize(10000);
-    host.onFrame((view) => {
+    viewHost.onFrame((view) => {
       if (pendingPaint) {
-        trace("paint", { ...pendingPaint, drawnCamera: view.position });
+        trace("paint", { ...pendingPaint, drawnCamera: view.eye });
         pendingPaint = undefined;
       }
     });
@@ -636,9 +625,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       ? {}
       : { maximumVisibleSplats: Number(referenceLimit) }),
     resourceBudgetBytes,
-    ...(map
-      ? ({ backend: "webgpu", getWebGpuDevice: map.host.webGpuDevice } as const)
-      : { getOpenGLRenderWindow: () => host!.openGLRenderWindow }),
+    getWebGpuDevice: host.webGpuDevice,
     createSortBackend: (onIdleFailure) =>
       createGaussianSortWorkerBackend(
         new Worker(
@@ -651,14 +638,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         onIdleFailure,
       ),
   });
-  const gaussianPass =
-    host &&
-    createGaussianAlphaPass(() => {
-      const context = host.glContext();
-      if (!context) throw new Error("WebGL2 is unavailable");
-      return context;
-    });
-  let gaussianPassActive = false;
   const frameRate = createFrameRateMonitor(
     viewHost,
     element<HTMLElement>("#frame-rate"),
@@ -694,7 +673,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   let replacing: Dataset | null = null;
 
   const syncTargets = (): void => {
-    (map?.host ?? host!.coordinator).setQualityTargets({
+    host.setQualityTargets({
       interactionTargetMs: Math.max(1, Number(movingTarget.value)),
       stationaryTargetMs: Math.max(1, Number(stationaryTarget.value)),
     });
@@ -734,8 +713,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     const region = dataset.region ?? null;
     const view = dataset.view ?? boundsView(dataset.sceneBounds?.());
     if (view) {
-      if (map) map.lookAt(view.center, view.distance, region);
-      else host!.lookAt(view.center, view.distance, view.bounds);
+      viewHost.lookAt(view.center, view.distance, map ? region : null);
     } else if (dataset.sceneBounds) {
       if (dataset.visible) {
         pendingTilesFrame = dataset;
@@ -847,16 +825,10 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         presentation: pointPresentation("auto", 0.5),
         adaptive: true,
       };
-      const member = map
-        ? createPointCloudMember(map.host.memberContext(), config)
-        : createPointCloudMember(host!.coordinator.context(renderer), config, {
-            getOpenGLRenderWindow: () => host!.openGLRenderWindow,
-          });
+      const member = createPointCloudMember(host.memberContext(), config);
       const placement = map ? hostedPointPlacement(input.source) : undefined;
       const region = datasetMapLocation(input)?.region;
-      const registration = map
-        ? registerMapped(member, id, region)
-        : host!.coordinator.register(member, { id, qualityManaged: true });
+      const registration = registerMapped(member, id, region);
       const localToScene =
         input.place && map
           ? multiply(map.ecefToScene, invert(ecefToEnu(input.place))!)
@@ -866,7 +838,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       const transform =
         placement && projectedPointsToScene(placement, map!.ecefToScene);
       if (transform) member.setModelMatrix(transform);
-      if (host) member.setCamera(host.cameraView());
       const view = boundsView(source.metadata().bounds);
       const mappedView =
         placement && view && transform
@@ -1091,24 +1062,15 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         ...(input.fetchTileset ? { fetchTileset: input.fetchTileset } : {}),
         ...(input.fetchContent ? { fetchContent: input.fetchContent } : {}),
       };
-      const member = map
-        ? createWebGpuTiles3dMember(
-            map.host.memberContext(),
-            config,
-            webGpuWorkers!,
-            region
-              ? (options) => gaussian({ ...options, ambientLightFraction: 0.2 })
-              : gaussian,
-          )
-        : createTiles3dMember(host!.coordinator.context(renderer), config, {
-            ...host!.tiles3dServices,
-            createContentAdapter: gaussian,
-            trace,
-          });
-      const registration = map
-        ? registerMapped(member, id, region)
-        : host!.coordinator.register(member, { id, qualityManaged: true });
-      if (host) member.setCamera(host.cameraView());
+      const member = createWebGpuTiles3dMember(
+        host.memberContext(),
+        config,
+        webGpuWorkers,
+        region
+          ? (options) => gaussian({ ...options, ambientLightFraction: 0.2 })
+          : gaussian,
+      );
+      const registration = registerMapped(member, id, region);
       const sourceView =
         input.view ??
         (input.place
@@ -1184,27 +1146,10 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     frameRate.dispose();
     for (const dataset of datasets) dataset.release();
     gaussian.dispose(renderer);
-    gaussianPass?.delete();
-    webGpuWorkers?.dispose();
+    webGpuWorkers.dispose();
     viewHost.dispose();
   };
   window.addEventListener("pagehide", onPageHide);
-
-  host?.onBeforePaint(() => {
-    const showingGaussians =
-      (gaussian.stats(renderer)?.displayedSplats ?? 0) > 0;
-    if (showingGaussians !== gaussianPassActive) {
-      gaussianPassActive = showingGaussians;
-      host.setTranslucentPass(showingGaussians ? gaussianPass! : null);
-    }
-  });
-  host?.onBeforeFrame((view, devicePixelRatio) => {
-    gaussian.noteContext(host.renderer);
-    for (const dataset of datasets) {
-      dataset.registration.setCamera?.(view);
-      dataset.registration.setDevicePixelRatio?.(devicePixelRatio);
-    }
-  });
 
   resetView.addEventListener("click", () => {
     pendingTilesFrame = null;
@@ -1219,7 +1164,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       label: dataset.label,
       stats: dataset.stats(),
     }));
-    const coordinator = map?.host.diagnostics() ?? host!.coordinator.stats();
+    const coordinator = host.diagnostics();
     const activities = rows.map((row) => datasetActivity(row.stats));
     const overall: Activity =
       loading > 0
@@ -1278,10 +1223,8 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         gaussian: gaussian.stats(renderer),
         basemap: map?.diagnostics(),
         frameMs: viewHost.lastFrameMs(),
-        rendererName: map?.rendererName() ?? host!.rendererName,
-        textureFormat:
-          host?.tiles3dServices.textureCapabilities.compressedFormats[0] ??
-          "rgba",
+        rendererName: viewHost.rendererName(),
+        textureFormat: "rgba",
       },
       Object.fromEntries(
         datasets.map((dataset) => [dataset.id, dataset.statsElement]),
@@ -1562,11 +1505,11 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   // Observation is attached, not built in: the harness is a dynamic import a
   // session nobody is measuring never fetches, and everything it needs comes
   // through this handle rather than out of the explorer's internals.
-  if (host && harnessRequested()) {
+  if (harnessRequested()) {
     void import("../harness").then(({ attachHarness }) => {
       attachHarness({
         preset,
-        host,
+        view: viewHost,
         benchmarkCamera: cameraParam != null,
         memoryStats: () => memory.stats(),
         gaussianStats: () => gaussian.stats(renderer),

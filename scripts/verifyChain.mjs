@@ -1,7 +1,6 @@
 // Prove the standalone example was built from the vtk.js the adapter requires.
 //
-// The adapter needs `vtkPointSpriteMapper`, its OpenGL override, and the
-// Geometry profile that registers them. All three are silent failures: a bundle
+// The adapter needs `vtkPointSpriteMapper` and the view profile that registers its override. All three are silent failures: a bundle
 // missing them builds fine and draws nothing. So assert them in the built
 // bundle, against a vtk.js checkout pinned to the commit in vtkjs-fork.env.
 //
@@ -142,11 +141,8 @@ const checkExampleBundle = () => {
   const requiredFeatures = (text) => ({
     // The mapper the renderer adapter instantiates.
     vtkPointSpriteMapper: registers(text, "vtkPointSpriteMapper"),
-    // Without the OpenGL override the mapper draws nothing.
-    vtkOpenGLPointSpriteMapper: registers(text, "vtkOpenGLPointSpriteMapper"),
-    // Both arrive with the Geometry profile the example must import.
-    vtkOpenGLPolyDataMapper: registers(text, "vtkOpenGLPolyDataMapper"),
-    vtkOpenGLActor: registers(text, "vtkOpenGLActor"),
+    vtkWebGPUPointSpriteMapper: registers(text, "vtkWebGPUPointSpriteMapper"),
+    vtkWebGPURenderWindow: registers(text, "vtkWebGPURenderWindow"),
     // World-space point sizing is the fork feature the pinned commit adds.
     worldSize:
       /["'`]pointSizeScale["'`]\s*,\s*["'`]circle["'`]\s*,\s*["'`]worldSize["'`]/.test(
@@ -171,7 +167,7 @@ const checkExampleBundle = () => {
       );
     }
   }
-  const webgpuBundle = entryBundle(webgpuEntry).toString("utf8");
+  const webgpuBundle = entryBundle(webgpuEntry, true).toString("utf8");
   for (const className of [
     "vtkWebGPURenderWindow",
     "vtkWebGPUCamera",
@@ -180,7 +176,7 @@ const checkExampleBundle = () => {
     "vtkWebGPUSourceOverTranslucentPass",
   ]) {
     if (!registers(webgpuBundle, className)) {
-      fail(`WebGPU example is missing ${className} from its static bundle`);
+      fail(`WebGPU example is missing ${className} from its fixture bundle`);
     }
   }
 

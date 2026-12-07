@@ -69,10 +69,6 @@ const plugin = {
         next,
         "    camera: () => camera,\n",
         `    camera: () => camera,
-    setCamera(next: SceneCamera) {
-      cancelGestures();
-      update(next);
-    },
     beginInteraction: () => options.beginInteraction(),
     endInteraction: () => options.endInteraction(),
 `,

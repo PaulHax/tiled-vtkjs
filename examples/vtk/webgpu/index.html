@@ -194,6 +194,16 @@
         <output id="camera-mode" hidden></output>
       </div>
     </div>
-    <script type="module" src="./main.ts"></script>
+    <script type="module">
+      const current = new URL(location.href);
+      if (current.searchParams.has("scenario")) {
+        await import("./main.ts");
+      } else {
+        const explorer = new URL("../", current);
+        explorer.search = current.search;
+        explorer.hash = current.hash;
+        location.replace(explorer);
+      }
+    </script>
   </body>
 </html>

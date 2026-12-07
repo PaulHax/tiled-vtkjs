@@ -21,7 +21,7 @@
 import { createControlSurface } from "./controlSurface";
 import { installRecorderOverlay, recordingRequested } from "./captureOverlay";
 import { createInputRecorder, type InputRecorder } from "./inputRecorder";
-import type { SceneHandle } from "./sceneHandle";
+import { cameraPose, type SceneHandle } from "./sceneHandle";
 import { createSceneTelemetry } from "./telemetry";
 
 export type { SceneHandle } from "./sceneHandle";
@@ -37,27 +37,12 @@ const telemetryAutostart = (): boolean =>
 export const attachHarness = (handle: SceneHandle): void => {
   const recorder: InputRecorder = createInputRecorder({
     viewer: handle.viewer,
-    pose: () => ({
-      position: [...handle.host.camera.getPosition()] as [
-        number,
-        number,
-        number,
-      ],
-      focalPoint: [...handle.host.camera.getFocalPoint()] as [
-        number,
-        number,
-        number,
-      ],
-      viewUp: [...handle.host.camera.getViewUp()] as [number, number, number],
-      viewAngle: handle.host.camera.getViewAngle(),
-      parallelScale: handle.host.camera.getParallelScale(),
-      parallelProjection: !!handle.host.camera.getParallelProjection(),
-    }),
+    pose: () => cameraPose(handle.view.camera()),
     environment: () => telemetry.environment(),
   });
 
   const telemetry = createSceneTelemetry({
-    host: handle.host,
+    view: handle.view,
     members: () =>
       handle.datasets().map((dataset) => ({
         id: dataset.id,

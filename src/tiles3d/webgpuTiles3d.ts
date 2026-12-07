@@ -9,8 +9,7 @@ export const createWebGpuTiles3dMember = (
   context: StreamedMemberContext,
   config: Tiles3dMemberConfig,
   workers: DecodeWorkerPoolHandle,
-  createContentAdapter: TileContentAdapterFactory = (options) =>
-    createMeshContentAdapter({ ...options, backend: "webgpu" }),
+  createContentAdapter: TileContentAdapterFactory = createMeshContentAdapter,
 ) =>
   createTiles3dMember(context, config, {
     workers,

@@ -37,10 +37,8 @@ const analyze = (trace, label) => {
 
   return {
     label,
-    renderer:
-      trace.environment.webgl.unmaskedRenderer ??
-      trace.environment.webgl.renderer,
-    softwareRenderer: trace.environment.webgl.softwareRenderer,
+    renderer: trace.environment.webgpu.renderer,
+    softwareRenderer: trace.environment.webgpu.softwareRenderer,
     viewport: trace.environment.viewport,
     stopped: trace.stoppedAt !== null,
     durationMs: trace.summary.durationMs,

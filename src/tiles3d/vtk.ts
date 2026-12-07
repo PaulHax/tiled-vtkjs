@@ -3,13 +3,11 @@ export { createWebGpuTiles3dMember } from "./webgpuTiles3d";
 export { createGaussianSortWorkerBackend } from "./gaussianSort";
 export { createMeshContentAdapter } from "./meshContentAdapter";
 export {
-  createGaussianAlphaPass,
   createGaussianContentAdapterFactory,
   GaussianRenderingProfileError,
   type GaussianContentAdapterFactory,
   type GaussianContentAdapterFactoryOptions,
   type GaussianRendererStats,
-  type GaussianAlphaPass,
 } from "./gaussianAdapter";
 export {
   TileContentRealizationError,

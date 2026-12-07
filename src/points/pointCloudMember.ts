@@ -4,11 +4,7 @@ import { safeCall } from "../core/observers";
 import { createLodController, type LodController } from "./controller";
 import type { PointPresentation } from "./pointPresentation";
 import { pointBudgets } from "./pointQuality";
-import {
-  createRendererAdapter,
-  type RendererAdapter,
-  type RendererAdapterOptions,
-} from "./rendererAdapter";
+import { createRendererAdapter, type RendererAdapter } from "./rendererAdapter";
 import {
   occlusionFromPick,
   importanceFromRootSseCssPx,
@@ -51,11 +47,6 @@ export type PointCloudMemberConfig = {
     state: PointCloudMemberStats["resourceState"],
   ) => void;
 };
-
-export type PointCloudMemberServices = Pick<
-  RendererAdapterOptions,
-  "getOpenGLRenderWindow"
->;
 
 export type PointCloudMemberStats = {
   readonly kind: "pointCloud";
@@ -106,7 +97,6 @@ const configuredCeiling = (config: PointCloudMemberConfig): number => {
 export const createPointCloudMember = (
   context: StreamedMemberContext,
   initialConfig: PointCloudMemberConfig,
-  services?: PointCloudMemberServices,
 ): { stats(): PointCloudMemberStats } & StreamedMember<SelectionCamera> &
   SceneWorkMember => {
   let config = initialConfig;
@@ -173,7 +163,6 @@ export const createPointCloudMember = (
     visible: active,
     memory,
     submissions: context.submissions,
-    getOpenGLRenderWindow: services?.getOpenGLRenderWindow,
     onWorkChange: context.onWorkChange,
     onError: report,
     onTileError: ({ key, tile }, error) => {

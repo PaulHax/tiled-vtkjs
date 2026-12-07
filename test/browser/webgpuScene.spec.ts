@@ -3273,6 +3273,30 @@ describe("WebGPU globe navigation", () => {
 
 describe("WebGPU startup", () => {
   it.each(["missing API", "missing adapter"] as const)(
+    "reports that the root explorer requires WebGPU with a %s",
+    async (failure) => {
+      const page = await browser.newPage();
+      try {
+        await page.addInitScript((mode) => {
+          Object.defineProperty(navigator, "gpu", {
+            value:
+              mode === "missing API"
+                ? undefined
+                : { requestAdapter: async () => null },
+          });
+        }, failure);
+        await page.goto(server.origin);
+        const message = page.locator("#message");
+        await message.waitFor({ state: "visible" });
+        expect(await message.textContent()).toMatch(/WebGPU required/i);
+        expect(await page.locator("#viewer canvas").count()).toBe(0);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
+  it.each(["missing API", "missing adapter"] as const)(
     "shows a visible error for a %s",
     async (failure) => {
       const page = await browser.newPage();
@@ -3287,7 +3311,7 @@ describe("WebGPU startup", () => {
                   },
           });
         }, failure);
-        await page.goto(`${server.origin}/webgpu/index.html`);
+        await page.goto(`${server.origin}/webgpu/index.html?scenario=globe`);
         const alert = page.getByRole("alert");
         await alert.waitFor({ state: "visible" });
         expect(await alert.textContent()).toMatch(/WebGPU is unavailable/);

@@ -1,6 +1,10 @@
-import "@kitware/vtk.js/Rendering/Profiles/Geometry";
-import vtkGenericRenderWindow from "@kitware/vtk.js/Rendering/Misc/GenericRenderWindow";
-import vtkForwardPass from "@kitware/vtk.js/Rendering/OpenGL/ForwardPass";
+import "@kitware/vtk.js/Rendering/WebGPU/Profiles/Geometry";
+import "@kitware/vtk.js/Rendering/WebGPU/RenderWindow";
+import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
+import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
+import vtkConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
+import vtkForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
+import vtkSourceOver from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
 import {
   createMemoryPool,
   createSubmissionScheduler,
@@ -9,7 +13,6 @@ import {
 import { createPointCloudMember } from "__PACKAGE__/points/vtk";
 import { DecodeWorkerPool } from "__PACKAGE__/tiles3d";
 import {
-  createGaussianAlphaPass,
   createGaussianContentAdapterFactory,
   createTiles3dMember,
 } from "__PACKAGE__/tiles3d/vtk";
@@ -17,24 +20,65 @@ import {
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const size = 128;
 const errors = [];
-const generic = vtkGenericRenderWindow.newInstance({ background: [0, 0, 0] });
-generic.setContainer(document.querySelector("#view"));
-generic.resize();
-const renderer = generic.getRenderer();
-const renderWindow = generic.getRenderWindow();
-const camera = renderer.getActiveCamera();
-camera.setParallelProjection(true);
-camera.setPosition(0, 0, 2);
-camera.setFocalPoint(0, 0, 0);
-camera.setViewUp(0, 1, 0);
-camera.setParallelScale(1);
-camera.setClippingRange(0.01, 10);
-renderWindow.render();
-const gl = renderWindow.getViews()[0].getContext();
-const debugRenderer = gl.getExtension("WEBGL_debug_renderer_info");
-const rendererName = debugRenderer
-  ? gl.getParameter(debugRenderer.UNMASKED_RENDERER_WEBGL)
-  : gl.getParameter(gl.RENDERER);
+async function openView(container, sourceOver = false) {
+  const window = vtkRenderWindow.newInstance();
+  const renderer = vtkRenderer.newInstance({ background: [0, 0, 0] });
+  window.addRenderer(renderer);
+  const gpuView = window.newAPISpecificView("WebGPU");
+  const configuration = vtkConfiguration.newInstance();
+  if (!(await configuration.initialize())) throw new Error("WebGPU required");
+  gpuView.setWebGPUConfiguration(configuration);
+  const translucent = sourceOver ? vtkSourceOver.newInstance() : null;
+  const forward = translucent
+    ? vtkForwardPass.newInstance({ translucentPass: translucent })
+    : null;
+  if (forward) gpuView.setRenderPasses([forward]);
+  gpuView.setContainer(container);
+  gpuView.setSize(size, size);
+  window.addView(gpuView);
+  const camera = renderer.getActiveCamera();
+  camera.setParallelProjection(true);
+  camera.setPosition(0, 0, 2);
+  camera.setFocalPoint(0, 0, 0);
+  camera.setViewUp(0, 1, 0);
+  camera.setParallelScale(1);
+  camera.setClippingRange(0.01, 10);
+  await new Promise((resolve) => {
+    const subscription = gpuView.onInitialized(() => {
+      subscription.unsubscribe();
+      resolve();
+    });
+    gpuView.initialize();
+  });
+  window.render();
+  return {
+    renderer,
+    camera,
+    window,
+    gpuView,
+    async pixels() {
+      const { colorValues, width } = await gpuView.getPixelsAsync();
+      return (x, y) => [
+        ...colorValues.subarray((y * width + x) * 4, (y * width + x) * 4 + 4),
+      ];
+    },
+    dispose() {
+      gpuView.setContainer(null);
+      window.removeView(gpuView);
+      gpuView.delete();
+      forward?.delete();
+      translucent?.delete();
+      window.delete();
+      configuration.finalize();
+      configuration.delete();
+    },
+  };
+}
+
+const main = await openView(document.querySelector("#view"));
+const { renderer, camera, window: renderWindow } = main;
+const rendererName =
+  main.gpuView.getDevice().getHandle().adapterInfo?.description ?? "WebGPU";
 const matrix = camera.getCompositeProjectionMatrix(1, -1, 1);
 const view = {
   projection: "orthographic",
@@ -228,31 +272,29 @@ pointRegistration.setCamera(view);
 meshRegistration.setCamera(view);
 let frame = 0;
 let blockerRuns = 0;
-const pixel = (x, y) => {
-  const color = new Uint8Array(4);
-  gl.readPixels(x, size - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color);
-  return [...color];
-};
 const paint = () => {
   renderRequested = false;
   coordinator.prepareFrame(++frame);
   renderWindow.render();
 };
-const snapshot = () => ({
-  point: point.stats(),
-  mesh: mesh.stats(),
-  coordinator: coordinator.stats(),
-  memory: memory.stats(),
-  actors: renderer.getActors().length,
-  pixels: { point: pixel(24, 64), mesh: pixel(92, 64) },
-  picks: { point: point.pick(view, 24, 64), mesh: mesh.pick(view, 92, 64) },
-  requests: [...requests],
-  blockerRuns,
-  sharedScheduler: pointContext.submissions === meshContext.submissions,
-  renderRequested,
-  rendererName,
-  errors: [...errors],
-});
+const snapshot = async () => {
+  const pixel = await main.pixels();
+  return {
+    point: point.stats(),
+    mesh: mesh.stats(),
+    coordinator: coordinator.stats(),
+    memory: memory.stats(),
+    actors: renderer.getActors().length,
+    pixels: { point: pixel(24, 64), mesh: pixel(92, 64) },
+    picks: { point: point.pick(view, 24, 64), mesh: mesh.pick(view, 92, 64) },
+    requests: [...requests],
+    blockerRuns,
+    sharedScheduler: pointContext.submissions === meshContext.submissions,
+    renderRequested,
+    rendererName,
+    errors: [...errors],
+  };
+};
 const until = async (predicate, paints = true) => {
   while (true) {
     if (paints) paint();
@@ -292,12 +334,12 @@ window.packedScene = {
     paint();
     return snapshot();
   },
-  dispose: () => {
+  dispose: async () => {
     coordinator.dispose();
     workers.dispose();
     paint();
-    const result = snapshot();
-    generic.delete();
+    const result = await snapshot();
+    main.dispose();
     return result;
   },
   sharedTiles: async () => {
@@ -325,7 +367,7 @@ window.packedScene = {
         compressedFormats: [],
       },
     };
-    const open = (id, x) => {
+    const open = async (id, x) => {
       const pane = document.createElement("div");
       Object.assign(pane.style, {
         width: "128px",
@@ -334,22 +376,8 @@ window.packedScene = {
         inset: 0,
       });
       document.body.append(pane);
-      const surface = vtkGenericRenderWindow.newInstance({
-        background: [0, 0, 0],
-      });
-      surface.setContainer(pane);
-      surface.resize();
-      const renderer = surface.getRenderer();
-      const camera = renderer.getActiveCamera();
-      camera.setParallelProjection(true);
-      camera.setPosition(0, 0, 2);
-      camera.setFocalPoint(0, 0, 0);
-      camera.setViewUp(0, 1, 0);
-      camera.setParallelScale(1);
-      camera.setClippingRange(0.01, 10);
-      const rw = surface.getRenderWindow();
-      rw.render();
-      const context = rw.getViews()[0].getContext();
+      const surface = await openView(pane);
+      const { renderer, window: renderWindow } = surface;
       const member = createTiles3dMember(
         coordinator.context(renderer),
         sourceConfig,
@@ -360,29 +388,19 @@ window.packedScene = {
       model[12] = x;
       registration.setModelMatrix(model);
       registration.setCamera(view);
-      const read = (x) => {
-        rw.render();
-        const rgba = new Uint8Array(4);
-        context.readPixels(
-          x,
-          size / 2,
-          1,
-          1,
-          context.RGBA,
-          context.UNSIGNED_BYTE,
-          rgba,
-        );
-        return [...rgba];
+      const read = async (x) => {
+        renderWindow.render();
+        return (await surface.pixels())(x, size / 2);
       };
       opens.push(() => {
-        surface.delete();
+        surface.dispose();
         pane.remove();
       });
       return { member, registration, read };
     };
     try {
-      const left = open("left", 0);
-      const right = open("right", -0.875);
+      const left = await open("left", 0);
+      const right = await open("right", -0.875);
       let frameSerial = 0;
       while (
         left.member.pick(view, 92, 64)?.status !== "hit" ||
@@ -393,13 +411,13 @@ window.packedScene = {
         await new Promise(requestAnimationFrame);
       }
       const rendered = [
-        left.read(92),
-        left.read(36),
-        right.read(92),
-        right.read(36),
+        await left.read(92),
+        await left.read(36),
+        await right.read(92),
+        await right.read(36),
       ];
       left.registration.release();
-      const survivingPixel = right.read(36);
+      const survivingPixel = await right.read(36);
       right.registration.release();
       return {
         contentReads,
@@ -415,28 +433,8 @@ window.packedScene = {
     }
   },
   gaussian: async () => {
-    const window = vtkGenericRenderWindow.newInstance({
-      background: [0, 0, 0],
-    });
-    window.setContainer(document.querySelector("#view"));
-    window.resize();
-    const renderer = window.getRenderer();
-    const renderWindow = window.getRenderWindow();
-    const openGlWindow = renderWindow.getViews()[0];
-    openGlWindow.setRenderPasses([
-      vtkForwardPass.newInstance({
-        translucentPass: createGaussianAlphaPass(() =>
-          openGlWindow.getContext(),
-        ),
-      }),
-    ]);
-    const camera = renderer.getActiveCamera();
-    camera.setParallelProjection(true);
-    camera.setPosition(0, 0, 2);
-    camera.setFocalPoint(0, 0, 0);
-    camera.setViewUp(0, 1, 0);
-    camera.setParallelScale(1);
-    camera.setClippingRange(0.01, 10);
+    const surface = await openView(document.querySelector("#view"), true);
+    const { renderer, camera, window: renderWindow, gpuView } = surface;
     let preparationFrame = null;
     const submissions = createSubmissionScheduler({
       scheduleRender() {
@@ -451,6 +449,7 @@ window.packedScene = {
       now: () => 0,
     });
     const factory = createGaussianContentAdapterFactory({
+      getWebGpuDevice: () => gpuView.getDevice(),
       maximumVisibleSplats: 16,
       resourceBudgetBytes: 16 * 1024 * 1024,
     });
@@ -532,14 +531,9 @@ window.packedScene = {
     await factory.whenIdle(renderer);
     if (errors.length) throw new Error(errors.join("\n"));
     renderWindow.render();
-    const gl = renderWindow.getViews()[0].getContext();
-    const pixel = (x) => {
-      const value = new Uint8Array(4);
-      gl.readPixels(x, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, value);
-      return [...value];
-    };
+    const pixel = await surface.pixels();
     const ready = factory.stats(renderer);
-    const pixels = { sorted: pixel(35), occluded: pixel(93) };
+    const pixels = { sorted: pixel(35, 64), occluded: pixel(93, 64) };
     camera.setPosition(0, 0, -2);
     const reversedMatrix = camera.getCompositeProjectionMatrix(1, -1, 1);
     const reversedView = {
@@ -554,7 +548,10 @@ window.packedScene = {
     near.setCamera(reversedView);
     await factory.whenIdle(renderer);
     renderWindow.render();
-    const reversed = { stats: factory.stats(renderer), pixel: pixel(93) };
+    const reversed = {
+      stats: factory.stats(renderer),
+      pixel: (await surface.pixels())(93, 64),
+    };
     far.dispose();
     near.dispose();
     submissions.dispose();
@@ -564,9 +561,9 @@ window.packedScene = {
       actors: renderer.getActors().length,
       stats: factory.stats(renderer),
       queuedJobs: submissions.stats().queuedJobs,
-      pixel: pixel(35),
+      pixel: (await surface.pixels())(35, 64),
     };
-    window.delete();
+    surface.dispose();
     return { ready, pixels, reversed, disposed };
   },
 };

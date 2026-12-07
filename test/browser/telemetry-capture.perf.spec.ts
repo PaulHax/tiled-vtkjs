@@ -290,12 +290,10 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
           await session.page.locator("#point-budget").dispatchEvent("change");
         }
         const environment = await session.telemetryEnvironment();
-        if (environment.webgl.softwareRenderer) {
+        if (environment.webgpu.softwareRenderer) {
           throw new Error(
-            `telemetry capture requires a hardware WebGL renderer; got ${
-              environment.webgl.unmaskedRenderer ??
-              environment.webgl.renderer ??
-              "unknown"
+            `telemetry capture requires a hardware WebGPU adapter; got ${
+              environment.webgpu.renderer ?? "unknown"
             }`,
           );
         }
@@ -472,18 +470,11 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
           active: false,
           pendingWork: 0,
         });
-        expect(trace.environment.webgl.softwareRenderer).toBe(false);
-        expect(
-          trace.environment.webgl.unmaskedRenderer ??
-            trace.environment.webgl.renderer,
-        ).not.toBeNull();
+        expect(trace.environment.webgpu.softwareRenderer).toBe(false);
+        expect(trace.environment.webgpu.renderer).not.toBeNull();
         expect(trace.summary.frames).toBeGreaterThan(0);
         expect(trace.summary.cleanFrames).toBeGreaterThan(0);
         expect(trace.summary.workEvents).toBeGreaterThan(0);
-        const validGpuFrames = trace.events.filter(
-          (event) => event.type === "frame" && event.gpuStatus === "valid",
-        );
-        expect(validGpuFrames.length).toBeGreaterThan(0);
         expect(markerReasons).toEqual(
           expect.arrayContaining([
             "marker:source-opened",
@@ -522,7 +513,6 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
             frames: trace.summary.frames,
             cleanFrames: trace.summary.cleanFrames,
             contaminatedFrames: trace.summary.contaminatedFrames,
-            validGpuFrames: validGpuFrames.length,
             acceptedCapacitySamples: trace.summary.acceptedCapacitySamples,
             rejectedCapacitySamples: trace.summary.rejectedCapacitySamples,
             workEvents: trace.summary.workEvents,

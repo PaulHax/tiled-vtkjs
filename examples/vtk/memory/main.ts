@@ -3,14 +3,14 @@ import {
   defaultMemoryBudgetBytes,
   type MemoryPool,
   type MemoryPoolOptions,
-  type StreamedMemberRegistration,
   type StreamedMember,
 } from "../../../src/core";
 import { IDENTITY } from "../../../src/core/mat4";
+import type { StreamedWorkRegistration } from "../../../src/core/streamedSceneCoordinator";
 import { createPointCloudMember } from "../../../src/points/vtk";
-import { createTiles3dMember } from "../../../src/tiles3d/vtk";
-import { createSceneHost } from "../scene/host";
-import { decodeWasmUrls } from "../scene/decodeAssets";
+import { createWebGpuTiles3dMember } from "../../../src/tiles3d/vtk";
+import { createSceneHost, lookAt, type SceneCamera } from "../../../src/webgpu";
+import { createDecodeWorkers, decodeWasmUrls } from "../scene/decodeAssets";
 
 const parameters = new URLSearchParams(location.search);
 const budget =
@@ -45,106 +45,152 @@ if (allowances && allowances.reduce((a, b) => a + b, 0) * 1048576 > budget)
   throw new Error("Fixture allowances exceed the aggregate budget");
 if (parameters.get("views") === "2")
   document.querySelector<HTMLElement>("#viewer")!.style.height = "45vh";
-const host = createSceneHost(
-  document.querySelector<HTMLElement>("#viewer")!,
-  memory,
-);
-const canvas = document.querySelector("canvas")!;
+const viewer = document.querySelector<HTMLElement>("#viewer")!;
 const errors: string[] = [];
-let contextLost = false;
-let restoreContext: (() => void) | undefined;
-canvas.addEventListener("webglcontextlost", () => {
-  contextLost = true;
-  errors.push("webglcontextlost");
-});
-canvas.addEventListener("webglcontextrestored", () => {
-  contextLost = false;
-  host.scheduleRender();
-});
-const timings: { cpu: number[]; gpu: number[] } = { cpu: [], gpu: [] };
-host.setFrameProbe({
-  onFrame: (frame) => timings.cpu.push(frame.vtkFrameMs),
-  onGpuResolved: (frame) => {
-    if (frame.status === "valid" && frame.gpuMs !== null)
-      timings.gpu.push(frame.gpuMs);
-  },
-});
+const timings: { cpu: number[] } = { cpu: [] };
+const workers = createDecodeWorkers(memory.admission);
+const createView = (container: HTMLElement) => {
+  let distance = 15;
+  let camera: SceneCamera;
+  let paints = 0;
+  let dirty = false;
+  let pending = false;
+  let frame = 0;
+  const draw = async () => {
+    frame = 0;
+    pending = true;
+    dirty = false;
+    try {
+      camera = lookAt(
+        [distance * 0.25, -distance * 0.433, distance * 0.866],
+        [0, 0, 0],
+        [0, 0, 1],
+        {
+          viewportCssPx: [container.clientWidth, container.clientHeight],
+          devicePixelRatio: window.devicePixelRatio,
+        },
+      );
+      view.setCamera(camera);
+      const report = await view.renderFrame();
+      paints = report.frame;
+      timings.cpu.push(report.cpuSubmitMs);
+      if (container === viewer) {
+        const state = snapshot();
+        document.querySelector("#status")!.textContent =
+          `Drawn tiles: ${state.drawn}; budget: ${budget / 1048576} MiB; ${state.settled ? "settled" : "working"}`;
+      }
+      dirty ||= report.uploadsPending;
+    } catch (error) {
+      document.querySelector("#status")!.textContent = String(error);
+      errors.push(String(error));
+    } finally {
+      pending = false;
+      if (dirty) scheduleRender();
+    }
+  };
+  const scheduleRender = () => {
+    dirty = true;
+    if (!pending && !frame) frame = requestAnimationFrame(() => void draw());
+  };
+  const view = createSceneHost({ container, memory, scheduleRender });
+  const resize = new ResizeObserver(scheduleRender);
+  resize.observe(container);
+  const dispose = () => {
+    resize.disconnect();
+    cancelAnimationFrame(frame);
+    view.dispose();
+  };
+  return {
+    view,
+    dispose,
+    scheduleRender,
+    camera: () => camera,
+    paintCount: () => paints,
+    lookAt(next: number) {
+      distance = next;
+      scheduleRender();
+    },
+  };
+};
+const host = createView(viewer);
 const hosts = [host];
 if (parameters.get("views") === "2") {
-  const viewer = document.createElement("div");
-  viewer.id = "viewer-2";
-  viewer.style.height = "45vh";
-  document.querySelector("#viewer")!.after(viewer);
-  document.querySelector<HTMLElement>("#viewer")!.style.height = "45vh";
-  const second = createSceneHost(viewer, memory);
-  second.lookAt([0, 0, 0], 15);
-  hosts.push(second);
+  const second = document.createElement("div");
+  second.id = "viewer-2";
+  second.style.height = "45vh";
+  viewer.after(second);
+  hosts.push(createView(second));
 }
+window.addEventListener(
+  "pagehide",
+  () => {
+    for (const item of hosts) item.dispose();
+    workers.dispose();
+  },
+  { once: true },
+);
 let nextId = 0;
 const delayed: (() => void)[] = [];
 const members: {
   id: string;
   asset: string;
-  member: StreamedMember;
-  registration: StreamedMemberRegistration;
+  member: Pick<StreamedMember<SceneCamera>, "pick" | "stats">;
+  registration: StreamedWorkRegistration;
   view: number;
 }[] = [];
 const add = (asset: string, view = 0): string => {
   const ownerHost = hosts[view]!;
-  const context = ownerHost.coordinator.context(
+  const context = ownerHost.view.memberContext();
+  const memberContext =
     asset === "allocation-failure"
       ? {
-          addActor() {
-            throw new RangeError("Array buffer allocation failed (injected)");
+          ...context,
+          renderer: {
+            addActor() {
+              throw new RangeError("Array buffer allocation failed (injected)");
+            },
+            removeActor() {},
           },
-          removeActor() {},
         }
-      : ownerHost.renderer,
-  );
+      : context;
   const member =
     asset === "points" || asset === "delayed-points"
-      ? createPointCloudMember(
-          context,
-          {
-            source: {
-              metadata: () => ({ pointCount: 16 }),
-              nodes: async () => [
-                {
-                  key: { level: 0, x: 0, y: 0, z: 0 },
-                  pointCount: 16,
-                  bounds: { min: [-1, -1, 0], max: [1, 1, 1] },
-                  spacing: 1,
-                  children: [],
-                },
-              ],
-              loadTile: async () => {
-                if (asset === "delayed-points")
-                  await new Promise<void>((resolve) => delayed.push(resolve));
-                return {
-                  origin: [0, 0, 1],
-                  positions: new Float32Array(
-                    Array.from({ length: 48 }, (_, i) =>
-                      i % 3 === 2 ? 0 : (i % 12) / 12 - 0.5,
-                    ),
-                  ),
-                  rgb: new Uint8Array(
-                    Array.from({ length: 48 }, (_, i) =>
-                      i % 3 === 2 ? 255 : 0,
-                    ),
-                  ),
-                  pointCount: 16,
-                };
+      ? createPointCloudMember(memberContext, {
+          source: {
+            metadata: () => ({ pointCount: 16 }),
+            nodes: async () => [
+              {
+                key: { level: 0, x: 0, y: 0, z: 0 },
+                pointCount: 16,
+                bounds: { min: [-1, -1, 0], max: [1, 1, 1] },
+                spacing: 1,
+                children: [],
               },
+            ],
+            loadTile: async () => {
+              if (asset === "delayed-points")
+                await new Promise<void>((resolve) => delayed.push(resolve));
+              return {
+                origin: [0, 0, 1],
+                positions: new Float32Array(
+                  Array.from({ length: 48 }, (_, i) =>
+                    i % 3 === 2 ? 0 : (i % 12) / 12 - 0.5,
+                  ),
+                ),
+                rgb: new Uint8Array(
+                  Array.from({ length: 48 }, (_, i) => (i % 3 === 2 ? 255 : 0)),
+                ),
+                pointCount: 16,
+              };
             },
-            adaptive: false,
-            pointBudget: 16,
-            selectionDelayMs: 0,
-            presentation: { mode: "fixed", diameterCssPx: 16 },
           },
-          { getOpenGLRenderWindow: () => ownerHost.openGLRenderWindow },
-        )
-      : createTiles3dMember(
-          context,
+          adaptive: false,
+          pointBudget: 16,
+          selectionDelayMs: 0,
+          presentation: { mode: "fixed", diameterCssPx: 16 },
+        })
+      : createWebGpuTiles3dMember(
+          memberContext,
           {
             endpoint: new URL(
               `/memory-fixtures/${asset === "allocation-failure" ? "large" : asset}`,
@@ -158,10 +204,10 @@ const add = (asset: string, view = 0): string => {
               : {}),
             onError: (error) => errors.push(String(error)),
           },
-          ownerHost.tiles3dServices,
+          workers,
         );
   const id = `asset-${nextId++}`;
-  const registration = ownerHost.coordinator.register(member, {
+  const registration = ownerHost.view.addActorMember(member, {
     id,
     qualityManaged: false,
   });
@@ -176,16 +222,7 @@ const remove = (id: string): void => {
   members.splice(index, 1);
   for (const item of hosts) item.scheduleRender();
 };
-for (const [index, item] of hosts.entries()) {
-  item.onBeforeFrame((view, ratio) => {
-    for (const entry of members.filter((entry) => entry.view === index)) {
-      entry.registration.setCamera(view);
-      entry.registration.setDevicePixelRatio(ratio);
-    }
-  });
-}
 for (const asset of parameters.getAll("asset")) add(asset);
-host.lookAt([0, 0, 0], 15);
 const started = performance.now();
 let firstDrawMs: number | null = null;
 const snapshot = () => {
@@ -226,32 +263,18 @@ const snapshot = () => {
     elapsedMs: performance.now() - started,
     timings,
     errors,
-    contextLost,
     paints: host.paintCount(),
-    renderer: host.rendererName,
+    renderer: host.view.device()?.adapterInfo.description ?? "WebGPU",
     deviceMemory: (navigator as Navigator & { deviceMemory?: number })
       .deviceMemory,
     heap: (performance as Performance & { memory?: object }).memory,
-    coordinator: host.coordinator.stats(),
+    coordinator: host.view.diagnostics(),
   };
 };
-host.onFrame(() => {
-  const state = snapshot();
-  document.querySelector("#status")!.textContent =
-    `Drawn tiles: ${state.drawn}; budget: ${budget / 1048576} MiB; ${state.settled ? "settled" : "working"}`;
-});
 Object.assign(window, {
   memoryMeasurement: {
     snapshot,
-    loseContext() {
-      const extension = host.glContext()?.getExtension("WEBGL_lose_context");
-      if (!extension) throw new Error("Context loss extension unavailable");
-      restoreContext = () => extension.restoreContext();
-      extension.loseContext();
-    },
-    restoreContext() {
-      restoreContext?.();
-    },
+    resetDevice: () => host.view.requestDeviceReset(),
     add,
     remove,
     releaseDelayed() {
@@ -269,11 +292,11 @@ Object.assign(window, {
         .filter((entry) => entry.view === view)
         .map((entry) => ({
           id: entry.id,
-          result: entry.member.pick(hosts[view]!.cameraView(), x, y),
+          result: entry.member.pick(hosts[view]!.camera(), x, y),
         }));
     },
     lookAt(distance: number) {
-      for (const item of hosts) item.lookAt([0, 0, 0], distance);
+      for (const item of hosts) item.lookAt(distance);
     },
     render: host.scheduleRender,
   },

@@ -80,12 +80,7 @@ export function* packGaussianRanges<Range extends GaussianPackedRange>(
               );
             }
             if (end === count) {
-              storage.arena.markPacked(
-                allocationRevision,
-                bounds,
-                offset,
-                count,
-              );
+              storage.arena.markPacked(allocationRevision, bounds);
               if (
                 sourceView &&
                 previousStorage.colorViews.get(previous.allocationRevision) ===
@@ -163,7 +158,7 @@ export function* packGaussianRanges<Range extends GaussianPackedRange>(
               );
           }
           if (end === count) {
-            storage.arena.markPacked(allocationRevision, bounds, offset, count);
+            storage.arena.markPacked(allocationRevision, bounds);
             onPacked(packed, "transform");
           } else storage.arena.markPartial(allocationRevision, end, bounds);
         },

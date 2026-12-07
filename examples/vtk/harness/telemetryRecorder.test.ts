@@ -17,14 +17,10 @@ const ENVIRONMENT: TelemetryEnvironment = {
     heightCssPx: 720,
     devicePixelRatio: 1,
   },
-  webgl: {
-    version: "WebGL 2",
+  webgpu: {
     vendor: "vendor",
     renderer: "renderer",
-    unmaskedVendor: "GPU vendor",
-    unmaskedRenderer: "GPU renderer",
     softwareRenderer: false,
-    timerQuerySupported: true,
   },
 };
 
@@ -83,7 +79,7 @@ describe("example telemetry", () => {
       pendingWork: 0,
       workRevision: 2,
     });
-    expect(trace.environment.webgl.softwareRenderer).toBe(false);
+    expect(trace.environment.webgpu.softwareRenderer).toBe(false);
   });
 
   it("bounds retained events and reports what was dropped", () => {
