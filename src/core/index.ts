@@ -59,8 +59,6 @@ export {
   type StreamedSceneCoordinatorStats,
 } from "./streamedSceneCoordinator";
 
-
-
 export {
   deviceBudgets,
   type DeviceBudgets,

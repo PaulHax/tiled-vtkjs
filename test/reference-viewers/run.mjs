@@ -412,7 +412,14 @@ try {
       force: includeWebGPU,
       noDiscovery: true,
       include: [
-        ...(vtkJs ? ["tiled-vtkjs/core", "tiled-vtkjs/webgpu", "tiled-vtkjs/surface", "tiled-vtkjs/surface/webgpu"] : []),
+        ...(vtkJs
+          ? [
+              "tiled-vtkjs/core",
+              "tiled-vtkjs/webgpu",
+              "tiled-vtkjs/surface",
+              "tiled-vtkjs/surface/webgpu",
+            ]
+          : []),
         "ol/Map.js",
         "ol/View.js",
         "ol/source/GeoTIFF.js",

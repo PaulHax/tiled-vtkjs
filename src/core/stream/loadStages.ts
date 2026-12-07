@@ -20,9 +20,12 @@ export const loadStages = <T>(
   let ticket: RequestTicket<LoadResult<T>>;
   let canceled = false;
   const run = async (stage: LoadStage<T>): Promise<T> => {
-    if (canceled) throw new DOMException("Streaming request canceled", "AbortError");
+    if (canceled)
+      throw new DOMException("Streaming request canceled", "AbortError");
     const lane = stage.lane;
-    const url = stage.url ? new URL(stage.url, globalThis.location?.href) : undefined;
+    const url = stage.url
+      ? new URL(stage.url, globalThis.location?.href)
+      : undefined;
     const origin = url?.origin;
     ticket = queue.enqueue({
       lane,
