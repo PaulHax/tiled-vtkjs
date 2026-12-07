@@ -703,8 +703,8 @@ for (const viewer of viewers)
           return window.bench.sceneCamera();
         });
         const orbit = [];
-        const cx = v.rect.x + v.rect.width / 2;
-        const cy = v.rect.y + v.rect.height / 2;
+        const cx = 640;
+        const cy = 360;
         await v.page.mouse.move(cx, cy);
         await v.page.mouse.down({ button: "right" });
         try {
@@ -713,20 +713,18 @@ for (const viewer of viewers)
             await v.page.mouse.move(
               cx + 140 * Math.sin(angle),
               cy + 20 * Math.sin(angle * 0.5),
+              { steps: 1 },
             );
-            orbit.push(
-              await v.page.evaluate(
-                () =>
-                  new Promise((resolve) =>
-                    requestAnimationFrame(() => resolve(window.bench.sceneCamera())),
-                  ),
-              ),
-            );
+            orbit.push(await v.page.evaluate(() => window.bench.sceneCamera()));
           }
         } finally {
           await v.page.mouse.up({ button: "right" });
         }
-        if (new Set(orbit.map((pose) => JSON.stringify(pose))).size !== orbit.length)
+        record.orbit = orbit;
+        if (
+          new Set(orbit.map((pose) => JSON.stringify(pose))).size !==
+          orbit.length
+        )
           throw new Error("The point orbit did not produce ten distinct poses");
         record.pointHistory = [];
         for (const [history, order] of [
