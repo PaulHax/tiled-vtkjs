@@ -11,6 +11,7 @@ import {
   WGS84_A,
   cameraRight,
   createSceneFrame,
+  createFrameLoop,
   createSceneHost,
   createSurfaceLayer,
   createSurfaceMember,
@@ -150,16 +151,8 @@ const rasterSources: readonly RasterSource[] = earthImagery
     : [baseImagery];
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
-let scheduledPaint = false;
-let paintReady = false;
-const schedulePaint = () => {
-  if (!paintReady || scheduledPaint) return;
-  scheduledPaint = true;
-  requestAnimationFrame(() => {
-    scheduledPaint = false;
-    paint();
-  });
-};
+let loop: ReturnType<typeof createFrameLoop> | undefined;
+const schedulePaint = () => loop?.invalidate();
 const reportError = (error: unknown) => {
   document.body.dataset.error = String(
     error instanceof Error ? error.stack : error,
@@ -1287,31 +1280,27 @@ if (showRaster && params.get("resetDevice") === "1") {
   });
 }
 
-let painting = false;
-let repaint = false;
-const paint = async () => {
-  if (painting) {
-    repaint = true;
-    return;
-  }
-  painting = true;
-  try {
-    const hash = window.location.hash;
-    const { camera, entries, imagery, report } = prepare();
+let pending: { hash: string; value: ReturnType<typeof prepare> };
+loop = createFrameLoop({
+  host,
+  beforeRender() {
+    pending = { hash: window.location.hash, value: prepare() };
+    const { camera, entries, imagery } = pending.value;
     host.setCamera(camera);
     if (!surface) layer.setEntries(entries, imagery ? [imagery] : undefined);
-    let result = await host.renderFrame();
-    // Draw until every queued upload has landed, bounded so a stuck queue
-    // shows up as a failure instead of a hang.
-    if (earthImagery || rasterCoverage) {
-      if (result.uploadsPending) schedulePaint();
-    } else if (!coverageTransition) {
-      for (let i = 0; i < 64 && result.uploadsPending; i += 1) {
-        await new Promise(requestAnimationFrame);
-        result = await host.renderFrame();
-      }
-      result = await host.renderFrame();
-    }
+  },
+  afterRender(result) {
+    const {
+      hash,
+      value: { camera, report },
+    } = pending;
+    if (
+      result.uploadsPending &&
+      !earthImagery &&
+      !rasterCoverage &&
+      !coverageTransition
+    )
+      return;
     const selection = surface?.drawSet();
     document.body.dataset.report = JSON.stringify({
       ...report,
@@ -1329,7 +1318,7 @@ const paint = async () => {
       drawnPatches: layer.presentedFrame()?.entries.length ?? 0,
       residentBytes: result.residentBytes,
       uploadsPending: result.uploadsPending,
-      adapter: await host.adapterInfo(),
+      adapter: host.adapterInfo(),
     });
     if (terrainSensorCamera) {
       const calibrated = camera === terrainSensorCamera;
@@ -1395,8 +1384,7 @@ const paint = async () => {
             rows: datasets.flatMap(([id, label, member]) =>
               member ? [{ id, label, stats: member.stats() }] : [],
             ),
-            frameMs:
-              result.cpuPrepareMs + result.cpuSubmitMs + result.queueWaitMs,
+            frameMs: result.cpuPrepareMs + result.cpuSubmitMs,
             rendererName: "WebGPU",
             textureFormat: "rgba8unorm",
           },
@@ -1493,16 +1481,9 @@ const paint = async () => {
     }
     document.body.dataset.frame = String(result.frame);
     document.body.dataset.hash = hash;
-  } catch (error) {
-    reportError(error);
-  } finally {
-    painting = false;
-    if (repaint) {
-      repaint = false;
-      schedulePaint();
-    }
-  }
-};
+  },
+  onError: reportError,
+});
 
 if (earthImagery && navigation) {
   const resize = () =>
@@ -1522,6 +1503,5 @@ if (earthImagery && navigation) {
     { once: true },
   );
 }
-window.addEventListener("hashchange", paint);
-paintReady = true;
-paint();
+window.addEventListener("hashchange", schedulePaint);
+schedulePaint();

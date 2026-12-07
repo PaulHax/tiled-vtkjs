@@ -95,10 +95,11 @@ const installSampler = () => {
       camZ: cam[2],
     };
   };
-  const origRender = host.renderFrame;
-  host.renderFrame = async () => {
+  const origRender = host.render;
+  host.render = (tick) => {
     const start = epoch();
-    const report = await origRender();
+    const report = origRender(tick);
+    if (!report) return report;
     F.push({
       t: start,
       end: epoch(),

@@ -9,7 +9,12 @@ import { IDENTITY } from "../../../src/core/mat4";
 import type { StreamedWorkRegistration } from "../../../src/core/streamedSceneCoordinator";
 import { createPointCloudMember } from "../../../src/points/vtk";
 import { createWebGpuTiles3dMember } from "../../../src/tiles3d/vtk";
-import { createSceneHost, lookAt, type SceneCamera } from "../../../src/webgpu";
+import {
+  createFrameLoop,
+  createSceneHost,
+  lookAt,
+  type SceneCamera,
+} from "../../../src/webgpu";
 import { createDecodeWorkers, decodeWasmUrls } from "../scene/decodeAssets";
 
 const parameters = new URLSearchParams(location.search);
@@ -53,14 +58,11 @@ const createView = (container: HTMLElement) => {
   let distance = 15;
   let camera: SceneCamera;
   let paints = 0;
-  let dirty = false;
-  let pending = false;
-  let frame = 0;
-  const draw = async () => {
-    frame = 0;
-    pending = true;
-    dirty = false;
-    try {
+  const scheduleRender = () => loop.invalidate();
+  const view = createSceneHost({ container, memory, scheduleRender });
+  const loop = createFrameLoop({
+    host: view,
+    beforeRender() {
       camera = lookAt(
         [distance * 0.25, -distance * 0.433, distance * 0.866],
         [0, 0, 0],
@@ -71,7 +73,8 @@ const createView = (container: HTMLElement) => {
         },
       );
       view.setCamera(camera);
-      const report = await view.renderFrame();
+    },
+    afterRender(report) {
       paints = report.frame;
       timings.cpu.push(report.cpuSubmitMs);
       if (container === viewer) {
@@ -79,25 +82,14 @@ const createView = (container: HTMLElement) => {
         document.querySelector("#status")!.textContent =
           `Drawn tiles: ${state.drawn}; budget: ${budget / 1048576} MiB; ${state.settled ? "settled" : "working"}`;
       }
-      dirty ||= report.uploadsPending;
-    } catch (error) {
+    },
+    onError(error) {
       document.querySelector("#status")!.textContent = String(error);
       errors.push(String(error));
-    } finally {
-      pending = false;
-      if (dirty) scheduleRender();
-    }
-  };
-  const scheduleRender = () => {
-    dirty = true;
-    if (!pending && !frame) frame = requestAnimationFrame(() => void draw());
-  };
-  const view = createSceneHost({ container, memory, scheduleRender });
-  const resize = new ResizeObserver(scheduleRender);
-  resize.observe(container);
+    },
+  });
   const dispose = () => {
-    resize.disconnect();
-    cancelAnimationFrame(frame);
+    loop.dispose();
     view.dispose();
   };
   return {

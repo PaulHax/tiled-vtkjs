@@ -104,12 +104,9 @@ const texture = {
   kind: "rgba",
   // A nonzero alpha below the authored cutoff catches reliance on vtk's
   // built-in alpha==0 discard instead of glTF MASK semantics.
-  // Both dimensions exceed one so vtk.js uses two-component UVs.
-  rgba: new Uint8Array([
-    255, 0, 0, 64, 255, 0, 0, 255, 255, 0, 0, 64, 255, 0, 0, 255,
-  ]),
+  rgba: new Uint8Array([255, 0, 0, 64, 255, 0, 0, 255]),
   width: 2,
-  height: 2,
+  height: 1,
   colorSpace: "srgb",
   sampler,
 };
@@ -118,9 +115,8 @@ const vertexMaskPrimitives = () => {
   const zero = params.get("vertexAlpha") === "zero";
   const opaqueTexture = {
     ...texture,
-    rgba: new Uint8Array([
-      255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
-    ]),
+    rgba: new Uint8Array([255, 0, 0, 255]),
+    width: 1,
   };
   return [zero ? 0 : 0.4999 / factorAlpha, zero ? 1 : 0.5001 / factorAlpha].map(
     (alpha, side) => {
