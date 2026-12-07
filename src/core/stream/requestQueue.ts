@@ -35,6 +35,7 @@ export type RequestQueueOptions = {
 type RequestState = "queued" | "running" | "settled";
 type Entry<T = unknown> = {
   readonly job: RequestJob<T>;
+  readonly continuation: boolean;
   readonly complete: (value: unknown) => void;
   readonly fail: (error: unknown) => void;
   state: RequestState;
@@ -175,13 +176,14 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
     let nextWake = Infinity;
     for (const entry of jobs) {
       const wanted = entry.job.priority() >= 0;
-      if (entry.state === "queued") {
-        if (!wanted) reject(entry, canceled());
-        else if (entry.wakeAt > time)
-          nextWake = Math.min(nextWake, entry.wakeAt);
+      if (
+        entry.state === "queued" &&
+        !wanted &&
+        (!entry.continuation || entry.failures > 0)
+      ) {
+        reject(entry, canceled());
         continue;
       }
-      if (entry.state !== "running") continue;
       if (wanted) entry.unwantedAt = null;
       else entry.unwantedAt ??= time;
       const unwantedDeadline = (entry.unwantedAt ?? Infinity) + grace;
@@ -189,6 +191,12 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
         reject(entry, canceled());
         continue;
       }
+      if (entry.state === "queued") {
+        if (entry.wakeAt > time) nextWake = Math.min(nextWake, entry.wakeAt);
+        nextWake = Math.min(nextWake, unwantedDeadline);
+        continue;
+      }
+      if (entry.state !== "running") continue;
       const expires =
         entry.job.lane === "network" ? entry.startedAt + timeoutMs : Infinity;
       if (expires <= time) {
@@ -234,18 +242,22 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
       wake = setTimeout(pump, Math.max(0, nextWake - time));
   };
 
-  const enqueue = <T>(job: RequestJob<T>): RequestTicket<T> => {
+  const enqueue = <T>(
+    job: RequestJob<T>,
+    previous?: { readonly unwantedAt: number | null },
+  ) => {
     let entry!: Entry;
     const result = new Promise<T>((resolve, fail) => {
       entry = {
         job,
+        continuation: previous !== undefined,
         complete: (value) => resolve(value as T),
         fail,
         state: "queued",
         controller: null,
         wakeAt: 0,
         startedAt: 0,
-        unwantedAt: null,
+        unwantedAt: previous?.unwantedAt ?? null,
         failures: 0,
       };
       if (closed) reject(entry, canceled());
@@ -256,6 +268,9 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
     });
     return {
       result,
+      get unwantedAt() {
+        return entry.unwantedAt;
+      },
       cancel() {
         reject(entry, canceled());
         schedule();

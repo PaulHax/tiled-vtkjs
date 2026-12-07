@@ -43,7 +43,10 @@ afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-const evaluateView = async (throttled: boolean, residency?: number) => {
+const evaluateView = async (
+  throttled: boolean,
+  residency?: number | "memory-cut",
+) => {
   const page = await browser.newPage({ viewport: { width: 128, height: 256 } });
   const failures: string[] = [];
   page.on("pageerror", (error) => failures.push(error.message));
@@ -54,7 +57,8 @@ const evaluateView = async (throttled: boolean, residency?: number) => {
     }
     const url = new URL("/fixture/index.html", server.origin);
     if (throttled) url.searchParams.set("held", "1");
-    if (residency !== undefined)
+    if (residency === "memory-cut") url.searchParams.set(residency, "");
+    else if (residency !== undefined)
       url.searchParams.set("residency", String(residency));
     await page.goto(url.href);
     const output = page.locator('output[data-ready="true"]');
@@ -115,4 +119,25 @@ it("keeps one visible point draw independent of the number of warmed hidden memb
   expect(small.draws).toBeGreaterThan(0);
   expect(large.draws).toBe(small.draws);
   expect(large.props).toBe(small.props);
+});
+
+it("keeps the additive ancestors and reports a memory-limited cut from either camera history", async () => {
+  const result = await evaluateView(false, "memory-cut");
+  expect(result.farCut.pixels).toEqual([
+    [255, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ]);
+  for (const cut of [result.fromFar, result.fromMiddle]) {
+    expect(cut.pixels).toEqual([
+      [255, 0, 0],
+      [0, 255, 0],
+      [0, 0, 0],
+    ]);
+    expect(cut.tiles).toEqual(["0-0-0-0", "1-1-0-0"]);
+    expect(cut.count).toBe(2);
+    expect(cut.cacheBytes).toBeLessThanOrEqual(150 * 1024);
+    expect(cut.memoryLimited).toBe(true);
+    expect(cut.pointBudget).toBeLessThan(50_000);
+  }
 });

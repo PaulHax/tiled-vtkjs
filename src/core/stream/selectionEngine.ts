@@ -237,8 +237,8 @@ export const compareWantedCoarseFirst = (
   a: SelectedNode,
   b: SelectedNode,
 ): number =>
-  Number(b.inFrustum) - Number(a.inFrustum) ||
   a.belowDisplayed - b.belowDisplayed ||
+  Number(b.inFrustum) - Number(a.inFrustum) ||
   b.error - a.error ||
   a.centerOffset - b.centerOffset;
 
@@ -349,18 +349,18 @@ export const createSelectionEngine = (
         target,
         tree,
         slot,
-        expansionPass: 0,
-        visitPass: 0,
-        usedPass: 0,
-        retainPass: 0,
-        costProbePass: 0,
-        activePass: 0,
-        kickedPass: 0,
-        leafPass: 0,
-        readyChildrenPass: 0,
-        displayedPass: 0,
-        coverPass: 0,
-        refinePass: 0,
+        expansionPass: -1,
+        visitPass: -1,
+        usedPass: -1,
+        retainPass: -1,
+        costProbePass: -1,
+        activePass: -1,
+        kickedPass: -1,
+        leafPass: -1,
+        readyChildrenPass: -1,
+        displayedPass: -1,
+        coverPass: -1,
+        refinePass: -1,
         score: 0,
         deltaCount: 0,
         deltaTriangles: 0,
@@ -371,7 +371,7 @@ export const createSelectionEngine = (
       if (state.node !== node || state.tree !== tree) {
         state.childrenOf = null;
         state.children.length = 0;
-        state.expansionPass = 0;
+        state.expansionPass = -1;
       }
       state.node = node;
       state.parent = parent;

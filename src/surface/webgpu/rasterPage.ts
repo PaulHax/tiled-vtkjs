@@ -61,7 +61,10 @@ export const createRasterPages = (
         length: Math.ceil(limit / slots),
       });
       const images = new Map<RasterImage, ImageBinding>();
-      const pending = new Map<RasterImage, () => void>();
+      let upload: (() => void) | undefined;
+      let backlog: readonly RasterImage[] = [];
+      let cursor = 0;
+      let room = 0;
       let demand: readonly RasterImage[] = [];
       const available = new Map<string, ImageBinding>();
       let dirty = false;
@@ -157,6 +160,19 @@ export const createRasterPages = (
         dirty = true;
       };
 
+      const uploadNext = () => {
+        if (upload || room <= 0 || cursor === backlog.length) return;
+        upload = resources.uploads.enqueue({
+          priority: () => 1 / (2 + backlog[cursor]!.tile.z),
+          run() {
+            upload = undefined;
+            room -= 1;
+            insert(backlog[cursor++]!, resources.frame);
+            uploadNext();
+          },
+        });
+      };
+
       return {
         prepare(next: readonly RasterImage[]) {
           if (
@@ -167,35 +183,17 @@ export const createRasterPages = (
             dirty = true;
           }
           demand = next;
-          const wanted = new Set(next);
-          for (const [image, cancel] of pending) {
-            if (wanted.has(image)) continue;
-            cancel();
-            pending.delete(image);
+          backlog = [...new Set(next)]
+            .filter((image) => image.size === tileSize && !images.has(image))
+            .sort((a, b) => a.tile.z - b.tile.z);
+          cursor = 0;
+          room = reusableSlots(resources.frame);
+          blocked = backlog.length > room;
+          if (!backlog.length || room <= 0) {
+            upload?.();
+            upload = undefined;
           }
-          blocked = false;
-          let room = reusableSlots(resources.frame) - pending.size;
-          for (const image of next) {
-            if (
-              image.size !== tileSize ||
-              images.has(image) ||
-              pending.has(image)
-            )
-              continue;
-            if (room <= 0) {
-              blocked = true;
-              continue;
-            }
-            room -= 1;
-            const cancel = resources.uploads.enqueue({
-              priority: () => 1 / (2 + image.tile.z),
-              run() {
-                pending.delete(image);
-                insert(image, resources.frame);
-              },
-            });
-            pending.set(image, cancel);
-          }
+          uploadNext();
         },
         commit() {
           if (!dirty) return;
@@ -209,8 +207,7 @@ export const createRasterPages = (
         finish(frame: number) {
           // A previously drawn slot becomes reusable on the next frame after
           // the current draw no longer retains it.
-          if (blocked && reusableSlots(frame + 1) > pending.size)
-            resources.invalidate();
+          if (blocked && reusableSlots(frame + 1) > 0) resources.invalidate();
         },
         bind(tile: TileId) {
           for (let it: TileId | undefined = tile; it; it = tileParent(it)) {
@@ -231,7 +228,7 @@ export const createRasterPages = (
             (_, i) => pages[i]?.texture ?? empty,
           ),
         dispose() {
-          for (const cancel of pending.values()) cancel();
+          upload?.();
           for (const page of pages) {
             if (!page) continue;
             resources.cache.remove(page.key);

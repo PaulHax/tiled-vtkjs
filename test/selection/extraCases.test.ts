@@ -2,7 +2,7 @@
  * Two more kinds through the one engine, selection only (every node drawable):
  * an additive point octree under a global point budget, compared with the
  * current breadth-first `selectNodes`; and a replacement quadtree under a
- * node cap, checked for history independence. Set SELECTION_SPIKE_OUT.
+ * node cap, checked for history independence. Set SELECTION_SPIKE_OUT to save measurements.
  */
 
 import { writeFileSync } from "node:fs";
@@ -184,7 +184,7 @@ const pointMetrics = (
   };
 };
 
-describe.runIf(out)("one engine, other kinds", () => {
+describe("one engine, other kinds", () => {
   it("additive octree under a global point budget", () => {
     const nodes = pointOctree();
     const root = nodes.get(keyToString({ level: 0, x: 0, y: 0, z: 0 }))!;
@@ -258,18 +258,37 @@ describe.runIf(out)("one engine, other kinds", () => {
         const set = new Set<string>();
         for (let i = 0; i < engine.displayed.size; i += 1)
           set.add(engine.displayed.get(i).key);
+        let count = 0;
+        for (const key of set) {
+          const { voxel, count: own } = nodes.get(key)!;
+          count += own;
+          if (voxel.level === 0) continue;
+          expect(
+            set.has(
+              keyToString({
+                level: voxel.level - 1,
+                x: Math.floor(voxel.x / 2),
+                y: Math.floor(voxel.y / 2),
+                z: Math.floor(voxel.z / 2),
+              }),
+            ),
+          ).toBe(true);
+        }
+        expect(count).toBeLessThanOrEqual(budget);
         return set;
       });
     }
-    console.log(JSON.stringify(runs, null, 1));
-    writeFileSync(
-      `${out}/additive-octree.json`,
-      JSON.stringify(
-        { nodes: nodes.size, budget, cutoffPx: cutoff, runs },
-        null,
-        1,
-      ),
-    );
+    if (out) {
+      console.log(JSON.stringify(runs, null, 1));
+      writeFileSync(
+        out + "/additive-octree.json",
+        JSON.stringify(
+          { nodes: nodes.size, budget, cutoffPx: cutoff, runs },
+          null,
+          1,
+        ),
+      );
+    }
     expect(Object.keys(runs)).toHaveLength(3);
   });
 
@@ -292,20 +311,28 @@ describe.runIf(out)("one engine, other kinds", () => {
       hasContent: true,
       count: 0,
       bytes: 100_000,
-      children:
-        level < 9
-          ? [0, 1, 2, 3].map((q) =>
-              build(
-                `${key}/${q}`,
-                level + 1,
-                x + (q & 1 ? s / 4 : -s / 4),
-                y + (q & 2 ? s / 4 : -s / 4),
-                s / 2,
-              ),
-            )
-          : [],
+      children: level < 9 ? null : [],
     });
     const root = build("root", 0, 0, 0, size);
+    const children = new WeakMap<StreamNode, readonly StreamNode[]>();
+    const expand = (node: StreamNode) => {
+      const known = children.get(node);
+      if (known) return known;
+      const [x, y] = node.volume.center;
+      const level = node.key.split("/").length;
+      const offset = size / 2 ** (level + 1);
+      const result = [0, 1, 2, 3].map((q) =>
+        build(
+          node.key + "/" + q,
+          level,
+          x + (q & 1 ? offset : -offset),
+          y + (q & 2 ? offset : -offset),
+          2 * offset,
+        ),
+      );
+      children.set(node, result);
+      return result;
+    };
     const final = view([300, -2500, 900], [300, 0, 0]);
     const histories: SceneCamera[][] = [
       [],
@@ -332,7 +359,7 @@ describe.runIf(out)("one engine, other kinds", () => {
         const ready = new Set<string>();
         const random = createRandom(hashString(name + history.length, 3));
         const engine = createSelectionEngine({
-          trees: [{ root }],
+          trees: [{ root, expand }],
           errorTargetPx: 2,
           mergeRatio: policy.merge,
           budget: { maxNodes: 150, hysteresis: policy.hysteresis },
@@ -343,6 +370,7 @@ describe.runIf(out)("one engine, other kinds", () => {
           for (let i = 0; i < frames; i += 1) {
             engine.invalidate();
             engine.update(camera, frame++);
+            if (engine.wanted.size === 0) break;
             for (let w = 0; w < engine.wanted.size; w += 1)
               if (random.next() < 0.4) ready.add(engine.wanted.get(w).key);
           }
@@ -361,11 +389,13 @@ describe.runIf(out)("one engine, other kinds", () => {
         nodesInCut: capUse,
       };
     }
-    console.log(JSON.stringify(results, null, 1));
-    writeFileSync(
-      `${out}/capped-quadtree.json`,
-      JSON.stringify(results, null, 1),
-    );
+    if (out) {
+      console.log(JSON.stringify(results, null, 1));
+      writeFileSync(
+        out + "/capped-quadtree.json",
+        JSON.stringify(results, null, 1),
+      );
+    }
     expect(
       (results["no-hysteresis"] as { distinctSettledCuts: number })
         .distinctSettledCuts,

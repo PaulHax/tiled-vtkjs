@@ -35,7 +35,7 @@ export type DiagnosticsInput = {
 
 const megabytes = (bytes: number): string =>
   `${(bytes / 1048576).toFixed(1)} MB`;
-const count = (value: number): string => value.toLocaleString("en-US");
+const count = new Intl.NumberFormat("en-US").format;
 
 type Field = readonly [label: string, value: string];
 
@@ -56,7 +56,15 @@ const datasetFields = (stats: MemberStats): Field[] =>
         ["errors", stats.lastError ?? "none"],
       ]
     : [
-        ["scene point budget", count(stats.pointBudget)],
+        [
+          "scene point budget",
+          stats.memoryLimited
+            ? count(stats.pointBudget) +
+              " (memory limited, requested " +
+              count(stats.requestedPointBudget) +
+              ")"
+            : count(stats.pointBudget),
+        ],
         ["drawn points", count(stats.renderer.drawnPoints)],
         ["drawn tiles", count(stats.renderer.drawnTileIds.length)],
         ["point GPU resources", megabytes(stats.residentBytes)],
@@ -79,23 +87,30 @@ const escape = (value: string): string =>
     return "&amp;";
   });
 
+const lastMarkup = new WeakMap<HTMLElement, string>();
+const setMarkup = (element: HTMLElement, markup: string) => {
+  if (lastMarkup.get(element) === markup) return;
+  lastMarkup.set(element, markup);
+  element.innerHTML = markup;
+};
+
 export const renderDiagnostics = (
   container: HTMLElement,
   input: DiagnosticsInput,
   memberContainers: Readonly<Record<string, HTMLElement>>,
 ): void => {
   const { coordinator } = input;
-  for (const memberContainer of Object.values(memberContainers))
-    memberContainer.replaceChildren();
   for (const row of input.rows) {
     const fields = datasetFields(row.stats);
     const memberContainer = memberContainers[row.id];
     if (memberContainer) {
-      memberContainer.innerHTML = `<h3>Streaming</h3>${fieldsHtml(fields)}`;
+      setMarkup(memberContainer, `<h3>Streaming</h3>${fieldsHtml(fields)}`);
     }
   }
 
-  container.innerHTML = `
+  setMarkup(
+    container,
+    `
     <section class="view">
       <h2>View</h2>
       ${fieldsHtml([
@@ -110,5 +125,6 @@ export const renderDiagnostics = (
         ["texture format", input.textureFormat],
         ["renderer", input.rendererName],
       ])}
-    </section>`;
+    </section>`,
+  );
 };

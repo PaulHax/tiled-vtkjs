@@ -11,6 +11,18 @@ import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import type { TileData } from "../tileSource";
 
 const pageTuples = 4096;
+const pageBytes = pageTuples * TUPLE_BYTES;
+const pagesFor = (points: number) => Math.ceil(points / pageTuples);
+
+export const pointPageBytes = (points: number) => pagesFor(points) * pageBytes;
+
+export const pointPageByteLimit = ({ limits }: GPUDevice) =>
+  Math.floor(
+    Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) /
+      pageBytes,
+  ) * pageBytes;
+
+export const pointGpuTupleBytes = TUPLE_BYTES;
 
 export type PointPageTile = {
   readonly key: string;
@@ -110,7 +122,7 @@ export const createPointPageLayer = (options: Options) => {
     };
     records.set(tile, entry);
     const { origin, positions, rgb, pointCount } = tile.data;
-    const required = Math.ceil(pointCount / pageTuples);
+    const required = pagesFor(pointCount);
     const queue = () => {
       entry.cancel = resources.uploads.enqueue({
         priority: () => 1,
@@ -123,13 +135,7 @@ export const createPointPageLayer = (options: Options) => {
           if (!storage) {
             const gpu = device.getHandle();
             if (!gpu) throw new Error("WebGPU point device is unavailable");
-            maxPages = Math.floor(
-              Math.min(
-                gpu.limits.maxBufferSize,
-                gpu.limits.maxStorageBufferBindingSize,
-              ) /
-                (pageTuples * TUPLE_BYTES),
-            );
+            maxPages = pointPageByteLimit(gpu) / pageBytes;
             storage = vtkWebGPUPointPageStorage.newInstance({
               pageTupleCount: pageTuples,
               pageCount: Math.min(8, maxPages),
@@ -184,7 +190,7 @@ export const createPointPageLayer = (options: Options) => {
             }
             resources.cache.add(
               entry.key,
-              required * pageTuples * TUPLE_BYTES,
+              pointPageBytes(pointCount),
               tile.depth,
               resources.frame,
               () => release(tile, entry),
