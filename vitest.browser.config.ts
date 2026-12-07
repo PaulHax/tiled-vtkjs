@@ -1,7 +1,7 @@
 import { defineConfig } from "vitest/config";
 
 /**
- * The browser checks: real Chromium, real WebGL, the built example, and a
+ * The browser checks: Chromium with WebGPU, the built example, and a
  * range-serving HTTP origin. They are slow and need `example:build` to have
  * run, so they are a separate command rather than part of `npm test`.
  *

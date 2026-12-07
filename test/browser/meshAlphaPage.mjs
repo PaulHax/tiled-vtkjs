@@ -1,6 +1,4 @@
-import "@kitware/vtk.js/Rendering/Profiles/Geometry";
-import vtkGenericRenderWindow from "@kitware/vtk.js/Rendering/Misc/GenericRenderWindow";
-
+import { createInteractiveView } from "../../examples/vtk/webgpu/interactiveView";
 import { createSubmissionScheduler } from "../../src/core/submissionScheduler";
 import { createMeshAdapter } from "../../src/tiles3d/meshAdapter";
 import { createMeshPickSet } from "../../src/tiles3d/meshPicking";
@@ -17,11 +15,11 @@ if (
   throw new Error(`unsupported alpha mode ${mode}`);
 }
 
-const generic = vtkGenericRenderWindow.newInstance({ background: [0, 0, 0] });
-generic.setContainer(document.querySelector("#view"));
-generic.resize();
-const renderer = generic.getRenderer();
-const renderWindow = generic.getRenderWindow();
+const container = document.querySelector("#view");
+const { renderer, interactor } = await createInteractiveView(
+  container,
+  container,
+);
 const scheduler = createSubmissionScheduler({
   scheduleRender: () => {},
   maxBytesPerFrame: 1_000_000,
@@ -99,16 +97,19 @@ const primitive = (
 });
 const background = {
   origin: [0, 0, 0],
-  primitives: [primitive(-0.2, [0, 0, 1, 1], "OPAQUE")],
+  primitives: [primitive(-0.2, [0, 0, 1, 1], "OPAQUE", undefined, true)],
   byteEstimate: { geometry: 0, textures: 0 },
 };
 const texture = {
   kind: "rgba",
   // A nonzero alpha below the authored cutoff catches reliance on vtk's
   // built-in alpha==0 discard instead of glTF MASK semantics.
-  rgba: new Uint8Array([255, 0, 0, 64, 255, 0, 0, 255]),
+  // Both dimensions exceed one so vtk.js uses two-component UVs.
+  rgba: new Uint8Array([
+    255, 0, 0, 64, 255, 0, 0, 255, 255, 0, 0, 64, 255, 0, 0, 255,
+  ]),
   width: 2,
-  height: 1,
+  height: 2,
   colorSpace: "srgb",
   sampler,
 };
@@ -117,8 +118,9 @@ const vertexMaskPrimitives = () => {
   const zero = params.get("vertexAlpha") === "zero";
   const opaqueTexture = {
     ...texture,
-    rgba: new Uint8Array([255, 0, 0, 255]),
-    width: 1,
+    rgba: new Uint8Array([
+      255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ]),
   };
   return [zero ? 0 : 0.4999 / factorAlpha, zero ? 1 : 0.5001 / factorAlpha].map(
     (alpha, side) => {
@@ -148,8 +150,11 @@ const foreground = {
         ]
       : mode === "VERTEX_MASK"
         ? vertexMaskPrimitives()
-        : [primitive(0, [1, 1, 1, 1], mode, texture)],
-  byteEstimate: { geometry: 0, textures: mode === "UNLIT" ? 0 : 8 },
+        : [primitive(0, [1, 1, 1, 1], mode, texture, true)],
+  byteEstimate: {
+    geometry: 0,
+    textures: mode === "UNLIT" ? 0 : texture.rgba.byteLength,
+  },
 };
 adapter.submitTile("background", background);
 adapter.submitTile("foreground", foreground);
@@ -161,8 +166,8 @@ camera.setPosition(0, 0, 1);
 camera.setFocalPoint(0, 0, 0);
 camera.setViewUp(0, 1, 0);
 camera.setParallelScale(1);
-renderer.resetCameraClippingRange();
-renderWindow.render();
+camera.setClippingRange(0.01, 10);
+interactor.render();
 if (mode === "VERTEX_MASK") {
   const matrix = camera.getCompositeProjectionMatrix(2, -1, 1);
   const view = {

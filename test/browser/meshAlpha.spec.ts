@@ -2,11 +2,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
-import { chromium, type Browser } from "playwright";
+import type { Browser } from "playwright";
 import sharp from "sharp";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { browserFor, closeBrowsers } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
 let browser: Browser;
@@ -36,11 +37,11 @@ beforeAll(async () => {
     "utf8",
   );
   server = await startStaticServer({ "/fixture": fixtureDirectory });
-  browser = await chromium.launch({ headless: true });
+  browser = await browserFor("software");
 }, 60_000);
 
 afterAll(async () => {
-  await browser?.close();
+  await closeBrowsers();
   await server?.close();
   if (fixtureDirectory)
     await rm(fixtureDirectory, { recursive: true, force: true });

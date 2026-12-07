@@ -1,8 +1,9 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { chromium, type Browser, type Page, type Worker } from "playwright";
+import type { Browser, Page, Worker } from "playwright";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { browserFor, closeBrowsers } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
 let browser: Browser;
@@ -29,10 +30,10 @@ beforeAll(async () => {
     "/point-fixture": resolve("test/fixtures"),
     "/": resolve("examples/vtk/dist"),
   });
-  browser = await chromium.launch({ headless: true });
+  browser = await browserFor("software");
 });
 afterAll(async () => {
-  await browser?.close();
+  await closeBrowsers();
   await server?.close();
   if (directory) await rm(directory, { recursive: true, force: true });
 });

@@ -1,13 +1,13 @@
 /**
  * Browser harness for the LOD checks.
  *
- * These run the built example in a real Chromium against a real WebGL context,
+ * These run the built example in Chromium with WebGPU,
  * because the failures this suite exists to catch do not appear in the unit
  * tests: duplicated physical reads, resources that outlive what asked for
  * them, and a budget loop that never settles all look correct against fake
  * sources and a fake clock.
  *
- * WebGL comes from SwiftShader, so frame times measure a software rasteriser
+ * Headless WebGPU uses SwiftShader, so frame times measure a software rasteriser
  * and mean nothing in absolute terms. Nothing here asserts on wall-clock
  * speed; where a check needs a frame time it states one through
  * `setSyntheticFrameMs`.
