@@ -66,6 +66,7 @@ export type TilesetStreamOptions = {
   readonly selection?: TilesetSelection;
   readonly resources: ResourcePipeline;
   readonly isReady: (data: TilesetPageTile) => boolean;
+  readonly retainContent?: (data: TilesetPageTile) => void;
   readonly applyColors?: (
     data: SplatTilePages,
     updates: readonly SplatColorUpdate[],
@@ -464,6 +465,8 @@ export const createTilesetStream = (
         const entry = engine.used.get(index);
         if (!owns(entry.key)) continue;
         contents.use(entry.key);
+        const resident = contents.get(entry.key);
+        if (resident) options.retainContent?.(resident);
         const tile = tree.tileOf(entry.key);
         for (
           let level = tile?.implicitAddress?.level ?? 0;

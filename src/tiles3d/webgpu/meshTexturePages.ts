@@ -49,6 +49,11 @@ const formats: Record<string, GPUTextureFormat> = {
   "s3tc-dxt5": "bc3-rgba-unorm",
 };
 
+export const meshTextureBytes = (source: DecodedTexture) =>
+  source.kind === "compressed"
+    ? source.levels.reduce((sum, level) => sum + level.data.byteLength, 0)
+    : rasterTileBytes(source.width, source.height);
+
 export const createMeshTexturePages = (device: GPUDevice) => {
   const buckets = new Map<string, Page[]>();
   const bindings = new Map<
@@ -100,14 +105,7 @@ export const createMeshTexturePages = (device: GPUDevice) => {
             (source.kind === "rgba" ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
           label: "mesh base-color pages",
         });
-        const bytes =
-          slices *
-          (source.kind === "compressed"
-            ? source.levels.reduce(
-                (sum, level) => sum + level.data.byteLength,
-                0,
-              )
-            : rasterTileBytes(width, height));
+        const bytes = slices * meshTextureBytes(source);
         page = {
           texture,
           sampler: device.createSampler(samplerFor(source.sampler)),

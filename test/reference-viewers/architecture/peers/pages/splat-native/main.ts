@@ -84,6 +84,9 @@ const member = createTilesetStream({
   budget: { maxCount: maximumSplats },
   maximumErrorCssPx: maximumSse,
   isReady: ({ splat }) => !!splat && layer.ready(splat),
+  retainContent: ({ splat }) => {
+    if (splat) layer.retain(splat);
+  },
   applyColors: layer.applyColors,
   onError: (error) => errors.push(String(error)),
 });

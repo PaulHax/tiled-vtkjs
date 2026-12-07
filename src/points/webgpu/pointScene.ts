@@ -283,6 +283,8 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const entry = entries.get(item.key);
         if (entry) pages.use(entry.page);
         payloads.use(item.key);
+        const tile = payloads.get(item.key);
+        if (tile) layer.retain(tile);
       }
       if (!updated) return;
       for (let i = 0; i < engine.pendingChildren.size; i += 1) {

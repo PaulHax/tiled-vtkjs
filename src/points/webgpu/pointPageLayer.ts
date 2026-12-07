@@ -64,8 +64,7 @@ export const createPointPageLayer = (options: Options) => {
   const prefix = "points:" + nextLayer++ + ":";
   let next = 0;
   let storage:
-    | ReturnType<typeof vtkWebGPUPointPageStorage.newInstance>
-    | undefined;
+    ReturnType<typeof vtkWebGPUPointPageStorage.newInstance> | undefined;
   let maxPages = 0;
   const records = new Map<PointPageTile, Resident>();
   const waiting = new Map<PointPageTile, number>();
@@ -223,6 +222,10 @@ export const createPointPageLayer = (options: Options) => {
       requested = draw;
     },
     ready: (tile: PointPageTile) => records.get(tile)?.ready ?? false,
+    retain(tile: PointPageTile) {
+      const entry = records.get(tile);
+      if (entry?.ready) resources.cache.markUsed(entry.key, resources.frame);
+    },
     presented: () => presented,
     prepare() {
       const device = options.device();
@@ -308,6 +311,7 @@ export const createPointPageLayer = (options: Options) => {
       draw: readonly PointPageDraw[],
     ): void;
     ready(tile: PointPageTile): boolean;
+    retain(tile: PointPageTile): void;
     presented(): readonly PointPageDraw[];
   };
   return layer;
