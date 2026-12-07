@@ -124,11 +124,12 @@ const footprint = (
   return w * h;
 };
 
-/** Ideal cut per frame: the real traversal with every tile drawable. */
+/** Ideal cut per frame, with every tile drawable. */
 export const pathGeometry = (
   tileset: SimTileset,
   path: CameraPath,
   errorTargetPx: number,
+  drawableCut?: (camera: SceneCamera, frame: number) => readonly string[],
 ): PathGeometry => {
   const nodes = nodeIndex(tileset);
   const traverse = createTilesetTraversal();
@@ -147,14 +148,16 @@ export const pathGeometry = (
       continue;
     }
     previous = camera;
-    const cut = traverse({
-      root: tileset.traversalRoot,
-      camera,
-      maximumScreenSpaceErrorPx: errorTargetPx,
-      modelMatrix: tileset.modelMatrix,
-      readiness: () => "submitted",
-      subtrees: tileset.subtrees,
-    }).desiredTileIds;
+    const cut =
+      drawableCut?.(camera, frame) ??
+      traverse({
+        root: tileset.traversalRoot,
+        camera,
+        maximumScreenSpaceErrorPx: errorTargetPx,
+        modelMatrix: tileset.modelMatrix,
+        readiness: () => "submitted",
+        subtrees: tileset.subtrees,
+      }).desiredTileIds;
     const areas = cut.map((id) => footprint(camera, nodes.get(id)!, corners));
     const total = areas.reduce((a, b) => a + b, 0) || 1;
     ideal.push([...cut]);
@@ -403,6 +406,7 @@ export const simulate = (input: SimulationInput): RunMetrics => {
       }
     }
     let regressions = 0;
+    const target = geometry.idealSet[frame]!;
     for (const id of previousDrawn) {
       if (drawn.has(id) || !geometry.inFrustum(frame, id)) continue;
       const ancestor = drawnAncestor(id, drawn);
@@ -412,7 +416,10 @@ export const simulate = (input: SimulationInput): RunMetrics => {
       if (
         replacementSse === null
           ? coveredBelow(frame, id, drawn)
-          : replacementSse <= errorTargetPx
+          : replacementSse <= errorTargetPx ||
+            (ancestor !== null &&
+              (target.has(ancestor) ||
+                drawnAncestor(ancestor, target) !== null))
       )
         continue;
       regressions += 1;
