@@ -2564,6 +2564,35 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("idles a stationary raster view above the device pixel ratio cap", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      deviceScaleFactor: 3,
+    });
+    try {
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=1&rasterCapacity=1&observeRasterIdle=1",
+      );
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const idle = page.locator('body[data-raster-idle="true"]');
+      const churn = page.locator('body[data-raster-steady-frames="4"]');
+      await idle.or(churn).first().waitFor();
+      expect(await idle.count()).toBe(1);
+      const canvas = page.locator("#viewer canvas");
+      const backingRatio = await canvas.evaluate(
+        (element) => (element as HTMLCanvasElement).width / element.clientWidth,
+      );
+      expect(backingRatio).toBe(2);
+      const image = await pixels(page);
+      expect(
+        isBackground(rgb(image, image.width * 0.65, image.height * 0.7)),
+      ).toBe(false);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("paints raster detail while all coarser responses are held", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

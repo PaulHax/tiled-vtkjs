@@ -195,13 +195,29 @@ const installNative = (options) => {
     setSceneCamera(camera) {
       b.navigation.setCamera(camera);
     },
-    pointCount() {
-      return P.datasets()
+    pointsSettled() {
+      const points = window.bench.points();
+      return (
+        points.count > 0 &&
+        points.members.every(({ loadPending }) => loadPending === 0) &&
+        !m.host.resources.uploads.pending
+      );
+    },
+    points() {
+      const members = P.datasets()
         .filter(({ kind }) => kind === "points")
-        .reduce(
-          (total, member) => total + (member.stats().renderer.drawnPoints ?? 0),
+        .map((member) => member.stats());
+      return {
+        count: members.reduce(
+          (total, member) => total + (member.renderer.drawnPoints ?? 0),
           0,
-        );
+        ),
+        members: members.map(({ pointBudget, loadPending, renderer }) => ({
+          pointBudget,
+          loadPending,
+          nodeIds: renderer.drawnTileIds,
+        })),
+      };
     },
     setPose(p, poseTime = null) {
       const c = T.poseToEcef(p, 0);
@@ -588,24 +604,7 @@ for (const viewer of viewers)
       v = await openViewer(viewer, L, args.mode === "startup");
       Object.assign(record, { url: v.url, rect: v.rect });
       record.gpu = await v.page.evaluate(() => window.bench.gpuInfo());
-      record.adapter = await v.page.evaluate(async () => {
-        const a = await navigator.gpu?.requestAdapter();
-        const c = document.createElement("canvas").getContext("webgl2");
-        const x = c?.getExtension("WEBGL_debug_renderer_info");
-        const r = {
-          webgpu: a
-            ? {
-                vendor: a.info.vendor,
-                architecture: a.info.architecture,
-                description: a.info.description,
-                isFallbackAdapter: a.info.isFallbackAdapter,
-              }
-            : null,
-          webgl: x ? c.getParameter(x.UNMASKED_RENDERER_WEBGL) : null,
-        };
-        c?.getExtension("WEBGL_lose_context")?.loseContext();
-        return r;
-      });
+      record.adapter = { webgpu: record.gpu, renderer: gpu.renderer };
       record.settings = await v.page.evaluate(() => window.bench.settings);
       record.userAgent = await v.page.evaluate(() => navigator.userAgent);
       if (args.mode === "route") {
@@ -743,19 +742,29 @@ for (const viewer of viewers)
             (camera) => window.bench.setSceneCamera(camera),
             anchor,
           );
-          await waitIdle(v.page);
+          await v.page.waitForFunction(() => window.bench.pointsSettled());
           for (const index of order) {
-            await v.page.evaluate(
-              (camera) => window.bench.setSceneCamera(camera),
-              orbit[index],
-            );
-            const settledMs = await waitIdle(v.page);
-            if (settledMs === null)
-              throw new Error("Point pose did not settle");
-            const observed = await v.page.evaluate(() => ({
-              camera: window.bench.sceneCamera(),
-              count: window.bench.pointCount(),
-            }));
+            const start = Date.now();
+            await v.page.evaluate(async (camera) => {
+              window.bench.setSceneCamera(camera);
+              await new Promise((resolve) => requestAnimationFrame(resolve));
+            }, orbit[index]);
+            await v.page.waitForFunction(() => window.bench.pointsSettled());
+            const settledMs = Date.now() - start;
+            const observed = await v.page.evaluate(async () => {
+              const baseline = window.bench.points();
+              const stationary = [];
+              for (let i = 0; i < 4; i++) {
+                globalThis.__probe.map.scheduleRender();
+                await new Promise((resolve) => requestAnimationFrame(resolve));
+                stationary.push(window.bench.points().count);
+              }
+              return {
+                camera: window.bench.sceneCamera(),
+                stationary,
+                ...baseline,
+              };
+            });
             record.pointHistory.push({
               history,
               index,
