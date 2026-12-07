@@ -49,6 +49,7 @@ const workers = new DecodeWorkerPool({
   workerUrl: new URL("./tiles3dDecodeWorker.classic.js", location.href),
 });
 
+performance.setResourceTimingBufferSize(2048);
 const epoch = () => performance.timeOrigin + performance.now();
 const requests: {
   lane: RequestJob<unknown>["lane"];
@@ -84,6 +85,8 @@ host.resources.requests.enqueue = <T>(job: RequestJob<T>) => {
 const decodedTiles: {
   id: string;
   path: string;
+  networkStart?: number;
+  responseEnd?: number;
   started: number;
   ended?: number;
 }[] = [];
@@ -96,6 +99,13 @@ workers.decode = (input, options) => {
       path: new URL(input.contentUrl).pathname,
       started: epoch(),
     };
+    const timing = performance
+      .getEntriesByName(input.contentUrl, "resource")
+      .at(-1) as PerformanceResourceTiming | undefined;
+    if (timing) {
+      row.networkStart = performance.timeOrigin + timing.startTime;
+      row.responseEnd = performance.timeOrigin + timing.responseEnd;
+    }
     decodedTiles.push(row);
     void ticket.promise.then(
       () => {
