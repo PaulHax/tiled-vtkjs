@@ -144,6 +144,9 @@ const run = async () => {
   );
   const hidden = await sample(await settled(() => cloud.setVisible(false)));
   const restored = await sample(await settled(() => cloud.setVisible(true)));
+  const recreated = await sample(
+    await settled(() => scene.host.requestDeviceReset()),
+  );
   const local = createLocalSceneNavigation();
   const start = view(4);
   const [grabX, grabY] = projectToCssPx(start, rootPoint)!;
@@ -157,6 +160,7 @@ const run = async () => {
     orthographic,
     hidden,
     restored,
+    recreated,
     panPick,
   });
   output.dataset.ready = "true";

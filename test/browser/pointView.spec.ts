@@ -85,6 +85,7 @@ it("refines a point cloud across camera, device pixel ratio, projection and visi
   expect(result.orthographic.detail).toMatchObject(detail);
   expect(result.hidden.detail).toEqual(background);
   expect(result.restored.detail).toMatchObject(detail);
+  expect(result.recreated.detail).toMatchObject(detail);
   expect(result.panPick).toBe("hit");
 });
 
