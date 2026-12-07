@@ -142,7 +142,6 @@ const installNative = (options) => {
   const frames = [];
   const paintPoseTimes = [];
   let appliedPoseTime = null;
-  const frameWaiters = new Set();
   const inner = m.host.render;
   m.host.render = (tick) => {
     const t = epoch();
@@ -150,8 +149,6 @@ const installNative = (options) => {
     if (!report) return report;
     paints.push(t);
     paintPoseTimes.push([t, epoch(), appliedPoseTime]);
-    for (const resolve of frameWaiters) resolve();
-    frameWaiters.clear();
     frames.push([
       t,
       epoch(),
@@ -197,9 +194,6 @@ const installNative = (options) => {
     sceneCamera: () => b.navigation.camera(),
     setSceneCamera(camera) {
       b.navigation.setCamera(camera);
-    },
-    nextFrame() {
-      return new Promise((resolve) => frameWaiters.add(resolve));
     },
     pointCount() {
       return P.datasets()
@@ -704,7 +698,10 @@ for (const viewer of viewers)
         });
         if (record.initialSettleMs === null)
           throw new Error("The point scene did not settle");
-        const anchor = await v.page.evaluate(() => window.bench.sceneCamera());
+        const anchor = await v.page.evaluate(() => {
+          window.bench.enableInput(true);
+          return window.bench.sceneCamera();
+        });
         const orbit = [];
         const cx = v.rect.x + v.rect.width / 2;
         const cy = v.rect.y + v.rect.height / 2;
@@ -718,15 +715,19 @@ for (const viewer of viewers)
               cy + 20 * Math.sin(angle * 0.5),
             );
             orbit.push(
-              await v.page.evaluate(async () => {
-                await window.bench.nextFrame();
-                return window.bench.sceneCamera();
-              }),
+              await v.page.evaluate(
+                () =>
+                  new Promise((resolve) =>
+                    requestAnimationFrame(() => resolve(window.bench.sceneCamera())),
+                  ),
+              ),
             );
           }
         } finally {
           await v.page.mouse.up({ button: "right" });
         }
+        if (new Set(orbit.map((pose) => JSON.stringify(pose))).size !== orbit.length)
+          throw new Error("The point orbit did not produce ten distinct poses");
         record.pointHistory = [];
         for (const [history, order] of [
           ["forward", [...orbit.keys()]],
