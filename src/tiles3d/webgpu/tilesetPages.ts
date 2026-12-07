@@ -119,6 +119,10 @@ export const addPagedTileset = (
     isReady: (tile) =>
       (!tile.mesh || mesh.ready(tile.mesh)) &&
       (!tile.splat || splat.ready(tile.splat)),
+    retainContent({ mesh: meshTile, splat: splatTile }) {
+      if (meshTile) mesh.retain(meshTile);
+      if (splatTile) splat.retain(splatTile);
+    },
     applyColors: splat.applyColors,
   });
   const layer = {

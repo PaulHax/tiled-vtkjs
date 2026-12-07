@@ -36,6 +36,7 @@ const createSharedSplatLayer = (host: SceneHost) => {
       const belongs = (tile: SplatTilePages) => owners.get(tile) === source;
       return {
         ready: layer.ready,
+        retain: layer.retain,
         applyColors: layer.applyColors,
         setTiles(
           load: readonly SplatTilePages[],

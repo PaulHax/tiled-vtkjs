@@ -1,7 +1,7 @@
 import type { FrameContext, RenderLayer } from "../../core/renderLayer";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import type { MeshPagePrimitive, MeshTilePages } from "../meshPageData";
-import { createMeshTexturePages } from "./meshTexturePages";
+import { createMeshTexturePages, meshTextureBytes } from "./meshTexturePages";
 import { newTileMeshActor, newTileMeshMapper } from "./tileMeshMapper";
 import {
   createTileMeshStorage,
@@ -154,9 +154,7 @@ export const createMeshPageLayer = (options: Options) => {
                 vertices.byteLength +
                 indices.byteLength +
                 (material.baseColorTexture
-                  ? material.baseColorTexture.width *
-                    material.baseColorTexture.height *
-                    4
+                  ? meshTextureBytes(material.baseColorTexture)
                   : 0),
               0,
             ),
@@ -192,6 +190,10 @@ export const createMeshPageLayer = (options: Options) => {
       displayed = show;
     },
     ready: (tile: MeshTilePages) => tiles.get(tile)?.ready === true,
+    retain(tile: MeshTilePages) {
+      const record = tiles.get(tile);
+      if (record?.ready) resources.cache.markUsed(record.key, resources.frame);
+    },
     drawnTiles: () => [...visible],
     prepare() {
       const handle = options.device();
@@ -270,6 +272,7 @@ export const createMeshPageLayer = (options: Options) => {
       show: readonly MeshTilePages[],
     ): void;
     ready(tile: MeshTilePages): boolean;
+    retain(tile: MeshTilePages): void;
     drawnTiles(): readonly MeshTilePages[];
   };
 };
