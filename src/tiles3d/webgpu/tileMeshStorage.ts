@@ -22,7 +22,8 @@ type Slab = {
   readonly index: GPUBuffer;
   readonly vertices: Region;
   readonly indices: Region;
-  readonly draws: MeshRange[];
+  readonly opaque: Map<MeshTexturePage, MeshRange[]>;
+  readonly translucent: MeshRange[];
 };
 type RangeRow = {
   readonly origin: Vec3;
@@ -45,6 +46,7 @@ type MeshRange = {
   image?: MeshTextureSlot;
   translucent?: boolean;
   drawIndex: number;
+  draws?: MeshRange[];
 };
 
 const take = (region: Region, count: number): Block | undefined => {
@@ -148,20 +150,23 @@ export const createTileMeshStorage = (device: GPUDevice) => {
 
   const hide = (range: MeshRange) => {
     if (range.drawIndex < 0) return;
-    const { draws } = range.slab;
+    const draws = range.draws!;
     const last = draws.pop()!;
     if (range !== last) {
       last.drawIndex = range.drawIndex;
       draws[last.drawIndex] = last;
     }
+    if (!range.translucent && !draws.length)
+      range.slab.opaque.delete(range.image?.page ?? emptyPage);
     range.drawIndex = -1;
+    range.draws = undefined;
   };
 
   return {
     table: () => table,
     slabs: () => slabs,
     hasTranslucent: () =>
-      slabs.some(({ draws }) => draws.some(({ translucent }) => translucent)),
+      slabs.some(({ translucent }) => translucent.length > 0),
     defaultPage: () => emptyPage,
     setBounds(next: Bounds | undefined) {
       bounds = next;
@@ -192,7 +197,8 @@ export const createTileMeshStorage = (device: GPUDevice) => {
         }),
         vertices: { capacity: vertices, top: 0, free: [] },
         indices: { capacity: indices, top: 0, free: [] },
-        draws: [],
+        opaque: new Map(),
+        translucent: [],
       };
       slabs.push(slab);
       return reserve(slab, vertexCount, indexCount)!;
@@ -248,8 +254,17 @@ export const createTileMeshStorage = (device: GPUDevice) => {
     },
     show(range: MeshRange) {
       if (range.drawIndex >= 0) return;
-      range.drawIndex = range.slab.draws.length;
-      range.slab.draws.push(range);
+      let draws = range.slab.translucent;
+      if (!range.translucent) {
+        const page = range.image?.page ?? emptyPage;
+        const opaque = range.slab.opaque;
+        const batch = opaque.get(page);
+        draws = batch ?? [];
+        if (!batch) opaque.set(page, draws);
+      }
+      range.drawIndex = draws.length;
+      range.draws = draws;
+      draws.push(range);
     },
     hide,
     release(range: MeshRange) {

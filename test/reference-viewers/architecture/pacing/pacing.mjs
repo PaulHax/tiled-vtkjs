@@ -64,6 +64,7 @@ const installSampler = () => {
       actorCount: p.renderer.getActors().length,
       ops: Number(c.workPending) + host.resources.requests.stats().pending,
       uploadJobsPending: host.resources.uploads.pending,
+      pendingUploads: globalThis.__pendingUploads?.(),
       inputActive: c.motion.held,
       inFlight: host.gpuTelemetry().framesInFlight,
       loopSkips: loop?.inFlightSkips ?? null,

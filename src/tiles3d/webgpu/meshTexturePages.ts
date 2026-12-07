@@ -35,6 +35,7 @@ const samplerFor = (sampler: SerializableSampler): GPUSamplerDescriptor => {
     minFilter: [9728, 9984, 9986].includes(sampler.minFilter)
       ? "nearest"
       : "linear",
+    lodMaxClamp: sampler.minFilter < 9984 ? 0 : undefined,
     mipmapFilter: [9986, 9987].includes(sampler.minFilter)
       ? "linear"
       : "nearest",
@@ -82,9 +83,12 @@ export const createMeshTexturePages = (device: GPUDevice) => {
       if (!bucket) buckets.set(key, (bucket = []));
       let page = bucket.find(({ free }) => free.length > 0);
       if (!page) {
+        const inClass = (n: number) => Number.isInteger(Math.log2(n));
         const slices = Math.min(
           device.limits.maxTextureArrayLayers,
-          width * height >= 1024 * 1024 ? 1 : 16,
+          !inClass(width) || !inClass(height) || width * height >= 1024 * 1024
+            ? 1
+            : 16,
         );
         const texture = device.createTexture({
           size: { width, height, depthOrArrayLayers: slices },

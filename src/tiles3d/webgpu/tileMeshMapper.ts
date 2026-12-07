@@ -13,6 +13,7 @@ import {
   RANGE_STRUCT_WGSL,
   VERTEX_ATTRIBUTES,
   VERTEX_STRIDE,
+  type TileMeshRange,
   type TileMeshStorage,
 } from "./tileMeshStorage";
 
@@ -330,26 +331,38 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
     shadingKey = "";
   };
 
+  const drawRange = (encoder: VtkAPI, range: TileMeshRange) => {
+    encoder.drawIndexed(
+      range.index.count,
+      1,
+      range.index.start,
+      range.vertex.start,
+      range.id,
+    );
+  };
   const draw = (encoder: VtkAPI, translucent: boolean) => {
     const storage = model.storage as TileMeshStorage;
     model.WebGPURenderer.bindUBO(encoder);
     let previous: MeshTexturePage | undefined;
     for (const slab of storage.slabs()) {
-      if (!slab.draws.length) continue;
+      if (translucent ? !slab.translucent.length : !slab.opaque.size) continue;
       encoder.setVertexBuffer(0, slab.vertex);
       encoder.setIndexBuffer(slab.index, "uint32");
-      for (const range of slab.draws) {
-        if (Boolean(range.translucent) !== translucent) continue;
-        const page = range.image?.page ?? storage.defaultPage();
-        if (page !== previous) encoder.activateBindGroup(material(page).group);
-        previous = page;
-        encoder.drawIndexed(
-          range.index.count,
-          1,
-          range.index.start,
-          range.vertex.start,
-          range.id,
-        );
+      if (translucent) {
+        for (const range of slab.translucent) {
+          const page = range.image?.page ?? storage.defaultPage();
+          if (page !== previous)
+            encoder.activateBindGroup(material(page).group);
+          previous = page;
+          drawRange(encoder, range);
+        }
+      } else {
+        for (const [page, ranges] of slab.opaque) {
+          if (page !== previous)
+            encoder.activateBindGroup(material(page).group);
+          previous = page;
+          for (const range of ranges) drawRange(encoder, range);
+        }
       }
     }
   };

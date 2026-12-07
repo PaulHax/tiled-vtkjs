@@ -41,7 +41,7 @@ const source = {
 };
 
 // Author the glTF Y-up coordinates so its decoded surface lies in scene XY.
-const glb = (x0, x1, color) => {
+const glb = (x0, x1, color, texture) => {
   const positions = new Float32Array([
     x0,
     0,
@@ -57,9 +57,12 @@ const glb = (x0, x1, color) => {
     -0.5,
   ]);
   const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
-  const binary = new Uint8Array(positions.byteLength + indices.byteLength);
+  const texCoords = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+  const uvOffset = positions.byteLength + indices.byteLength;
+  const binary = new Uint8Array(uvOffset + texCoords.byteLength);
   binary.set(new Uint8Array(positions.buffer));
   binary.set(new Uint8Array(indices.buffer), positions.byteLength);
+  binary.set(new Uint8Array(texCoords.buffer), uvOffset);
   const document = {
     asset: { version: "2.0" },
     extensionsUsed: ["KHR_materials_unlit"],
@@ -76,6 +79,12 @@ const glb = (x0, x1, color) => {
         byteOffset: positions.byteLength,
         byteLength: indices.byteLength,
         target: 34963,
+      },
+      {
+        buffer: 0,
+        byteOffset: uvOffset,
+        byteLength: texCoords.byteLength,
+        target: 34962,
       },
     ],
     accessors: [
@@ -95,22 +104,39 @@ const glb = (x0, x1, color) => {
         min: [0],
         max: [3],
       },
+      { bufferView: 2, componentType: 5126, count: 4, type: "VEC2" },
     ],
     materials: [
       {
-        pbrMetallicRoughness: { baseColorFactor: color },
+        pbrMetallicRoughness: {
+          baseColorFactor: color,
+          ...(texture ? { baseColorTexture: { index: 0 } } : {}),
+        },
         doubleSided: true,
         extensions: { KHR_materials_unlit: {} },
       },
     ],
     meshes: [
       {
-        primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }],
+        primitives: [
+          {
+            attributes: { POSITION: 0, TEXCOORD_0: 2 },
+            indices: 1,
+            material: 0,
+          },
+        ],
       },
     ],
     nodes: [{ mesh: 0 }],
     scenes: [{ nodes: [0] }],
     scene: 0,
+    ...(texture
+      ? {
+          textures: [{ source: 0, sampler: 0 }],
+          images: [{ uri: texture }],
+          samplers: [{ minFilter: 9729, magFilter: 9729 }],
+        }
+      : {}),
   };
   const json = new TextEncoder().encode(JSON.stringify(document));
   const jsonLength = Math.ceil(json.byteLength / 4) * 4;
@@ -130,8 +156,16 @@ const glb = (x0, x1, color) => {
   bytes.set(binary, 28 + jsonLength);
   return result;
 };
+// The unlit opaque image exercises a worker-prepared texture that fits a page class.
+const bitmap = new OffscreenCanvas(63, 63);
+const pixels = bitmap.getContext("2d");
+pixels.fillStyle = "#00ff00";
+pixels.fillRect(0, 0, bitmap.width, bitmap.height);
+const png = new Uint8Array(await (await bitmap.convertToBlob()).arrayBuffer());
+const greenTexture =
+  "data:image/png;base64," + btoa(String.fromCharCode(...png));
 const files = {
-  "root.glb": glb(0.1, 0.8, [0, 1, 0, 1]),
+  "root.glb": glb(0.1, 0.8, [1, 1, 1, 1], greenTexture),
   "left.glb": glb(0.1, 0.45, [0, 0, 1, 1]),
   "right.glb": glb(0.45, 0.8, [0, 0, 1, 1]),
 };
