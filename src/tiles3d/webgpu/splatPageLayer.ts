@@ -150,7 +150,8 @@ export const createSplatPageLayer = (options: Options) => {
   const failed = new WeakSet<SplatTilePages>();
   let availableRevision = 0;
   let storage:
-    ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance> | undefined;
+    | ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance>
+    | undefined;
   let sorter: GaussianDepthSorter | undefined;
   let preparedPages: PreparedPointPages | undefined;
   let fade: CutFade | undefined;
