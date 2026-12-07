@@ -9,10 +9,9 @@ of the single root page copclib writes by default. Every real COPC we have
 ships one page, which leaves the page scheduler and the "block on a page we
 have not fetched yet" branch of the selection pass untested.
 
-Needs ``copclib``, which lives in the reg-ui virtualenv on this machine:
+With ``copclib`` and ``numpy`` installed, regenerate it from the repository root.
 
-    /home/paulhax/src/tele/telesculptor-web/reg-ui/.venv/bin/python \
-      test/fixtures/generate_multipage_fixture.py
+    python test/fixtures/generate_multipage_fixture.py
 
 The output is small enough to commit (< 100 KB). The points are seeded, so a
 rerun writes the same octree; the hierarchy entries come back in whatever order

@@ -8,7 +8,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { gaussianTilesFixture } from "../fixtures/gaussianTiles";
 import { DATASETS } from "../../examples/vtk/scene/gaussianDatasets";
-import { browserFor, closeBrowsers } from "./browserSession";
+import {
+  browserFor,
+  closeBrowsers,
+  paintedFrame,
+  waitForSceneFrame,
+} from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 
 let browser: Browser;
@@ -102,11 +107,23 @@ describe("Gaussian tiles in the main dataset explorer", () => {
       });
     }
     const hasColor = async (color: "red" | "green" | "blue") =>
-      expect
-        .poll(async () => (await coloredPixels(page))[color])
-        .toBeGreaterThan(40);
+      expect((await coloredPixels(page))[color]).toBeGreaterThan(40);
     const noColor = async (color: "red" | "green" | "blue") =>
-      expect.poll(async () => (await coloredPixels(page))[color]).toBe(0);
+      expect((await coloredPixels(page))[color]).toBe(0);
+    const waitForSplats = async () => {
+      await page
+        .locator("#dataset-list dt")
+        .filter({ hasText: /^drawn splats$/ })
+        .locator("+ dd")
+        .filter({ hasText: /^[1-9]/ })
+        .waitFor({ state: "attached" });
+      await waitForSceneFrame(page);
+    };
+    const hasSplats = async () => {
+      await waitForSplats();
+      const { red, green, blue } = await coloredPixels(page);
+      expect(red + green + blue).toBeGreaterThan(40);
+    };
     try {
       const fixtureUrl = `${server.origin}/fixture/tileset.json`;
       await page.goto(
@@ -119,6 +136,7 @@ describe("Gaussian tiles in the main dataset explorer", () => {
       await sse.focus();
       await sse.press("End");
       root.release();
+      await waitForSplats();
       await hasColor("red");
       expect(await card.count()).toBe(1);
       expect(await page.locator("#scene-activity").count()).toBe(1);
@@ -138,7 +156,9 @@ describe("Gaussian tiles in the main dataset explorer", () => {
       await hasColor("red");
       await noColor("blue");
       await noColor("green");
+      const beforeDetail = await paintedFrame(page);
       second.release();
+      await waitForSceneFrame(page, beforeDetail);
       await hasColor("blue");
       await hasColor("green");
       await noColor("red");
@@ -146,6 +166,7 @@ describe("Gaussian tiles in the main dataset explorer", () => {
       await page.waitForFunction(() =>
         Boolean((globalThis as unknown as SceneWindow).pointCloudScene),
       );
+      const beforeDistant = await paintedFrame(page);
       await page.evaluate(() =>
         (globalThis as unknown as SceneWindow).pointCloudScene.camera.place({
           position: [60, 70, 45],
@@ -154,37 +175,39 @@ describe("Gaussian tiles in the main dataset explorer", () => {
       );
       // At this distance the coarser representation is selected; reset uses
       // the explorer's dataset framing and restores the cached detail.
-      await expect
-        .poll(async () => (await coloredPixels(page)).red)
-        .toBeGreaterThan(0);
+      await waitForSceneFrame(page, beforeDistant);
+      expect((await coloredPixels(page)).red).toBeGreaterThan(0);
+      const beforeFit = await paintedFrame(page);
       await page.locator("#reset-view").click();
+      await waitForSceneFrame(page, beforeFit);
       await hasColor("blue");
       await hasColor("green");
 
       const visible = card.locator('[data-role="visible"]');
+      const beforeHide = await paintedFrame(page);
       await visible.uncheck();
+      await waitForSceneFrame(page, beforeHide);
       await noColor("red");
       await noColor("green");
       await noColor("blue");
+      const beforeShow = await paintedFrame(page);
       await visible.check();
+      await waitForSceneFrame(page, beforeShow);
       await hasColor("blue");
       await hasColor("green");
 
       // The same URL restores a Gaussian dataset through the main page.
       await page.reload();
-      await expect
-        .poll(async () => {
-          const colors = await coloredPixels(page);
-          return colors.red + colors.blue + colors.green;
-        })
-        .toBeGreaterThan(40);
+      await hasSplats();
       expect(await page.locator("#dataset-list > .dataset-card").count()).toBe(
         1,
       );
+      const beforeRemove = await paintedFrame(page);
       await page.locator('#dataset-list [data-role="remove"]').click();
       await page
         .locator("#dataset-list > .dataset-card")
         .waitFor({ state: "detached" });
+      await waitForSceneFrame(page, beforeRemove);
       await noColor("red");
       // The hosted Gaussian preset uses the same Add dataset dialog. Its
       // placement is supplied as ECEF; these synthetic payloads stay local.
@@ -211,12 +234,7 @@ describe("Gaussian tiles in the main dataset explorer", () => {
         .locator("#dataset-preset")
         .selectOption({ label: DATASETS[0]!.label });
       await page.locator("#submit-dataset").click();
-      await expect
-        .poll(async () => {
-          const colors = await coloredPixels(page);
-          return colors.red + colors.blue + colors.green;
-        })
-        .toBeGreaterThan(40);
+      await hasSplats();
       expect(new URL(page.url()).searchParams.get("tiles")).toBe(
         DATASETS[0]!.url,
       );
