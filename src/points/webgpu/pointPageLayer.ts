@@ -41,7 +41,7 @@ type Options = {
   readonly device: () => vtkWebGPUDevice | null;
   readonly resources: ResourcePipeline;
   readonly onReady: () => void;
-  readonly onError?: (error: unknown) => void;
+  readonly onError?: (error: unknown, tile: PointPageTile) => void;
 };
 
 let nextLayer = 0;
@@ -99,7 +99,8 @@ export const createPointPageLayer = (options: Options) => {
   };
 
   const stage = (tile: PointPageTile, device: vtkWebGPUDevice) => {
-    if (waiting.get(tile) === capacityVersion || failed.has(tile)) return;
+    const blockedAt = waiting.get(tile);
+    if (blockedAt === capacityVersion || failed.has(tile)) return;
     waiting.delete(tile);
     const entry: Resident = {
       key: prefix + tile.key + ":" + next++,
@@ -116,7 +117,7 @@ export const createPointPageLayer = (options: Options) => {
         onError(error) {
           failed.add(tile);
           release(tile, entry);
-          options.onError?.(error);
+          options.onError?.(error, tile);
         },
         run() {
           if (!storage) {
@@ -156,6 +157,17 @@ export const createPointPageLayer = (options: Options) => {
             if (pagesNeeded > maxPages) {
               waiting.set(tile, capacityVersion);
               records.delete(tile);
+              if (blockedAt === undefined)
+                options.onError?.(
+                  new RangeError(
+                    "Point page capacity " +
+                      maxPages +
+                      " cannot hold " +
+                      pagesNeeded +
+                      " pages",
+                  ),
+                  tile,
+                );
               return;
             }
             if (pagesNeeded > storage.getPageCount())

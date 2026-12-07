@@ -131,8 +131,8 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     device: host.webGpuDevice,
     resources,
     onReady: changed,
-    onError(error) {
-      for (const { onError } of datasets.values()) onError?.(error);
+    onError(error, tile) {
+      datasetFor(tile.key)?.onError?.(error);
     },
   });
 

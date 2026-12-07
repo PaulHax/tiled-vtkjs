@@ -22,8 +22,8 @@ const WGS84_SEMIMAJOR_METERS = 6_378_137;
 const WGS84_ECCENTRICITY_SQUARED = 6.69437999014e-3;
 
 /**
- * No determinant check: a glTF node may scale to zero, and every primitive's
- * combined transform meets one when its normal transform is built.
+ * Check the determinant of the combined transform when deriving the normal
+ * transform and winding.
  */
 const finiteMatrix = (matrix: readonly number[], label: string): Mat4 => {
   const problem = affineProblem(matrix);
@@ -154,7 +154,7 @@ export const createEcefToEnuTransform = (
   ];
 };
 
-const inverseTransposeLinear = (matrix: Mat4): readonly number[] => {
+const inverseTransposeLinear = (matrix: Mat4) => {
   const a00 = matrix[0];
   const a01 = matrix[4];
   const a02 = matrix[8];
@@ -186,7 +186,7 @@ const inverseTransposeLinear = (matrix: Mat4): readonly number[] => {
     (a00 * a11 - a01 * a10) / determinant,
   ];
   // Multiplication below uses this row-major inverse transposed.
-  return inverse;
+  return { inverse, mirrored: determinant < 0 };
 };
 
 const transformNormal = (
@@ -218,7 +218,8 @@ export const flattenPrimitiveToRtc = (
     multiply(sceneTransform, nodeTransform),
     "composed matrix",
   );
-  const normalTransform = inverseTransposeLinear(combined);
+  const { inverse: normalTransform, mirrored } =
+    inverseTransposeLinear(combined);
   const { positions, normals } = primitive;
   if (positions.length === 0 || positions.length % 3 !== 0) {
     throw new Error("positions must contain complete XYZ tuples");
@@ -282,11 +283,26 @@ export const flattenPrimitiveToRtc = (
     }
   }
 
+  let indices = primitive.indices?.slice();
+  if (mirrored) {
+    if (!indices) {
+      const count = positions.length / 3;
+      indices =
+        count <= 65_536 ? new Uint16Array(count) : new Uint32Array(count);
+      for (let i = 0; i < count; i += 1) indices[i] = i;
+    }
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const second = indices[i + 1]!;
+      indices[i + 1] = indices[i + 2]!;
+      indices[i + 2] = second;
+    }
+  }
+
   return {
     positions: localPositions,
     ...(localNormals ? { normals: localNormals } : {}),
     ...(primitive.uvs ? { uvs: primitive.uvs.slice() } : {}),
-    ...(primitive.indices ? { indices: primitive.indices.slice() } : {}),
+    ...(indices ? { indices } : {}),
     origin,
   };
 };

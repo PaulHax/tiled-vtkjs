@@ -147,7 +147,8 @@ const fragmentShader = `
   if (tileMeshUBO.Shading.z < 0.5 && input.material.y < 0.5) {
     // Head light, diffuse only.
     let n = normalize(input.normalVC);
-    let k = tileMeshUBO.Shading.x + tileMeshUBO.Shading.y * max(0.0, n.z);
+    let nz = select(-n.z, n.z, input.frontFacing);
+    let k = tileMeshUBO.Shading.x + tileMeshUBO.Shading.y * max(0.0, nz);
     computedColor = vec4f(computedColor.rgb * k, computedColor.a);
   }
   //VTK::RenderEncoder::Impl

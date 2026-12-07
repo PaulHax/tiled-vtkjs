@@ -91,6 +91,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
     translucency: options.translucency ?? "source-over",
     cacheBytes: options.memory?.cacheBytes,
     scheduleRender: invalidate,
+    onError: options.onError,
     onFrameCadence(timestamp, interval) {
       for (const listener of presentationListeners)
         listener(timestamp, interval);
