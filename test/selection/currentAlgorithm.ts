@@ -37,7 +37,7 @@ import {
   createTilesetTraversal,
   type TileReadiness,
   type TilesetTraversalResult,
-} from "../../src/tiles3d/traversal";
+} from "./baselineTraversal";
 import type { AlgorithmSetup, SimAlgorithm } from "./algorithm";
 
 export const DEFAULT_DECODED_CACHE_BYTES = 128 * 1024 * 1024;

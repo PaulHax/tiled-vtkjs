@@ -1,16 +1,12 @@
 /** Renderer-neutral ray/triangle picking over the exact submitted draw set. */
 
 import {
-  cursorRay,
-  projectedBoundsAabbCssPx,
-  projectPointToCssPx,
-} from "../core/camera";
-import { isSceneCamera, type SelectionCamera } from "../core/selectionCamera";
-import {
   containsScenePixel,
-  projectToCssPx,
+  projectedBoundsCssPx,
   rayNearDepth,
   rayThroughCssPixel,
+  usableSceneCamera,
+  type SceneCamera,
 } from "../core/sceneCamera";
 import { IDENTITY, transformPoint, type Mat16 } from "../core/mat4";
 import {
@@ -83,13 +79,9 @@ export type MeshPlacement = {
 export type MeshPickSet = {
   replaceDrawn(tiles: readonly SubmittedMeshTile[]): void;
   setPlacement(placement: MeshPlacement | null): void;
-  pick(
-    view: SelectionCamera,
-    cssX: number,
-    cssY: number,
-  ): MemberPickResult | null;
+  pick(view: SceneCamera, cssX: number, cssY: number): MemberPickResult | null;
   occlusionDepth(
-    view: SelectionCamera,
+    view: SceneCamera,
     cssX: number,
     cssY: number,
   ): OcclusionResult | null;
@@ -188,71 +180,33 @@ const alphaAtHit = (
 };
 
 const projectedBoundsContain = (
-  view: SelectionCamera,
+  view: SceneCamera,
   cssX: number,
   cssY: number,
   bounds: Bounds | undefined,
   matrix: Mat16,
 ): boolean => {
   if (!bounds) return true;
-  if (isSceneCamera(view)) {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const x of [bounds.min[0], bounds.max[0]]) {
-      for (const y of [bounds.min[1], bounds.max[1]]) {
-        for (const z of [bounds.min[2], bounds.max[2]]) {
-          const projected = projectToCssPx(
-            view,
-            transformPoint(matrix, [x, y, z]),
-          );
-          if (!projected) return true;
-          minX = Math.min(minX, projected[0]);
-          minY = Math.min(minY, projected[1]);
-          maxX = Math.max(maxX, projected[0]);
-          maxY = Math.max(maxY, projected[1]);
-        }
-      }
-    }
-    return cssX >= minX && cssX <= maxX && cssY >= minY && cssY <= maxY;
-  }
-  const aabb = projectedBoundsAabbCssPx(
-    view.viewProj,
-    bounds,
-    view.viewportWidthCssPx,
-    view.viewportHeightCssPx,
-    matrix,
-  );
-  if (aabb === null) return true;
+  const aabb = projectedBoundsCssPx(view, bounds, matrix);
+  if (!aabb) return true;
+  const [left, top, width, height] = aabb;
   return (
-    cssX >= aabb.minXCssPx &&
-    cssX <= aabb.maxXCssPx &&
-    cssY >= aabb.minYCssPx &&
-    cssY <= aabb.maxYCssPx
+    cssX >= left && cssX <= left + width && cssY >= top && cssY <= top + height
   );
 };
 
 export const pickSubmittedTriangles = (
-  view: SelectionCamera,
+  view: SceneCamera,
   cssX: number,
   cssY: number,
   tiles: readonly SubmittedMeshTile[],
   placement: MeshPlacement | null = null,
 ): MemberPickResult | null => {
-  const calibrated = isSceneCamera(view);
-  if (calibrated && !containsScenePixel(view, cssX, cssY)) return null;
-  const ray = calibrated
-    ? rayThroughCssPixel(view, cssX, cssY)
-    : cursorRay(
-        view.viewProj,
-        cssX,
-        cssY,
-        view.viewportWidthCssPx,
-        view.viewportHeightCssPx,
-      );
-  if (!ray) return null;
-  const minimumDepth = calibrated ? rayNearDepth(view, ray) : 0;
+  if (!usableSceneCamera(view) || !containsScenePixel(view, cssX, cssY))
+    return null;
+  const ray = rayThroughCssPixel(view, cssX, cssY);
+  const minimumDepth = rayNearDepth(view, ray);
+  const maximumDepth = view.far ?? Infinity;
   const drawnMatrix = placement?.drawn ?? IDENTITY;
   // A null `scene` means an identity scene placement, NOT "same as drawn":
   // coalescing the two would silently restore the exaggerated point.
@@ -294,7 +248,8 @@ export const pickSubmittedTriangles = (
           transformPoint(drawnMatrix, b),
           transformPoint(drawnMatrix, c),
         );
-        if (!hit || hit.depth < minimumDepth) continue;
+        if (!hit || hit.depth < minimumDepth || hit.depth > maximumDepth)
+          continue;
         const alpha = alphaAtHit(primitive, triangle, hit.u, hit.v);
         if (alpha === "transparent") continue;
         if (alpha === "unknown") {
@@ -315,29 +270,6 @@ export const pickSubmittedTriangles = (
   if (!Number.isFinite(bestDepth) || bestLocal === null) {
     return { status: "miss" };
   }
-  let distancePx = 0;
-  if (!calibrated) {
-    const drawnPoint: Vec3 = [
-      ray.origin[0] + ray.direction[0] * bestDepth,
-      ray.origin[1] + ray.direction[1] * bestDepth,
-      ray.origin[2] + ray.direction[2] * bestDepth,
-    ];
-    const projected = projectPointToCssPx(
-      view.viewProj,
-      drawnPoint,
-      view.viewportWidthCssPx,
-      view.viewportHeightCssPx,
-    );
-    if (
-      !projected ||
-      !Number.isFinite(projected.ndcZ) ||
-      projected.ndcZ < -1 ||
-      projected.ndcZ > 1
-    ) {
-      return { status: "miss" };
-    }
-    distancePx = Math.hypot(projected.xCssPx - cssX, projected.yCssPx - cssY);
-  }
   const { a, b, c, u, v } = bestLocal;
   const scenePoint = transformPoint(sceneMatrix, [
     a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0]),
@@ -348,7 +280,7 @@ export const pickSubmittedTriangles = (
     status: "hit",
     rayDepth: bestDepth,
     scenePoint: makeScenePoint(scenePoint[0], scenePoint[1], scenePoint[2]),
-    distancePx,
+    distancePx: 0,
   };
 };
 

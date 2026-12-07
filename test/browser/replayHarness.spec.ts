@@ -45,20 +45,25 @@ const captureGesture = async (
   const box = await session.viewerBox();
   const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   await session.startInputRecorder();
+  const nextFrame = () =>
+    session.page.evaluate(
+      () =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+    );
 
   await session.page.mouse.move(centre.x, centre.y);
   await session.page.mouse.down({ button: "right" });
   for (let step = 1; step <= 12; step += 1) {
     await session.page.mouse.move(centre.x + step * 9, centre.y + step * 3);
-    await session.page.waitForTimeout(16);
+    await nextFrame();
   }
   await session.page.mouse.up({ button: "right" });
-  await session.page.waitForTimeout(80);
+  await session.settle(120_000);
   for (let turn = 0; turn < 3; turn += 1) {
     await session.page.mouse.wheel(0, -120);
-    await session.page.waitForTimeout(32);
+    await nextFrame();
   }
-  await session.page.waitForTimeout(120);
+  await session.settle(120_000);
 
   await session.stopInputRecorder();
   return (await session.inputRecording()) as InputRecording;
@@ -133,6 +138,7 @@ describe("recorded-gesture replay harness", () => {
           marks.push(label);
         },
       });
+      await replay.settle(120_000);
       await replay.stopInputRecorder();
       await replay.stopTelemetry();
 

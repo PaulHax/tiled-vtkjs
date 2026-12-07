@@ -20,7 +20,7 @@ import {
   volumeDistance,
   volumeInFrustum,
 } from "../../src/core/stream/tileVolume";
-import { selectNodes } from "../../src/points/budget";
+import { selectNodes } from "./baselinePointBudget";
 import { keyToString, type VoxelKey } from "../../src/points/octree";
 import { createRandom, hashString } from "./prng";
 

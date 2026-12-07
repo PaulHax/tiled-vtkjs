@@ -63,6 +63,16 @@ export const buildTransferList = (
     ...new Set([
       ...geometry,
       ...textures,
+      ...(content.meshPages?.pick.primitives.flatMap(({ alphaMask }) =>
+        [
+          alphaMask?.vertexColors?.buffer,
+          alphaMask?.kind === "known"
+            ? alphaMask.texture?.alpha.buffer
+            : undefined,
+        ].filter(
+          (buffer): buffer is ArrayBuffer => buffer instanceof ArrayBuffer,
+        ),
+      ) ?? []),
       ...(content.meshPages?.primitives.flatMap(({ vertices, indices }) => [
         vertices.buffer,
         indices.buffer,

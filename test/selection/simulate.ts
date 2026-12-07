@@ -14,7 +14,7 @@ import {
   volumeInFrustum,
 } from "../../src/core/stream/tileVolume";
 import type { TilesetTile } from "../../src/tiles3d/tilesetSource";
-import { createTilesetTraversal } from "../../src/tiles3d/traversal";
+import { createTilesetTraversal } from "./baselineTraversal";
 import { createTilesetTreeBuilder } from "../../src/tiles3d/selection/tilesetTree";
 import type { SimAlgorithm } from "./algorithm";
 import type { CameraPath } from "./paths";

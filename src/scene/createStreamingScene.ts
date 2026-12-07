@@ -2,7 +2,6 @@ import { decodeAssets, type DecodeAssets } from "../assets/index";
 import type { Attribution } from "../core/attribution";
 import type { DeviceBudgets } from "../core/deviceBudgets";
 import { geodeticFromDegrees } from "../core/ellipsoid";
-import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
 import { lookAt, type SceneCamera } from "../core/sceneCamera";
 import {
   createSceneFrame,
@@ -42,7 +41,6 @@ export type StreamingSceneOptions = Pick<
   readonly frame: SceneFrame;
   readonly initialCamera?: SceneCamera;
   readonly memory?: { readonly cacheBytes: number };
-  readonly memoryPool?: MemoryPool;
   readonly budgets?: Partial<DeviceBudgets["budgets"]>;
   readonly assets?: DecodeAssets;
   readonly onError?: (error: unknown) => void;
@@ -91,11 +89,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
     renderWindow: options.renderWindow,
     background: options.background,
     translucency: options.translucency ?? "source-over",
-    memory:
-      options.memoryPool ??
-      (options.memory
-        ? createMemoryPool({ totalBytes: options.memory.cacheBytes })
-        : undefined),
+    cacheBytes: options.memory?.cacheBytes,
     scheduleRender: invalidate,
     onFrameCadence(timestamp, interval) {
       for (const listener of presentationListeners)
@@ -216,7 +210,6 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
             onError: options.onError,
             tilesetWorkers: () =>
               (workers ??= new DecodeWorkerPool({
-                admission: host.memory.admission,
                 workerUrl: assets.tilesetWorker,
               })),
           });
@@ -274,10 +267,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
         if (state.visible && state.mounted?.engine) return state.mounted.engine;
     },
     stats: () => ({
-      cacheBytes:
-        host.resources.cache.bytes +
-        host.memory.stats().cpuRetainedBytes +
-        host.memory.stats().rendererBytes,
+      cacheBytes: host.resources.cache.bytes,
       cacheLimitBytes: host.resources.cache.maxBytes,
       requests: host.resources.requests.stats(),
       gpu: host.gpuTelemetry(),

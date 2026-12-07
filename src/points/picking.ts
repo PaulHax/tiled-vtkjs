@@ -11,22 +11,16 @@
  * so the module works in any renderer, worker, or test without a GL context.
  */
 
-import {
-  CLIP_W_EPSILON,
-  cursorRay,
-  projectedBoundsAabbCssPx,
-  viewInModelFrame,
-  type ModelFrame,
-} from "../core/camera";
-import { transformPoint, transformVector, type Mat16 } from "../core/mat4";
+import type { Mat16 } from "../core/mat4";
 import {
   cameraRight,
   containsScenePixel,
+  projectedBoundsCssPx,
   rayThroughCssPixel,
+  usableSceneCamera,
   type Ray,
   type SceneCamera,
 } from "../core/sceneCamera";
-import { isSceneCamera, type SelectionCamera } from "../core/selectionCamera";
 import { finitePositive } from "../core/numeric";
 import { scenePoint, type ScenePoint } from "../core/frames";
 import type { Bounds, Vec3 } from "../core/geometry";
@@ -86,6 +80,7 @@ export type PointPickResult =
   | { readonly status: "miss" };
 
 const MISS: PointPickResult = { status: "miss" };
+const CLIP_W_EPSILON = 1e-9;
 
 /** Everything one pick evaluates points against, derived once per query. */
 export type PickQuery = {
@@ -113,27 +108,20 @@ const subtract = (a: Vec3, b: Vec3): Vec3 => [
 ];
 
 const tileIsPickCandidate = (
-  query: PickQuery,
+  camera: SceneCamera,
+  cssX: number,
+  cssY: number,
   bounds: Bounds | undefined,
 ): boolean => {
-  if (bounds === undefined) return true;
-  const aabb = projectedBoundsAabbCssPx(
-    query.viewProj,
-    query.projectionOrigin
-      ? {
-          min: subtract(bounds.min, query.projectionOrigin),
-          max: subtract(bounds.max, query.projectionOrigin),
-        }
-      : bounds,
-    query.viewportWidthCssPx,
-    query.viewportHeightCssPx,
-  );
-  if (aabb === null) return true;
+  if (!bounds) return true;
+  const aabb = projectedBoundsCssPx(camera, bounds);
+  if (!aabb) return true;
+  const [left, top, width, height] = aabb;
   return (
-    query.cursorXCssPx >= aabb.minXCssPx - WIDEST_PICK_RADIUS_CSS_PX &&
-    query.cursorXCssPx <= aabb.maxXCssPx + WIDEST_PICK_RADIUS_CSS_PX &&
-    query.cursorYCssPx >= aabb.minYCssPx - WIDEST_PICK_RADIUS_CSS_PX &&
-    query.cursorYCssPx <= aabb.maxYCssPx + WIDEST_PICK_RADIUS_CSS_PX
+    cssX >= left - WIDEST_PICK_RADIUS_CSS_PX &&
+    cssX <= left + width + WIDEST_PICK_RADIUS_CSS_PX &&
+    cssY >= top - WIDEST_PICK_RADIUS_CSS_PX &&
+    cssY <= top + height + WIDEST_PICK_RADIUS_CSS_PX
   );
 };
 
@@ -145,8 +133,7 @@ const tileIsPickCandidate = (
  * css distance from the cursor; the smallest non-empty bucket then answers
  * with its minimum-depth point, mirroring `ray_depth.py`.
  *
- * The projection is spelled out here instead of calling
- * {@link projectPointToCssPx}: this loop runs once per drawn point — the whole
+ * This loop projects directly because it runs once per drawn point, the whole
  * draw budget, on every move of a drag — where the shared helper would allocate
  * an argument array and a result object per point and re-test a viewport that
  * is fixed for the query. Distances stay squared until a winner is known, as
@@ -255,9 +242,7 @@ const scenePickQuery = (
   camera: SceneCamera,
   cssX: number,
   cssY: number,
-  frame: ModelFrame | null,
-): PickQuery | null => {
-  if (!containsScenePixel(camera, cssX, cssY)) return null;
+): PickQuery => {
   const {
     fx,
     fy,
@@ -267,39 +252,32 @@ const scenePickQuery = (
   } = camera.projection;
   const right = cameraRight(camera);
   const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const span = camera.far === undefined ? 0 : camera.far - camera.near;
+  const horizontalOffset = (2 * cx) / width - 1;
+  const verticalOffset = 1 - (2 * cy) / height;
   const column = (axis: Vec3) => {
-    const v = frame ? transformVector(frame.matrix, axis) : axis;
-    const w = dot(camera.forward, v);
+    const depth = dot(camera.forward, axis);
+    const w = span ? 0 : depth;
     return [
-      ((2 * fx) / width) * dot(right, v) + ((2 * cx) / width - 1) * w,
-      ((2 * fy) / height) * dot(camera.up, v) + (1 - (2 * cy) / height) * w,
-      -w,
+      ((2 * fx) / width) * dot(right, axis) + horizontalOffset * w,
+      ((2 * fy) / height) * dot(camera.up, axis) + verticalOffset * w,
+      span ? (-2 * depth) / span : -depth,
       w,
     ];
   };
-  const sceneRay = rayThroughCssPixel(camera, cssX, cssY);
-  const origin = frame
-    ? transformPoint(frame.inverse, sceneRay.origin)
-    : sceneRay.origin;
-  let direction = sceneRay.direction;
-  if (frame) {
-    const v = transformVector(frame.inverse, direction);
-    direction = [v[0] * frame.scale, v[1] * frame.scale, v[2] * frame.scale];
-  }
-  // The shared sweep accepts clip Z in [-W, W]. The near plane maps to
-  // +W and infinity approaches -W.
+  // The point sweep accepts clip Z in [-W, W].
   return {
     viewProj: [
       ...column([1, 0, 0]),
       ...column([0, 1, 0]),
       ...column([0, 0, 1]),
-      0,
-      0,
-      2 * camera.near,
-      0,
+      span ? horizontalOffset : 0,
+      span ? verticalOffset : 0,
+      span ? 1 + (2 * camera.near) / span : 2 * camera.near,
+      span ? 1 : 0,
     ],
-    projectionOrigin: origin,
-    ray: { origin, direction },
+    projectionOrigin: camera.eye,
+    ray: rayThroughCssPixel(camera, cssX, cssY),
     cursorXCssPx: cssX - left,
     cursorYCssPx: cssY - top,
     viewportWidthCssPx: width,
@@ -309,38 +287,17 @@ const scenePickQuery = (
 
 /** Pick from the submitted points in model units, using the active image rect. */
 export const pickPointInTiles = (
-  view: SelectionCamera,
-  cursorXCssPx: number,
-  cursorYCssPx: number,
+  camera: SceneCamera,
+  cssX: number,
+  cssY: number,
   tiles: readonly PickTile[],
-  frame: ModelFrame | null = null,
 ): PointPickResult | null => {
-  let query: PickQuery | null = null;
-  if (isSceneCamera(view)) {
-    query = scenePickQuery(view, cursorXCssPx, cursorYCssPx, frame);
-  } else {
-    const localView = frame ? viewInModelFrame(view, frame) : view;
-    const ray = cursorRay(
-      localView.viewProj,
-      cursorXCssPx,
-      cursorYCssPx,
-      localView.viewportWidthCssPx,
-      localView.viewportHeightCssPx,
-    );
-    if (ray)
-      query = {
-        viewProj: localView.viewProj,
-        ray,
-        cursorXCssPx,
-        cursorYCssPx,
-        viewportWidthCssPx: localView.viewportWidthCssPx,
-        viewportHeightCssPx: localView.viewportHeightCssPx,
-      };
-  }
-  if (!query) return null;
-  const pickQuery = query;
+  if (!usableSceneCamera(camera) || !containsScenePixel(camera, cssX, cssY))
+    return null;
   return sweepPickPoints(
-    pickQuery,
-    tiles.filter((tile) => tileIsPickCandidate(pickQuery, tile.bounds)),
+    scenePickQuery(camera, cssX, cssY),
+    tiles.filter((tile) =>
+      tileIsPickCandidate(camera, cssX, cssY, tile.bounds),
+    ),
   );
 };

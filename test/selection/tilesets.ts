@@ -11,7 +11,7 @@ import {
   type TilesetTile,
 } from "../../src/tiles3d/tilesetSource";
 import { implicitHierarchy } from "../../src/tiles3d/selection/implicitTileset";
-import type { SubtreeHierarchyState } from "../../src/tiles3d/traversal";
+import type { SubtreeHierarchyState } from "./baselineTraversal";
 import { createRandom, hashString } from "./prng";
 
 export type Vec3 = readonly [number, number, number];

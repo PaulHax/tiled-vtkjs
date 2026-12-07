@@ -8,12 +8,11 @@
  * looking at. In a two-member scene those columns side by side are the demo.
  */
 
-import type { GaussianRendererStats } from "../../../src/tiles3d/gaussianAdapter";
 import type { StreamedSceneCoordinatorStats } from "../../../src";
-import type { PointCloudMemberStats } from "../../../src/points/pointCloudMember";
-import type { Tiles3dMemberStats } from "../../../src/tiles3d/memberTypes";
+import type { PagedPointStats } from "../../../src/points/webgpu/pointScene";
+import type { PagedTilesetStats } from "../../../src/tiles3d/webgpu/tilesetPages";
 
-export type MemberStats = Tiles3dMemberStats | PointCloudMemberStats;
+export type MemberStats = PagedTilesetStats | PagedPointStats;
 
 export type MemberRow = {
   /** Must match the id the member was registered under. */
@@ -25,7 +24,6 @@ export type MemberRow = {
 export type DiagnosticsInput = {
   readonly coordinator: StreamedSceneCoordinatorStats;
   readonly rows: readonly MemberRow[];
-  readonly gaussian?: GaussianRendererStats | null;
   readonly basemap?: {
     readonly residentBytes: number;
     readonly drawnPatches: number;
@@ -39,41 +37,31 @@ const megabytes = (bytes: number): string =>
   `${(bytes / 1048576).toFixed(1)} MB`;
 const count = (value: number): string => value.toLocaleString("en-US");
 
-const isMesh = (stats: MemberStats): stats is Tiles3dMemberStats =>
-  stats.kind === "tiles3d";
-
 type Field = readonly [label: string, value: string];
 
-const meshFields = (stats: Tiles3dMemberStats): Field[] => [
-  ["source", stats.sourceState],
-  ["effective SSE", `${stats.effectiveScreenSpaceErrorPx.toFixed(1)} px`],
-  ["selected tiles", count(stats.selectedTiles)],
-  ["drawn tiles", count(stats.renderer.drawnTiles)],
-  ["drawn triangles", count(stats.renderer.drawnTriangles)],
-  ["geometry", megabytes(stats.renderer.residentGeometryBytes)],
-  ["textures", megabytes(stats.renderer.residentTextureBytes)],
-  ["submit queue", megabytes(stats.submissions.queuedBytes)],
-  [
-    "decode queue",
-    `${stats.queue?.active ?? 0} active · ${stats.queue?.queued ?? 0} queued`,
-  ],
-  ["irreducible", stats.irreducibleBudget ? "yes — nothing fits" : "no"],
-  [
-    "errors",
-    stats.errorCount === 0
-      ? "none"
-      : `${stats.errorCount}: ${stats.lastError ?? ""}`,
-  ],
-];
-
-const pointFields = (stats: PointCloudMemberStats): Field[] => [
-  ["point budget", count(stats.controller.pointBudget)],
-  ["drawn points", count(stats.renderer.drawnPoints)],
-  ["drawn tiles", count(stats.renderer.drawnTiles)],
-  ["resident", megabytes(stats.renderer.gpuResidentBytes)],
-  ["decoded", megabytes(stats.controller.decodedBytes)],
-  ["in flight", count(stats.controller.inFlight)],
-];
+const datasetFields = (stats: MemberStats): Field[] =>
+  stats.kind === "tiles3d"
+    ? [
+        ["source", stats.sourceState],
+        [
+          "screen-space error",
+          stats.maximumScreenSpaceErrorPx.toFixed(1) + " px",
+        ],
+        ["selected tiles", count(stats.selectedTiles)],
+        ["drawn tiles", count(stats.renderer.drawnTiles)],
+        ["drawn triangles", count(stats.renderer.drawnTriangles)],
+        ["drawn splats", count(stats.renderer.drawnSplats)],
+        ["GPU resources", megabytes(stats.renderer.residentBytes)],
+        ["operations pending", count(stats.pending)],
+        ["errors", stats.lastError ?? "none"],
+      ]
+    : [
+        ["scene point budget", count(stats.pointBudget)],
+        ["drawn points", count(stats.renderer.drawnPoints)],
+        ["drawn tiles", count(stats.renderer.drawnTileIds.length)],
+        ["point GPU resources", megabytes(stats.residentBytes)],
+        ["operations pending", count(stats.loadPending)],
+      ];
 
 const fieldsHtml = (fields: readonly Field[]): string =>
   `<dl>${fields
@@ -97,27 +85,13 @@ export const renderDiagnostics = (
   memberContainers: Readonly<Record<string, HTMLElement>>,
 ): void => {
   const { coordinator } = input;
-  const memberById = new Map(
-    coordinator.members.map((member) => [member.id, member]),
-  );
-
-  for (const memberContainer of Object.values(memberContainers)) {
+  for (const memberContainer of Object.values(memberContainers))
     memberContainer.replaceChildren();
-  }
   for (const row of input.rows) {
-    const shared = memberById.get(row.id);
-    const share: Field[] = shared
-      ? [
-          ["memory allowance", megabytes(shared.memoryBudgetBytes)],
-          ["work pending", shared.work.work.operations > 0 ? "yes" : "no"],
-        ]
-      : [];
-    const own = isMesh(row.stats)
-      ? meshFields(row.stats)
-      : pointFields(row.stats);
+    const fields = datasetFields(row.stats);
     const memberContainer = memberContainers[row.id];
     if (memberContainer) {
-      memberContainer.innerHTML = `<h3>Streaming</h3>${fieldsHtml([...share, ...own])}`;
+      memberContainer.innerHTML = `<h3>Streaming</h3>${fieldsHtml(fields)}`;
     }
   }
 
@@ -127,31 +101,12 @@ export const renderDiagnostics = (
       ${fieldsHtml([
         ["render work", `${input.frameMs.toFixed(1)} ms`],
         ["camera", coordinator.motion.moving ? "moving" : "settled"],
-        ...(input.gaussian && input.gaussian.residentSplats > 0
-          ? ([
-              ["drawn splats", count(input.gaussian.displayedSplats)],
-              ["splat resources", megabytes(input.gaussian.residentBytes)],
-              [
-                "splat sort",
-                input.gaussian.depthSort === "gpu"
-                  ? "GPU"
-                  : input.gaussian.pendingSort
-                    ? "working"
-                    : `${input.gaussian.sortMs.toFixed(1)} ms`,
-              ],
-            ] as Field[])
-          : []),
         ...(input.basemap
           ? ([
               ["basemap patches", count(input.basemap.drawnPatches)],
               ["basemap GPU", megabytes(input.basemap.residentBytes)],
             ] as Field[])
           : []),
-        ["submission queue", megabytes(coordinator.submissions.queuedBytes)],
-        [
-          "frame admission",
-          megabytes(coordinator.submissions.lastFrameAdmittedBytes),
-        ],
         ["texture format", input.textureFormat],
         ["renderer", input.rendererName],
       ])}

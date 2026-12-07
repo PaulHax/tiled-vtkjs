@@ -71,7 +71,7 @@ const extendTileMeshMapper = (
 ) => {
   Object.assign(
     model,
-    { storage: null, shading: "lit", ambient: 0.2, diffuse: 0.8 },
+    { storage: null, shading: "lit", ambient: 0, diffuse: 1 },
     initialValues,
   );
   vtkMapper.extend(publicAPI, model, initialValues);
@@ -146,7 +146,7 @@ const fragmentShader = `
   if (tileMeshUBO.Shading.z < 0.5 && input.material.y < 0.5) {
     // Head light, diffuse only.
     let n = normalize(input.normalVC);
-    let k = tileMeshUBO.Shading.x + tileMeshUBO.Shading.y * abs(n.z);
+    let k = tileMeshUBO.Shading.x + tileMeshUBO.Shading.y * max(0.0, n.z);
     computedColor = vec4f(computedColor.rgb * k, computedColor.a);
   }
   //VTK::RenderEncoder::Impl

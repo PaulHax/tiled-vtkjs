@@ -144,7 +144,7 @@ afterAll(async () => {
 
 // The page exposes diagnostics and controls; assertions also verify pixels and picking.
 const eventually = (read: () => unknown | Promise<unknown>) =>
-  expect.poll(read, { timeout: 30_000 });
+  expect.poll(read);
 const state = (page: Page): Promise<any> =>
   page.evaluate(() => (window as any).memoryMeasurement.snapshot());
 const call = (page: Page, method: string, ...args: any[]) =>
@@ -188,230 +188,45 @@ const waitDrawn = async (page: Page, count: number) => {
   }).toBe(count);
 };
 
-it("borrows spare capacity across live assets and preserves coverage through budget changes", async () => {
-  const { page, failures } = await open("asset=large&views=2");
+it("keeps the displayed coverage after the cache budget drops below the two live meshes", async () => {
+  const { page, failures } = await open("asset=large&asset=tiny");
   try {
-    await waitDrawn(page, 1);
-    await page.locator("#asset").fill("tiny");
-    await page.locator("#add").click();
     await waitDrawn(page, 2);
-    let s = await state(page);
-    expect(s.stats[0].allocation.memoryBudgetBytes).toBeGreaterThan(3072);
-    expect(s.memory.rendererBytes).toBeLessThanOrEqual(6144);
-    const painted = await colors(page);
-    expect(painted.red).toBeGreaterThan(50);
-    expect(painted.green).toBeGreaterThan(50);
-    const picks = await call(
-      page,
-      "pick",
-      painted.redX / painted.red,
-      painted.redY / painted.red,
-    );
-    expect(picks[0].result.status).toBe("hit");
-
-    await call(page, "setActive", "asset-0", false);
-    await waitDrawn(page, 1);
-    s = await state(page);
-    expect(s.memory.cpuRetainedBytes).toBeGreaterThanOrEqual(4096);
-    expect((await colors(page)).red).toBe(0);
-    await call(page, "setActive", "asset-0", true);
-    await waitDrawn(page, 2);
-    await page.locator("#remove").click();
-    await waitDrawn(page, 1);
     await page.locator("#budget").fill("1024");
-    await page.locator("#apply-budget").click();
-    await eventually(
-      async () => (await state(page)).stats[0].resourceState.status,
-    ).toBe("blocked");
-    expect((await colors(page)).red).toBeGreaterThan(50);
-    await page.locator("#budget").fill("6144");
-    await page.locator("#apply-budget").click();
-    await eventually(
-      async () => (await state(page)).stats[0].resourceState.status,
-    ).toBe("ready");
-    const points = await call(page, "add", "points", 1);
-    await waitDrawn(page, 2);
-    expect((await colors(page, "#viewer-2")).blue).toBeGreaterThan(10);
-    await call(page, "remove", points);
-    await call(page, "remove", "asset-0");
-    await eventually(async () => (await state(page)).memory.owners).toBe(0);
-    expect((await state(page)).memory).toMatchObject({
-      rendererBytes: 0,
-      cpuRetainedBytes: 0,
-      cpuReservedBytes: 0,
-      workReservedBytes: 0,
-    });
-    expect(failures).toEqual([]);
-    expect((await state(page)).errors).toEqual([]);
-  } finally {
-    await page.close();
-  }
-});
-
-it("keeps canceled physical work charged after removal and admits queued work when it settles", async () => {
-  const { page, failures } = await open();
-  try {
-    await call(page, "configure", { maxConcurrentOperations: 1 });
-    const held = await call(page, "add", "delayed-points");
-    await eventually(
-      async () => (await state(page)).memory.workReservedBytes,
-    ).toBeGreaterThan(0);
-    await call(page, "remove", held);
-    expect((await state(page)).memory).toMatchObject({
-      memberCount: 0,
-      owners: 1,
-      activeOperations: 1,
-    });
-    const next = await call(page, "add", "points");
-    await eventually(
-      async () => (await state(page)).memory.queuedOperations,
-    ).toBe(1);
-    await call(page, "releaseDelayed");
-    await waitDrawn(page, 1);
-    expect((await colors(page)).blue).toBeGreaterThan(10);
-    await call(page, "remove", next);
-    await eventually(async () => (await state(page)).memory.owners).toBe(0);
-    expect((await state(page)).memory).toMatchObject({
-      activeOperations: 0,
-      queuedOperations: 0,
-      workReservedBytes: 0,
-    });
+    await page.getByRole("button", { name: "Apply budget" }).click();
+    await expect
+      .poll(async () => {
+        const painted = await colors(page);
+        return painted.red > 50 && painted.green > 50;
+      })
+      .toBe(true);
+    await page.getByRole("button", { name: "Remove last" }).click();
+    await expect
+      .poll(async () => {
+        const painted = await colors(page);
+        return painted.red > 50 && painted.green === 0;
+      })
+      .toBe(true);
     expect(failures).toEqual([]);
   } finally {
     await page.close();
   }
 });
 
-it("finishes competing replacement groups within shared transition headroom", async () => {
-  const { page, failures } = await open("transition=1024");
-  try {
-    await call(page, "add", "replacement");
-    await call(page, "add", "replacement");
-    await eventually(async () =>
-      (await state(page)).stats.map((s: any) => s.renderer.drawnTileIds),
-    ).toEqual([
-      ["root/0", "root/1"],
-      ["root/0", "root/1"],
-    ]);
-    expect((await state(page)).memory.rendererBytes).toBeLessThanOrEqual(
-      6144 + 1024,
-    );
-    expect((await colors(page)).green).toBeGreaterThan(50);
-    await call(page, "remove", "asset-0");
-    await call(page, "remove", "asset-1");
-    await eventually(async () => (await state(page)).memory.owners).toBe(0);
-    expect(failures).toEqual([]);
-  } finally {
-    await page.close();
-  }
-});
-
-it("reports an intrinsic work refusal once and retries after its allowance increases", async () => {
-  const { page, failures } = await open();
-  let contentRequests = 0;
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/memory-fixtures/large/model.gltf")
-      contentRequests += 1;
-  });
-  try {
-    await call(page, "configure", { workBytes: 4096 });
-    await call(page, "add", "large");
-    await eventually(
-      async () => (await state(page)).stats[0].resourceState,
-    ).toMatchObject({ status: "blocked", domain: "work", retryable: false });
-    expect(contentRequests).toBe(1);
-    for (let frame = 0; frame < 3; frame++) {
-      await call(page, "render");
-      await page.evaluate(
-        () => new Promise<void>((done) => requestAnimationFrame(() => done())),
-      );
-    }
-    expect(contentRequests).toBe(1);
-    expect((await state(page)).stats[0].resourceState).toMatchObject({
-      status: "blocked",
-      domain: "work",
-    });
-    expect((await state(page)).errors).toEqual([]);
-    await call(page, "configure", { workBytes: 65536 });
-    await waitDrawn(page, 1);
-    expect((await colors(page)).red).toBeGreaterThan(50);
-    expect(failures).toEqual([]);
-  } finally {
-    await page.close();
-  }
-});
-
-it("reports a lower renderer limit while keeping drawn coverage", async () => {
-  const { page, failures } = await open("cache=0");
-  try {
-    await call(page, "add", "replacement");
-    await eventually(
-      async () => (await state(page)).stats[0].renderer.drawnTileIds,
-    ).toEqual(["root/0", "root/1"]);
-    await call(page, "configure", { totalBytes: 512, transitionBytes: 128 });
-    await eventually(
-      async () => (await state(page)).stats[0].resourceState,
-    ).toMatchObject({
-      status: "blocked",
-      domain: "renderer",
-      reason: "configured-limit",
-    });
-    await eventually(
-      async () =>
-        (await state(page)).coordinator.members[0].work.work.operations,
-    ).toBe(0);
-    expect((await colors(page)).green).toBeGreaterThan(50);
-    expect((await state(page)).memory.rendererBytes).toBeGreaterThan(512);
-    await call(page, "configure", { totalBytes: 6144, transitionBytes: 1536 });
-    await eventually(
-      async () => (await state(page)).stats[0].resourceState.status,
-    ).toBe("ready");
-    expect((await colors(page)).green).toBeGreaterThan(50);
-    expect(failures).toEqual([]);
-    expect((await state(page)).errors).toEqual([]);
-  } finally {
-    await page.close();
-  }
-});
-
-it("distinguishes allocation failure from policy refusal and releases failed renderer reservations", async () => {
-  const { page, failures } = await open("asset=allocation-failure");
-  try {
-    await eventually(
-      async () => (await state(page)).stats[0].resourceState,
-    ).toMatchObject({ status: "error", errorName: "RangeError" });
-    expect((await state(page)).memory).toMatchObject({
-      rendererBytes: 0,
-      cpuReservedBytes: 1024,
-      workReservedBytes: 0,
-    });
-    expect((await colors(page)).red).toBe(0);
-    expect((await state(page)).errors[0]).toContain("allocation failed");
-    await call(page, "remove", "asset-0");
-    await eventually(async () => (await state(page)).memory.owners).toBe(0);
-    expect(failures).toEqual([]);
-  } finally {
-    await page.close();
-  }
-});
-
-it("draws retained content after a device reset and releases it on removal", async () => {
+it("redraws retained content after WebGPU recreation and clears it on removal", async () => {
   const { page, failures } = await open("asset=large");
   try {
     await waitDrawn(page, 1);
-    const before = await state(page);
+    const before = (await state(page)).paints;
     await call(page, "resetDevice");
-    await eventually(async () => (await state(page)).paints).toBeGreaterThan(
-      before.paints,
-    );
-    expect((await state(page)).memory.cpuRetainedBytes).toBe(
-      before.memory.cpuRetainedBytes,
-    );
-    expect((await colors(page)).red).toBeGreaterThan(50);
+    await expect
+      .poll(
+        async () =>
+          (await state(page)).paints > before && (await colors(page)).red > 50,
+      )
+      .toBe(true);
     await call(page, "remove", "asset-0");
-    await eventually(async () => (await state(page)).memory.owners).toBe(0);
-    expect((await state(page)).memory.cpuRetainedBytes).toBe(0);
-    expect((await state(page)).errors).toEqual([]);
+    await expect.poll(async () => (await colors(page)).red).toBe(0);
     expect(failures).toEqual([]);
   } finally {
     await page.close();

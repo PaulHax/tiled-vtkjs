@@ -44,7 +44,6 @@ const scene = await createStreamingScene({
 const { host, navigation } = scene;
 const workers = new DecodeWorkerPool({
   workerUrl: new URL("./tiles3dDecodeWorker.classic.js", location.href),
-  admission: host.memory.admission,
 });
 
 const pageReadyFrames = new Map<string, number>();

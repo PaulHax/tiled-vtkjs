@@ -4,8 +4,9 @@ import vtkPolyData from "@kitware/vtk.js/Common/DataModel/PolyData";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
-import { createMemoryPool, type MemberPickResult } from "tiled-vtkjs/core";
-import type { TileContentAdapterFactory } from "tiled-vtkjs/tiles3d/vtk";
+import type { MemberPickResult } from "tiled-vtkjs/core";
+import { addPagedTileset } from "../../../src/tiles3d/webgpu/tilesetPages";
+import { addPagedPointCloud } from "../../../src/points/webgpu/pointScene";
 import {
   WGS84_A,
   cameraRight,
@@ -27,7 +28,6 @@ import {
   decodeGeoidGrid,
   mercatorYToLatitude,
   tessellatePatch,
-  tileChildren,
   tileContaining,
   tileRectangle,
   type RasterSource,
@@ -69,8 +69,6 @@ const assets = decodeAssets({
 });
 const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
-const sharedMemory = scenario === "shared-memory";
-const coverageTransition = scenario === "coverage-transition";
 const streamedSurface = scenario === "streamed-surface";
 const showGlobeAssets = scenario === "globe-assets";
 const showSite = scenario === "site" || showGlobeAssets;
@@ -185,14 +183,6 @@ const geoid = geoidUrl
       throw error;
     })
   : undefined;
-const memory = createMemoryPool(
-  sharedMemory || coverageTransition
-    ? {
-        totalBytes: 160_000,
-        transitionBytes: params.get("transition") === "1" ? 160_000 : 0,
-      }
-    : {},
-);
 const host = createSceneHost({
   deviceProfile: {
     cacheBytes: 1.5e9,
@@ -200,12 +190,7 @@ const host = createSceneHost({
     maxPixelRatio: 2,
   },
   container,
-  memory,
   translucency: showSourceOver || showSplats ? "source-over" : undefined,
-  // One geometry upload per frame leaves intermediate frames to inspect.
-  maxUploadBytesPerFrame:
-    Number(params.get("uploadSlice")) ||
-    (coverageTransition ? 30_000 : undefined),
   scheduleRender: schedulePaint,
 });
 const surfaceLayerOptions = {
@@ -213,17 +198,15 @@ const surfaceLayerOptions = {
   renderer: host.renderer,
   device: host.device,
   segments: SEGMENTS,
-  capacity: coverageTransition
-    ? Number(params.get("slots") ?? 5)
-    : earthImagery
-      ? 256
-      : scenario === "budget" || sharedMemory
-        ? 4
-        : streamedSurface || showRaster
-          ? 5
-          : showTerrain
-            ? 16
-            : 1024,
+  capacity: earthImagery
+    ? 256
+    : scenario === "budget"
+      ? 4
+      : streamedSurface || showRaster
+        ? 5
+        : showTerrain
+          ? 16
+          : 1024,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
   rasterLayers: showRaster
     ? rasterSources.map(({ tileSize, maximumTiles }) => ({
@@ -236,10 +219,6 @@ const surfaceLayerOptions = {
     : undefined,
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
-const secondLayer = sharedMemory
-  ? createSurfaceLayer(surfaceLayerOptions)
-  : undefined;
-
 const hashNumber = (name: string, fallback: number) => {
   const value = Number(
     new URLSearchParams(window.location.hash.slice(1)).get(name),
@@ -435,13 +414,7 @@ const calibratedScene = (): SceneCamera => {
   return camera;
 };
 
-if (
-  coverageTransition ||
-  streamedSurface ||
-  showNavigation ||
-  showRaster ||
-  showTerrain
-) {
+if (streamedSurface || showNavigation || showRaster || showTerrain) {
   container.addEventListener("click", (event) => {
     const hit = document.querySelector<HTMLOutputElement>("#hit")!;
     const bounds = container.getBoundingClientRect();
@@ -511,19 +484,9 @@ if (meshFootprint) {
 const { mesh, splats } =
   showMesh || showSplats
     ? await (async () => {
-        const [
-          {
-            createWebGpuTiles3dMember,
-            createGaussianContentAdapterFactory,
-            createGaussianSortWorkerBackend,
-          },
-          { createEcefToEnuTransform },
-        ] = await Promise.all([
-          import("tiled-vtkjs/tiles3d/vtk"),
-          import("tiled-vtkjs/tiles3d"),
-        ]);
+        const { createEcefToEnuTransform } =
+          await import("tiled-vtkjs/tiles3d");
         const workers = new DecodeWorkerPool({
-          admission: host.memory.admission,
           workerUrl: assets.tilesetWorker,
         });
         const tilesetToScene = createEcefToEnuTransform(
@@ -531,15 +494,12 @@ const { mesh, splats } =
           (frame.origin.latitude * 180) / Math.PI,
           frame.origin.height,
         );
-        const registrations: ReturnType<typeof host.addActorMember>[] = [];
-        const register = (
-          id: string,
-          endpoint: string,
-          adapter?: TileContentAdapterFactory,
-        ) => {
-          const member = createWebGpuTiles3dMember(
-            host.memberContext(),
+        const registrations: { release(): void }[] = [];
+        const register = (id: string, endpoint: string) => {
+          const member = addPagedTileset(
+            host,
             {
+              id,
               endpoint: new URL(endpoint, window.location.href).href,
               revision: "scene",
               maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
@@ -548,9 +508,8 @@ const { mesh, splats } =
               onError: reportError,
             },
             workers,
-            adapter,
           );
-          registrations.push(host.addActorMember(member, { id }));
+          registrations.push(member);
           return member;
         };
 
@@ -579,21 +538,6 @@ const { mesh, splats } =
                 (showGlobeAssets
                   ? new URL("splats", sampleAssets).href
                   : "/splat-fixture"),
-              createGaussianContentAdapterFactory({
-                getWebGpuDevice: host.webGpuDevice,
-                gpuDepthSort: params.get("depthSort") === "gpu",
-                createSortBackend: (onIdleFailure) =>
-                  createGaussianSortWorkerBackend(
-                    new Worker(
-                      new URL(
-                        "../../../src/tiles3d/gaussianSort.worker.ts",
-                        import.meta.url,
-                      ),
-                      { type: "module" },
-                    ),
-                    onIdleFailure,
-                  ),
-              }),
             )
           : undefined;
         return { mesh, splats };
@@ -601,13 +545,8 @@ const { mesh, splats } =
     : {};
 const pointCloud = showPoints
   ? await (async () => {
-      const [
-        { createPointCloudMember },
-        { createCopcWorkerTileSource, createHttpTileSource },
-      ] = await Promise.all([
-        import("tiled-vtkjs/points/vtk"),
-        import("tiled-vtkjs/points"),
-      ]);
+      const { createCopcWorkerTileSource, createHttpTileSource } =
+        await import("tiled-vtkjs/points");
       const origin: Vec3 = [6378137, -2000000, 1000000];
       const isHttp = showSite || params.get("format") === "pct1";
       const source = isHttp
@@ -630,7 +569,6 @@ const pointCloud = showPoints
               "/fixtures/multipage.copc.laz",
               window.location.href,
             ).href,
-            admission: host.memory.admission,
             createWorker: () =>
               new Worker(new URL("../copc.worker.ts", import.meta.url), {
                 type: "module",
@@ -644,21 +582,6 @@ const pointCloud = showPoints
       const cy = (bounds.min[1] + bounds.max[1]) / 2;
       const cz = (bounds.min[2] + bounds.max[2]) / 2;
       const scale = showGlobeAssets ? 1 : 0.25;
-      const member = createPointCloudMember(host.memberContext(), {
-        source,
-        presentation: showGlobeAssets
-          ? {
-              mode: "auto",
-              userScale: 1,
-              minDiameterCssPx: 0.25,
-              maxDiameterCssPx: PCT1_DIAMETER_CSS_PX,
-            }
-          : { mode: "fixed", diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4 },
-
-        refinementCutoffPx: 0,
-        selectionDelayMs: 0,
-        onError: reportError,
-      });
       const placement = [
         -scale,
         0,
@@ -677,16 +600,23 @@ const pointCloud = showPoints
         (showGlobeAssets ? 20 : 15) - cz * scale,
         1,
       ];
-      member.setModelMatrix(placement);
-      const registration = host.addActorMember(member, { id: "points" });
-      window.addEventListener(
-        "pagehide",
-        () => {
-          registration.release();
-          source.dispose?.();
-        },
-        { once: true },
-      );
+      const member = addPagedPointCloud(host, {
+        id: "points",
+        source,
+        placement: placement as import("../../../src/core/mat4").Mat16,
+        errorTarget: 0.001,
+        presentation: showGlobeAssets
+          ? {
+              mode: "auto",
+              userScale: 1,
+              minDiameterCssPx: 0.25,
+              maxDiameterCssPx: PCT1_DIAMETER_CSS_PX,
+            }
+          : { mode: "fixed", diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4 },
+
+        onError: reportError,
+      });
+      window.addEventListener("pagehide", member.release, { once: true });
       return member;
     })().catch((error) => {
       reportError(error);
@@ -1123,22 +1053,6 @@ if (surface && showRaster && params.get("sources") === "1") {
     if (source) surface.setRasterSource(0, source);
   });
 }
-if (secondLayer) host.addLayer(secondLayer);
-
-const cache = new Map<string, SurfacePatch>();
-const patchFor = (tile: TileId) => {
-  const key = tileKey(tile);
-  let patch = cache.get(key);
-  if (!patch)
-    cache.set(
-      key,
-      (patch = tessellatePatch(frame, tile, {
-        segments: SEGMENTS,
-        dataError: fixtureDataError,
-      })),
-    );
-  return patch;
-};
 
 type Prepared = {
   camera: SceneCamera;
@@ -1161,34 +1075,6 @@ const prepare = (): Prepared => {
     (terrainNavigation ? navigation?.camera() : terrainCamera);
   if (fixtureCamera)
     return { camera: fixtureCamera, entries: mixedTerrainEntries, report: {} };
-  if (coverageTransition) {
-    const root = { z: 0, x: 0, y: 0 };
-    const refined = hashNumber("refined", 0) === 1;
-    return {
-      camera: calibratedGlobe(),
-      entries: (refined ? tileChildren(root) : [root]).map((tile) => ({
-        ...split(tileKey(tile), patchFor(tile)),
-        colorA: refined ? BLUE : RED,
-        colorB: refined ? BLUE : RED,
-      })),
-      report: {},
-    };
-  }
-  if (secondLayer) {
-    const { frame, tile, patch, camera } = precisionScene(19, 0);
-    const higher = tessellatePatch(frame, tile, {
-      segments: SEGMENTS,
-      height: () => 0.005,
-    });
-    if (hashNumber("remove", 0) === 1) host.removeLayer(secondLayer);
-    else secondLayer.setEntries([{ ...split("higher", higher), colorA: BLUE }]);
-    const handOver = hashNumber("secondary", 0) === 1;
-    return {
-      camera,
-      entries: handOver ? [] : [{ ...split("lower", patch), colorB: RED }],
-      report: {},
-    };
-  }
   if (scenario === "calibrated") {
     return { camera: calibratedScene(), entries: [], report: {} };
   }
@@ -1257,7 +1143,10 @@ loop = createFrameLoop({
       hash,
       value: { camera, report },
     } = pending;
-    if (result.uploadsPending && !earthImagery && !coverageTransition) return;
+    document.body.dataset.cameraAnimating = String(
+      navigation?.animating() ?? false,
+    );
+    if (result.uploadsPending && !earthImagery) return;
     const selection = surface?.drawSet();
     if (
       surface &&
@@ -1337,11 +1226,11 @@ loop = createFrameLoop({
           ["points", "Point cloud", pointCloud],
           ["splats", "Gaussian splats", splats],
         ] as const;
-        const totals = host.memory.stats();
+        const cache = host.resources.cache;
         document.querySelector<HTMLOutputElement>(
           "#globe-memory-summary",
         )!.value =
-          `Renderer memory ${((totals.rendererBytes + result.residentBytes) / 1048576).toFixed(1)} MB · Budget ${(totals.totalBytes / 1048576).toFixed(1)} MB`;
+          `Renderer memory ${(result.residentBytes / 1048576).toFixed(1)} MB · Budget ${(cache.maxBytes / 1048576).toFixed(1)} MB`;
         renderDiagnostics(
           details,
           {

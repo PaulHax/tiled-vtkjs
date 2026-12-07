@@ -82,18 +82,20 @@ export const createMeshPageLayer = (options: Options) => {
   const row = (
     tile: MeshTilePages,
     range: TileMeshRange,
-    { material }: MeshPagePrimitive,
+    { material, vertexColors }: MeshPagePrimitive,
     fade: number,
   ) => {
     const { raw, baseColorFactor } = material;
     storage!.row(range, {
       origin: tile.origin,
-      rgba: [
-        baseColorFactor[0],
-        baseColorFactor[1],
-        baseColorFactor[2],
-        raw.alphaMode === "OPAQUE" ? 1 : baseColorFactor[3],
-      ],
+      rgba: vertexColors
+        ? [1, 1, 1, 1]
+        : [
+            baseColorFactor[0],
+            baseColorFactor[1],
+            baseColorFactor[2],
+            raw.alphaMode === "OPAQUE" ? 1 : baseColorFactor[3],
+          ],
       fade,
       image: range.image,
       alphaCutoff: raw.alphaMode === "MASK" ? raw.alphaCutoff : -1,

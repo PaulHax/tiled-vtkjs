@@ -1,7 +1,5 @@
 // Builds the tiled-vtkjs explorer of a worktree with the benchmark probe.
-// usage: node build-native.mjs <worktree> <outDir> [R]
-//   R: the Gaussian adapter re-reserves a stale speculative arena reservation
-//      instead of refusing every unsubmitted tile (evidence/exp3-stuck).
+// usage: node build-native.mjs <worktree> <outDir>
 //
 // The probe is read-only apart from two hooks the peer benchmark needs:
 //  - globalThis.__probe (map, host, datasets, ...), as in route/build-variant.mjs
@@ -13,7 +11,7 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const [worktree, outDirArg, patches = ""] = process.argv.slice(2);
+const [worktree, outDirArg] = process.argv.slice(2);
 if (!worktree || !outDirArg)
   throw new Error("usage: build-native.mjs <worktree> <outDir>");
 const root = resolve(worktree);
@@ -39,7 +37,7 @@ const plugin = {
         next,
         "  void initial().catch(",
         `  globalThis.__probe = {
-    map, host, viewHost, renderer, memory, gaussian,
+    map: viewHost, host, viewHost, renderer: host.renderer,
     datasets: () => datasets,
     loading: () => loading,
     error: () => sceneError,
@@ -62,28 +60,6 @@ const plugin = {
         "bench-export",
       );
       next = replace(next, '"https://', '"/p/https/', "proxy-sources");
-    }
-    if (
-      patches.includes("R") &&
-      id.endsWith("/src/tiles3d/gaussianAdapter.ts")
-    ) {
-      next = replace(
-        next,
-        `        if (
-          arenaMemory &&
-          arenaMemory !== displayedMemory &&
-          arenaMemory !== realizedMemory
-        ) {
-          throw`,
-        `        if (
-          false &&
-          arenaMemory &&
-          arenaMemory !== displayedMemory &&
-          arenaMemory !== realizedMemory
-        ) {
-          throw`,
-        "R:no-stale-arena-refusal",
-      );
     }
     return next === source ? undefined : next;
   },

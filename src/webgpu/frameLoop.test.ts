@@ -7,7 +7,7 @@ const report = (uploadsPending = false): FrameReport => ({
   frame: 0,
   uploadsPending,
   residentBytes: 0,
-  managedUploadBytes: 0,
+  uploadJobs: 0,
   cpuPrepareMs: 0,
   cpuSubmitMs: 0,
   surfaceLayerMs: 0,

@@ -1,105 +1,26 @@
-import "@kitware/vtk.js/Rendering/WebGPU/Profiles/Geometry";
-import "@kitware/vtk.js/Rendering/WebGPU/RenderWindow";
-import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
-import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
-import vtkConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
-import vtkForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
-import vtkSourceOver from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
 import {
-  createMemoryPool,
-  createStreamedSceneCoordinator,
-} from "__PACKAGE__/core";
-import { createPointCloudMember } from "__PACKAGE__/points/vtk";
-import { DecodeWorkerPool } from "__PACKAGE__/tiles3d";
-import {
-  createGaussianContentAdapterFactory,
-  createTiles3dMember,
-} from "__PACKAGE__/tiles3d/vtk";
+  copcPointCloud,
+  createStreamingScene,
+  sceneFrameAt,
+  tileset3d,
+} from "__PACKAGE__/scene";
+import { lookAt } from "__PACKAGE__/webgpu";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-const size = 128;
 const errors = [];
-async function openView(container, sourceOver = false) {
-  const window = vtkRenderWindow.newInstance();
-  const renderer = vtkRenderer.newInstance({ background: [0, 0, 0] });
-  window.addRenderer(renderer);
-  const gpuView = window.newAPISpecificView("WebGPU");
-  const configuration = vtkConfiguration.newInstance();
-  if (!(await configuration.initialize())) throw new Error("WebGPU required");
-  gpuView.setWebGPUConfiguration(configuration);
-  const translucent = sourceOver ? vtkSourceOver.newInstance() : null;
-  const forward = translucent
-    ? vtkForwardPass.newInstance({ translucentPass: translucent })
-    : null;
-  if (forward) gpuView.setRenderPasses([forward]);
-  gpuView.setContainer(container);
-  gpuView.setSize(size, size);
-  window.addView(gpuView);
-  const camera = renderer.getActiveCamera();
-  camera.setParallelProjection(true);
-  camera.setPosition(0, 0, 2);
-  camera.setFocalPoint(0, 0, 0);
-  camera.setViewUp(0, 1, 0);
-  camera.setParallelScale(1);
-  camera.setClippingRange(0.01, 10);
-  await new Promise((resolve) => {
-    const subscription = gpuView.onInitialized(() => {
-      subscription.unsubscribe();
-      resolve();
-    });
-    gpuView.initialize();
-  });
-  window.render();
-  return {
-    renderer,
-    camera,
-    window,
-    gpuView,
-    async pixels() {
-      const { colorValues, width } = await gpuView.getPixelsAsync();
-      return (x, y) => [
-        ...colorValues.subarray((y * width + x) * 4, (y * width + x) * 4 + 4),
-      ];
-    },
-    dispose() {
-      gpuView.setContainer(null);
-      window.removeView(gpuView);
-      gpuView.delete();
-      forward?.delete();
-      translucent?.delete();
-      window.delete();
-      configuration.finalize();
-      configuration.delete();
-    },
-  };
-}
-
-const main = await openView(document.querySelector("#view"));
-const { renderer, camera, window: renderWindow } = main;
-const rendererName =
-  main.gpuView.getDevice().getHandle().adapterInfo?.description ?? "WebGPU";
-const matrix = camera.getCompositeProjectionMatrix(1, -1, 1);
-const view = {
-  projection: "orthographic",
-  viewProj: Array.from(
-    { length: 16 },
-    (_, i) => matrix[(i % 4) * 4 + Math.floor(i / 4)],
-  ),
-  position: [0, 0, 2],
-  parallelScale: 1,
-  viewportWidthCssPx: size,
-  viewportHeightCssPx: size,
-};
-const memory = createMemoryPool({ totalBytes: 16_384 });
-let renderRequested = false;
-const coordinator = createStreamedSceneCoordinator({
-  memory,
-  scheduleRender() {
-    renderRequested = true;
-  },
+const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], {
+  viewportCssPx: [128, 128],
+  verticalFov: 2 * Math.atan(0.5),
 });
-const pointContext = coordinator.context(renderer);
-const meshContext = coordinator.context(renderer);
+const scene = await createStreamingScene({
+  container: document.querySelector("#view"),
+  frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
+  initialCamera: camera,
+  background: [0, 0, 0],
+  memory: { cacheBytes: 32 * 1024 * 1024 },
+  onError: (error) => errors.push(String(error)),
+});
+
 const source = {
   metadata: () => ({ pointCount: 1 }),
   nodes: async () => [
@@ -118,13 +39,6 @@ const source = {
     pointCount: 1,
   }),
 };
-const point = createPointCloudMember(pointContext, {
-  source,
-  pointBudget: 1,
-  selectionDelayMs: 0,
-  presentation: { mode: "fixed", diameterCssPx: 9 },
-});
-const pointRegistration = coordinator.register(point, { id: "points" });
 
 // Author the glTF Y-up coordinates so its decoded surface lies in scene XY.
 const glb = (x0, x1, color) => {
@@ -229,14 +143,13 @@ const tile = (uri, geometricError, children = []) => ({
   children,
 });
 const requests = [];
-const childResponses = [];
-const workers = new DecodeWorkerPool({ size: 1 });
+const requestedChildren = new Set();
+const childGate = Promise.withResolvers();
 const meshConfig = {
-  endpoint: `${location.origin}/tiles`,
+  url: `${location.origin}/tiles`,
   revision: "packed-fixture",
   tilesetToScene: identity,
   maximumScreenSpaceErrorPx: 1_000_000,
-  concurrency: 3,
   fetchTileset: async () => ({
     ok: true,
     status: 200,
@@ -247,11 +160,14 @@ const meshConfig = {
       root: tile("root.glb", 8, [tile("left.glb", 0), tile("right.glb", 0)]),
     }),
   }),
-  fetchContent: async (url) => {
+  fetchContent: async (url, { signal }) => {
     const file = new URL(url).pathname.split("/").at(-1);
     requests.push(file);
-    if (file !== "root.glb")
-      await new Promise((resolve) => childResponses.push(resolve));
+    if (file !== "root.glb") {
+      requestedChildren.add(file);
+      await childGate.promise;
+      signal.throwIfAborted();
+    }
     return {
       ok: true,
       status: 200,
@@ -261,308 +177,99 @@ const meshConfig = {
   },
   onError: (error) => errors.push(String(error)),
 };
-const mesh = createTiles3dMember(meshContext, meshConfig, {
-  workers,
-  textureCapabilities: { capabilityKey: "packed-rgba", compressedFormats: [] },
-});
-const meshRegistration = coordinator.register(mesh, { id: "tiles" });
-pointRegistration.setCamera(view);
-meshRegistration.setCamera(view);
-let frame = 0;
-let blockerRuns = 0;
-const paint = () => {
-  renderRequested = false;
-  coordinator.prepareFrame(++frame);
-  renderWindow.render();
-};
+
+const cloud = scene.add(
+  copcPointCloud({
+    source,
+    presentation: { mode: "fixed", diameterCssPx: 7 },
+  }),
+);
+const tiles = scene.add(tileset3d(meshConfig));
+const [point, mesh] = await Promise.all([cloud.ready, tiles.ready]);
+
+const until = (predicate) =>
+  new Promise((resolve) => {
+    if (predicate()) {
+      resolve();
+      return;
+    }
+    const stop = scene.onFrame(() => {
+      if (!predicate() && !errors.length) return;
+      stop();
+      resolve();
+    });
+    scene.invalidate();
+  });
+const repaint = () =>
+  new Promise((resolve) => {
+    const stop = scene.onFrame(() => {
+      stop();
+      resolve();
+    });
+    scene.invalidate();
+  });
 const snapshot = async () => {
-  const pixel = await main.pixels();
+  const image = await scene.host.readColorPixels();
+  const pixel = (x) => {
+    const i = (64 * image.width + x) * 4;
+    return Array.from(image.data.subarray(i, i + 4));
+  };
   return {
-    point: point.stats(),
+    pixels: { point: pixel(22), mesh: pixel(92) },
+    picks: {
+      point: point.pick(camera, 22, 64),
+      mesh: mesh.pick(camera, 92, 64),
+    },
     mesh: mesh.stats(),
-    coordinator: coordinator.stats(),
-    memory: memory.stats(),
-    actors: renderer.getActors().length,
-    pixels: { point: pixel(24, 64), mesh: pixel(92, 64) },
-    picks: { point: point.pick(view, 24, 64), mesh: mesh.pick(view, 92, 64) },
-    requests: [...requests],
-    blockerRuns,
-    sharedScheduler: pointContext.submissions === meshContext.submissions,
-    renderRequested,
-    rendererName,
     errors: [...errors],
   };
 };
-const until = async (predicate, paints = true) => {
-  while (true) {
-    if (paints) paint();
-    if (errors.length) throw new Error(errors.join("\n"));
-    if (predicate()) return snapshot();
-    await new Promise(requestAnimationFrame);
-  }
-};
-window.packedScene = {
-  snapshot,
-  root: () =>
-    until(
-      () =>
-        point.stats().renderer.drawnPoints === 1 &&
-        mesh.stats().renderer.drawnTileIds.join() === "root",
-    ),
-  requestRefinement: async () => {
-    meshRegistration.setConfig({ ...meshConfig, maximumScreenSpaceErrorPx: 4 });
-    return until(() => childResponses.length === 2);
-  },
-  releaseChildren: async () => {
-    meshContext.submissions.enqueue({
-      bytes: meshContext.submissions.stats().maxBytesPerFrame,
-      run: () => blockerRuns++,
-    });
-    childResponses.splice(0).forEach((resolve) => resolve());
-    return until(() => meshContext.submissions.stats().queuedJobs >= 3, false);
-  },
-  paint: () => {
-    paint();
-    return snapshot();
-  },
-  refined: () =>
-    until(() => mesh.stats().renderer.drawnTileIds.join() === "root/0,root/1"),
-  releasePoint: () => {
-    pointRegistration.release();
-    paint();
-    return snapshot();
-  },
-  dispose: async () => {
-    coordinator.dispose();
-    workers.dispose();
-    paint();
-    const result = await snapshot();
-    main.dispose();
-    return result;
-  },
-  sharedTiles: async () => {
-    const memory = createMemoryPool({ totalBytes: 16_384 });
-    const pool = new DecodeWorkerPool({ size: 1, admission: memory.admission });
-    const coordinator = createStreamedSceneCoordinator({
-      memory,
-      scheduleRender() {},
-    });
-    const opens = [];
-    let contentReads = 0;
-    const sourceConfig = {
-      ...meshConfig,
-      revision: "packed-shared",
-      fetchContent: async () => {
-        contentReads += 1;
-        return new Response(files["root.glb"].slice(0));
-      },
-      contentSourceIdentity: {},
-    };
-    const services = {
-      workers: pool,
-      textureCapabilities: {
-        capabilityKey: "packed-rgba",
-        compressedFormats: [],
-      },
-    };
-    const open = async (id, x) => {
-      const pane = document.createElement("div");
-      Object.assign(pane.style, {
-        width: "128px",
-        height: "128px",
-        position: "absolute",
-        inset: 0,
-      });
-      document.body.append(pane);
-      const surface = await openView(pane);
-      const { renderer, window: renderWindow } = surface;
-      const member = createTiles3dMember(
-        coordinator.context(renderer),
-        sourceConfig,
-        services,
+Object.assign(globalThis, {
+  packedScene: {
+    snapshot,
+    status: () => ({
+      mesh: mesh.stats(),
+      point: point.stats(),
+      requests: [...requests],
+      requestedChildren: [...requestedChildren],
+      cacheBytes: scene.host.resources.cache.bytes,
+      cacheSaturated: scene.host.resources.saturated(),
+      errors,
+    }),
+    async root() {
+      await until(
+        () =>
+          point.stats().renderer.drawnPoints > 0 &&
+          mesh.stats().renderer.drawnTiles === 1,
       );
-      const registration = coordinator.register(member, { id });
-      const model = [...identity];
-      model[12] = x;
-      registration.setModelMatrix(model);
-      registration.setCamera(view);
-      const read = async (x) => {
-        renderWindow.render();
-        return (await surface.pixels())(x, size / 2);
-      };
-      opens.push(() => {
-        surface.dispose();
-        pane.remove();
-      });
-      return { member, registration, read };
-    };
-    try {
-      const left = await open("left", 0);
-      const right = await open("right", -0.875);
-      let frameSerial = 0;
-      while (
-        left.member.pick(view, 92, 64)?.status !== "hit" ||
-        right.member.pick(view, 36, 64)?.status !== "hit"
-      ) {
-        if (errors.length) throw new Error(errors.join("\n"));
-        coordinator.prepareFrame(++frameSerial);
-        await new Promise(requestAnimationFrame);
-      }
-      const rendered = [
-        await left.read(92),
-        await left.read(36),
-        await right.read(92),
-        await right.read(36),
-      ];
-      left.registration.release();
-      const survivingPixel = await right.read(36);
-      right.registration.release();
-      return {
-        contentReads,
-        completedDecodes: pool.stats().completedJobs,
-        rendered,
-        survivingPixel,
-        memory: memory.stats(),
-      };
-    } finally {
-      coordinator.dispose();
-      pool.dispose();
-      opens.forEach((close) => close());
-    }
+      return snapshot();
+    },
+    async requestRefinement() {
+      mesh.setScreenSpaceErrorPx(1);
+      await until(() => requestedChildren.size === 2);
+      return snapshot();
+    },
+    async refined() {
+      childGate.resolve();
+      await until(
+        () =>
+          mesh.stats().renderer.drawnTileIds.length === 2 &&
+          !mesh.stats().renderer.drawnTileIds.includes("root"),
+      );
+      return snapshot();
+    },
+    async releasePoint() {
+      cloud.release();
+      await repaint();
+      return snapshot();
+    },
+    async dispose() {
+      tiles.release();
+      await repaint();
+      const result = await snapshot();
+      scene.dispose();
+      return result;
+    },
   },
-  gaussian: async () => {
-    const surface = await openView(document.querySelector("#view"), true);
-    const { renderer, camera, window: renderWindow, gpuView } = surface;
-    let preparationFrame = null;
-    const coordinator = createStreamedSceneCoordinator({
-      memory: createMemoryPool(),
-      scheduleRender() {
-        if (preparationFrame !== null) return;
-        preparationFrame = requestAnimationFrame(() => {
-          preparationFrame = null;
-          submissions.prepareFrame();
-        });
-      },
-      maxUploadBytesPerFrame: 1_000_000,
-    });
-    const { submissions } = coordinator;
-    const factory = createGaussianContentAdapterFactory({
-      getWebGpuDevice: () => gpuView.getDevice(),
-      maximumVisibleSplats: 16,
-      resourceBudgetBytes: 16 * 1024 * 1024,
-    });
-    const owner = () =>
-      factory({
-        renderer,
-        submissions,
-        scheduleRender() {},
-        onError(error) {
-          errors.push(String(error));
-        },
-      });
-    const far = owner();
-    const near = owner();
-    const gaussian = (positions, color) => ({
-      kind: "gaussian",
-      positions: new Float32Array(positions),
-      rotations: new Float32Array(
-        Array.from({ length: positions.length / 3 }, () => [0, 0, 0, 1]).flat(),
-      ),
-      scales: new Float32Array(positions.map(() => 0.16)),
-      opacities: new Float32Array(positions.length / 3).fill(0.5),
-      sphericalHarmonics: new Float32Array(
-        Array.from({ length: positions.length / 3 }, () =>
-          color.map((channel) => (channel - 0.5) / 0.28209479177387814),
-        ).flat(),
-      ),
-      harmonicDegree: 0,
-      profile: {
-        kernel: "ellipse",
-        colorSpace: "srgb_rec709_display",
-        projection: "perspective",
-        sortingMethod: "cameraDistance",
-      },
-      modelToScene: new Float64Array(identity),
-    });
-    const content = (primitives) => ({
-      origin: [0, 0, 0],
-      primitives,
-      byteEstimate: { geometry: 1024, textures: 0 },
-    });
-    const outcomes = [
-      far.submitTile(
-        "far",
-        content([
-          gaussian([-0.45, 0, -0.2, 0.45, 0, -0.2], [1, 0, 0]),
-          {
-            kind: "mesh",
-            positions: new Float32Array([
-              0.1, -0.5, 0, 0.8, -0.5, 0, 0.8, 0.5, 0, 0.1, 0.5, 0,
-            ]),
-            indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
-            material: {
-              baseColorFactor: [0, 1, 0, 1],
-              raw: {
-                version: 1,
-                kind: "gltf-material",
-                alphaMode: "OPAQUE",
-                doubleSided: true,
-                unlit: true,
-                metallicFactor: 0,
-                roughnessFactor: 1,
-                emissiveFactor: [0, 0, 0],
-              },
-            },
-          },
-        ]),
-      ),
-      near.submitTile("near", content([gaussian([-0.45, 0, 0.2], [0, 0, 1])])),
-    ];
-    if (outcomes.some((outcome) => outcome !== "queued"))
-      throw new Error(`packed Gaussian submission failed: ${outcomes}`);
-    far.setCamera(view);
-    near.setCamera(view);
-    submissions.prepareFrame();
-    await factory.whenIdle(renderer);
-    far.setDrawnTiles(["far"]);
-    near.setDrawnTiles(["near"]);
-    await factory.whenIdle(renderer);
-    if (errors.length) throw new Error(errors.join("\n"));
-    renderWindow.render();
-    const pixel = await surface.pixels();
-    const ready = factory.stats(renderer);
-    const pixels = { sorted: pixel(35, 64), occluded: pixel(93, 64) };
-    camera.setPosition(0, 0, -2);
-    const reversedMatrix = camera.getCompositeProjectionMatrix(1, -1, 1);
-    const reversedView = {
-      ...view,
-      position: [0, 0, -2],
-      viewProj: Array.from(
-        { length: 16 },
-        (_, i) => reversedMatrix[(i % 4) * 4 + Math.floor(i / 4)],
-      ),
-    };
-    far.setCamera(reversedView);
-    near.setCamera(reversedView);
-    await factory.whenIdle(renderer);
-    renderWindow.render();
-    const reversed = {
-      stats: factory.stats(renderer),
-      pixel: (await surface.pixels())(93, 64),
-    };
-    far.dispose();
-    near.dispose();
-    coordinator.dispose();
-    if (preparationFrame !== null) cancelAnimationFrame(preparationFrame);
-    renderWindow.render();
-    const disposed = {
-      actors: renderer.getActors().length,
-      stats: factory.stats(renderer),
-      queuedJobs: submissions.stats().queuedJobs,
-      pixel: (await surface.pixels())(35, 64),
-    };
-    surface.dispose();
-    return { ready, pixels, reversed, disposed };
-  },
-};
+});
 document.documentElement.dataset.ready = "true";

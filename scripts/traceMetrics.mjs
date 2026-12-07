@@ -109,7 +109,7 @@ export const detailOf = (frame) => {
   let residentBytes = 0;
   let worstSse = null;
   for (const member of membersOf(frame)) {
-    if (member.kind === "pointCloud") {
+    if (member.kind === "points" || member.kind === "pointCloud") {
       drawnPoints += member.drawnPoints ?? 0;
       drawnTiles += member.drawnTiles ?? 0;
       residentBytes += member.gpuResidentBytes ?? 0;
@@ -117,9 +117,11 @@ export const detailOf = (frame) => {
       drawnTriangles += member.drawnTriangles ?? 0;
       drawnTiles += member.drawnTiles ?? 0;
       residentBytes +=
+        member.gpuResidentBytes ??
         (member.residentGeometryBytes ?? 0) +
-        (member.residentTextureBytes ?? 0);
-      const sse = member.effectiveScreenSpaceErrorPx;
+          (member.residentTextureBytes ?? 0);
+      const sse =
+        member.maximumScreenSpaceErrorPx ?? member.effectiveScreenSpaceErrorPx;
       if (typeof sse === "number") {
         worstSse = worstSse === null ? sse : Math.max(worstSse, sse);
       }
@@ -134,7 +136,14 @@ export const settledDetailOf = (trace) => {
     (event) =>
       event.type === "state" && event.reason === "marker:settled-after-replay",
   );
-  const confirmed = coordinatorConverged(marker?.state?.coordinator);
+  const coordinator = marker?.state?.coordinator;
+  const confirmed = coordinatorConverged(
+    coordinator && {
+      ...coordinator,
+      uploadsPending:
+        coordinator.uploadsPending ?? coordinator.submissions?.queuedJobs !== 0,
+    },
+  );
   return {
     confirmed,
     ...(confirmed

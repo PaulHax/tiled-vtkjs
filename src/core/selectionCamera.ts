@@ -1,11 +1,3 @@
-import {
-  copyCameraView,
-  prepareView,
-  sameCameraView,
-  usableView,
-  type CameraView,
-} from "./camera";
-import { finitePositive } from "./numeric";
 import type { Vec3 } from "./geometry";
 import {
   cameraRight,
@@ -16,61 +8,31 @@ import {
   type SceneCamera,
 } from "./sceneCamera";
 
-export type SelectionCamera = CameraView | SceneCamera;
-
-export const isSceneCamera = (camera: SelectionCamera): camera is SceneCamera =>
-  "eye" in camera;
-
-export const cameraEye = (camera: SelectionCamera): Vec3 =>
-  isSceneCamera(camera) ? camera.eye : camera.position;
-
-export const usableSelectionCamera = (camera: SelectionCamera): boolean => {
-  if (!isSceneCamera(camera)) return usableView(camera);
-  const {
-    fx,
-    fy,
-    cx,
-    cy,
-    viewport: [x, y, width, height],
-  } = camera.projection;
-  return (
-    [fx, fy, width, height, camera.near].every(finitePositive) &&
-    [x, y, cx, cy, ...camera.eye, ...camera.forward, ...camera.up].every(
-      Number.isFinite,
-    )
-  );
-};
-
-export const copySelectionCamera = (
-  camera: SelectionCamera,
-): SelectionCamera =>
-  !isSceneCamera(camera)
-    ? copyCameraView(camera)
-    : {
-        ...camera,
-        eye: [...camera.eye],
-        forward: [...camera.forward],
-        up: [...camera.up],
-        viewportCssPx: [...camera.viewportCssPx],
-        projection: {
-          ...camera.projection,
-          viewport: [...camera.projection.viewport],
-        },
-      };
+/** Own the history when the host reuses coordinate arrays. */
+export const copySelectionCamera = (camera: SceneCamera): SceneCamera => ({
+  ...camera,
+  eye: [...camera.eye],
+  forward: [...camera.forward],
+  up: [...camera.up],
+  viewportCssPx: [...camera.viewportCssPx],
+  projection: {
+    ...camera.projection,
+    viewport: [...camera.projection.viewport],
+  },
+});
 
 const equalCoordinates = (a: readonly number[], b: readonly number[]) =>
   a.every((value, i) => value === b[i]);
 
 export const sameSelectionCamera = (
-  a: SelectionCamera,
-  b: SelectionCamera,
+  a: SceneCamera,
+  b: SceneCamera,
 ): boolean => {
-  if (!isSceneCamera(a)) return !isSceneCamera(b) && sameCameraView(a, b);
-  if (!isSceneCamera(b)) return false;
   const ap = a.projection;
   const bp = b.projection;
   return (
     a.near === b.near &&
+    a.far === b.far &&
     equalCoordinates(a.eye, b.eye) &&
     equalCoordinates(a.forward, b.forward) &&
     equalCoordinates(a.up, b.up) &&
@@ -94,23 +56,8 @@ const dot = (a: Vec3, b: Vec3): number =>
   a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 export const prepareSelectionCamera = (
-  camera: SelectionCamera,
+  camera: SceneCamera,
 ): PreparedSelectionCamera => {
-  if (!isSceneCamera(camera)) {
-    const { viewProj: matrix, position } = camera;
-    const { planes, screenSpaceError, centerRayOffset } = prepareView(camera);
-    return {
-      position,
-      planes,
-      screenSpaceError,
-      centerRayOffset,
-      centerPlanes: [
-        { normal: [matrix[0]!, matrix[4]!, matrix[8]!], d: matrix[12]! },
-        { normal: [matrix[1]!, matrix[5]!, matrix[9]!], d: matrix[13]! },
-      ],
-    };
-  }
-
   const {
     viewport: [left, top, width, height],
     fx,
@@ -123,6 +70,8 @@ export const prepareSelectionCamera = (
   const [ox, oy, oz] = center.origin;
   const right = cameraRight(camera);
   const centerPlane = (axis: Vec3, slope: number): Plane => {
+    if (camera.far !== undefined)
+      return { normal: axis, d: -dot(axis, center.origin) };
     const normal = axis.map(
       (value, i) => value - slope * camera.forward[i]!,
     ) as unknown as Vec3;
@@ -146,7 +95,9 @@ export const prepareSelectionCamera = (
         z * dx - x * dz,
         x * dy - y * dx,
       );
-      return Math.atan2(cross, x * dx + y * dy + z * dz);
+      return camera.far === undefined
+        ? Math.atan2(cross, x * dx + y * dy + z * dz)
+        : cross;
     },
   };
 };

@@ -317,10 +317,11 @@ export const createSceneNavigation = ({
     fit(camera, target, tilt = 0) {
       const place = fitPosition(camera, target);
       const overhead = fitted(camera, place);
-      if (tilt === 0) return overhead;
+      const focusDistance = length(sub(overhead.eye, target.center));
+      if (tilt === 0) return { ...overhead, focusDistance };
       if (!Number.isFinite(tilt) || tilt < 0 || tilt >= Math.PI / 2)
         throw new RangeError("fit tilt must be between nadir and the horizon");
-      const distance = length(sub(overhead.eye, target.center));
+      const distance = focusDistance;
       const forward = add(
         scale(overhead.forward, Math.cos(tilt)),
         scale(overhead.up, Math.sin(tilt)),
@@ -332,6 +333,7 @@ export const createSceneNavigation = ({
         ...camera,
         eye,
         forward: direction,
+        focusDistance: length(sub(target.center, eye)),
         up: unit(cross(right, direction)),
       };
     },
@@ -345,7 +347,13 @@ export const createSceneNavigation = ({
       const endHeight = Math.log(to.height + altitudeOffset);
       return (fraction) => {
         if (!Number.isFinite(fraction) || fraction <= 0) return camera;
-        if (fraction >= 1) return fitted(camera, to);
+        if (fraction >= 1) {
+          const final = fitted(camera, to);
+          return {
+            ...final,
+            focusDistance: length(sub(final.eye, target.center)),
+          };
+        }
         const t = fraction * fraction * (3 - 2 * fraction);
         const place = {
           longitude: from.longitude + longitudeDelta * t,
@@ -467,7 +475,14 @@ export const createSceneNavigation = ({
       const at = (d: number) => add(pivot, scale(axis, d));
       // Dolly along the frozen grab ray. Re-levelling at each eye
       // position twists the image around an off-centre ray at globe scale.
-      const pose = (eye: Vec3): SceneCamera => ({ ...camera, eye });
+      const pose = (eye: Vec3): SceneCamera => ({
+        ...camera,
+        eye,
+        focusDistance: Math.max(
+          camera.near,
+          dot(sub(pivot, eye), camera.forward),
+        ),
+      });
       return (logDistanceRatio) => {
         if (!Number.isFinite(logDistanceRatio) || logDistanceRatio === 0)
           return camera;
@@ -587,11 +602,12 @@ export const createLocalSceneNavigation = (): Omit<
   "beginFlyTo"
 > => {
   const worldUp: Vec3 = [0, 0, 1];
-  let target: Vec3 = [0, 0, 0];
+  const focus = (camera: SceneCamera) =>
+    camera.focusDistance ??
+    Math.max(camera.near * 2, -dot(camera.eye, camera.forward));
 
   return {
     fit(camera, extent) {
-      target = extent.center;
       const distance = Math.max(
         camera.near * 2,
         (1.05 * extent.radius) / Math.sin(Math.atan(viewTangent(camera))),
@@ -600,14 +616,14 @@ export const createLocalSceneNavigation = (): Omit<
       const up = unit(without(worldUp, forward));
       return {
         ...camera,
-        eye: sub(target, scale(forward, distance)),
+        eye: sub(extent.center, scale(forward, distance)),
+        focusDistance: distance,
         forward,
         up,
       };
     },
     beginPan(camera, x, y) {
-      const start = target;
-      const distance = dot(sub(start, camera.eye), camera.forward);
+      const distance = focus(camera);
       const point = (sx: number, sy: number) => {
         const ray = rayThroughCssPixel(camera, sx, sy);
         return onRay(ray, distance / dot(ray.direction, camera.forward));
@@ -615,11 +631,11 @@ export const createLocalSceneNavigation = (): Omit<
       const anchor = point(x, y);
       return (sx, sy) => {
         const shift = sub(anchor, point(sx, sy));
-        target = add(start, shift);
         return { ...camera, eye: add(camera.eye, shift) };
       };
     },
     beginOrbit(camera, x, y) {
+      const target = add(camera.eye, scale(camera.forward, focus(camera)));
       const offset = sub(camera.eye, target);
       const distance = length(offset);
       const azimuth = Math.atan2(offset[1], offset[0]);
@@ -648,18 +664,14 @@ export const createLocalSceneNavigation = (): Omit<
     },
     beginZoom(camera, x, y) {
       const ray = rayThroughCssPixel(camera, x, y);
-      const depth = Math.max(
-        camera.near * 2,
-        dot(sub(target, camera.eye), camera.forward),
-      );
+      const depth = Math.max(camera.near * 2, focus(camera));
       return (ratio) => {
         const next = clamp(depth * Math.exp(ratio), camera.near * 2, 1e10);
         const eye = onRay(
           ray,
           (depth - next) / dot(ray.direction, camera.forward),
         );
-        target = add(eye, scale(camera.forward, next));
-        return { ...camera, eye };
+        return { ...camera, eye, focusDistance: next };
       };
     },
   };

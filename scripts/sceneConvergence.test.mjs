@@ -5,12 +5,12 @@ const activity = { loading: 0, datasets: [{ state: "settled" }] };
 const coordinator = (overrides = {}) => ({
   motion: { moving: false, held: false },
   workPending: false,
-  submissions: { queuedJobs: 0 },
+  uploadsPending: false,
   ...overrides,
 });
 
 describe("scene convergence", () => {
-  it("requires settled motion, completed work and empty submissions", () => {
+  it("requires settled motion, completed work and empty upload queue", () => {
     for (const mutate of [
       (scene) => {
         scene.motion.moving = true;
@@ -19,7 +19,7 @@ describe("scene convergence", () => {
         scene.workPending = true;
       },
       (scene) => {
-        scene.submissions.queuedJobs = 1;
+        scene.uploadsPending = true;
       },
     ]) {
       const scene = coordinator();

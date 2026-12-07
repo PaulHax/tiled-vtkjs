@@ -296,8 +296,8 @@ const summary = (samples) => {
     cpuPrepareP95Ms: paintP95("cpuPrepareMs"),
     cpuSubmitP95Ms: paintP95("cpuSubmitMs"),
     queueWaitP95Ms: paintP95("queueWaitMs"),
-    peakManagedUploadBytesPerFrame: peak("managedUploadBytes"),
-    peakManagedUploadBytes: peak("cumulativeManagedUploadBytes"),
+    uploadP95Ms: paintP95("uploadMs"),
+    peakUploadJobsPerFrame: peak("uploadJobs"),
     viewerReadyAtEnd: samples.at(-1)?.ready ?? null,
     viewerReportedUnreadyFrames: samples.filter(({ ready }) => !ready).length,
     selectionChanges: visible?.changes ?? null,
@@ -606,11 +606,6 @@ try {
             entry.searchParams.set(
               "benchmarkMemoryMiB",
               String(test.memoryMiB),
-            );
-          if (test.maxConcurrentOperations !== undefined)
-            entry.searchParams.set(
-              "benchmarkOperations",
-              String(test.maxConcurrentOperations),
             );
           entry.searchParams.set(
             "data",

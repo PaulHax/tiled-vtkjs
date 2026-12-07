@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { CameraView } from "../core/camera";
+import { lookAt } from "../core/sceneCamera";
 import {
   createMeshPickSet,
   pickSubmittedTriangles,
@@ -8,14 +8,10 @@ import {
 } from "./meshPicking";
 import { createVerticalExaggerationTransform } from "./rtc";
 
-const view: CameraView = {
-  projection: "orthographic",
-  viewProj: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 1],
-  position: [0, 0, -10],
-  viewportWidthCssPx: 100,
-  viewportHeightCssPx: 100,
-  parallelScale: 1,
-};
+const view = lookAt([0, 0, -5], [0, 0, 0], [0, 1, 0], {
+  viewportCssPx: [100, 100],
+  orthographic: { parallelScale: 1, far: 15 },
+});
 
 const tile = (id: string, z: number): SubmittedMeshTile => ({
   id,
@@ -189,11 +185,7 @@ describe("submitted mesh picking", () => {
     const set = createMeshPickSet();
     set.replaceDrawn([tile("mesh", 0)]);
     expect(
-      set.pick(
-        { ...view, viewProj: Array.from({ length: 16 }, () => 0) },
-        50,
-        50,
-      ),
+      set.pick({ ...view, projection: { ...view.projection, fy: 0 } }, 50, 50),
     ).toBeNull();
     expect(set.occlusionDepth(view, 50, 50)).toEqual({
       status: "hit",
