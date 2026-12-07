@@ -17,7 +17,7 @@ const scene = await createStreamingScene({
   frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
   initialCamera: camera,
   background: [0, 0, 0],
-  memory: { cacheBytes: 16384 },
+  memory: { cacheBytes: 32 * 1024 * 1024 },
   onError: (error) => errors.push(String(error)),
 });
 
@@ -143,7 +143,8 @@ const tile = (uri, geometricError, children = []) => ({
   children,
 });
 const requests = [];
-const childResponses = [];
+const requestedChildren = new Set();
+const childGate = Promise.withResolvers();
 const meshConfig = {
   url: `${location.origin}/tiles`,
   revision: "packed-fixture",
@@ -159,11 +160,14 @@ const meshConfig = {
       root: tile("root.glb", 8, [tile("left.glb", 0), tile("right.glb", 0)]),
     }),
   }),
-  fetchContent: async (url) => {
+  fetchContent: async (url, { signal }) => {
     const file = new URL(url).pathname.split("/").at(-1);
     requests.push(file);
-    if (file !== "root.glb")
-      await new Promise((resolve) => childResponses.push(resolve));
+    if (file !== "root.glb") {
+      requestedChildren.add(file);
+      await childGate.promise;
+      signal.throwIfAborted();
+    }
     return {
       ok: true,
       status: 200,
@@ -227,7 +231,9 @@ Object.assign(globalThis, {
       mesh: mesh.stats(),
       point: point.stats(),
       requests: [...requests],
-      held: childResponses.length,
+      requestedChildren: [...requestedChildren],
+      cacheBytes: scene.host.resources.cache.bytes,
+      cacheSaturated: scene.host.resources.saturated(),
       errors,
     }),
     async root() {
@@ -240,11 +246,11 @@ Object.assign(globalThis, {
     },
     async requestRefinement() {
       mesh.setScreenSpaceErrorPx(1);
-      await until(() => childResponses.length === 2);
+      await until(() => requestedChildren.size === 2);
       return snapshot();
     },
     async refined() {
-      for (const done of childResponses.splice(0)) done();
+      childGate.resolve();
       await until(
         () =>
           mesh.stats().renderer.drawnTileIds.length === 2 &&

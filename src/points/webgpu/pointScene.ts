@@ -8,7 +8,10 @@ import {
   compareWantedCoarseFirst,
   type StreamNode,
 } from "../../core/stream/selectionEngine";
-import { selectionRequestRank } from "../../core/stream/requestPriority";
+import {
+  mayRequestUnderCacheLimit,
+  selectionRequestRank,
+} from "../../core/stream/requestPriority";
 import { createTileData, type TileDemand } from "../../core/stream/tileData";
 import { createTileVolume } from "../../core/stream/tileVolume";
 import type { SceneHost } from "../../webgpu/sceneHost";
@@ -297,7 +300,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       for (const [i, item] of ordered.entries()) {
         const tile = payloads.get(item.key);
         if (tile) waiting.push(tile);
-        else {
+        else if (mayRequestUnderCacheLimit(item, resources.saturated())) {
           const priority = selectionRequestRank(
             item,
             i,
@@ -351,12 +354,14 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     },
     dispose() {
       stopBudget();
+      stopPressure();
       pages.dispose();
       payloads.dispose();
       for (const { source } of datasets.values()) source.dispose?.();
       datasets.clear();
     },
   };
+  const stopPressure = resources.onCachePressure(changed);
   const stopBudget = host.onBudgets(({ budgets }) => {
     pointBudget = budgets.points;
     changed();
@@ -389,13 +394,24 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const visible = layer
           .presented()
           .filter(({ tile }) => tile.key.startsWith(stem));
+        let drawnPoints = 0;
+        let minDiameter = Infinity;
+        let maxDiameter = 0;
+        for (const { count, diameterCssPx } of visible) {
+          drawnPoints += count;
+          minDiameter = Math.min(minDiameter, diameterCssPx);
+          maxDiameter = Math.max(maxDiameter, diameterCssPx);
+        }
         return {
           kind: "points" as const,
           pointBudget,
           loadPending: pages.pendingFor(stem) + payloads.pendingFor(stem),
           residentBytes: layer.residentBytes(),
           renderer: {
-            drawnPoints: visible.reduce((sum, { count }) => sum + count, 0),
+            drawnPoints,
+            diameterCssPx: visible.length
+              ? ([minDiameter, maxDiameter] as const)
+              : null,
             drawnTileIds: visible.map(({ tile }) =>
               tile.key.slice(stem.length),
             ),

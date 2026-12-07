@@ -8,7 +8,10 @@ import type { SceneCamera } from "../core/sceneCamera";
 import type { SceneFrame } from "../core/sceneFrame";
 import type { LoadStage } from "../core/stream/loadStages";
 import { leavesViewportBeforeLoad } from "../core/stream/requestVisibility";
-import { selectionRequestRank } from "../core/stream/requestPriority";
+import {
+  mayRequestUnderCacheLimit,
+  selectionRequestRank,
+} from "../core/stream/requestPriority";
 import type { ResourcePipeline } from "../core/stream/resourcePipeline";
 import {
   compareWantedCoarseFirst,
@@ -256,6 +259,7 @@ export const createSurfaceMember = (
         };
       },
     });
+  const stopPressure = resources.onCachePressure(invalidate);
   const overlays = rasterSources.map((source) => ({
     current: createOverlay(source),
     previous: [] as RasterImage[],
@@ -282,7 +286,6 @@ export const createSurfaceMember = (
     return envelopes.get(patch) ?? undefined;
   };
   const finerCoverage = new Set<string>();
-  let replacementPending = false;
   const rasterReplacementReady = (tile: TileId) =>
     rasterSources.every((source, index) => {
       const raster = keyAtZoom(tile, source.maxZoom);
@@ -322,7 +325,9 @@ export const createSurfaceMember = (
       const key = tileKey(tile);
       if (!readyPatch(key)) return geometry.state(key);
       // A coarser patch can replace detail once its overlays are available.
-      return replacementPending && finerCoverage.has(key) ? "loading" : "ready";
+      return finerCoverage.has(key) && !rasterReplacementReady(tile)
+        ? "loading"
+        : "ready";
     },
     heights: source ? elevationEnvelope : undefined,
   });
@@ -415,7 +420,6 @@ export const createSurfaceMember = (
       previousTime = resources.timestamp;
       finerCoverage.clear();
       if (overlays.length) {
-        replacementPending ||= lastView !== camera;
         for (const patch of selection.drawn) {
           for (
             let parent = tileParent(patch.tile);
@@ -432,7 +436,6 @@ export const createSurfaceMember = (
       const temporary = new Map<string, TileDemand>();
       const regions = new Map<string, TileId>();
       const drawn: SurfacePatch[] = [];
-      let waitingForImagery = false;
       for (let i = 0; i < engine.used.size; i += 1) {
         const state = engine.used.get(i);
         const { tile } = surfaceDescription(state.node);
@@ -440,7 +443,6 @@ export const createSurfaceMember = (
         if (state.leaf) {
           if (state.inFrustum) {
             regions.set(state.key, tile);
-            waitingForImagery ||= !rasterReplacementReady(tile);
           }
           if (!geometry.get(state.key)) needed.set(state.key, state);
           else {
@@ -473,6 +475,7 @@ export const createSurfaceMember = (
       fallbackInputs.clear();
       const ordered = [...needed.values()].sort(compareWantedCoarseFirst);
       for (const [index, entry] of ordered.entries()) {
+        if (!mayRequestUnderCacheLimit(entry, resources.saturated())) continue;
         const { tile, surfaceBounds } = surfaceDescription(entry.node);
         if (
           entry.leaf &&
@@ -534,11 +537,6 @@ export const createSurfaceMember = (
       const layers = overlays.map((_, index) =>
         updateOverlay(index, [...regions.values()]),
       );
-      if (replacementPending && !waitingForImagery) {
-        replacementPending = false;
-        cut.engine.invalidate();
-        resources.invalidate();
-      }
       selection = {
         drawn,
         visited: engine.stats.lastNodesVisited,
@@ -563,6 +561,7 @@ export const createSurfaceMember = (
     endInteraction() {},
     dispose() {
       disposed = true;
+      stopPressure();
       geometry.dispose();
       fallback.dispose();
       preparation.dispose();

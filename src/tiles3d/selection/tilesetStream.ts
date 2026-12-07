@@ -5,7 +5,10 @@ import type { SceneStreamedMember } from "../../core/streamedMember";
 import { TileResponseError } from "../../core/tileResponse";
 import { loadStages, type LoadStage } from "../../core/stream/loadStages";
 import type { RequestTicket } from "../../core/stream/requestQueue";
-import { selectionRequestRank } from "../../core/stream/requestPriority";
+import {
+  mayRequestUnderCacheLimit,
+  selectionRequestRank,
+} from "../../core/stream/requestPriority";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import {
   compareWantedCoarseFirst,
@@ -172,6 +175,7 @@ export const createTilesetStream = (
     );
   const owns = (key: string) => key.startsWith(selection.prefix);
   let selectionPass = -1;
+  const stopPressure = resources.onCachePressure(changed);
   const contents = createTileData<TilesetPageTile>({
     resources,
     byteLength: ({ bytes }) => bytes,
@@ -503,7 +507,7 @@ export const createTilesetStream = (
         if (!owns(entry.key)) continue;
         const data = contents.get(entry.key);
         if (data) wanted.push(data);
-        else {
+        else if (mayRequestUnderCacheLimit(entry, resources.saturated())) {
           const rank = selectionRequestRank(
             entry,
             order,
@@ -544,6 +548,7 @@ export const createTilesetStream = (
     dispose() {
       disposed = true;
       selection.release();
+      stopPressure();
       source.cancel();
       relighting?.cancel();
       contents.dispose();
