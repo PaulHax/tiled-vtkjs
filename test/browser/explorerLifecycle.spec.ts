@@ -78,13 +78,20 @@ it("preserves persisted pages and tears down on the subsequent real pagehide", a
         .locator("#add-dataset-dialog")
         .evaluate((element) => (element as HTMLDialogElement).open),
     ).toBe(true);
+    const stopped = Promise.all(
+      [...workers].map(
+        (worker) =>
+          new Promise<void>((resolve) => worker.once("close", () => resolve())),
+      ),
+    );
     await page.evaluate(() =>
       window.dispatchEvent(
         new PageTransitionEvent("pagehide", { persisted: false }),
       ),
     );
-    await expect.poll(() => page.locator("#viewer canvas").count()).toBe(0);
-    await expect.poll(() => workers.size).toBe(0);
+    await page.locator("#viewer canvas").waitFor({ state: "detached" });
+    await stopped;
+    expect(workers.size).toBe(0);
     await page.evaluate(() =>
       window.dispatchEvent(
         new PageTransitionEvent("pagehide", { persisted: false }),
@@ -154,7 +161,7 @@ it("shows a failed Gaussian choice and lets the user retry from the point cloud"
     expect(await dropdown.locator("option:checked").textContent()).toBe(label);
     expect(await status.textContent()).toBe("Loading selected dataset…");
     held.release();
-    await expect.poll(() => status.textContent()).toContain("HTTP 404");
+    await status.filter({ hasText: "HTTP 404" }).waitFor();
     expect(await dropdown.inputValue()).toBe(original);
     await page.route("**/gaussian-city/tileset.json", (route) =>
       route.fulfill({ json: manifest(6378137) }),
