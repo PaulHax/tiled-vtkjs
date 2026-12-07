@@ -1701,6 +1701,10 @@ describe("WebGPU decoded terrain", () => {
     const page = await browser.newPage({
       viewport: { width: 920, height: 600 },
     });
+    const red: Rgb = [203, 76, 46];
+    const { waitFor: waitForCenter } = await captureWebGpuFramePixels(page, [
+      { x: 460, y: 300 },
+    ]);
     let releaseFine!: () => void;
     let requestFine!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -1751,13 +1755,12 @@ describe("WebGPU decoded terrain", () => {
       );
       await page.getByText(/^Presidio imagery z\d+(?: loading)?$/).waitFor();
       await page.mouse.move(460, 300);
-      const beforeZoom = await page.locator("body").getAttribute("data-frame");
       await page.mouse.wheel(0, 1200);
-      await settled(page, beforeZoom ?? undefined);
+      await page.getByText(/^Altitude [2-9][0-9]{4}\./).waitFor();
+      await waitForCenter([red]);
       await waitForSurface(page);
-      expect(rgb(await pixels(page), 460, 300)).toEqual([203, 76, 46]);
       const far = await pixels(page);
-      const red: Rgb = [203, 76, 46];
+      expect(rgb(far, 460, 300)).toEqual(red);
       const isRegional = (x: number, y: number) =>
         rgb(far, x, y).every((channel, i) => channel === red[i]);
       const anchors = [];
