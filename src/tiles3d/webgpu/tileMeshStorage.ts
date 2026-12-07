@@ -24,6 +24,7 @@ type Slab = {
   readonly indices: Region;
   readonly opaque: Map<MeshTexturePage, MeshRange[]>;
   readonly translucent: MeshRange[];
+  ranges: number;
 };
 type RangeRow = {
   readonly origin: Vec3;
@@ -145,6 +146,7 @@ export const createTileMeshStorage = (device: GPUDevice) => {
     const id = releasedIds.pop() ?? nextId++;
     const range: MeshRange = { id, slab, vertex, index, drawIndex: -1 };
     ranges.set(id, range);
+    slab.ranges += 1;
     return range;
   };
 
@@ -199,6 +201,7 @@ export const createTileMeshStorage = (device: GPUDevice) => {
         indices: { capacity: indices, top: 0, free: [] },
         opaque: new Map(),
         translucent: [],
+        ranges: 0,
       };
       slabs.push(slab);
       return reserve(slab, vertexCount, indexCount)!;
@@ -273,9 +276,17 @@ export const createTileMeshStorage = (device: GPUDevice) => {
       releaseBlock(range.slab.vertices, range.vertex);
       releaseBlock(range.slab.indices, range.index);
       releasedIds.push(range.id);
+      const slab = range.slab;
+      slab.ranges -= 1;
+      if (slab.ranges === 0) {
+        slabs.splice(slabs.indexOf(slab), 1);
+        slab.vertex.destroy();
+        slab.index.destroy();
+      }
     },
     bytes: () =>
       table.size +
+      4 +
       slabs.reduce((sum, slab) => sum + slab.vertex.size + slab.index.size, 0),
     dispose() {
       table.destroy();

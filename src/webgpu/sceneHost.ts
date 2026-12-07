@@ -91,6 +91,8 @@ export type SceneHost = {
   /** Prepares and submits synchronously. Returns null while a device is needed. */
   render(tick: RenderTick): FrameReport | null;
   gpuTelemetry(): GpuTelemetry;
+  /** Backing bytes allocated by the streamed layers. */
+  gpuBackingBytes(): number;
   onGpuFrameTimes(listener: (times: WebGPUFrameTimes) => void): () => void;
   budgets(): DeviceBudgets | undefined;
   setBudgets(budgets: DeviceBudgets): void;
@@ -139,6 +141,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let deviceLoss: { unsubscribe(): void };
   let deleteTranslucentPass: (() => void) | undefined;
   const layers: RenderLayer[] = [];
+  const gpuBackingBytes = () =>
+    layers.reduce((sum, layer) => sum + layer.residentBytes(), 0);
   const prepareFailures = new Set<RenderLayer>();
   const reportedFailures = new WeakMap<RenderLayer, "prepare" | "commit">();
   const frameErrors: Error[] = [];
@@ -500,6 +504,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
     },
     gpuTelemetry: () => ({ ...telemetry }),
+    gpuBackingBytes,
     onGpuFrameTimes(listener) {
       gpuTimingListeners.add(listener);
       attachGpuTimer();
@@ -594,10 +599,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         queueWaitMs: telemetry.lastCompletionMs,
         uploadsPending: resources.uploads.pending > 0,
         uploadJobs: upload.jobs,
-        residentBytes: layers.reduce(
-          (sum, layer) => sum + layer.residentBytes(),
-          0,
-        ),
+        residentBytes: gpuBackingBytes(),
       };
     },
     async readColorPixels() {
