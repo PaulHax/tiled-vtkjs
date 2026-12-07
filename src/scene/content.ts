@@ -301,7 +301,8 @@ export const tileset3d = ({
 });
 
 export type CopcPointCloudOptions = (
-  { readonly url: string | Blob } | { readonly source: TileSource }
+  | { readonly url: string | Blob }
+  | { readonly source: TileSource }
 ) & {
   readonly errorTarget?: number;
   readonly placement?: { readonly crs: "EPSG:28992" | "EPSG:4978" } | Mat16;

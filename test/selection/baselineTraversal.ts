@@ -32,7 +32,12 @@ import type {
 
 type ContentQueueEntrySnapshot = TileContentRequest & {
   readonly status:
-    "queued" | "fetching" | "retrying" | "ready" | "blocked" | "failed";
+    | "queued"
+    | "fetching"
+    | "retrying"
+    | "ready"
+    | "blocked"
+    | "failed";
   readonly attempt: number;
 };
 
@@ -45,7 +50,11 @@ export type SubtreeHierarchyState = {
 };
 
 export type TileReadiness =
-  "unloaded" | "loading" | "decoded" | "submitted" | "failed";
+  | "unloaded"
+  | "loading"
+  | "decoded"
+  | "submitted"
+  | "failed";
 
 export type PresentedTileCoverage = {
   readonly held: ReadonlySet<string>;
