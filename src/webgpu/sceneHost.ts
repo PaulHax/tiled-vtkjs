@@ -36,6 +36,7 @@ export type SceneHostOptions = {
   /** Supply a fixed profile for an explicitly configured view. */
   readonly deviceProfile?: DeviceBudgets;
   readonly scheduleRender?: () => void;
+  readonly onError?: (error: unknown) => void;
   /** Observe render ticks while this view is active. */
   readonly onFrameCadence?: (
     timestamp: number,
@@ -134,6 +135,23 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let deviceLoss: { unsubscribe(): void };
   let deleteTranslucentPass: (() => void) | undefined;
   const layers: RenderLayer[] = [];
+  const prepareFailures = new Set<RenderLayer>();
+  const reportedFailures = new WeakMap<RenderLayer, "prepare" | "commit">();
+  const frameErrors: Error[] = [];
+  const recordFailure = (
+    layer: RenderLayer,
+    phase: "prepare" | "commit",
+    cause: unknown,
+  ) => {
+    if (reportedFailures.get(layer) === phase) return;
+    reportedFailures.set(layer, phase);
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    frameErrors.push(
+      new Error(layer.pass + " layer " + phase + " failed: " + detail, {
+        cause,
+      }),
+    );
+  };
   const members = new Map<
     RenderLayer,
     {
@@ -528,17 +546,30 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       for (const member of members.values()) member.setCamera(context.camera);
       surfaceLayerMs = 0;
       coordinator.prepareFrame();
+      prepareFailures.clear();
+      frameErrors.length = 0;
       for (const layer of layers) {
         const start = performance.now();
-        members.get(layer)?.publish();
-        layer.prepare(context);
+        try {
+          members.get(layer)?.publish();
+          layer.prepare(context);
+        } catch (error) {
+          prepareFailures.add(layer);
+          recordFailure(layer, "prepare", error);
+        }
         if (layer.pass === "ground")
           surfaceLayerMs += performance.now() - start;
       }
       const upload = resources.submit(coordinator.motion().moving);
       for (const layer of layers) {
+        if (prepareFailures.has(layer)) continue;
         const start = performance.now();
-        layer.commit(context);
+        try {
+          layer.commit(context);
+          reportedFailures.delete(layer);
+        } catch (error) {
+          recordFailure(layer, "commit", error);
+        }
         if (layer.pass === "ground")
           surfaceLayerMs += performance.now() - start;
       }
@@ -549,6 +580,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       const sent = performance.now();
       watchSubmission(current, sent);
       if (!document.hidden) onFrameCadence?.(timestamp, intervalMs);
+      for (const error of frameErrors) options.onError?.(error);
       return {
         frame: context.frame,
         cpuPrepareMs: ready - start,

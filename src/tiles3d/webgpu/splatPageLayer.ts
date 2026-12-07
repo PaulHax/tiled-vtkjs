@@ -84,10 +84,19 @@ export const createSplatPageLayer = (options: Options) => {
     | ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance>
     | undefined;
   let sorter: GaussianDepthSorter | undefined;
+  let previousSorter: GaussianDepthSorter | undefined;
+  let recovery:
+    | {
+        readonly tiles: readonly SplatTilePages[];
+        readonly capacity: number;
+        reported: boolean;
+      }
+    | undefined;
   let wanted: ReadonlySet<SplatTilePages> = new Set();
   let requested: readonly SplatTilePages[] = [];
   let drawn: readonly SplatTilePages[] = [];
   let maxPages = 0;
+  let capacityFailure: string | undefined;
 
   const remove = (tile: SplatTilePages, entry: Resident) => {
     entry.cancel?.();
@@ -105,17 +114,22 @@ export const createSplatPageLayer = (options: Options) => {
     mapper.setPreparedPointPages(null);
     for (const [tile, entry] of resident) remove(tile, entry);
     sorter?.release();
+    previousSorter?.release();
     storage?.delete();
+    previousSorter = undefined;
+    recovery = undefined;
     sorter = undefined;
     storage = undefined;
     waiting.clear();
+    capacityFailure = undefined;
     drawn = [];
   };
 
   const fail = (error: unknown) => options.onError?.(error);
 
   const stage = (tile: SplatTilePages, device: vtkWebGPUDevice) => {
-    if (failed.has(tile) || waiting.get(tile) === availableRevision) return;
+    const blockedAt = waiting.get(tile);
+    if (failed.has(tile) || blockedAt === availableRevision) return;
     waiting.delete(tile);
     let count = 0;
     for (const { tuples } of tile.pages) {
@@ -179,6 +193,16 @@ export const createSplatPageLayer = (options: Options) => {
             if (capacity > maxPages) {
               resident.delete(tile);
               waiting.set(tile, availableRevision);
+              if (blockedAt === undefined)
+                fail(
+                  new RangeError(
+                    "Splat page capacity " +
+                      maxPages +
+                      " cannot hold " +
+                      capacity +
+                      " pages",
+                  ),
+                );
               return;
             }
             if (capacity > storage.getPageCount())
@@ -306,6 +330,8 @@ export const createSplatPageLayer = (options: Options) => {
     commit() {
       if (!storage || !sorter || !requested.every(layer.ready)) return;
       if (
+        !previousSorter &&
+        !sorter.getFailure() &&
         requested.length === drawn.length &&
         requested.every((tile, i) => tile === drawn[i])
       )
@@ -329,7 +355,43 @@ export const createSplatPageLayer = (options: Options) => {
             : options.maximumSplats) ?? 2_000_000,
           maxPages * SPLAT_PAGE_TUPLES,
         );
-        if (count > sortCapacity) return;
+        if (count > sortCapacity) {
+          const message =
+            "Splat sort capacity " +
+            sortCapacity +
+            " cannot hold " +
+            count +
+            " splats";
+          if (capacityFailure !== message) {
+            capacityFailure = message;
+            fail(new RangeError(message));
+          }
+          return;
+        }
+        capacityFailure = undefined;
+        const failure = sorter.getFailure();
+        if (failure) {
+          if (
+            recovery?.capacity === sortCapacity &&
+            recovery.tiles.length === requested.length &&
+            recovery.tiles.every((tile, index) => tile === requested[index])
+          ) {
+            if (!recovery.reported) {
+              recovery.reported = true;
+              fail(new Error(failure));
+            }
+            return;
+          }
+          const device = sorter.getDevice();
+          if (previousSorter) sorter.release();
+          else previousSorter = sorter;
+          sorter = createDepthSorter(device, resources.invalidate);
+          recovery = {
+            tiles: requested,
+            capacity: sortCapacity,
+            reported: false,
+          };
+        }
         const rangeCapacity = Math.min(maxPages, sortCapacity);
         const maximumBytes = getDepthSortScratchBytes(
           sorter.getDevice(),
@@ -360,7 +422,12 @@ export const createSplatPageLayer = (options: Options) => {
           ranges: Uint32Array.from(ranges),
           gpuSort,
         });
-      } else mapper.setPreparedPointPages(null);
+      } else {
+        capacityFailure = undefined;
+        mapper.setPreparedPointPages(null);
+      }
+      previousSorter?.release();
+      previousSorter = undefined;
       actor.setVisibility(count > 0);
       drawn = requested;
     },

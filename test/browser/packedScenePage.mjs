@@ -12,11 +12,17 @@ const query = new URLSearchParams(location.search);
 const hiddenFailure = query.has("hiddenFailure");
 const triangleBudget = query.has("triangleBudget");
 const terminalChild = query.get("terminalChild");
+const frustumEntry = query.has("frustumEntry");
+const meshFaces = query.get("meshFaces");
+const pointCapacity = query.has("pointCapacity");
+let onSceneError;
 let failWhileHidden = false;
-const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], {
-  viewportCssPx: [128, 128],
-  verticalFov: 2 * Math.atan(0.5),
-});
+const viewAt = (x, distance) =>
+  lookAt([x, 0, distance], [x, 0, 0], [0, 1, 0], {
+    viewportCssPx: [128, 128],
+    verticalFov: 2 * Math.atan(0.5),
+  });
+const camera = frustumEntry ? viewAt(2, 8) : viewAt(0, 2);
 const scene = await createStreamingScene({
   container: document.querySelector("#view"),
   frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
@@ -24,13 +30,30 @@ const scene = await createStreamingScene({
   background: [0, 0, 0],
   memory: {
     cacheBytes:
-      hiddenFailure || triangleBudget || terminalChild
+      hiddenFailure || triangleBudget || terminalChild || frustumEntry
         ? 32 * 1024 * 1024
         : 72 * 1024,
   },
   ...(triangleBudget ? { budgets: { triangles: 4 } } : {}),
-  onError: (error) => errors.push(String(error)),
+  onError(error) {
+    errors.push(String(error));
+    onSceneError?.(error);
+  },
 });
+
+if (pointCapacity) {
+  const device = scene.host.device();
+  const limits = device.limits;
+  Object.defineProperty(device, "limits", {
+    value: new Proxy(limits, {
+      get(target, property) {
+        return property === "maxStorageBufferBindingSize"
+          ? 4096 * 16
+          : Reflect.get(target, property, target);
+      },
+    }),
+  });
+}
 
 const source = {
   metadata: () => ({ pointCount: 1 }),
@@ -52,7 +75,13 @@ const source = {
 };
 
 // Author the glTF Y-up coordinates so its decoded surface lies in scene XY.
-const glb = (x0, x1, color, texture) => {
+const glb = (
+  x0,
+  x1,
+  color,
+  texture,
+  { unlit = true, doubleSided = true, mirror = false } = {},
+) => {
   const positions = new Float32Array([
     x0,
     0,
@@ -76,7 +105,7 @@ const glb = (x0, x1, color, texture) => {
   binary.set(new Uint8Array(texCoords.buffer), uvOffset);
   const document = {
     asset: { version: "2.0" },
-    extensionsUsed: ["KHR_materials_unlit"],
+    ...(unlit ? { extensionsUsed: ["KHR_materials_unlit"] } : {}),
     buffers: [{ byteLength: binary.byteLength }],
     bufferViews: [
       {
@@ -123,8 +152,8 @@ const glb = (x0, x1, color, texture) => {
           baseColorFactor: color,
           ...(texture ? { baseColorTexture: { index: 0 } } : {}),
         },
-        doubleSided: true,
-        extensions: { KHR_materials_unlit: {} },
+        doubleSided,
+        ...(unlit ? { extensions: { KHR_materials_unlit: {} } } : {}),
       },
     ],
     meshes: [
@@ -138,7 +167,7 @@ const glb = (x0, x1, color, texture) => {
         ],
       },
     ],
-    nodes: [{ mesh: 0 }],
+    nodes: [{ mesh: 0, ...(mirror ? { scale: [-1, 1, 1] } : {}) }],
     scenes: [{ nodes: [0] }],
     scene: 0,
     ...(texture
@@ -176,7 +205,16 @@ const png = new Uint8Array(await (await bitmap.convertToBlob()).arrayBuffer());
 const greenTexture =
   "data:image/png;base64," + btoa(String.fromCharCode(...png));
 const files = {
-  "root.glb": glb(0.1, 0.8, [1, 1, 1, 1], greenTexture),
+  "root.glb":
+    meshFaces === "mirrored"
+      ? glb(-0.8, -0.1, [0, 1, 0, 1], undefined, {
+          unlit: false,
+          doubleSided: false,
+          mirror: true,
+        })
+      : meshFaces === "double"
+        ? glb(0.1, 0.8, [0, 1, 0, 1], undefined, { unlit: false })
+        : glb(0.1, 0.8, [1, 1, 1, 1], greenTexture),
   "left.glb": glb(0.1, 0.45, [0, 0, 1, 1]),
   "right.glb": glb(0.45, 0.8, [0, 0, 1, 1]),
 };
@@ -189,6 +227,20 @@ const tile = (uri, geometricError, children = []) => ({
 });
 const rightChild = tile("right.glb", 0);
 if (terminalChild === "empty") delete rightChild.content;
+const frustumChild = (file, x) => ({
+  ...tile(file, 0),
+  boundingVolume: { box: [x, 0, 0, 0.5, 0, 0, 0, 0.5, 0, 0, 0, 0.1] },
+});
+const frustumRoot = {
+  geometricError: 8,
+  refine: "REPLACE",
+  boundingVolume: { box: [2, 0, 0, 2.5, 0, 0, 0, 0.5, 0, 0, 0, 0.1] },
+  children: [frustumChild("left.glb", 0), frustumChild("right.glb", 4)],
+};
+if (frustumEntry) {
+  files["left.glb"] = glb(-0.5, 0.5, [1, 0, 0, 1]);
+  files["right.glb"] = glb(3.5, 4.5, [0, 0, 1, 1]);
+}
 const requests = [];
 const requestedChildren = new Set();
 const childGate = Promise.withResolvers();
@@ -204,7 +256,9 @@ const meshConfig = {
     json: async () => ({
       asset: { version: "1.1" },
       geometricError: 8,
-      root: tile("root.glb", 8, [tile("left.glb", 0), rightChild]),
+      root: frustumEntry
+        ? frustumRoot
+        : tile("root.glb", 8, [tile("left.glb", 0), rightChild]),
     }),
   }),
   fetchContent: async (url, { signal }) => {
@@ -338,9 +392,93 @@ const runBudgetHistory = async (otherFirst) => {
   return { during, after };
 };
 
+const centerPixel = async () => {
+  const image = await scene.host.readColorPixels();
+  const offset = (64 * image.width + 64) * 4;
+  return Array.from(image.data.subarray(offset, offset + 4));
+};
+
+const recordFrustumEntry = async () => {
+  childGate.resolve();
+  await until(() => mesh.stats().renderer.drawnTiles === 2);
+  scene.navigation.setCamera(viewAt(0, 2));
+  await until(() => {
+    const { drawnTileIds } = mesh.stats().renderer;
+    return drawnTileIds.length === 1 && drawnTileIds[0] === "root/0";
+  });
+  const before = await centerPixel();
+  const after = await new Promise((resolve, reject) => {
+    const stop = scene.onFrame(() => {
+      const { drawnTileIds } = mesh.stats().renderer;
+      if (drawnTileIds.join() !== "root/1") return;
+      stop();
+      void centerPixel().then(resolve, reject);
+    });
+    scene.navigation.setCamera(viewAt(4, 2));
+  });
+  return { before, after };
+};
+
+const recordLayerFailure = async (phase) => {
+  const failure = Promise.withResolvers();
+  const broken = () => {
+    throw new Error("fixture " + phase + " failure");
+  };
+  const layer = {
+    pass: "opaque",
+    prepare: phase === "prepare" ? broken : () => {},
+    commit: phase === "commit" ? broken : () => {},
+    residentBytes: () => 0,
+    releaseGraphicsResources() {},
+    dispose() {},
+  };
+  onSceneError = (error) => failure.resolve(String(error));
+  scene.host.addLayer(layer);
+  cloud.setVisible(false);
+  const reported = await failure.promise;
+  const rendered = await snapshot();
+  onSceneError = undefined;
+  scene.host.removeLayer(layer);
+  return { reported, rendered };
+};
+
+const recordMeshFaces = async () => {
+  const front = (await snapshot()).pixels.mesh;
+  if (meshFaces === "mirrored") return { front };
+  scene.navigation.setCamera(viewAt(0, -2));
+  await repaint();
+  const image = await scene.host.readColorPixels();
+  const offset = (64 * image.width + 36) * 4;
+  return { front, back: Array.from(image.data.subarray(offset, offset + 4)) };
+};
+
+const recordPointCapacity = async () => {
+  const payload = Promise.withResolvers();
+  const extra = scene.add(
+    copcPointCloud({
+      source: {
+        ...source,
+        async loadTile() {
+          payload.resolve();
+          return source.loadTile();
+        },
+      },
+    }),
+  );
+  await extra.ready;
+  await payload.promise;
+  await until((report) => !!report && report.uploadJobs > 0);
+  return snapshot();
+};
+
 Object.assign(globalThis, {
   packedScene: {
     snapshot,
+    recordFrustumEntry,
+    recordMeshFaces,
+    recordPointCapacity,
+    failPrepare: () => recordLayerFailure("prepare"),
+    failCommit: () => recordLayerFailure("commit"),
     budgetOtherFirst: () => runBudgetHistory(true),
     budgetOtherLast: () => runBudgetHistory(false),
     status: () => ({
