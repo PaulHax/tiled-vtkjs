@@ -6,12 +6,12 @@ import { readTileTransport, TileResponseError } from "../../core/tileResponse";
 import { loadStages, type LoadStage } from "../../core/stream/loadStages";
 import type { RequestTicket } from "../../core/stream/requestQueue";
 import {
+  compareReplacementRequests,
   mayRequestUnderCacheLimit,
   selectionRequestRank,
 } from "../../core/stream/requestPriority";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import {
-  compareWantedCoarseFirst,
   type BudgetGroup,
   type SelectionEngine,
 } from "../../core/stream/selectionEngine";
@@ -588,7 +588,7 @@ export const createTilesetStream = (
       const ordered = Array.from({ length: engine.wanted.size }, (_, index) =>
         engine.wanted.get(index),
       );
-      ordered.sort(compareWantedCoarseFirst);
+      ordered.sort(compareReplacementRequests);
       for (const [order, entry] of ordered.entries()) {
         if (!owns(entry.key)) continue;
         const data = contents.get(entry.key);

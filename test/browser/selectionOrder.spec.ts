@@ -40,7 +40,13 @@ afterAll(async () => {
 });
 
 const observe = async (
-  mode: "sibling" | "first" | "implicit" | "gaussian" | "memory",
+  mode:
+    | "sibling"
+    | "first"
+    | "implicit"
+    | "gaussian"
+    | "memory"
+    | "replacement",
 ) => {
   const browser = await browserFor(
     process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
@@ -113,4 +119,10 @@ it("reports visible cache overshoot and the charges for both drawn members", asy
   expect(result.members.east).toBeGreaterThan(0);
   expect(result.members.west).toBe(result.members.east);
   expect(result.members.east + result.members.west).toBe(result.total);
+});
+
+it("requests the higher-error replacement group first when both groups have coverage", async () => {
+  const { requests, failures } = await observe("replacement");
+  expect(failures).toEqual([]);
+  expect(requests).toEqual(["root.gltf", "foreground.gltf", "outer.gltf"]);
 });

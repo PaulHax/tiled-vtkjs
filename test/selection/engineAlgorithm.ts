@@ -3,14 +3,16 @@ import type { SceneCamera } from "../../src/core/sceneCamera";
 
 import {
   compareWanted,
-  compareWantedCoarseFirst,
   createSelectionEngine,
   type BudgetGroup,
   type SelectionBudget,
   type SelectionEngine,
   type SelectedNode,
 } from "../../src/core/stream/selectionEngine";
-import { mayRequestUnderCacheLimit } from "../../src/core/stream/requestPriority";
+import {
+  compareReplacementRequests,
+  mayRequestUnderCacheLimit,
+} from "../../src/core/stream/requestPriority";
 import { createTileCache } from "../../src/core/stream/tileCache";
 import { createTilesetTreeBuilder } from "../../src/tiles3d/selection/tilesetTree";
 import type { AlgorithmSetup, SimAlgorithm } from "./algorithm";
@@ -147,7 +149,7 @@ export const createEngineAlgorithm = (
       }
       const rank =
         options.rank ??
-        (options.progressive ? compareWantedCoarseFirst : compareWanted);
+        (options.progressive ? compareReplacementRequests : compareWanted);
       return list.sort(rank).map(({ key }) => key);
     },
     counters: () => ({
