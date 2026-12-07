@@ -1,3 +1,4 @@
+import type { SplatQuality } from "../tiles3d/webgpu/splatPageLayer";
 import { decodeAssets, type DecodeAssets } from "../assets/index";
 import type { Attribution } from "../core/attribution";
 import type { DeviceBudgets } from "../core/deviceBudgets";
@@ -43,6 +44,7 @@ export type StreamingSceneOptions = Pick<
   readonly memory?: { readonly cacheBytes: number };
   readonly budgets?: Partial<DeviceBudgets["budgets"]>;
   readonly assets?: DecodeAssets;
+  readonly splatQuality?: SplatQuality;
   readonly onError?: (error: unknown) => void;
 };
 
@@ -207,6 +209,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
             host,
             frame: options.frame,
             assets,
+            splatQuality: options.splatQuality,
             signal: abort.signal,
             onError: options.onError,
             tilesetWorkers: () =>

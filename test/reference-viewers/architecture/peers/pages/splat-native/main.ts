@@ -10,7 +10,10 @@ import { lookAt } from "../../../../../../src/core/sceneCamera";
 import { createStreamingScene } from "../../../../../../src/scene/createStreamingScene";
 import { DecodeWorkerPool } from "../../../../../../src/tiles3d/decode/pool";
 import { createTilesetStream } from "../../../../../../src/tiles3d/selection/tilesetStream";
-import { createSplatPageLayer } from "../../../../../../src/tiles3d/webgpu/splatPageLayer";
+import {
+  createSplatPageLayer,
+  type SplatQuality,
+} from "../../../../../../src/tiles3d/webgpu/splatPageLayer";
 
 const frame = createSceneFrame(geodeticFromDegrees(18.31, 54.83, 0));
 const ecefPlacement = [
@@ -30,7 +33,7 @@ const ecefPlacement = [
   1,
 ];
 const params = new URL(location.href).searchParams;
-const tuned = params.get("splatQuality") === "compact";
+declare const SPLAT_BENCH_QUALITY: SplatQuality | undefined;
 const maximumSplats = Number(params.get("splats") ?? 2_000_000);
 if (!Number.isSafeInteger(maximumSplats) || maximumSplats <= 0)
   throw new RangeError("The benchmark splat budget must be a positive integer");
@@ -138,8 +141,7 @@ const layer = createSplatPageLayer({
   device: host.webGpuDevice,
   resources: host.resources,
   maximumSplats,
-  alphaCutoff: tuned ? 1 / 255 : 0,
-  keyBits: tuned ? 16 : undefined,
+  quality: SPLAT_BENCH_QUALITY,
   onReady: (data) => {
     const frame = host.resources.frame;
     pageReadyFrames.set(data.id, frame);

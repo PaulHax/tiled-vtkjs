@@ -236,15 +236,17 @@ it("keeps visible splats through page growth, removal and device recreation", as
                   .get("POSITION")!
                   .set(
                     a
-                      ? [0, 0, 0, 0, -2, 0, 60, 0, 0]
+                      ? [0, 0, 0, 0, -2, 0, 0.9, 0, 0]
                       : [0, -1, 0, 50, 0, 0, 60, 0, 0],
                   );
-                arrays.get("KHR_gaussian_splatting:SCALE")!.fill(0.3);
-                arrays.get("KHR_gaussian_splatting:OPACITY")!.fill(0.55);
+                arrays.get("KHR_gaussian_splatting:SCALE")!.fill(0.12);
+                arrays
+                  .get("KHR_gaussian_splatting:OPACITY")!
+                  .set([0.55, 0.55, 0.0038]);
                 arrays
                   .get("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0")!
                   .set(
-                    colors.map(
+                    [...colors, 255, 255, 255].map(
                       (value) => (value / 255 - 0.5) / 0.2820947917738781,
                     ),
                   );
@@ -272,16 +274,56 @@ it("keeps visible splats through page growth, removal and device recreation", as
             body: route.request().url().includes("/overlap/a/") ? a : b,
           }),
         );
-        const membersPixel = async (query: string) => {
-          await page.goto(server.origin + "/fixture/members.html" + query);
+        const membersPixel = async (
+          quality: "exact" | 16 | 24 | undefined,
+          reversed: boolean,
+        ) => {
+          await page.route(
+            "**/fixture/members.html*",
+            async (route) => {
+              const reply = await route.fetch();
+              const html = await reply.text();
+              await route.fulfill({
+                response: reply,
+                body: html.replace(
+                  '<script type="module"',
+                  "<script>window.quality=" +
+                    JSON.stringify(quality) +
+                    ';</script><script type="module"',
+                ),
+              });
+            },
+            { times: 1 },
+          );
+          await page.goto(
+            server.origin +
+              "/fixture/members.html" +
+              (reversed ? "?reverse" : ""),
+          );
           const rendered = page.locator('output[data-ready="true"]');
           await rendered.waitFor();
-          return JSON.parse((await rendered.textContent())!) as number[];
+          return JSON.parse((await rendered.textContent())!) as {
+            center: number[];
+            faint: number[];
+          };
         };
-        const first = await membersPixel("");
-        expect(first[0]!).toBeGreaterThan(first[1]!);
-        expect(first[1]!).toBeGreaterThan(first[2]!);
-        expect(await membersPixel("?reverse")).toEqual(first);
+        const exactMembers = await membersPixel("exact", false);
+        expect(exactMembers.center[0]!).toBeGreaterThan(
+          exactMembers.center[1]!,
+        );
+        expect(exactMembers.center[1]!).toBeGreaterThan(
+          exactMembers.center[2]!,
+        );
+        expect(exactMembers.faint[0]!).toBeGreaterThan(0);
+        expect(await membersPixel("exact", true)).toEqual(exactMembers);
+        for (const quality of [undefined, 16, 24] as const) {
+          for (const reversed of [false, true]) {
+            expect(await membersPixel(quality, reversed)).toEqual({
+              center: exactMembers.center,
+              faint: [0, 0, 0],
+            });
+          }
+        }
       } finally {
         await page.close();
       }
