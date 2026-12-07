@@ -125,7 +125,8 @@ workers.decode = (input, options) => {
 const pageReadyFrames = new Map<string, number>();
 const pagesReady: { id: string; frame: number; t: number }[] = [];
 const staged: typeof pagesReady = [];
-const desired: { frame: number; selected: string[] }[] = [];
+const desired: { frame: number; selected: string[]; engineCut: string[] }[] =
+  [];
 const phases: {
   readonly frame: number;
   readonly t: number;
@@ -229,7 +230,11 @@ host.addMember(member, layer, ({ wanted, displayed }) => {
     if (entry.inFrustum && entry.leaf && entry.node.hasContent)
       cut.push(entry.key.slice(entry.key.indexOf("\x00") + 1));
   }
-  desired.push({ frame: host.resources.frame, selected: cut });
+  desired.push({
+    frame: host.resources.frame,
+    selected: cut,
+    engineCut: displayed.flatMap(({ splat }) => (splat ? [splat.id] : [])),
+  });
   layer.setTiles(
     wanted.flatMap(({ splat }) => (splat ? [splat] : [])),
     displayed.flatMap(({ splat }) => (splat ? [splat] : [])),
