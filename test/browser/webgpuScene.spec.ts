@@ -2954,12 +2954,26 @@ describe("WebGPU globe navigation", () => {
   it("preserves the image heading on the first drag pixel after an off-center zoom", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
-      const beforeWheel = await settled(page);
+      await settled(page);
+      await page.evaluate(() => {
+        const viewer = document.querySelector("#viewer")!;
+        let wheel = false;
+        let drag = false;
+        viewer.addEventListener("wheel", () => {
+          wheel = true;
+        });
+        viewer.addEventListener("pointermove", (event) => {
+          if ((event as PointerEvent).buttons & 1) drag = true;
+        });
+        new MutationObserver(() => {
+          if (wheel && document.body.dataset.cameraAnimating === "false")
+            document.body.dataset.headingZoomPainted = "true";
+          if (drag) document.body.dataset.headingDragPainted = "true";
+        }).observe(document.body, { attributeFilter: ["data-frame"] });
+      });
       await page.mouse.move(396, 278);
       await page.mouse.wheel(0, -850);
-      await settled(page, beforeWheel);
-      await page.locator("body[data-camera-animating=false]").waitFor();
-      const beforePan = await settled(page);
+      await page.locator('body[data-heading-zoom-painted="true"]').waitFor();
       const groundAt = (x: number) =>
         page.evaluate((px) => {
           document.querySelector("#viewer")!.dispatchEvent(
@@ -2985,7 +2999,7 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.move(396, 278);
       await page.mouse.down();
       await page.mouse.move(397, 278);
-      await settled(page, beforePan);
+      await page.locator('body[data-heading-drag-painted="true"]').waitFor();
       const end = await heading();
       expect(Math.abs(((end - start) * 180) / Math.PI)).toBeLessThan(0.5);
       await page.mouse.up();
