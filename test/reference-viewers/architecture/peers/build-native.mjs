@@ -5,8 +5,7 @@
 //
 // The probe is read-only apart from two hooks the peer benchmark needs:
 //  - globalThis.__probe (map, host, datasets, ...), as in route/build-variant.mjs
-//  - map.bench: the scene frame, camera helpers and navigation with setCamera and
-//    the begin/endInteraction hooks the explorer runs for a real gesture
+//  - map.bench: the scene frame, camera helpers and navigation for pose replay
 // Hard-coded https:// sources in explorerBasemap.ts are rewritten to the
 // benchmark server's caching proxy (/p/https/<host>/...), which the peer pages
 // use too. A spike whose explorer moved these insertion points fails here.
@@ -63,17 +62,6 @@ const plugin = {
         "bench-export",
       );
       next = replace(next, '"https://', '"/p/https/', "proxy-sources");
-    }
-    if (id.endsWith("/examples/vtk/webgpu/navigation.ts")) {
-      next = replace(
-        next,
-        "    camera: () => camera,\n",
-        `    camera: () => camera,
-    beginInteraction: () => options.beginInteraction(),
-    endInteraction: () => options.endInteraction(),
-`,
-        "navigation-hooks",
-      );
     }
     if (
       patches.includes("R") &&
