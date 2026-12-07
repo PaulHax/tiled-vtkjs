@@ -974,6 +974,29 @@ const routeSplats = async (
 };
 
 describe("WebGPU streamed splats", () => {
+  it("reports a splat cut that exceeds the configured sort capacity", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await routeSplats(
+        page,
+        "GLB",
+        new Float32Array([3, 15, 0, 2, 15, 0, 1, 15, 0]),
+      );
+      await page.goto(
+        server.origin + "/webgpu/fixtures.html?scenario=splats&splatBudget=1",
+      );
+      const staged = page.locator('body[data-splats-selected="true"]');
+      const alert = page.getByRole("alert");
+      await staged.or(alert).first().waitFor();
+      expect(await alert.isVisible()).toBe(true);
+      expect(await alert.textContent()).toMatch(/splat.*sort.*capacity/i);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("draws and picks the last streamed page after a GPU sort", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -2481,6 +2504,26 @@ describe("WebGPU XYZ imagery", () => {
       for (let x = 316; x <= 324; x += 1) {
         expect(isBackground(rgb(image, x, 210))).toBe(false);
       }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("becomes idle with ancestor imagery when the raster page is full", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=1&rasterCapacity=1&observeRasterIdle=1",
+      );
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const idle = page.locator('body[data-raster-idle="true"]');
+      const churn = page.locator('body[data-raster-steady-frames="4"]');
+      await idle.or(churn).first().waitFor();
+      expect(isBackground(rgb(await pixels(page), 420, 340))).toBe(false);
+      expect(await idle.count()).toBe(1);
     } finally {
       await page.close();
     }
