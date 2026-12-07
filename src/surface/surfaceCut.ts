@@ -66,7 +66,6 @@ export const createSurfaceCut = (options: {
   readonly describe: (tile: TileId, envelope?: HeightEnvelope) => SurfaceNode;
   readonly heights?: (key: string) => HeightEnvelope | undefined;
   readonly imagery: () => readonly RasterSource[];
-  readonly onVisibleLeaf?: (node: SurfaceNode) => void;
   readonly contentState: (node: SurfaceNode) => ContentState;
 }) => {
   const children = new WeakMap<StreamNode, readonly StreamNode[]>();
@@ -156,7 +155,6 @@ export const createSurfaceCut = (options: {
     trees: [tree],
     errorTargetPx: 1,
     progressive: true,
-    onVisibleLeaf: (node) => options.onVisibleLeaf?.(surfaceDescription(node)),
     contentState: (node) =>
       options.contentState((node as SurfaceStreamNode).description),
     errorMetric(node, _distance, view) {

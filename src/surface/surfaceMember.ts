@@ -1,11 +1,12 @@
-import { boxOccludee } from "../core/horizon";
+import { boxOccludee, isBelowHorizon } from "../core/horizon";
+import { boxIntersectsPlanes } from "../core/orientedBox";
 import {
   rasterTileUrl,
   type RasterImage,
   type RasterSource,
 } from "./rasterImagery";
-import type { SceneCamera } from "../core/sceneCamera";
-import type { SceneFrame } from "../core/sceneFrame";
+import { cullingPlanes, type SceneCamera } from "../core/sceneCamera";
+import { sceneToEcef, type SceneFrame } from "../core/sceneFrame";
 import type { LoadStage } from "../core/stream/loadStages";
 import { leavesViewportBeforeLoad } from "../core/stream/requestVisibility";
 import {
@@ -78,6 +79,7 @@ export type SurfaceDrawSet = {
 export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
   readonly engine: SelectionEngine;
   setRasterSource(layer: number, source: RasterSource): void;
+  resetCameraHistory(): void;
 };
 
 const empty: SurfaceDrawSet = {
@@ -286,7 +288,10 @@ export const createSurfaceMember = (
     return envelopes.get(patch) ?? undefined;
   };
   const finerCoverage = new Set<string>();
-  let targetRasterReady = true;
+  let awaitingWiderImagery = false;
+  const viewScale = (view: SceneCamera) =>
+    (view.far === undefined ? (view.focusDistance ?? view.near) : 1) /
+    view.projection.fy;
   const rasterReplacementReady = (tile: TileId) =>
     rasterSources.every((source, index) => {
       const raster = keyAtZoom(tile, source.maxZoom);
@@ -322,14 +327,13 @@ export const createSurfaceMember = (
           ),
         };
       }),
-    onVisibleLeaf: ({ tile }) => {
-      targetRasterReady &&= rasterReplacementReady(tile);
-    },
     contentState: ({ tile }) => {
       const key = tileKey(tile);
       if (!readyPatch(key)) return geometry.state(key);
-      // A zoom-out cut replaces presented detail only when its imagery is ready.
-      return finerCoverage.has(key) && !targetRasterReady ? "loading" : "ready";
+      // Preserve detail until the imagery for a wider view is available.
+      return awaitingWiderImagery && finerCoverage.has(key)
+        ? "loading"
+        : "ready";
     },
     heights: source ? elevationEnvelope : undefined,
   });
@@ -382,8 +386,15 @@ export const createSurfaceMember = (
     for (const { current } of overlays) current.update(new Map());
   };
 
+  const resetCameraHistory = () => {
+    awaitingWiderImagery = false;
+    previousView = undefined;
+    invalidate();
+  };
+
   return {
     engine: cut.engine,
+    resetCameraHistory,
     setSceneCamera(next) {
       camera = next;
     },
@@ -402,7 +413,7 @@ export const createSurfaceMember = (
       layer.current.dispose();
       layer.current = createOverlay(next);
       rasterSources[index] = next;
-      invalidate();
+      resetCameraHistory();
     },
     setActive(next) {
       active = next;
@@ -421,8 +432,23 @@ export const createSurfaceMember = (
       previousView = camera;
       previousTime = resources.timestamp;
       finerCoverage.clear();
-      if (overlays.length) {
+      if (
+        overlays.length &&
+        lastView &&
+        lastView !== camera &&
+        viewScale(camera) > viewScale(lastView)
+      ) {
+        awaitingWiderImagery = true;
+      }
+      if (awaitingWiderImagery) {
+        const eye = sceneToEcef(options.frame, camera.eye);
+        const planes = cullingPlanes(camera);
         for (const patch of selection.drawn) {
+          if (
+            !boxIntersectsPlanes(patch.bounds, planes) ||
+            (patch.occludee && isBelowHorizon(eye, patch.occludee))
+          )
+            continue;
           for (
             let parent = tileParent(patch.tile);
             parent;
@@ -431,7 +457,6 @@ export const createSurfaceMember = (
             finerCoverage.add(tileKey(parent));
         }
       }
-      targetRasterReady = true;
       const updated = cut.update(camera, resources.frame);
       const engine = cut.engine;
       const wanted = new Map<string, TileDemand>();
@@ -439,6 +464,7 @@ export const createSurfaceMember = (
       const temporary = new Map<string, TileDemand>();
       const regions = new Map<string, TileId>();
       const drawn: SurfacePatch[] = [];
+      let targetImageryReady = true;
       for (let i = 0; i < engine.used.size; i += 1) {
         const state = engine.used.get(i);
         const { tile } = surfaceDescription(state.node);
@@ -446,6 +472,7 @@ export const createSurfaceMember = (
         if (state.leaf) {
           if (state.inFrustum) {
             regions.set(state.key, tile);
+            targetImageryReady &&= rasterReplacementReady(tile);
           }
           if (!geometry.get(state.key)) needed.set(state.key, state);
           else {
@@ -540,6 +567,11 @@ export const createSurfaceMember = (
       const layers = overlays.map((_, index) =>
         updateOverlay(index, [...regions.values()]),
       );
+      if (awaitingWiderImagery && targetImageryReady) {
+        awaitingWiderImagery = false;
+        cut.engine.invalidate();
+        resources.invalidate();
+      }
       selection = {
         drawn,
         visited: engine.stats.lastNodesVisited,
