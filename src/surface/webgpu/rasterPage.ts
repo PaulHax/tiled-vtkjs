@@ -181,8 +181,36 @@ export const createRasterPages = (
         });
       };
 
+      const neededUploads = (
+        next: readonly RasterImage[],
+        tiles: readonly TileId[],
+      ) => {
+        const byTile = new Map(
+          next.map((image) => [tileKey(image.tile), image]),
+        );
+        const visited = new Set<string>();
+        const needed = new Set<RasterImage>();
+        for (const tile of tiles) {
+          for (
+            let level: TileId | undefined = tile;
+            level;
+            level = tileParent(level)
+          ) {
+            const key = tileKey(level);
+            if (visited.has(key)) break;
+            visited.add(key);
+            const image = byTile.get(key);
+            if (!image || image.size !== tileSize) continue;
+            // An ancestor cannot improve a patch already covered by a resident image.
+            if (images.has(image)) break;
+            needed.add(image);
+          }
+        }
+        return [...needed].sort((a, b) => a.tile.z - b.tile.z);
+      };
+
       return {
-        prepare(next: readonly RasterImage[]) {
+        prepare(next: readonly RasterImage[], tiles: readonly TileId[]) {
           if (
             demand.length !== next.length ||
             next.some((image, index) => image !== demand[index])
@@ -191,9 +219,9 @@ export const createRasterPages = (
             dirty = true;
           }
           demand = next;
-          backlog = [...new Set(next)]
-            .filter((image) => image.size === tileSize && !images.has(image))
-            .sort((a, b) => a.tile.z - b.tile.z);
+          backlog = next.some((image) => !images.has(image))
+            ? neededUploads(next, tiles)
+            : [];
           cursor = 0;
           room = reusableSlots(resources.frame);
           blocked = backlog.length > room;

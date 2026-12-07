@@ -496,11 +496,13 @@ export const createSurfaceLayer = (
             covered.add(key);
           }
         }
+        const tiles = [...keep].map(({ tile }) => tile);
         raster.layers.forEach((layer, index) =>
           layer.prepare(
             (imagery[index] ?? []).filter(({ tile }) =>
               covered.has(tileKey(tile)),
             ),
+            tiles,
           ),
         );
       }
