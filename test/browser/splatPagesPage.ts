@@ -182,7 +182,28 @@ const sampleInterruptedReplacement = async () => {
   await colors();
 };
 
+const sampleScratchReuse = async () => {
+  const full = (id: string, color: readonly number[]): SplatTilePages => {
+    const tile = splat(id, 0, color);
+    const [page] = tile.pages;
+    const tuple = page!.tuples;
+    const tuples = new Float32Array(6 * tuple.length);
+    for (let i = 0; i < 6; i++) tuples.set(tuple, i * tuple.length);
+    return { ...tile, pages: [{ origin: page!.origin, tuples }] };
+  };
+  const parent = full("root", [210, 0, 0]);
+  const child = full("root/0", [0, 205, 0]);
+  await render([parent], 1000);
+  await render([child], 2000);
+  host.render({ timestamp: 2300, intervalMs: null });
+  const settled = await samples();
+  await render([parent], 3000);
+  host.render({ timestamp: 3300, intervalMs: null });
+  output.value = [settled, await samples()].join(" / ");
+};
+
 if (member) void runTileset();
+else if (sort === "scratch") void sampleScratchReuse();
 else if (sort === "fade") void sampleReplacement();
 else if (sort === "interrupt") void sampleInterruptedReplacement();
 else if (sort) {

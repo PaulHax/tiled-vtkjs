@@ -89,6 +89,33 @@ it("keeps visible splats through page growth, removal and device recreation", as
         await page.getByRole("button", { name: "Recreate device" }).click();
         await expectColors([16, 20, 28, 20, 205, 40]);
         expect(failures).toEqual([]);
+        await page.addInitScript(() => {
+          const createBuffer = GPUDevice.prototype.createBuffer;
+          GPUDevice.prototype.createBuffer = function (descriptor) {
+            if (descriptor.label === "gaussianKeysA") {
+              const { dataset } = document.body;
+              dataset.sortAllocations = String(
+                Number(dataset.sortAllocations ?? 0) + 1,
+              );
+            }
+            return createBuffer.call(this, descriptor);
+          };
+        });
+        await page.goto(server.origin + "/fixture/index.html?sort=scratch");
+        await output
+          .filter({ hasText: /^\d+,\d+,\d+ \/ \d+,\d+,\d+$/ })
+          .waitFor();
+        const [childFrame, parentFrame] = (await output.textContent())!
+          .split(" / ")
+          .map((sample) => sample.split(",").map(Number));
+        expect(childFrame![1]).toBeGreaterThan(200);
+        expect(parentFrame![0]).toBeGreaterThan(200);
+        expect(
+          Number(
+            await page.locator("body").getAttribute("data-sort-allocations"),
+          ),
+        ).toBe(2);
+
         const box = (x: number, width: number) => ({
           box: [x, 0, 0, width, 0, 0, 0, 0.3, 0, 0, 0, 0.3],
         });
