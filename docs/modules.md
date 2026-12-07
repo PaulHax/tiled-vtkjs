@@ -4,16 +4,16 @@ One package includes the renderer-free `core`, `surface`, `points` and
 `tiles3d` modules, the `webgpu` host and the public `scene` composition.
 The `assets` subpath resolves hosted decoder workers and codec files.
 
-| Subpath                       | Responsibility                                                       |
-| ----------------------------- | -------------------------------------------------------------------- |
-| `/scene`                      | Scene lifetime, input, sources, attribution and the selection engine |
-| `/core`                       | Geometry, cameras, memory and streamed-member contracts              |
-| `/surface`                    | Terrain, imagery and renderer-free surface selection                 |
-| `/surface/webgpu`             | Instanced surface rendering and picking                              |
-| `/webgpu`                     | vtk.js WebGPU host and frame loop                                    |
-| `/points` and `/points/vtk`   | Point sources, controller and renderer                               |
-| `/tiles3d` and `/tiles3d/vtk` | Tileset sources, decoder services and renderers                      |
-| `/assets`                     | Decoder and codec URLs                                               |
+| Subpath           | Responsibility                                  |
+| ----------------- | ----------------------------------------------- |
+| `/`               | Responsibility                                  |
+| `/core`           | Geometry, cameras and streamed-member contracts |
+| `/surface`        | Renderer-free terrain and imagery               |
+| `/surface/webgpu` | Surface rendering and picking                   |
+| `/webgpu`         | vtk.js WebGPU host and frame loop               |
+| `/points`         | Point sources and decoder integration           |
+| `/tiles3d`        | Tileset sources and decoder services            |
+| `/assets`         | Decoder and codec URLs                          |
 
 ## WebGPU scene
 
@@ -36,126 +36,29 @@ surface cache tracks retained data and GPU allocation together.
 
 ## Format services and lifetime
 
-A coordinator context carries the renderer handle, shared memory pool,
-submission scheduler, render/work callbacks and device pixel ratio. It carries
-no decoder or texture capabilities. The host constructs format services and
-binds them into its tiles factory:
-
-```js
-import {
-  createMemoryPool,
-  createStreamedSceneCoordinator,
-} from "tiled-vtkjs/core";
-import { DecodeWorkerPool } from "tiled-vtkjs/tiles3d";
-import { createTiles3dMember } from "tiled-vtkjs/tiles3d/vtk";
-
-const memory = createMemoryPool(); // Share across views using the same GPU.
-const coordinator = createStreamedSceneCoordinator({ memory, scheduleRender });
-const workers = new DecodeWorkerPool({ workerUrl });
-const services = { workers, textureCapabilities };
-const mesh = createTiles3dMember(
-  coordinator.context(renderer),
-  config,
-  services,
-);
-coordinator.register(mesh);
-// Register point members with the same coordinator and memory pool.
-// Before each paint:
-coordinator.prepareFrame(frameSerial);
-// At teardown:
-coordinator.dispose();
-workers.dispose();
-```
-
-The host owns the decoder pool and can share it across tiles members. Member
-disposal cancels that member's work; it never disposes the host's pool.
-Coordinator disposal releases registrations and members. The page memory pool
-can outlive an individual view. Active source demand, optional CPU cache
-retention, GPU residency and presented coverage have independent lifetimes.
-Views can share live decoded payloads for compatible immutable sources.
-The decoder capabilities and placement inputs are part of that identity.
-
-The submission scheduler shares a time and byte allowance across views. CPU
-packing and dirty-range GPU transfers can run on the owning live view through
-`prepareWork(pageFrame)`. Use `prepareFrame(frameSerial, pageFrame)` immediately
-before rendering to commit staged coverage. Pass the same page frame to sibling
-coordinators that share an allowance. Streamed vtk.js rendering uses WebGPU.
-Point and mesh adapters prepare payloads in scheduler jobs, and vtk.js uploads
-them during paint. The Gaussian adapter stages dirty ranges in WebGPU storage
-pages using the device supplied by the host. Texture storage allocation is
-indivisible.
+The scene owns a shared worker pool for 3D Tiles. Releasing a member cancels
+its requests and releases its cache entries. Releasing the scene disposes the
+workers, the frame loop and the renderer. Hiding a member withdraws its demand
+and keeps reusable tiles in the shared cache while there is room.
 
 ## Memory policy
 
-Share one `MemoryPool` between every participating coordinator that uses the
-same page resource allowance. Point and mesh members report minimum useful
-coverage and desired capacity. The pool grants feasible minima in registration
-order, then distributes spare capacity up to each member's demand. A small
-member therefore leaves capacity available to a larger one. Registration order
-is the priority policy when minimum representations cannot all fit.
+Set retained tile storage with the scene's memory option.
 
 ```js
-const memory = createMemoryPool({
-  totalBytes: 512 * 1024 ** 2,
-  cpuBytes: 1024 * 1024 ** 2,
-  workBytes: 1024 * 1024 ** 2,
-  transitionBytes: 128 * 1024 ** 2,
-  maxConcurrentOperations: 2,
+const scene = await createStreamingScene({
+  container,
+  frame,
+  memory: { cacheBytes: 512 * 1024 ** 2 },
 });
-memory.configure({ totalBytes: 768 * 1024 ** 2 });
-const usage = memory.stats();
 ```
 
-`totalBytes` bounds estimated managed renderer residency. `cpuBytes` separately
-admits retained CPU buffers and reserved realization arrays; shared backing
-buffers count once. `workBytes` admits conservative estimates of overlapping
-fetch, input buffers, decoder workspace and output. One keyed admission service
-chooses ready network, compute and sort work using current demand priorities and
-fairness across owners. It preserves sort headroom and keeps independent
-persistent-worker limits. Waiting for a memory charge or worker does not occupy
-a running slot. Cancelled work retains its charges until completion,
-acknowledgement or worker termination. Finished output transfers to retained
-ownership before renderer jobs release their references.
-
-The renderer default retains the existing device-memory heuristic and 512 MiB
-fallback. CPU and work limits default to twice that renderer allowance;
-transition headroom defaults to one quarter. `configure` changes only the
-specified limits. Lowering a limit does not instantly free committed resources.
-Per-format payload caches and actor reuse remain soft, reclaimable storage
-under these aggregate admission limits.
-
-Resource ownership is independent of active scheduling. Hiding a member removes
-its scheduling grant while its caches, renderer reuse and unsettled operations
-remain charged. Disposal releases caches and renderer objects immediately;
-uncancellable operations keep their work charges until they settle.
-
-Mesh replacement reserves the complete new group before realization, including
-old/new overlap. Its final frontier must fit `totalBytes`, and its overlapping
-renderer estimate must fit `totalBytes + transitionBytes`. A refusal rolls back
-partial preparation rather than waiting while holding incomplete groups. If a
-lower limit cannot admit a coarse replacement, the member reports an inability
-to transition and preserves existing coverage. Hosts can increase the relevant
-limit, hide/remove lower-priority content, or supply a cheaper representation.
-
-Member `stats().resourceState` and `onResourceState` distinguish `blocked` policy
-refusals from `error` failures; mesh members also report `stalled`. Blocked states
-include the domain, requested estimate, configured limit and whether competing
-ownership can make the request feasible. Limit changes retry blocked work;
-intrinsically oversized work does not repeatedly decode under unchanged limits.
-Live demand and accepted coverage maintain their own references to immutable
-payloads. Evicting optional cache entries only affects later reuse. Errors retain
-their names and are delivered to `onError`. When the host recreates its
-WebGPU device, retained arrays remain available to reconstruct graphics
-resources.
-
-These counters are accounting estimates, not total browser memory or physical
-VRAM measurements. Standard raster dimensions, accessor ranges, COPC records
-and streamed bodies provide early checks. Opaque custom sources are reconciled
-after they return; decoder runtimes, browser image internals, uncertain codec
-workspace and delayed driver reclamation cannot be bounded exactly. Source
-initialization performed before member creation remains host-owned. The work
-concurrency limit provides a coarse bound where sizes are unknown. Malformed
-range validation remains independent of resource policy.
+Each view owns its resource pipeline and cache. The cache accounts for
+managed CPU payloads and GPU residency entries, and keeps the currently used
+entries through a frame. The renderer also allocates backing storage in
+pages and slabs. Use the scene's reported cache bytes and GPU allocations
+to inspect their respective costs. Content count budgets constrain LOD
+selection. The frame loop separately budgets uploads.
 
 ## Workers and assets
 
@@ -193,11 +96,6 @@ flat to preserve the decoder pool's adjacent-worker URL. The package contains
 source/declarations/maps, the workers/codecs, the VTK revision file and the
 source-contract fixture. Examples, generated fixtures and replay tooling do
 not become published workspace packages.
-
-The former root format exports move to `/points` and `/tiles3d`; the former
-`/vtk` splits between `/points/vtk` and `/tiles3d/vtk`. The old `/copc-worker`
-moves to `/points/copc-worker`, and `/tiles3d-decode-worker` moves to
-`/tiles3d/decode-worker`. No compatibility aliases are provided.
 
 `npm run verify:boundaries` checks source imports, including type-only
 references. `npm run verify:package` packs the built artifact, installs it into
