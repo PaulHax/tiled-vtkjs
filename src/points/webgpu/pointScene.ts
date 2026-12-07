@@ -1,0 +1,435 @@
+import type { Mat16 } from "../../core/mat4";
+import { transformPoint, transformVector, IDENTITY } from "../../core/mat4";
+import type { Bounds } from "../../core/geometry";
+import type { SceneCamera } from "../../core/sceneCamera";
+import type { SceneStreamedMember } from "../../core/streamedMember";
+import {
+  createSelectionEngine,
+  compareWantedCoarseFirst,
+  type StreamNode,
+} from "../../core/stream/selectionEngine";
+import { selectionRequestRank } from "../../core/stream/requestPriority";
+import { createTileData, type TileDemand } from "../../core/stream/tileData";
+import { createTileVolume } from "../../core/stream/tileVolume";
+import type { SceneHost } from "../../webgpu/sceneHost";
+import { childKeys, keyFromString, keyToString, ROOT_KEY } from "../octree";
+import { pickPointInTiles } from "../picking";
+import {
+  normalizePresentation,
+  type NormalizedPresentation,
+  type PointPresentation,
+} from "../pointPresentation";
+import {
+  tileBytes,
+  type NodeInfo,
+  type TileData,
+  type TileSource,
+} from "../tileSource";
+import {
+  createPointPageLayer,
+  type PointPageDraw,
+  type PointPageTile,
+} from "./pointPageLayer";
+
+type Dataset = {
+  readonly id: string;
+  readonly source: TileSource;
+  readonly placement: Mat16;
+  readonly presentation: NormalizedPresentation;
+  readonly onError?: (error: unknown) => void;
+  active: boolean;
+};
+
+type Entry = {
+  readonly dataset: Dataset;
+  readonly info: NodeInfo;
+  readonly page: string;
+};
+type PointDrawSet = {
+  readonly load: readonly PointPageTile[];
+  readonly draw: readonly PointPageDraw[];
+};
+const empty: PointDrawSet = { load: [], draw: [] };
+const rootKey = keyToString(ROOT_KEY);
+const namespaced = (id: string, key: string) => id + "\x00" + key;
+
+const place = (tile: TileData, matrix: Mat16): TileData => {
+  if (Array.from(matrix).every((value, index) => value === IDENTITY[index]))
+    return tile;
+  const origin = transformPoint(matrix, tile.origin);
+  const positions = new Float32Array(tile.positions.length);
+  for (let i = 0; i < positions.length; i += 3) {
+    const xyz = transformVector(matrix, [
+      tile.positions[i]!,
+      tile.positions[i + 1]!,
+      tile.positions[i + 2]!,
+    ]);
+    positions.set(xyz, i);
+  }
+  return { ...tile, origin, positions };
+};
+
+const volume = ({ min, max }: Bounds, transform: Mat16) =>
+  createTileVolume(
+    {
+      center: [
+        (min[0] + max[0]) / 2,
+        (min[1] + max[1]) / 2,
+        (min[2] + max[2]) / 2,
+      ],
+      halfAxes: [
+        (max[0] - min[0]) / 2,
+        0,
+        0,
+        0,
+        (max[1] - min[1]) / 2,
+        0,
+        0,
+        0,
+        (max[2] - min[2]) / 2,
+      ],
+    },
+    transform,
+  );
+
+const createPointScene = (host: SceneHost, releaseScene: () => void) => {
+  const { resources } = host;
+  const datasets = new Map<string, Dataset>();
+  const entries = new Map<string, Entry>();
+  let camera: SceneCamera | undefined;
+  let result = empty;
+  let revision = 0;
+  let pointBudget = host.budgets()?.budgets.points ?? 8_000_000;
+
+  const changed = () => {
+    engine.invalidate();
+    resources.invalidate();
+    revision += 1;
+  };
+
+  const budget = {
+    get maxCount() {
+      return pointBudget;
+    },
+  };
+  const engine = createSelectionEngine({
+    trees: [],
+    errorTargetPx: 1,
+    progressive: true,
+    contentState({ key }) {
+      const tile = payloads.get(key);
+      if (tile) return layer.ready(tile) ? "ready" : "loading";
+      return payloads.state(key);
+    },
+  });
+  const layer = createPointPageLayer({
+    renderer: host.renderer,
+    device: host.webGpuDevice,
+    resources,
+    onReady: changed,
+    onError(error) {
+      for (const { onError } of datasets.values()) onError?.(error);
+    },
+  });
+
+  const nodes = new Map<string, StreamNode>();
+  const makeNode = (key: string): StreamNode => {
+    const { dataset, info } = entries.get(key)!;
+    const bounds = volume(info.bounds, dataset.placement);
+    const scale = Math.max(
+      Math.hypot(
+        dataset.placement[0]!,
+        dataset.placement[1]!,
+        dataset.placement[2]!,
+      ),
+      Math.hypot(
+        dataset.placement[4]!,
+        dataset.placement[5]!,
+        dataset.placement[6]!,
+      ),
+      Math.hypot(
+        dataset.placement[8]!,
+        dataset.placement[9]!,
+        dataset.placement[10]!,
+      ),
+    );
+    const node: StreamNode = {
+      key,
+      volume: bounds,
+      geometricError: info.spacing * scale,
+      hasContent: info.pointCount > 0 && !info.pageRef,
+      count: info.pointCount,
+      bytes: info.pointCount * 16,
+      refine: "add",
+      children: null,
+    };
+    nodes.set(key, node);
+    return node;
+  };
+
+  const expand = (node: StreamNode): readonly StreamNode[] | null => {
+    const { dataset, info } = entries.get(node.key)!;
+    if (info.pageRef) return null;
+    return (info.children ?? childKeys(info.key)).flatMap((key) => {
+      const id = namespaced(dataset.id, keyToString(key));
+      return entries.has(id) ? [nodes.get(id) ?? makeNode(id)] : [];
+    });
+  };
+
+  const rebuild = () => {
+    entries.clear();
+    nodes.clear();
+    for (const page of pages.values()) {
+      for (const info of page.nodes) {
+        const key = namespaced(page.dataset.id, keyToString(info.key));
+        const old = entries.get(key);
+        if (!old || old.info.pageRef)
+          entries.set(key, { dataset: page.dataset, info, page: page.key });
+      }
+    }
+    engine.setTrees(
+      [...datasets.values()].flatMap((dataset) => {
+        const key = namespaced(dataset.id, rootKey);
+        return dataset.active && entries.has(key)
+          ? [{ root: makeNode(key), expand, budgetGroup: budget }]
+          : [];
+      }),
+    );
+    changed();
+  };
+  const datasetFor = (key: string) =>
+    datasets.get(key.slice(0, key.indexOf("\x00")))!;
+  const localKey = (key: string) =>
+    keyFromString(key.slice(key.indexOf("\x00") + 1));
+  const pages = createTileData<{
+    key: string;
+    dataset: Dataset;
+    nodes: readonly NodeInfo[];
+  }>({
+    resources,
+    byteLength: (page) => page.nodes.length * 192,
+    change: rebuild,
+    stage(key) {
+      const dataset = datasetFor(key);
+      const voxel = localKey(key);
+      return {
+        lane: "network",
+        canStart: () => dataset.source.canRead?.("hierarchy", voxel) ?? true,
+        async run(signal) {
+          return {
+            value: {
+              key,
+              dataset,
+              nodes: await dataset.source.nodes(voxel, { signal }),
+            },
+          };
+        },
+      };
+    },
+  });
+  const payloads = createTileData<PointPageTile>({
+    resources,
+    byteLength: ({ data }) => tileBytes(data),
+    change: changed,
+    stage(key) {
+      const { dataset, info } = entries.get(key)!;
+      return {
+        lane: "network",
+        canStart: () => dataset.source.canRead?.("tile", info.key) ?? true,
+        async run(signal) {
+          const data = await dataset.source.loadTile(info.key, { signal });
+          return {
+            value: {
+              key,
+              depth: info.key.level,
+              data: place(data, dataset.placement),
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const member: SceneStreamedMember<PointDrawSet> = {
+    setSceneCamera(next) {
+      camera = next;
+    },
+    setActive() {},
+    beginInteraction() {},
+    endInteraction() {},
+    applyAllocation() {},
+    prepareFrame() {
+      if (!camera) return;
+      const updated = engine.update(camera, resources.frame);
+      const hierarchy = new Map<string, TileDemand>();
+      for (const dataset of datasets.values()) {
+        const key = namespaced(dataset.id, rootKey);
+        if (dataset.active) hierarchy.set(key, { depth: 0, priority: 2 });
+      }
+      for (let i = 0; i < engine.used.size; i += 1) {
+        const item = engine.used.get(i);
+        const entry = entries.get(item.key);
+        if (entry) pages.use(entry.page);
+        payloads.use(item.key);
+      }
+      if (!updated) return;
+      for (let i = 0; i < engine.pendingChildren.size; i += 1) {
+        const { key, depth } = engine.pendingChildren.get(i);
+        hierarchy.set(key, { depth, priority: 2 });
+      }
+      pages.update(hierarchy);
+
+      const requests = new Map<string, TileDemand>();
+      const waiting: PointPageTile[] = [];
+      const ordered = Array.from({ length: engine.wanted.size }, (_, i) =>
+        engine.wanted.get(i),
+      );
+      ordered.sort(compareWantedCoarseFirst);
+      for (const [i, item] of ordered.entries()) {
+        const tile = payloads.get(item.key);
+        if (tile) waiting.push(tile);
+        else {
+          const priority = selectionRequestRank(
+            item,
+            i,
+            (key) => payloads.state(key) === "ready",
+          );
+          if (priority >= 0)
+            requests.set(item.key, { depth: item.depth, priority });
+        }
+      }
+      payloads.update(requests);
+      const draw: PointPageDraw[] = [];
+      let remaining = pointBudget;
+      for (let i = 0; i < engine.displayed.size && remaining > 0; i += 1) {
+        const entry = engine.displayed.get(i);
+        const tile = payloads.get(entry.key);
+        if (!entry.inFrustum || !tile) continue;
+        const { dataset, info } = entries.get(entry.key)!;
+        const presentation = dataset.presentation;
+        const count = Math.min(remaining, tile.data.pointCount);
+        draw.push({
+          tile,
+          count,
+          diameterCssPx:
+            presentation.mode === "fixed"
+              ? presentation.diameterCssPx
+              : presentation.minDiameterCssPx,
+          worldSize:
+            presentation.mode === "fixed"
+              ? 0
+              : info.spacing * presentation.userScale,
+        });
+        remaining -= count;
+      }
+      result = { load: waiting, draw };
+    },
+    drawSet: () => result,
+    workInputs() {
+      return {
+        work: {
+          operations: pages.pending + payloads.pending,
+          progressSerial: revision,
+        },
+        physicalTileOperations: payloads.pending,
+        physicalHierarchyOperations: pages.pending,
+        residentBytes: 0,
+      };
+    },
+    dispose() {
+      pages.dispose();
+      payloads.dispose();
+      for (const { source } of datasets.values()) source.dispose?.();
+      datasets.clear();
+    },
+  };
+  const registration = host.addMember(member, layer, ({ load, draw }) =>
+    layer.setTiles(load, draw),
+  );
+
+  return (dataset: Dataset) => {
+    datasets.set(dataset.id, dataset);
+    rebuild();
+    return {
+      engine,
+      setActive(active: boolean) {
+        dataset.active = active;
+        rebuild();
+      },
+      setPointBudget(points: number) {
+        pointBudget = points;
+        changed();
+      },
+      stats() {
+        const stem = namespaced(dataset.id, "");
+        const visible = layer
+          .presented()
+          .filter(({ tile }) => tile.key.startsWith(stem));
+        return {
+          kind: "points" as const,
+          renderer: {
+            drawnPoints: visible.reduce((sum, { count }) => sum + count, 0),
+            drawnTileIds: visible.map(({ tile }) =>
+              tile.key.slice(stem.length),
+            ),
+          },
+        };
+      },
+      pick(view: SceneCamera, cssX: number, cssY: number) {
+        const stem = namespaced(dataset.id, "");
+        const tiles = layer.presented().flatMap(({ tile, count }) =>
+          tile.key.startsWith(stem)
+            ? [
+                {
+                  origin: tile.data.origin,
+                  positions: tile.data.positions,
+                  pointCount: count,
+                },
+              ]
+            : [],
+        );
+        return pickPointInTiles(view, cssX, cssY, tiles);
+      },
+      release() {
+        if (!datasets.delete(dataset.id)) return;
+        const stem = namespaced(dataset.id, "");
+        for (const [key] of entries)
+          if (key.startsWith(stem)) payloads.remove(key);
+        for (const page of pages.values())
+          if (page.dataset === dataset) pages.remove(page.key);
+        pages.remove(namespaced(dataset.id, rootKey));
+        dataset.source.dispose?.();
+        if (datasets.size) rebuild();
+        else {
+          registration.release();
+          releaseScene();
+        }
+      },
+    };
+  };
+};
+
+const scenes = new WeakMap<SceneHost, ReturnType<typeof createPointScene>>();
+
+export const addPagedPointCloud = (
+  host: SceneHost,
+  options: {
+    id: string;
+    source: TileSource;
+    placement?: Mat16;
+    presentation?: PointPresentation;
+    onError?: (error: unknown) => void;
+  },
+) => {
+  let scene = scenes.get(host);
+  if (!scene) {
+    scene = createPointScene(host, () => scenes.delete(host));
+    scenes.set(host, scene);
+  }
+  return scene({
+    ...options,
+    active: true,
+    placement: options.placement ?? IDENTITY,
+    presentation: normalizePresentation(options.presentation),
+  });
+};

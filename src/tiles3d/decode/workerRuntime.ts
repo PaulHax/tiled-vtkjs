@@ -1,5 +1,6 @@
-import { packSplatPages } from "../splatPageData";
-import type { DecodedGaussianPrimitive } from "./types";
+import { packMeshPages, MESH_VERTEX_STRIDE } from "../meshPageData";
+import { packSplatPages, relightSplatPages } from "../splatPageData";
+import type { DecodedGaussianPrimitive, DecodedTileContent } from "./types";
 import { decodeTileContent } from "./decoder";
 import {
   TileDecodeError,
@@ -114,7 +115,19 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           });
         }
       : undefined;
-    void decodeTileContent(message.request, { reserveMemory })
+    const relight = message.request.relightSplatPages;
+    const run: Promise<DecodedTileContent> = relight
+      ? Promise.resolve().then(() => {
+          const splatColors = relightSplatPages(relight.sources, relight.eye);
+          return {
+            primitives: [],
+            origin: [0, 0, 0],
+            byteEstimate: { geometry: 0, textures: 0 },
+            splatColors,
+          };
+        })
+      : decodeTileContent(message.request, { reserveMemory });
+    void run
       .then(async (result) => {
         const prepare = message.request.prepareSplatPages;
         if (prepare) {
@@ -129,6 +142,27 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           if (bytes) await reserveMemory?.(bytes);
           result.splatPages = packSplatPages(splats, prepare);
           result.byteEstimate.geometry += bytes;
+        }
+        if (message.request.prepareMeshPages) {
+          const meshes = result.primitives.filter(
+            (primitive) => primitive.kind === "mesh",
+          );
+          const bytes = meshes.reduce(
+            (total, mesh) =>
+              total +
+              (mesh.positions.length / 3) * MESH_VERTEX_STRIDE +
+              (mesh.indices?.length ?? mesh.positions.length / 3) * 4,
+            0,
+          );
+          if (bytes) {
+            await reserveMemory?.(bytes);
+            result.meshPages = packMeshPages(
+              meshes,
+              result.origin,
+              message.request.prepareMeshPages,
+            );
+            result.byteEstimate.geometry += bytes;
+          }
         }
         scope.postMessage(
           {

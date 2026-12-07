@@ -9,9 +9,23 @@ import {
 export const SPLAT_PAGE_TUPLES = 4096;
 export const SPLAT_TUPLE_FLOATS = 16;
 
+export type SplatLightingSource = {
+  readonly firstPage: number;
+  readonly primitive: DecodedGaussianPrimitive;
+};
+
+export type SplatColorUpdate = {
+  readonly page: number;
+  readonly colors: Float32Array<ArrayBuffer>;
+};
+
 export type SplatTilePages = {
   readonly id: string;
   readonly depth: number;
+  readonly appearance: {
+    readonly eye: Vec3;
+    readonly sources: readonly SplatLightingSource[];
+  };
   readonly pages: readonly {
     readonly origin: [number, number, number];
     readonly tuples: Float32Array<ArrayBuffer>;
@@ -27,7 +41,10 @@ export const packSplatPages = (
   { id, depth, eye }: SplatPagePreparation,
 ): SplatTilePages => {
   const pages: SplatTilePages["pages"][number][] = [];
+  const sources: SplatLightingSource[] = [];
   for (const primitive of primitives) {
+    if (primitive.harmonicDegree)
+      sources.push({ firstPage: pages.length, primitive });
     const matrix = primitive.modelToScene;
     const localEye = gaussianModelCamera(matrix, eye);
     const count = primitive.positions.length / 3;
@@ -74,5 +91,32 @@ export const packSplatPages = (
       pages.push({ origin, tuples });
     }
   }
-  return { id, depth, pages };
+  return { id, depth, pages, appearance: { eye, sources } };
+};
+
+export const relightSplatPages = (
+  sources: readonly SplatLightingSource[],
+  eye: Vec3,
+): SplatColorUpdate[] => {
+  const updates: SplatColorUpdate[] = [];
+  const basis = new Float64Array(16);
+  for (const { primitive, firstPage } of sources) {
+    const localEye = gaussianModelCamera(primitive.modelToScene, eye);
+    const count = primitive.positions.length / 3;
+    for (let first = 0; first < count; first += SPLAT_PAGE_TUPLES) {
+      const length = Math.min(count - first, SPLAT_PAGE_TUPLES);
+      const colors = new Float32Array(length * 4);
+      for (let i = 0; i < length; i += 1)
+        writeGaussianColor(
+          primitive,
+          first + i,
+          localEye,
+          colors,
+          i * 4,
+          basis,
+        );
+      updates.push({ page: firstPage + first / SPLAT_PAGE_TUPLES, colors });
+    }
+  }
+  return updates;
 };

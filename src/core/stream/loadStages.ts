@@ -6,6 +6,7 @@ import {
 
 export type LoadStage<T> = {
   readonly lane: RequestLane;
+  readonly canStart?: () => boolean;
   readonly url?: string;
   readonly run: (signal: AbortSignal) => LoadResult<T> | Promise<LoadResult<T>>;
 };
@@ -29,6 +30,7 @@ export const loadStages = <T>(
     const origin = url?.origin;
     ticket = queue.enqueue({
       lane,
+      canStart: stage.canStart,
       origin,
       priority,
       run: async (signal) => {

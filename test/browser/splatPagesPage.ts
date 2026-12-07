@@ -1,7 +1,7 @@
 import { IDENTITY } from "../../src/core/mat4";
 import { DecodeWorkerPool } from "../../src/tiles3d/decode/pool";
-import { createSplatTilesetMember } from "../../src/tiles3d/selection/splatTilesetMember";
-import { lookAt } from "../../src/core/sceneCamera";
+import { createTilesetStream } from "../../src/tiles3d/selection/tilesetStream";
+import { lookAt, projectToCssPx } from "../../src/core/sceneCamera";
 import {
   createSplatPageLayer,
   type SplatTilePages,
@@ -13,12 +13,13 @@ const host = createSceneHost({
   scheduleRender() {},
 });
 host.renderer.setBackground(16 / 255, 20 / 255, 28 / 255);
-host.setCamera(
-  lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], {
+const cameraAt = (x: number) =>
+  lookAt([x, 0, 2], [0, 0, 0], [0, 1, 0], {
     viewportCssPx: [128, 128],
     verticalFov: Math.PI / 2,
-  }),
-);
+  });
+let camera = cameraAt(0);
+host.setCamera(camera);
 const splat = (
   id: string,
   x: number,
@@ -26,6 +27,7 @@ const splat = (
 ): SplatTilePages => ({
   id,
   depth: 1,
+  appearance: { eye: [0, 0, 2], sources: [] },
   pages: [
     {
       origin: [x, 0, 0],
@@ -54,11 +56,12 @@ const endpoint = new URL(location.href).searchParams.get("tileset");
 const output = document.querySelector("output")!;
 const colors = async () => {
   const { data, width } = await host.readColorPixels();
-  const sample = (x: number) =>
-    Array.from(
-      data.subarray((width * 64 + x) * 4, (width * 64 + x) * 4 + 3),
-    ).join(",");
-  output.value = sample(40) + " / " + sample(88);
+  const sample = (worldX: number) => {
+    const [x, y] = projectToCssPx(camera, [worldX, 0, 0])!;
+    const index = (width * Math.floor(y) + Math.floor(x)) * 4;
+    return Array.from(data.subarray(index, index + 3)).join(",");
+  };
+  output.value = sample(-0.75) + " / " + sample(0.75);
 };
 const layer = createSplatPageLayer({
   renderer: host.renderer,
@@ -76,18 +79,20 @@ const workers =
   endpoint &&
   new DecodeWorkerPool({
     workerUrl: "/decoder/tiles3dDecodeWorker.classic.js",
+    size: 1,
     admission: host.memory.admission,
   });
 const member =
   endpoint && workers
-    ? createSplatTilesetMember({
+    ? createTilesetStream({
         endpoint: new URL(endpoint, location.href).href,
         revision: "splat-fixture",
         tilesetToScene: IDENTITY,
         budget: { maxCount: 6 },
         workers,
         resources: host.resources,
-        isReady: layer.ready,
+        isReady: ({ splat }) => !!splat && layer.ready(splat),
+        applyColors: layer.applyColors,
         onError(error) {
           output.value = String(error);
           console.error(error);
@@ -96,7 +101,10 @@ const member =
     : undefined;
 if (member)
   host.addMember(member, layer, ({ wanted, displayed }) =>
-    layer.setTiles(wanted, displayed),
+    layer.setTiles(
+      wanted.flatMap(({ splat }) => (splat ? [splat] : [])),
+      displayed.flatMap(({ splat }) => (splat ? [splat] : [])),
+    ),
   );
 else host.addLayer(layer);
 
@@ -134,6 +142,10 @@ buttons[1]!.onclick = () => {
 buttons[2]!.onclick = () => {
   host.requestDeviceReset();
   void render([right]);
+};
+buttons[3]!.onclick = () => {
+  camera = cameraAt(-1.5);
+  host.setCamera(camera);
 };
 if (member) void runTileset();
 else void render([left]);

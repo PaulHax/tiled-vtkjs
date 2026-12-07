@@ -19,7 +19,11 @@ import type { MemberPickResult } from "../../core/streamedMember";
 import { pickGaussian } from "../gaussianPicking";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 
-import { SPLAT_PAGE_TUPLES, type SplatTilePages } from "../splatPageData";
+import {
+  SPLAT_PAGE_TUPLES,
+  type SplatColorUpdate,
+  type SplatTilePages,
+} from "../splatPageData";
 
 export type { SplatTilePages } from "../splatPageData";
 
@@ -41,7 +45,7 @@ type Options = {
   readonly resources: ResourcePipeline;
   readonly initialPages?: number;
   readonly maximumSplats?: number;
-  readonly onReady?: () => void;
+  readonly onReady?: (tile: SplatTilePages) => void;
   readonly onError?: (error: unknown) => void;
   readonly alphaCutoff?: number;
   readonly keyBits?: 16 | 24;
@@ -208,7 +212,7 @@ export const createSplatPageLayer = (options: Options) => {
           if (entry.written === tile.pages.length) {
             entry.cancel = undefined;
             entry.uploaded = true;
-            options.onReady?.();
+            options.onReady?.(tile);
             resources.invalidate();
             return;
           }
@@ -234,6 +238,25 @@ export const createSplatPageLayer = (options: Options) => {
     },
     ready: (tile: SplatTilePages) => resident.get(tile)?.uploaded === true,
     drawnTiles: () => drawn,
+    applyColors(tile: SplatTilePages, updates: readonly SplatColorUpdate[]) {
+      for (const { page, colors } of updates) {
+        resources.uploads.enqueue({
+          priority: () => 0.5,
+          run() {
+            const target = tile.pages[page]!.tuples;
+            for (let index = 0; index < colors.length / 4; index += 1) {
+              for (let channel = 0; channel < 3; channel += 1)
+                target[index * TUPLE_FLOATS + 12 + channel] =
+                  colors[index * 4 + channel]!;
+            }
+            const state = resident.get(tile);
+            const slot = state?.slots[page];
+            if (slot !== undefined && state?.uploaded)
+              storage?.writeTuples(slot, 0, target);
+          },
+        });
+      }
+    },
     pick(camera: SceneCamera, x: number, y: number) {
       let nearest: MemberPickResult | null = null;
       for (const tile of drawn) {
@@ -353,6 +376,10 @@ export const createSplatPageLayer = (options: Options) => {
     ready(tile: SplatTilePages): boolean;
     drawnTiles(): readonly SplatTilePages[];
     pick(camera: SceneCamera, x: number, y: number): MemberPickResult | null;
+    applyColors(
+      tile: SplatTilePages,
+      updates: readonly SplatColorUpdate[],
+    ): void;
   };
   return layer;
 };

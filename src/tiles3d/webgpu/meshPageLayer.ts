@@ -1,0 +1,273 @@
+import type { FrameContext, RenderLayer } from "../../core/renderLayer";
+import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
+import type { MeshPagePrimitive, MeshTilePages } from "../meshPageData";
+import { createMeshTexturePages } from "./meshTexturePages";
+import { newTileMeshActor, newTileMeshMapper } from "./tileMeshMapper";
+import {
+  createTileMeshStorage,
+  VERTEX_STRIDE,
+  type TileMeshRange,
+  type TileMeshStorage,
+} from "./tileMeshStorage";
+
+type Options = {
+  readonly device: () => GPUDevice | null;
+  readonly resources: ResourcePipeline;
+  readonly renderer: {
+    addActor(actor: unknown): void;
+    removeActor(actor: unknown): void;
+  };
+  readonly onReady: () => void;
+  readonly onError?: (error: unknown) => void;
+};
+
+type Tile = {
+  readonly key: string;
+  readonly ranges: TileMeshRange[];
+  cancel?: () => void;
+  ready: boolean;
+};
+
+let nextLayer = 0;
+
+export const createMeshPageLayer = (options: Options) => {
+  const { resources } = options;
+  const prefix = "mesh:" + nextLayer++ + ":";
+  const mapper = newTileMeshMapper();
+  const actor = newTileMeshActor({
+    useBounds: false,
+    pickable: false,
+    visibility: false,
+  });
+  actor.setMapper(mapper);
+  options.renderer.addActor(actor);
+  const tiles = new Map<MeshTilePages, Tile>();
+  const failed = new WeakSet<MeshTilePages>();
+  let device: GPUDevice | undefined;
+  let storage: TileMeshStorage | undefined;
+  let images: ReturnType<typeof createMeshTexturePages> | undefined;
+  let serial = 0;
+  let wanted = new Set<MeshTilePages>();
+  let displayed: readonly MeshTilePages[] = [];
+  let previous: readonly MeshTilePages[] = [];
+  const visible = new Set<MeshTilePages>();
+  const entering = new Map<MeshTilePages, number>();
+  const leaving = new Map<MeshTilePages, number>();
+
+  const drop = (tile: MeshTilePages, record: Tile) => {
+    record.cancel?.();
+    record.ranges.forEach((range, index) => {
+      storage?.release(range);
+      const texture = tile.primitives[index]?.material.baseColorTexture;
+      if (texture) images?.release(texture);
+    });
+    visible.delete(tile);
+    entering.delete(tile);
+    leaving.delete(tile);
+    tiles.delete(tile);
+    resources.cache.remove(record.key);
+  };
+
+  const reset = () => {
+    actor.setVisibility(false);
+    mapper.setStorage(null);
+    for (const [tile, record] of tiles) drop(tile, record);
+    storage?.dispose();
+    images?.dispose();
+    storage = undefined;
+    images = undefined;
+    previous = [];
+  };
+
+  const row = (
+    tile: MeshTilePages,
+    range: TileMeshRange,
+    { material }: MeshPagePrimitive,
+    fade: number,
+  ) => {
+    const { raw, baseColorFactor } = material;
+    storage!.row(range, {
+      origin: tile.origin,
+      rgba: [
+        baseColorFactor[0],
+        baseColorFactor[1],
+        baseColorFactor[2],
+        raw.alphaMode === "OPAQUE" ? 1 : baseColorFactor[3],
+      ],
+      fade,
+      image: range.image,
+      alphaCutoff: raw.alphaMode === "MASK" ? raw.alphaCutoff : -1,
+      unlit: raw.unlit,
+      opaque: raw.alphaMode === "OPAQUE",
+      doubleSided: raw.doubleSided,
+      translucent: raw.alphaMode === "BLEND",
+    });
+  };
+
+  const stage = (tile: MeshTilePages, handle: GPUDevice) => {
+    const record: Tile = {
+      key: prefix + tile.id + ":" + serial++,
+      ranges: [],
+      ready: false,
+    };
+    tiles.set(tile, record);
+    const queue = () => {
+      record.cancel = resources.uploads.enqueue({
+        priority: () => (wanted.has(tile) ? 1 : -1),
+        onError(error) {
+          failed.add(tile);
+          drop(tile, record);
+          options.onError?.(error);
+        },
+        run() {
+          if (!storage) {
+            storage = createTileMeshStorage(handle);
+            images = createMeshTexturePages(handle);
+            mapper.setStorage(storage);
+          }
+          const primitive = tile.primitives[record.ranges.length]!;
+          const { vertices, indices, material } = primitive;
+          const range = storage.allocate(
+            vertices.length / VERTEX_STRIDE,
+            indices.length,
+          );
+          record.ranges.push(range);
+          if (material.baseColorTexture) {
+            range.image = images!.acquire(material.baseColorTexture);
+            images!.submit();
+          }
+          storage.writeGeometry(range, vertices, indices);
+          row(tile, range, primitive, 1);
+          if (record.ranges.length < tile.primitives.length) {
+            queue();
+            return;
+          }
+          record.cancel = undefined;
+          record.ready = true;
+          resources.cache.add(
+            record.key,
+            tile.primitives.reduce(
+              (sum, { vertices, indices, material }) =>
+                sum +
+                vertices.byteLength +
+                indices.byteLength +
+                (material.baseColorTexture
+                  ? material.baseColorTexture.width *
+                    material.baseColorTexture.height *
+                    4
+                  : 0),
+              0,
+            ),
+            tile.depth,
+            resources.frame,
+            () => drop(tile, record),
+          );
+          options.onReady();
+          resources.invalidate();
+        },
+      });
+    };
+    queue();
+  };
+
+  const applyFade = (tile: MeshTilePages, fade: number) => {
+    const record = tiles.get(tile);
+    record?.ranges.forEach((range, i) =>
+      row(tile, range, tile.primitives[i]!, fade),
+    );
+  };
+
+  return {
+    pass: "opaque",
+    setTiles(load: readonly MeshTilePages[], show: readonly MeshTilePages[]) {
+      const next = new Set([...load, ...show]);
+      for (const tile of wanted) {
+        if (next.has(tile)) continue;
+        const record = tiles.get(tile);
+        if (record && !record.ready) drop(tile, record);
+      }
+      wanted = next;
+      displayed = show;
+    },
+    ready: (tile: MeshTilePages) => tiles.get(tile)?.ready === true,
+    drawnTiles: () => [...visible],
+    prepare() {
+      const handle = options.device();
+      if (!handle) return;
+      if (device && device !== handle) reset();
+      device = handle;
+      for (const tile of visible) {
+        const record = tiles.get(tile);
+        if (record) resources.cache.markUsed(record.key, resources.frame);
+      }
+      for (const tile of wanted) {
+        const record = tiles.get(tile);
+        if (record) resources.cache.markUsed(record.key, resources.frame);
+        else if (!failed.has(tile)) stage(tile, handle);
+      }
+    },
+    commit({ timestamp }: FrameContext) {
+      if (!storage) return;
+      if (previous !== displayed) {
+        const replacing =
+          previous.length > 0 &&
+          displayed.length > 0 &&
+          previous.some((old) => !displayed.includes(old));
+        for (const tile of displayed) {
+          const record = tiles.get(tile);
+          if (!record?.ready || previous.includes(tile)) continue;
+          leaving.delete(tile);
+          if (replacing) entering.set(tile, timestamp);
+          else applyFade(tile, 1);
+          record.ranges.forEach(storage.show);
+          visible.add(tile);
+        }
+        for (const tile of previous) {
+          if (displayed.includes(tile)) continue;
+          entering.delete(tile);
+          const related = displayed.some(
+            ({ id }) =>
+              id.startsWith(tile.id + "/") || tile.id.startsWith(id + "/"),
+          );
+          if (related) leaving.set(tile, timestamp);
+          else {
+            tiles.get(tile)?.ranges.forEach(storage.hide);
+            visible.delete(tile);
+          }
+        }
+        previous = displayed;
+      }
+      for (const [tile, start] of entering) {
+        const amount = Math.min(1, (timestamp - start) / 250);
+        applyFade(tile, amount);
+        if (amount >= 1) entering.delete(tile);
+      }
+      for (const [tile, start] of leaving) {
+        const amount = Math.min(1, (timestamp - start) / 250);
+        if (amount < 1) applyFade(tile, amount - 1);
+        else {
+          tiles.get(tile)?.ranges.forEach(storage.hide);
+          visible.delete(tile);
+          leaving.delete(tile);
+        }
+      }
+      if (entering.size || leaving.size) resources.invalidate();
+      actor.setVisibility(visible.size > 0);
+    },
+    residentBytes: () => (storage?.bytes() ?? 0) + (images?.bytes() ?? 0),
+    releaseGraphicsResources: reset,
+    dispose() {
+      reset();
+      options.renderer.removeActor(actor);
+      actor.delete();
+      mapper.delete();
+    },
+  } satisfies RenderLayer & {
+    setTiles(
+      load: readonly MeshTilePages[],
+      show: readonly MeshTilePages[],
+    ): void;
+    ready(tile: MeshTilePages): boolean;
+    drawnTiles(): readonly MeshTilePages[];
+  };
+};
