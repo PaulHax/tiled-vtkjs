@@ -109,7 +109,10 @@ const plugin = {
               "const contents = createTileData<TilesetPageTile>({\n",
               "tiles-decoded",
             ],
-            ["}>({\n    resources,\n    member: options.member,\n    change: rebuild", "tiles-subtrees"],
+            [
+              "}>({\n    resources,\n    member: options.member,\n    change: rebuild",
+              "tiles-subtrees",
+            ],
           ],
         ],
         [
