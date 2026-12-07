@@ -18,7 +18,7 @@ export const loadStages = <T>(
   first: LoadStage<T>,
   priority: () => number,
 ): RequestTicket<T> => {
-  let ticket: RequestTicket<LoadResult<T>>;
+  let ticket: ReturnType<typeof queue.enqueue<LoadResult<T>>> | undefined;
   let canceled = false;
   const run = async (stage: LoadStage<T>): Promise<T> => {
     if (canceled)
@@ -28,17 +28,20 @@ export const loadStages = <T>(
       ? new URL(stage.url, globalThis.location?.href)
       : undefined;
     const origin = url?.origin;
-    ticket = queue.enqueue({
-      lane,
-      canStart: stage.canStart,
-      origin,
-      priority,
-      run: async (signal) => {
-        const result = await stage.run(signal);
-        if (url) queue.noteProtocol(url.href);
-        return result;
+    ticket = queue.enqueue(
+      {
+        lane,
+        canStart: stage.canStart,
+        origin,
+        priority,
+        run: async (signal) => {
+          const result = await stage.run(signal);
+          if (url) queue.noteProtocol(url.href);
+          return result;
+        },
       },
-    });
+      ticket,
+    );
     const result = await ticket.result;
     return "value" in result ? result.value : run(result.next);
   };
