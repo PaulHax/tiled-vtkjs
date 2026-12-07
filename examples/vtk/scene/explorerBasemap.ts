@@ -222,8 +222,7 @@ export const createExplorerBasemap = async (
         status.setAttribute(
           "aria-busy",
           String(
-            member.governorInputs().work.operations > 0 ||
-              report.uploadsPending,
+            member.workInputs().work.operations > 0 || report.uploadsPending,
           ),
         );
         const label = layers?.some((images) => images.length)

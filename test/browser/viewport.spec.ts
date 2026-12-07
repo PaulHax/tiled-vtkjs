@@ -125,7 +125,7 @@ const openFixedBudget = async (
   // Fixed budget throughout: two measurements that are meant to differ only by
   // viewport or by projection cannot also have the adaptive loop moving the
   // point budget between them.
-  await session.setBudgetMode("fixed");
+
   return session;
 };
 

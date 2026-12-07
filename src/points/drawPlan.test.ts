@@ -46,28 +46,6 @@ const children = (...keys: string[]) => ({
   children: keys.map((key) => keyFromString(key)),
 });
 
-describe("planDraw", () => {
-  it("thins every tile by the same fraction, rounding a partial point up", () => {
-    const nodes = hierarchyOf({
-      "0-0-0-0": node(10, box([0, 0, 0.5])),
-      "1-0-0-0": node(7, box([0, 0, 0.5])),
-      "1-1-0-0": node(0, box([0, 0, 0.5])),
-    }).nodes;
-    const plan = planDraw(
-      ["0-0-0-0", "1-0-0-0", "1-1-0-0", "2-0-0-0"],
-      nodes,
-      0.4,
-    );
-    // Structural and unknown nodes draw nothing and get no prefix.
-    expect([...plan.prefixes]).toEqual([
-      ["0-0-0-0", 4],
-      ["1-0-0-0", 3],
-    ]);
-    expect(plan.plannedPoints).toBe(7);
-    expect(planDraw(["0-0-0-0"], nodes, 1).plannedPoints).toBe(10);
-  });
-});
-
 describe("samePrefixes", () => {
   it("compares every key and count", () => {
     const plan = new Map([
@@ -92,7 +70,6 @@ describe("largestTerminalSpacing", () => {
   const spacingOf = (
     hierarchy: Hierarchy,
     target: readonly string[],
-    densityFraction = 1,
     refinementCutoffPx = 0,
   ) =>
     largestTerminalSpacing({
@@ -100,7 +77,7 @@ describe("largestTerminalSpacing", () => {
       hierarchy,
       view: VIEW,
       refinementCutoffPx,
-      plan: planDraw(target, hierarchy.nodes, densityFraction),
+      plan: planDraw(target, hierarchy.nodes),
     });
 
   // The root is 0.4 from the eye and projects to 12.5 px; both children are
@@ -117,7 +94,6 @@ describe("largestTerminalSpacing", () => {
   it("is null when nothing is planned or the root is not selected", () => {
     expect(spacingOf(TREE, [])).toBeNull();
     expect(spacingOf(TREE, ["1-0-0-0"])).toBeNull();
-    expect(spacingOf(TREE, ["0-0-0-0"], 0)).toBeNull();
     expect(
       largestTerminalSpacing({
         target: new Set(["0-0-0-0"]),
@@ -139,7 +115,7 @@ describe("largestTerminalSpacing", () => {
 
   it("counts a parent under the refinement cutoff, and not its children", () => {
     expect(
-      spacingOf(TREE, ["0-0-0-0", "1-0-0-0", "1-1-0-0"], 1, 1_000),
+      spacingOf(TREE, ["0-0-0-0", "1-0-0-0", "1-1-0-0"], 1_000),
     ).toBeCloseTo(12.5);
   });
 
@@ -155,11 +131,5 @@ describe("largestTerminalSpacing", () => {
       );
     expect(spacingOf(paged([], 0), ["0-0-0-0", "1-0-0-0"])).toBeCloseTo(12.5);
     expect(spacingOf(paged([], 5), ["0-0-0-0", "1-0-0-0"])).toBeCloseTo(0.5);
-  });
-
-  it("spreads a thinned terminal by the square root of its density", () => {
-    expect(
-      spacingOf(TREE, ["0-0-0-0", "1-0-0-0", "1-1-0-0"], 0.25),
-    ).toBeCloseTo(100);
   });
 });

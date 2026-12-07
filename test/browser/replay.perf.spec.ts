@@ -169,7 +169,6 @@ const applyConfig = async (
   session: SceneSession,
   config: BenchmarkConfig,
 ): Promise<void> => {
-  if (config.quality) await session.setQualityTargets(config.quality);
   const datasets = await session.datasets();
   for (const dataset of datasets) {
     if (
@@ -184,15 +183,11 @@ const applyConfig = async (
     if (dataset.kind !== "points") continue;
     const points = config.points;
     if (points === undefined) continue;
-    if (points.budgetMode !== undefined) {
-      await session.setBudgetMode(dataset.id, points.budgetMode);
-    }
+
     if (points.fixedPointBudget !== undefined) {
       await session.setFixedPointBudget(dataset.id, points.fixedPointBudget);
     }
-    if (points.maximumPoints !== undefined) {
-      await session.setMaximumPoints(dataset.id, points.maximumPoints);
-    }
+
     if (points.pointSizeMode !== undefined || points.pointSize !== undefined) {
       await session.setPointSize(
         dataset.id,

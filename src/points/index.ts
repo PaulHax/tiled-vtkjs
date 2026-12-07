@@ -28,7 +28,7 @@ export {
   type LodController,
   type LodControllerOptions,
   type LodControllerStats,
-  type LodGovernorInputs,
+  type LodWorkInputs,
   type LodSelectionStats,
   type LodDrawPlanStats,
   type TileDrawPlan,

@@ -37,7 +37,6 @@ export type DiagnosticsInput = {
 
 const megabytes = (bytes: number): string =>
   `${(bytes / 1048576).toFixed(1)} MB`;
-const percent = (fraction: number): string => `${(fraction * 100).toFixed(0)}%`;
 const count = (value: number): string => value.toLocaleString("en-US");
 
 const isMesh = (stats: MemberStats): stats is Tiles3dMemberStats =>
@@ -68,7 +67,6 @@ const meshFields = (stats: Tiles3dMemberStats): Field[] => [
 ];
 
 const pointFields = (stats: PointCloudMemberStats): Field[] => [
-  ["mode", stats.adaptive ? "adaptive" : "fixed"],
   ["point budget", count(stats.controller.pointBudget)],
   ["drawn points", count(stats.renderer.drawnPoints)],
   ["drawn tiles", count(stats.renderer.drawnTiles)],
@@ -110,13 +108,8 @@ export const renderDiagnostics = (
     const shared = memberById.get(row.id);
     const share: Field[] = shared
       ? [
-          ["share of view", percent(shared.governorInputs.projectedImportance)],
-          ["quality share", percent(shared.allocation.qualityFraction)],
-          ["memory allowance", megabytes(shared.allocation.memoryBudgetBytes)],
-          [
-            "work pending",
-            shared.governorInputs.work.operations > 0 ? "yes" : "no",
-          ],
+          ["memory allowance", megabytes(shared.memoryBudgetBytes)],
+          ["work pending", shared.work.work.operations > 0 ? "yes" : "no"],
         ]
       : [];
     const own = isMesh(row.stats)
@@ -133,12 +126,7 @@ export const renderDiagnostics = (
       <h2>View</h2>
       ${fieldsHtml([
         ["render work", `${input.frameMs.toFixed(1)} ms`],
-        ["regime", coordinator.governor.regime],
-        [
-          "eligible frame samples",
-          count(coordinator.governor.capacitySamples.eligible),
-        ],
-        ["view quality", percent(coordinator.viewQualityFraction)],
+        ["camera", coordinator.motion.moving ? "moving" : "settled"],
         ...(input.gaussian && input.gaussian.residentSplats > 0
           ? ([
               ["drawn splats", count(input.gaussian.displayedSplats)],

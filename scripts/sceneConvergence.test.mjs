@@ -3,44 +3,20 @@ import { coordinatorConverged, sceneConverged } from "./sceneConvergence.mjs";
 
 const activity = { loading: 0, datasets: [{ state: "settled" }] };
 const coordinator = (overrides = {}) => ({
-  governor: {
-    regime: "stationary",
-    needsFrame: false,
-    activity: { workPending: false },
-  },
-  members: [{ active: true, qualityManaged: true }],
+  motion: { moving: false, held: false },
+  workPending: false,
   submissions: { queuedJobs: 0 },
   ...overrides,
 });
 
 describe("scene convergence", () => {
-  it("waits through gaps in dataset work while quality is adapting", () => {
-    const scene = coordinator();
-    scene.governor.needsFrame = true;
-    expect(sceneConverged(activity, scene)).toBe(false);
-    scene.governor.needsFrame = false;
-    expect(sceneConverged(activity, scene)).toBe(true);
-  });
-
-  it("ignores an unused governor in fixed-only scenes, but waits for mixed scenes", () => {
-    const scene = coordinator({
-      members: [{ active: true, qualityManaged: false }],
-    });
-    scene.governor.needsFrame = true;
-    expect(sceneConverged(activity, scene)).toBe(true);
-    scene.members.push({ active: false, qualityManaged: true });
-    expect(sceneConverged(activity, scene)).toBe(true);
-    scene.members[1].active = true;
-    expect(sceneConverged(activity, scene)).toBe(false);
-  });
-
-  it("requires stationary quality, completed work and empty submissions", () => {
+  it("requires settled motion, completed work and empty submissions", () => {
     for (const mutate of [
       (scene) => {
-        scene.governor.regime = "interaction";
+        scene.motion.moving = true;
       },
       (scene) => {
-        scene.governor.activity.workPending = true;
+        scene.workPending = true;
       },
       (scene) => {
         scene.submissions.queuedJobs = 1;
@@ -61,7 +37,7 @@ describe("scene convergence", () => {
     expect(sceneConverged(pending, coordinator())).toBe(false);
   });
 
-  it("returns terminal errors to the caller once adaptation finishes", () => {
+  it("returns terminal errors to the caller once work finishes", () => {
     expect(
       sceneConverged(
         { loading: 0, datasets: [{ state: "error" }] },

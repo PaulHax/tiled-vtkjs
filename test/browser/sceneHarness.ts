@@ -80,14 +80,8 @@ export type SceneSession = {
     focalPoint?: readonly number[];
     viewUp?: readonly number[];
   }): Promise<void>;
-  setQualityTargets(targets: {
-    interactionTargetMs?: number;
-    stationaryTargetMs?: number;
-  }): Promise<void>;
   setScreenSpaceErrorPx(id: string, px: number): Promise<void>;
-  setBudgetMode(id: string, mode: "adaptive" | "fixed"): Promise<void>;
   setFixedPointBudget(id: string, points: number): Promise<void>;
-  setMaximumPoints(id: string, points: number | null): Promise<void>;
   setPointSize(
     id: string,
     mode: "auto" | "fixed",
@@ -123,12 +117,9 @@ type SceneWindow = {
       reset(): void;
     };
     settings: {
-      setQualityTargets(targets: Record<string, number>): void;
       setVisible(id: string, visible: boolean): void;
       setScreenSpaceErrorPx(id: string, px: number): void;
-      setBudgetMode(id: string, mode: string): void;
       setFixedPointBudget(id: string, points: number): void;
-      setMaximumPoints(id: string, points: number | null): void;
       setPointSize(id: string, mode: string, value: number): void;
     };
     telemetry: {
@@ -282,14 +273,6 @@ export const openScene = async (options: {
           (window as never as SceneWindow).pointCloudScene.camera.place(value),
         pose as Record<string, unknown>,
       ),
-    setQualityTargets: (targets) =>
-      page.evaluate(
-        (value) =>
-          (
-            window as never as SceneWindow
-          ).pointCloudScene.settings.setQualityTargets(value),
-        targets as Record<string, number>,
-      ),
     setScreenSpaceErrorPx: (id, px) =>
       page.evaluate(
         ({ id: target, px: value }) =>
@@ -298,28 +281,12 @@ export const openScene = async (options: {
           ).pointCloudScene.settings.setScreenSpaceErrorPx(target, value),
         { id, px },
       ),
-    setBudgetMode: (id, mode) =>
-      page.evaluate(
-        ({ id: target, mode: value }) =>
-          (
-            window as never as SceneWindow
-          ).pointCloudScene.settings.setBudgetMode(target, value),
-        { id, mode },
-      ),
     setFixedPointBudget: (id, points) =>
       page.evaluate(
         ({ id: target, points: value }) =>
           (
             window as never as SceneWindow
           ).pointCloudScene.settings.setFixedPointBudget(target, value),
-        { id, points },
-      ),
-    setMaximumPoints: (id, points) =>
-      page.evaluate(
-        ({ id: target, points: value }) =>
-          (
-            window as never as SceneWindow
-          ).pointCloudScene.settings.setMaximumPoints(target, value),
         { id, points },
       ),
     setPointSize: (id, mode, value) =>
@@ -429,7 +396,7 @@ export const openScene = async (options: {
       await session.frame();
       const deadline = Date.now() + timeoutMs;
       let last: SceneActivity | null = null;
-      let governor: StreamedSceneCoordinatorStats["governor"] | null = null;
+      let coordinator: StreamedSceneCoordinatorStats | null = null;
       while (Date.now() < deadline) {
         const snapshot = await evaluate(() => {
           const scene = (window as never as SceneWindow).pointCloudScene;
@@ -439,7 +406,7 @@ export const openScene = async (options: {
           };
         });
         last = snapshot.activity;
-        governor = snapshot.coordinator.governor;
+        coordinator = snapshot.coordinator;
         // A dataset that reported an error has stopped working on the view:
         // waiting for it to reach "settled" is waiting for content that is
         // not coming. It is a finished state, and the caller is handed the
@@ -449,7 +416,7 @@ export const openScene = async (options: {
       }
       throw new Error(
         `timed out waiting for the scene to settle\nlast activity: ${JSON.stringify(
-          { activity: last, governor },
+          { activity: last, coordinator },
           null,
           2,
         )}`,

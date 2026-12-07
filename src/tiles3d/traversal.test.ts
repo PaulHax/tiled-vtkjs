@@ -265,7 +265,7 @@ describe("traverseTileset", () => {
     expect(first.drawnTileIds).toEqual([]);
     expect(ready.drawnTileIds.length).toBeGreaterThan(0);
     expect(ready).toEqual(traverseTileset(submitted));
-    const coarser = { ...submitted, qualityFraction: 0.05 };
+    const coarser = { ...submitted, maximumScreenSpaceErrorPx: 320 };
     expect(cached(coarser)).toEqual(traverseTileset(coarser));
     const relocated = { ...submitted, modelMatrix: matrix(100) };
     expect(cached(relocated)).toEqual(traverseTileset(relocated));
@@ -602,15 +602,6 @@ describe("traverseTileset", () => {
     expect(
       select(tree(), {}, { camera: view([0, 0, 2]) }).desiredTileIds,
     ).toEqual(["root/0/0", "root/1/0"]);
-  });
-
-  it("relaxes the effective SSE threshold from normalized quality", () => {
-    const high = select(tree(), {}, { qualityFraction: 1 });
-    const low = select(tree(), {}, { qualityFraction: 0.05 });
-    expect(high.effectiveScreenSpaceErrorPx).toBe(4);
-    expect(low.effectiveScreenSpaceErrorPx).toBe(80);
-    expect(high.desiredTileIds).toEqual(["root/0", "root/1"]);
-    expect(low.desiredTileIds).toEqual(["root"]);
   });
 
   it("holds a REPLACE parent until every required child is submitted", () => {

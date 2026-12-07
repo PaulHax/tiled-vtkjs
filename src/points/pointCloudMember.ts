@@ -1,15 +1,12 @@
-import { ADAPTIVE_QUALITY_DEFAULTS } from "../core/adaptiveBudget";
 import type { SelectionCamera } from "../core/selectionCamera";
 import { safeCall } from "../core/observers";
 import { createLodController, type LodController } from "./controller";
 import type { PointPresentation } from "./pointPresentation";
-import { pointBudgets } from "./pointQuality";
 import { createRendererAdapter, type RendererAdapter } from "./rendererAdapter";
 import {
   occlusionFromPick,
-  importanceFromRootSseCssPx,
   type Allocation,
-  type GovernorInputs,
+  type StreamedWorkInputs,
   type MemberPickResult,
   type OcclusionResult,
   type SceneWorkMember,
@@ -24,21 +21,10 @@ import {
 } from "../core/memoryResources";
 
 export const DEFAULT_FIXED_POINT_BUDGET = 2_000_000;
-export const DEFAULT_MIN_POINT_BUDGET = ADAPTIVE_QUALITY_DEFAULTS.minBudget;
-
-export type PointCloudAdaptiveOptions = {
-  readonly minBudget?: number;
-  readonly maxBudget?: number;
-  readonly interactionTargetMs?: number;
-  readonly stationaryTargetMs?: number;
-};
-
 export type PointCloudMemberConfig = {
   readonly source: TileSource;
   readonly pointCount?: number;
   readonly presentation: PointPresentation;
-  readonly adaptive: boolean;
-  readonly adaptiveOptions?: PointCloudAdaptiveOptions;
   readonly pointBudget?: number;
   readonly refinementCutoffPx?: number;
   readonly selectionDelayMs?: number;
@@ -50,8 +36,6 @@ export type PointCloudMemberConfig = {
 
 export type PointCloudMemberStats = {
   readonly kind: "pointCloud";
-  readonly adaptive: boolean;
-  readonly minimumPointBudget: number;
   /** Explicit/default point ceiling, before camera demand and page memory. */
   readonly configuredPointCeiling: number | null;
   readonly fullPointCeiling: number;
@@ -79,20 +63,8 @@ const pointCountOf = (config: PointCloudMemberConfig): number => {
   return Number.isFinite(stated) && stated >= 0 ? Math.floor(stated) : 0;
 };
 
-const adaptiveMinimum = (config: PointCloudMemberConfig): number =>
-  Math.max(
-    1,
-    Math.floor(config.adaptiveOptions?.minBudget ?? DEFAULT_MIN_POINT_BUDGET),
-  );
-
-const configuredCeiling = (config: PointCloudMemberConfig): number => {
-  const ceiling = config.adaptive
-    ? config.adaptiveOptions?.maxBudget
-    : (config.pointBudget ?? DEFAULT_FIXED_POINT_BUDGET);
-  return ceiling === undefined || !Number.isFinite(ceiling)
-    ? Number.POSITIVE_INFINITY
-    : Math.max(0, Math.floor(ceiling));
-};
+const configuredCeiling = (config: PointCloudMemberConfig): number =>
+  config.pointBudget ?? DEFAULT_FIXED_POINT_BUDGET;
 
 export const createPointCloudMember = (
   context: StreamedMemberContext,
@@ -102,7 +74,6 @@ export const createPointCloudMember = (
   let config = initialConfig;
   let active = true;
   let disposed = false;
-  let stationaryQualityFraction = 1;
   let resourceState: PointCloudMemberStats["resourceState"] = {
     status: "ready",
   };
@@ -138,9 +109,7 @@ export const createPointCloudMember = (
     },
   });
   let allocation: Allocation = {
-    qualityFraction: 1,
     memoryBudgetBytes: 0,
-    regime: "stationary",
   };
 
   const report = (error: unknown): void => {
@@ -188,9 +157,7 @@ export const createPointCloudMember = (
     onWorkChange: context.onWorkChange,
     onPointDiameterCssPx: adapter.setPointDiameterCssPx,
     active,
-    pointBudget: config.adaptive
-      ? adaptiveMinimum(config)
-      : (config.pointBudget ?? DEFAULT_FIXED_POINT_BUDGET),
+    pointBudget: configuredCeiling(config),
     memoryBudgetBytes: 0,
     memory,
     reserveRenderer: adapter.reserveTile,
@@ -214,7 +181,7 @@ export const createPointCloudMember = (
   const applyPointAllocation = (next: Allocation): void => {
     allocation = next;
     adapter.setResourceCeilingBytes(next.memoryBudgetBytes);
-    const demand = controller.governorInputs().memoryDemand;
+    const demand = controller.workInputs().memoryDemand;
     if (
       active &&
       demand.desiredBytes > 0 &&
@@ -236,26 +203,7 @@ export const createPointCloudMember = (
       controller.retryMemory();
     }
     controller.setMemoryBudgetBytes(next.memoryBudgetBytes);
-    if (!config.adaptive) {
-      controller.setPointAllocation(
-        config.pointBudget ?? DEFAULT_FIXED_POINT_BUDGET,
-        1,
-      );
-      return;
-    }
-
-    if (next.regime === "stationary") {
-      stationaryQualityFraction = next.qualityFraction;
-    }
-    const controllerInputs = controller.governorInputs();
-    const budgets = pointBudgets({
-      allocation: next,
-      stationaryFraction: stationaryQualityFraction,
-      fullCeiling: fullCeiling(controllerInputs.memoryCeilingPoints),
-      demandPoints: controllerInputs.demandPoints,
-      minimum: adaptiveMinimum(config),
-    });
-    controller.setPointAllocation(budgets.pointBudget, budgets.densityFraction);
+    controller.setPointBudget(configuredCeiling(config));
   };
 
   return {
@@ -317,21 +265,10 @@ export const createPointCloudMember = (
       }
     },
 
-    governorInputs(): GovernorInputs {
-      const narrow = controller.governorInputs();
+    workInputs(): StreamedWorkInputs {
+      const narrow = controller.workInputs();
       const renderer = adapter.workState();
-      const full = fullCeiling(narrow.memoryCeilingPoints);
       return {
-        // The controller reports root SSE in CSS pixels; the governor compares
-        // members, so it is normalized against this cloud's own cutoff here.
-        projectedImportance: importanceFromRootSseCssPx(
-          narrow.projectedImportance,
-          config.refinementCutoffPx ?? 1,
-        ),
-        qualityDemand:
-          narrow.projectedImportance > 0 && full > 0
-            ? Math.min(1, narrow.demandPoints / full)
-            : 0,
         work: {
           // Backoff remains one logical obligation even when physical counts
           // are temporarily zero.
@@ -368,13 +305,11 @@ export const createPointCloudMember = (
     stats(): PointCloudMemberStats {
       return {
         kind: "pointCloud",
-        adaptive: config.adaptive,
-        minimumPointBudget: adaptiveMinimum(config),
         configuredPointCeiling: Number.isFinite(configuredCeiling(config))
           ? configuredCeiling(config)
           : null,
         fullPointCeiling: fullCeiling(
-          controller.governorInputs().memoryCeilingPoints,
+          controller.workInputs().memoryCeilingPoints,
         ),
         allocation,
         controller: controller.stats(),

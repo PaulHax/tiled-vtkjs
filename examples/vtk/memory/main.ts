@@ -176,7 +176,7 @@ const add = (asset: string, view = 0): string => {
               };
             },
           },
-          adaptive: false,
+
           pointBudget: 16,
           selectionDelayMs: 0,
           presentation: { mode: "fixed", diameterCssPx: 16 },
@@ -201,7 +201,6 @@ const add = (asset: string, view = 0): string => {
   const id = `asset-${nextId++}`;
   const registration = ownerHost.view.addActorMember(member, {
     id,
-    qualityManaged: false,
   });
   members.push({ id, asset, member, registration, view });
   ownerHost.scheduleRender();

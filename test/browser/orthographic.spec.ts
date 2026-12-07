@@ -47,7 +47,7 @@ describe("an orthographic camera in a real projection", () => {
   const openOrthographic = async (cloud: string): Promise<ExampleSession> => {
     await session?.close();
     session = await openExample({ cloud });
-    await session.setBudgetMode("fixed");
+
     await session.setProjection("orthographic");
     await session.settle();
     return session;

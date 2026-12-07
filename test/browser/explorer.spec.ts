@@ -15,13 +15,6 @@ import { closeBenchmarkBrowser, openScene, FIXTURES } from "./sceneHarness";
 
 afterAll(closeBenchmarkBrowser);
 
-/** Each view-quality control, and what its help says it does. */
-const VIEW_QUALITY_HELP = [
-  "The view governor adjusts rendering quality across the loaded datasets to keep interaction responsive and refine the view when it settles.",
-  "Frame-time target while the camera is moving. Lower values favor responsiveness over detail.",
-  "Frame-time target after camera motion stops. A larger value allows more detail per frame while the view refines.",
-];
-
 describe("explorer controls", () => {
   it("loads a kilometre-scale cloud from the URL and after replacing a distant dataset", async () => {
     // Scale the small COPC fixture's coordinate system, including its info
@@ -121,29 +114,25 @@ describe("explorer controls", () => {
     }
   });
 
-  it("explains every view-quality control, by pointer and by keyboard", async () => {
-    const session = await openScene({ path: "/index.html", headless: true });
+  it("shows a point budget per dataset while keeping the view free of frame-time targets", async () => {
+    const session = await openScene({
+      path: "/index.html?url=/fixtures/fixture.copc.laz",
+      headless: true,
+    });
     try {
-      // The same words three ways: the hover title, the accessible name, and
-      // the text the stylesheet paints. A tip that carries only one of them
-      // is help somebody cannot reach.
-      expect(
-        await session.page.locator(".info-tip").evaluateAll((tips) =>
-          tips.map((tip) => ({
-            title: tip.getAttribute("title"),
-            label: tip.getAttribute("aria-label"),
-            painted: tip.getAttribute("data-tooltip"),
-            focusable: tip.getAttribute("tabindex") === "0",
-          })),
-        ),
-      ).toEqual(
-        VIEW_QUALITY_HELP.map((help) => ({
-          title: help,
-          label: help,
-          painted: help,
-          focusable: true,
-        })),
+      const control = session.page.locator('[data-role="fixed-budget"]');
+      await control.waitFor({ state: "visible" });
+      expect(await control.inputValue()).toBe("2000000");
+      const help = session.page.getByLabel(
+        "Maximum number of points selected for this dataset.",
       );
+      expect(await help.getAttribute("tabindex")).toBe("0");
+      expect(
+        await session.page.getByText("Moving target", { exact: true }).count(),
+      ).toBe(0);
+      expect(
+        await session.page.getByText("Settled target", { exact: true }).count(),
+      ).toBe(0);
       expect(session.failures).toEqual([]);
     } finally {
       await session.close();

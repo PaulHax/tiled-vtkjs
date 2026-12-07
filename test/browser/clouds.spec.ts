@@ -25,7 +25,6 @@ describe("every cloud under test", () => {
     it(`opens and converges: ${cloud.name}`, async () => {
       const session = await openExample({ cloud: cloud.urlPath });
       try {
-        await session.setBudgetMode("fixed");
         const stats = await settleAndAssert(session, 120_000);
         expect(stats.sourcePoints).toBeGreaterThan(0);
         expect(stats.controller!.selection.targetTiles).toBeGreaterThan(0);

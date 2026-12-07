@@ -12,31 +12,20 @@ import {
 } from "./traceMetrics.mjs";
 
 describe("settled snapshot", () => {
-  const marker = (needsFrame) => ({
+  const marker = (workPending) => ({
     type: "state",
     reason: "marker:settled-after-replay",
     state: {
       coordinator: {
         submissions: { queuedJobs: 0 },
-        members: [{ active: true, qualityManaged: true }],
-        governor: {
-          regime: "stationary",
-          needsFrame,
-          activity: { workPending: false },
-        },
+        motion: { moving: false, held: false },
+        workPending,
       },
       members: [{ kind: "pointCloud", drawnPoints: 8_101_165 }],
     },
   });
-  it("accepts a fixed-only scene without waiting for an unused governor", () => {
-    const fixed = marker(true);
-    fixed.state.coordinator.members = [{ active: true, qualityManaged: false }];
-    expect(settledDetailOf({ events: [fixed] }).confirmed).toBe(true);
-    fixed.state.coordinator.members.push({
-      active: true,
-      qualityManaged: true,
-    });
-    expect(settledDetailOf({ events: [fixed] }).confirmed).toBe(false);
+  it("accepts the recorded settled frame", () => {
+    expect(settledDetailOf({ events: [marker(false)] }).confirmed).toBe(true);
   });
   it("does not finish while render submissions remain queued", () => {
     const pending = marker(false);

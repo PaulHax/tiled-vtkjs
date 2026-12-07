@@ -256,7 +256,6 @@ describe("switching sources faster than they load", () => {
   it(`ends holding only the last cloud asked for: ${first.name} against ${second.name}`, async () => {
     const session = await openExample({ cloud: first.urlPath });
     try {
-      await session.setBudgetMode("fixed");
       const alone = new Map([
         [first.urlPath, (await settledShape(session)).shape],
       ]);
@@ -324,7 +323,6 @@ describe("switching sources faster than they load", () => {
   it(`leaves the renderer holding no more than one cloud's actors, switch after switch: ${first.name} against ${second.name}`, async () => {
     const session = await openExample({ cloud: first.urlPath });
     try {
-      await session.setBudgetMode("fixed");
       // What each cloud settles to on its own, in the renderer's own terms.
       // Every switch below ends on one of these two clouds, so a switch that
       // abandoned actors ends holding more than this — and by roughly a whole
@@ -403,7 +401,6 @@ describe("removing the anchor before its load has built anything", () => {
       // nothing — and no later dispose is coming to take it away again.
       const session = await openExample({ cloud: cloud.urlPath });
       try {
-        await session.setBudgetMode("fixed");
         await settleAndAssert(session, CONVERGE_MS);
 
         const seen = await session.page.evaluate(async (url) => {
@@ -457,7 +454,6 @@ describe("removing and recreating the anchor mid-load", () => {
     it(`tears down and comes back, cycle after cycle: ${cloud.name}`, async () => {
       const session = await openExample({ cloud: cloud.urlPath });
       try {
-        await session.setBudgetMode("fixed");
         const settledOnce = await settledShape(session);
         const reference = settledOnce.shape;
         const referenceActors = settledOnce.scene.actors;

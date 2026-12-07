@@ -18,46 +18,9 @@ export type StreamedMemberContext = {
    * Report that this member's inputs may have changed, such as work starting,
    * settling or backing off, without implying new pixels. It only marks the
    * inputs stale: the coordinator reads them once per microtask and never
-   * calls the member back from inside this call. This is what keeps retry
-   * backoff visible to capacity-sample eligibility.
+   * calls the member back from inside this call. This keeps retry backoff visible to the scheduler.
    */
   readonly onWorkChange?: () => void;
-};
-
-declare const IMPORTANCE_BRAND: unique symbol;
-
-/**
- * A member's share-of-view weight, normalized to [0, 1].
- *
- * Branded so it can only be produced by the constructors below: the allocator
- * reads importances only as relative weights, so a screen-space error in
- * pixels must not be passable where a normalized weight is expected.
- */
-export type Importance = number & { readonly [IMPORTANCE_BRAND]: true };
-
-/** Nothing of this member is on screen; it contends for no view quality. */
-export const CULLED: Importance = 0 as Importance;
-
-/**
- * Weigh a member by how far its root sits above its own refinement cutoff.
- *
- * Both members express demand the same way — "my coarsest visible content is
- * this many times worse than the error I am willing to draw" — so the ratio is
- * comparable across formats even though the underlying content is not.
- */
-export const importanceFromRootSseCssPx = (
-  rootSseCssPx: number,
-  refinementCutoffCssPx: number,
-): Importance => {
-  if (
-    !Number.isFinite(rootSseCssPx) ||
-    rootSseCssPx <= 0 ||
-    !Number.isFinite(refinementCutoffCssPx) ||
-    refinementCutoffCssPx <= 0
-  ) {
-    return CULLED;
-  }
-  return Math.min(1, rootSseCssPx / refinementCutoffCssPx) as Importance;
 };
 
 export type OutstandingWork = {
@@ -67,11 +30,7 @@ export type OutstandingWork = {
   readonly progressSerial: number;
 };
 
-export type GovernorInputs = {
-  /** Normalized [0, 1] share-of-view weight. Zero means culled. */
-  readonly projectedImportance: Importance;
-  /** Fraction of full member quality useful to the current view. */
-  readonly qualityDemand: number;
+export type StreamedWorkInputs = {
   readonly work: OutstandingWork;
   readonly physicalTileOperations: number;
   readonly physicalHierarchyOperations: number;
@@ -83,12 +42,8 @@ export type GovernorInputs = {
   };
 };
 
-export type AllocationRegime = "moving" | "stationary";
-
 export type Allocation = {
-  readonly qualityFraction: number;
   readonly memoryBudgetBytes: number;
-  readonly regime: AllocationRegime;
 };
 
 export type MemberPickResult =
@@ -131,7 +86,7 @@ export type StreamedWorkMember = {
   prepareFrame(): void;
   /** Coordinator-detected lack of progress; implementations may surface it. */
   onStall?(error: Error): void;
-  governorInputs(): GovernorInputs;
+  workInputs(): StreamedWorkInputs;
   /** Called from the coordinator's `prepareFrame` when it changed, at most once a frame. */
   applyAllocation(allocation: Allocation): void;
   dispose(): void;

@@ -19,8 +19,6 @@ import {
 } from "./sceneCamera";
 import { sceneToEcef, type SceneFrame } from "./sceneFrame";
 import {
-  CULLED,
-  importanceFromRootSseCssPx,
   type SceneStreamedMember,
   type SceneStreamedMemberContext,
 } from "./streamedMember";
@@ -242,8 +240,6 @@ export const createSurfaceMember = (
   let selectedFor: SceneCamera | undefined;
   let selection: SurfaceDrawSet = EMPTY;
   let rootError = 0;
-  let qualityFraction = 1;
-  let selectedFraction = -1;
   let active = true;
   let disposed = false;
 
@@ -437,22 +433,19 @@ export const createSurfaceMember = (
         !camera ||
         !active ||
         (selectedFor === camera &&
-          selectedFraction === qualityFraction &&
           publishedProgress === progress &&
           !waitingForCoverage &&
           (!waitingForImagery || rasterPending()))
       )
         return;
       selectedFor = camera;
-      selectedFraction = qualityFraction;
       publishedProgress = progress;
       const view = camera;
       const selectionOptions = {
         maximumPatches: options.maximumPatches,
         maximumZoom: options.maximumZoom,
         maximumDataZoom: options.maximumDataZoom,
-        maximumErrorCssPx:
-          (cutoff * detailScale) / Math.max(0.05, qualityFraction),
+        maximumErrorCssPx: cutoff * detailScale,
         refine: options.refineForImagery
           ? (patch: RasterSurface) =>
               imagery.some((layer) =>
@@ -656,9 +649,7 @@ export const createSurfaceMember = (
             rasterPending: rasterPending(),
           }
         : selection,
-    governorInputs() {
-      const importance =
-        rootError > 0 ? importanceFromRootSseCssPx(rootError, cutoff) : CULLED;
+    workInputs() {
       const pageBytes = rootError > 0 ? options.rendererBytes : 0;
       const counts = requests?.counts();
       const rasterWork = imagery.reduce(
@@ -673,8 +664,6 @@ export const createSurfaceMember = (
         { operations: 0, progressSerial: 0, physical: 0 },
       );
       return {
-        projectedImportance: importance,
-        qualityDemand: rootError > cutoff ? 1 : 0,
         memoryDemand: { minimumBytes: pageBytes, desiredBytes: pageBytes },
         residentBytes: 0,
         work: {
@@ -688,9 +677,7 @@ export const createSurfaceMember = (
         physicalHierarchyOperations: 0,
       };
     },
-    applyAllocation(next) {
-      qualityFraction = next.qualityFraction;
-    },
+    applyAllocation() {},
     beginInteraction() {},
     endInteraction() {},
     dispose() {

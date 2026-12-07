@@ -11,12 +11,8 @@ it("reports verified settlement and leaves unobserved churn blank in the CLI", (
   try {
     for (const repeat of [1, 2]) {
       const coordinator = {
-        governor: {
-          regime: "stationary",
-          needsFrame: repeat === 1,
-          activity: { workPending: false },
-        },
-        members: [{ active: true, qualityManaged: true }],
+        motion: { moving: false, held: false },
+        workPending: repeat === 1,
         submissions: { queuedJobs: 0 },
       };
       const marker = (atMs, label, state = {}) => ({
