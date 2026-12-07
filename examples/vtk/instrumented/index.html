@@ -49,21 +49,13 @@
             <line class="frame-rate-grid" x1="0" y1="60" x2="320" y2="60" />
             <path id="frame-rate-area" d="" />
             <polyline id="frame-rate-line" points="" />
-            <line
-              id="frame-rate-target-line"
-              x1="0"
-              y1="40"
-              x2="320"
-              y2="40"
-              hidden
-            />
+
             <circle id="frame-rate-latest" cx="320" cy="80" r="2.5" hidden />
           </svg>
           <span class="frame-rate-scale frame-rate-scale-top">120</span>
           <span class="frame-rate-scale frame-rate-scale-bottom">0</span>
         </div>
         <div class="frame-rate-caption">
-          <span id="frame-rate-target">No target</span>
           <span>Smoothed · 90 frames</span>
         </div>
       </section>
@@ -90,13 +82,6 @@
       <input id="cloud-file" type="file" accept=".laz,.copc.laz" />
 
       <div class="field-grid">
-        <div class="full-field">
-          <label for="budget-mode">Point budget</label>
-          <select id="budget-mode">
-            <option value="adaptive" selected>Adaptive</option>
-            <option value="fixed">Fixed</option>
-          </select>
-        </div>
         <div hidden>
           <label for="projection">Projection</label>
           <select id="projection">
@@ -130,49 +115,14 @@
         </div>
       </div>
 
-      <div id="fixed-controls" hidden>
-        <label for="point-budget">Fixed budget (points)</label>
+      <div>
+        <label for="point-budget">Point budget</label>
         <input
           id="point-budget"
           type="number"
           min="1000"
           step="100000"
           value="2000000"
-        />
-      </div>
-
-      <div id="adaptive-controls">
-        <div class="field-grid">
-          <div>
-            <label for="moving-target">Moving target (ms)</label>
-            <input
-              id="moving-target"
-              type="number"
-              min="1"
-              step="1"
-              value="16"
-            />
-          </div>
-          <div>
-            <label for="stationary-target">Settled target (ms)</label>
-            <input
-              id="stationary-target"
-              type="number"
-              min="1"
-              step="1"
-              value="33"
-            />
-          </div>
-        </div>
-        <label for="max-points"
-          >Maximum budget (points, blank = memory only)</label
-        >
-        <input
-          id="max-points"
-          type="number"
-          min="200000"
-          step="100000"
-          placeholder="none"
         />
       </div>
 

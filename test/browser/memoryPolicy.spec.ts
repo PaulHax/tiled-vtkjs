@@ -341,7 +341,7 @@ it("reports an intrinsic work refusal once and retries after its allowance incre
   }
 });
 
-it("reports an unavailable coarse transition after a limit reduction without losing existing coverage", async () => {
+it("reports a lower renderer limit while keeping drawn coverage", async () => {
   const { page, failures } = await open("cache=0");
   try {
     await call(page, "add", "replacement");
@@ -354,12 +354,11 @@ it("reports an unavailable coarse transition after a limit reduction without los
     ).toMatchObject({
       status: "blocked",
       domain: "renderer",
-      reason: "transition-unavailable",
+      reason: "configured-limit",
     });
     await eventually(
       async () =>
-        (await state(page)).coordinator.members[0].governorInputs.work
-          .operations,
+        (await state(page)).coordinator.members[0].work.work.operations,
     ).toBe(0);
     expect((await colors(page)).green).toBeGreaterThan(50);
     expect((await state(page)).memory.rendererBytes).toBeGreaterThan(512);

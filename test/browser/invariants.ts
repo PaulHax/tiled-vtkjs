@@ -15,11 +15,6 @@
 
 import { expect } from "vitest";
 
-import {
-  MAX_VIEW_QUALITY_FRACTION,
-  MIN_VIEW_QUALITY_FRACTION,
-} from "../../src/core/viewBudget";
-
 // Both tiers report the whole sample, so a failure names the state it saw;
 // `shown` is the suite's one pretty-printer.
 import {
@@ -110,19 +105,6 @@ const assertLive = (stats: ExampleStats): boolean => {
     }
   }
 
-  const view = stats.governor;
-  if (view !== null) {
-    expect(
-      Number.isFinite(view.viewQualityFraction),
-      `the governor's quality stopped being finite\n${shown(stats)}`,
-    ).toBe(true);
-    expect(view.viewQualityFraction).toBeGreaterThanOrEqual(
-      MIN_VIEW_QUALITY_FRACTION,
-    );
-    expect(view.viewQualityFraction).toBeLessThanOrEqual(
-      MAX_VIEW_QUALITY_FRACTION,
-    );
-  }
   return true;
 };
 
@@ -207,13 +189,6 @@ export const assertSettled = (stats: ExampleStats, keys: ExampleKeys): void => {
       stats.adapter.gpuResidentBytes,
       `renderer resources outlived the ceiling they are held under\n${shown(stats)}`,
     ).toBeLessThanOrEqual(stats.adapter.resourceCeilingBytes);
-  }
-
-  if (stats.governor !== null) {
-    expect(
-      stats.governor.needsFrame,
-      `converged but still asking for frames\n${shown(stats)}`,
-    ).toBe(false);
   }
 };
 

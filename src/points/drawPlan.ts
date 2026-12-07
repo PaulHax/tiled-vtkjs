@@ -36,17 +36,13 @@ export const EMPTY_DRAW_PLAN: DrawPlan = {
 export const planDraw = (
   target: Iterable<string>,
   nodes: ReadonlyMap<string, HierarchyEntry>,
-  densityFraction: number,
 ): DrawPlan => {
   const prefixes = new Map<string, number>();
   let plannedPoints = 0;
   for (const keyString of target) {
     const entry = nodes.get(keyString);
     if (entry === undefined || entry.pointCount === 0) continue;
-    const prefix = Math.min(
-      entry.pointCount,
-      Math.ceil(entry.pointCount * densityFraction),
-    );
+    const prefix = entry.pointCount;
     prefixes.set(keyString, prefix);
     plannedPoints += prefix;
   }

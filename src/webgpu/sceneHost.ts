@@ -8,15 +8,10 @@ import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU
 import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
-import type { CameraView } from "../core/camera";
-import { multiply } from "../core/mat4";
+import { deviceBudgets, type DeviceBudgets } from "../core/deviceBudgets";
 import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
 import type { RenderLayer } from "../core/renderLayer";
-import {
-  projectionMatrix,
-  viewRotationMatrix,
-  type SceneCamera,
-} from "../core/sceneCamera";
+import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
 import type {
   SceneStreamedMember,
   SceneWorkMember,
@@ -24,7 +19,6 @@ import type {
 } from "../core/streamedMember";
 import {
   createStreamedSceneCoordinator,
-  type AdaptiveQualityTargets,
   type StreamedMemberRegistrationOptions,
   type StreamedWorkRegistration,
 } from "../core/streamedSceneCoordinator";
@@ -40,6 +34,8 @@ export type SceneHostOptions = {
   /** Per-view upload slice during explicit interaction or sustained camera motion. */
   readonly maxUploadBytesPerInteractionFrame?: number;
   readonly memory?: MemoryPool;
+  /** Supply a fixed profile for an explicitly configured view. */
+  readonly deviceProfile?: DeviceBudgets;
   readonly scheduleRender?: () => void;
   /** Observe render ticks while this view is active. */
   readonly onFrameCadence?: (
@@ -84,7 +80,6 @@ export type SceneHost = {
   addLayer(layer: RenderLayer): void;
   removeLayer(layer: RenderLayer): void;
   setCamera(camera: SceneCamera): void;
-  setQualityTargets(targets: AdaptiveQualityTargets): void;
   beginInteraction(): void;
   endInteraction(): void;
   /** Replace this view's device at the next frame without resetting its members. */
@@ -94,6 +89,8 @@ export type SceneHost = {
   /** Prepares and submits synchronously. Returns null while a device is needed. */
   render(tick: RenderTick): FrameReport | null;
   gpuTelemetry(): GpuTelemetry;
+  budgets(): DeviceBudgets | undefined;
+  setBudgets(budgets: DeviceBudgets): void;
   /** Read the resolved color attachment after rendering a frame. */
   readColorPixels(): Promise<ImageData>;
   adapterInfo(): Record<string, unknown> | null;
@@ -115,21 +112,6 @@ const emptyGpuTelemetry = () => ({
   completedFrames: 0,
   lastCompletionMs: null as number | null,
 });
-
-const movementView = (camera: SceneCamera): CameraView => {
-  const {
-    fy,
-    viewport: [, , width, height],
-  } = camera.projection;
-  return {
-    viewProj: multiply(projectionMatrix(camera), viewRotationMatrix(camera)),
-    position: camera.eye,
-    viewportWidthCssPx: width,
-    viewportHeightCssPx: height,
-    projection: "perspective",
-    fovY: 2 * Math.atan(height / (2 * fy)),
-  };
-};
 
 export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const renderWindow = vtkRenderWindow.newInstance();
@@ -156,7 +138,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let deviceSeen: GPUDevice | null = null;
   let resetRequested = false;
 
-  const memory = options.memory ?? createMemoryPool();
+  const memory =
+    options.memory ??
+    createMemoryPool({ totalBytes: options.deviceProfile?.cacheBytes });
   const scheduleRender = options.scheduleRender ?? (() => {});
   const coordinator = createStreamedSceneCoordinator({
     memory,
@@ -171,6 +155,35 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let telemetry = emptyGpuTelemetry();
   let disposed = false;
   let initialization: Promise<void> | undefined;
+  let profile = options.deviceProfile;
+  let budgetStepApplied = false;
+  let unbindDeviceError: (() => void) | undefined;
+
+  const setBudgets = (next: DeviceBudgets) => {
+    profile = next;
+    memory.configure({ totalBytes: next.cacheBytes });
+    scheduleRender();
+  };
+  const reduceBudgets = () => {
+    if (!profile || budgetStepApplied) return;
+    budgetStepApplied = true;
+    const halve = (value: number) => Math.max(1, Math.floor(value / 2));
+    setBudgets({
+      ...profile,
+      cacheBytes: halve(memory.stats().totalBytes),
+      budgets: {
+        points: halve(profile.budgets.points),
+        splats: halve(profile.budgets.splats),
+        triangles: halve(profile.budgets.triangles),
+      },
+    });
+  };
+
+  const pixelRatio = () =>
+    Math.min(
+      camera?.devicePixelRatio ?? window.devicePixelRatio ?? 1,
+      profile?.maxPixelRatio ?? Infinity,
+    );
 
   const watchSubmission = (current: GPUDevice, submittedAt: number) => {
     const generation = telemetry;
@@ -208,7 +221,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let appliedWidth = 0;
   let appliedHeight = 0;
   const resize = () => {
-    const dpr = camera?.devicePixelRatio ?? window.devicePixelRatio ?? 1;
+    const dpr = pixelRatio();
     const pixelWidth = Math.max(1, Math.round(width * dpr));
     const pixelHeight = Math.max(1, Math.round(height * dpr));
     if (pixelWidth === appliedWidth && pixelHeight === appliedHeight) return;
@@ -242,6 +255,31 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       });
       view.initialize();
     });
+    const current = device();
+    if (!current || disposed) return;
+    if (!profile) {
+      const environment = navigator as Navigator & { deviceMemory?: number };
+      const selected = deviceBudgets(
+        {
+          isFallbackAdapter: current.adapterInfo?.isFallbackAdapter,
+          maxStorageBufferBindingSize:
+            current.limits.maxStorageBufferBindingSize,
+        },
+        {
+          logicalProcessors: environment.hardwareConcurrency,
+          memoryGiB: environment.deviceMemory,
+          canvasPixels: width * height,
+        },
+      );
+      if (!options.memory) setBudgets(selected);
+      else profile = selected;
+    }
+    const onDeviceError = (event: GPUUncapturedErrorEvent) => {
+      if (event.error instanceof GPUOutOfMemoryError) reduceBudgets();
+    };
+    current.addEventListener("uncapturederror", onDeviceError);
+    unbindDeviceError = () =>
+      current.removeEventListener("uncapturederror", onDeviceError);
   };
 
   const releaseLayers = () => {
@@ -269,6 +307,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       ({ recoverable }: { recoverable: boolean }) => {
         releaseLayers();
         if (recoverable) {
+          reduceBudgets();
           resetRequested = true;
           scheduleRender();
         }
@@ -277,6 +316,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   };
 
   const detachView = () => {
+    unbindDeviceError?.();
+    unbindDeviceError = undefined;
     deviceLoss.unsubscribe();
     renderWindow.removeView(view as never);
     view.releaseGraphicsResources();
@@ -330,7 +371,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       ...coordinator.workContext(),
       renderer,
       submissions,
-      devicePixelRatio: camera?.devicePixelRatio ?? window.devicePixelRatio,
+      devicePixelRatio: pixelRatio(),
     }),
     addActorMember(member, registrationOptions) {
       if (actorMembers.has(member))
@@ -383,10 +424,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       camera = next;
     },
     diagnostics: coordinator.stats,
-    setQualityTargets(targets) {
-      coordinator.setQualityTargets(targets);
-      if (onFrameCadence) scheduleRender();
-    },
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
     requestDeviceReset() {
@@ -414,6 +451,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
     },
     gpuTelemetry: () => ({ ...telemetry }),
+    budgets: () => profile,
+    setBudgets(next) {
+      budgetStepApplied = false;
+      setBudgets(next);
+    },
     render({ timestamp, intervalMs }) {
       if (disposed || resetRequested || !view.getInitialized()) return null;
       if (!camera) throw new Error("set a camera before rendering");
@@ -427,17 +469,16 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         deviceSeen = current;
       }
       frame += 1;
-      const context = { camera, frame };
-      if (
-        !document.hidden &&
-        (options.maxUploadBytesPerInteractionFrame !== undefined ||
-          (onFrameCadence && context.camera !== lastCamera))
-      ) {
-        lastCamera = context.camera;
-        coordinator.noteRenderedCameras(
-          new Map([[renderer, movementView(context.camera)]]),
-        );
-      }
+      const dpr = pixelRatio();
+      const context = {
+        camera:
+          dpr === camera.devicePixelRatio
+            ? camera
+            : { ...camera, devicePixelRatio: dpr },
+        frame,
+      };
+      if (lastCamera && lastCamera !== camera) coordinator.cameraChanged();
+      lastCamera = camera;
       for (const member of members.values()) member.setCamera(context.camera);
       for (const member of actorMembers.keys())
         member.setSceneCamera(context.camera);
@@ -454,18 +495,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       const sent = performance.now();
       const managedUploadBytes = submissions.stats().lastFrameAdmittedBytes;
       watchSubmission(current, sent);
-      if (onFrameCadence && !document.hidden) {
-        if (intervalMs !== null) {
-          coordinator.recordHostFrame({
-            hostFrameMs: intervalMs,
-            frameStartedAt: start,
-            vtkFrameMs: sent - start,
-            now: timestamp,
-          });
-        }
-        onFrameCadence(timestamp, intervalMs);
-        if (coordinator.needsFrame()) scheduleRender();
-      }
+      if (!document.hidden) onFrameCadence?.(timestamp, intervalMs);
+      if (coordinator.needsFrame()) scheduleRender();
       return {
         frame: context.frame,
         managedUploadBytes,

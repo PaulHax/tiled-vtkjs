@@ -95,7 +95,7 @@ const run = async () => {
       const uploadsPending = frame?.uploadsPending ?? true;
       if (
         !uploadsPending &&
-        !member.governorInputs().work.operations &&
+        !member.workInputs().work.operations &&
         before === scheduled
       )
         return;

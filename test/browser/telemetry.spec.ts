@@ -19,7 +19,6 @@ describe("local performance telemetry", () => {
       telemetry: true,
     });
     try {
-      await session.setBudgetMode("fixed");
       await settleAndAssert(session, 120_000);
 
       const environment = await session.telemetryEnvironment();

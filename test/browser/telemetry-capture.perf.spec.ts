@@ -283,7 +283,6 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
       const session = await openExample(await captureSource());
       try {
         if (budgetMode === "fixed") {
-          await session.setBudgetMode("fixed");
           await session.page
             .locator("#point-budget")
             .fill(String(Math.floor(fixedPointBudget)));
@@ -323,30 +322,14 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
           x: box.x + box.width / 2,
           y: box.y + box.height / 2,
         };
-        // Fixed quality is deliberately point-specific: it bypasses the
-        // normalized adaptive governor and thins the selected point prefixes
-        // directly. The capture reports what the renderer actually drew.
-        let appliedInteractionDensity: number | null = null;
-        const markMotionBoundary = async (
-          label: string,
-          moving: boolean,
-        ): Promise<void> => {
-          if (moving && budgetMode === "fixed") {
-            await session.setDensityFraction(fixedInteractionDensity);
-            appliedInteractionDensity =
-              (await session.stats()).controller?.densityFraction ?? null;
-          }
-          await session.markTelemetry(label);
-          if (!moving && budgetMode === "fixed") {
-            await session.setDensityFraction(1);
-          }
-        };
+        const markMotionBoundary = (label: string) =>
+          session.markTelemetry(label);
 
         // Pick a support depth from the point prefixes actually being drawn.
         // Pan its projection to the view centre, then use that sampled depth
         // as the orbit focus. No endpoint comes from a fixed pixel drag.
         const roiTarget = await pickBelowFocus(session, box, 0.62);
-        await markMotionBoundary("gesture-start", true);
+        await markMotionBoundary("gesture-start");
         await session.markTelemetry("roi-pan-start");
         await centerPointWithPan(session, box, roiTarget);
         await session.markTelemetry("roi-pan-ended");
@@ -358,7 +341,7 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
           await session.page.waitForTimeout(INPUT_INTERVAL_MS);
         }
         await session.frame();
-        await markMotionBoundary("gesture-ended", false);
+        await markMotionBoundary("gesture-ended");
 
         await session.settle(300_000);
         await session.render();
@@ -367,13 +350,13 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
         await session.markTelemetry("settled-after-gesture");
 
         await session.page.mouse.move(viewerCenter.x, viewerCenter.y);
-        await markMotionBoundary("tight-zoom-start", true);
+        await markMotionBoundary("tight-zoom-start");
         for (let index = 0; index < 40; index += 1) {
           await session.page.mouse.wheel(0, -120);
           await session.page.waitForTimeout(INPUT_INTERVAL_MS);
         }
         await session.frame();
-        await markMotionBoundary("tight-zoom-ended", false);
+        await markMotionBoundary("tight-zoom-ended");
         await session.settle(300_000);
         await session.render();
         await session.frame();
@@ -385,7 +368,7 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
         // The half turn is a repeatable workload length, not a camera-control
         // requirement: it exchanges tiles across the frustum and changes
         // which parts of the cloud are near and far from the camera.
-        await markMotionBoundary("close-orbit-start", true);
+        await markMotionBoundary("close-orbit-start");
         const obliquePitch = 45;
         const orbitSweepDegrees = -180;
         await session.drag(
@@ -406,7 +389,7 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
           }),
           { button: "right", pauseMs: INPUT_INTERVAL_MS },
         );
-        await markMotionBoundary("close-orbit-ended", false);
+        await markMotionBoundary("close-orbit-ended");
         await session.settle(300_000);
         await session.render();
         await session.frame();
@@ -414,7 +397,7 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
         await session.markTelemetry("close-orbit-settled");
         const afterCloseOrbit = await session.readCamera();
 
-        await markMotionBoundary("horizontal-rotation-start", true);
+        await markMotionBoundary("horizontal-rotation-start");
         const horizontalPitch = 4;
         await session.drag(
           lineSteps(viewerCenter, {
@@ -434,7 +417,7 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
         const horizontalTarget = await pickBelowFocus(session, box, 0.6);
         await session.markTelemetry("horizontal-pan-start");
         await centerPointWithPan(session, box, horizontalTarget);
-        await markMotionBoundary("horizontal-pan-ended", false);
+        await markMotionBoundary("horizontal-pan-ended");
         await session.settle(300_000);
         await session.render();
         await session.frame();
@@ -443,14 +426,14 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
 
         // The return to overview is deliberately a separate phase after the
         // close horizontal view has settled and been measured.
-        await markMotionBoundary("return-overview-start", true);
+        await markMotionBoundary("return-overview-start");
         await session.page.mouse.move(viewerCenter.x, viewerCenter.y);
         for (let index = 0; index < 44; index += 1) {
           await session.page.mouse.wheel(0, 120);
           await session.page.waitForTimeout(INPUT_INTERVAL_MS);
         }
         await session.frame();
-        await markMotionBoundary("return-overview-gesture-ended", false);
+        await markMotionBoundary("return-overview-gesture-ended");
         await session.settle(300_000);
         await session.render();
         await session.frame();
@@ -532,7 +515,6 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
                     mode: "fixed",
                     points: Math.floor(fixedPointBudget),
                     requestedInteractionDensity: fixedInteractionDensity,
-                    appliedInteractionDensity,
                   }
                 : { mode: "adaptive" },
           })}\nTELEMETRY_ARTIFACT ${outputPath}\n`,

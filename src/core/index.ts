@@ -48,9 +48,7 @@ export {
 
 export type {
   Allocation,
-  AllocationRegime,
-  GovernorInputs,
-  Importance,
+  StreamedWorkInputs,
   MemberPickResult,
   OcclusionResult,
   OutstandingWork,
@@ -60,11 +58,8 @@ export type {
 
 export { scenePoint, type ScenePoint } from "./frames";
 
-export { CULLED, importanceFromRootSseCssPx } from "./streamedMember";
-
 export {
   createStreamedSceneCoordinator,
-  type AdaptiveQualityTargets,
   type StreamedCoordinatorMemberStats,
   type StreamedMemberRegistration,
   type StreamedMemberRegistrationOptions,
@@ -74,30 +69,16 @@ export {
 } from "./streamedSceneCoordinator";
 
 export {
-  ADAPTIVE_QUALITY_DEFAULTS,
-  type AdaptiveQualityOptions,
-  type QualityAdjustment,
-  type QualityAdjustmentDirection,
-  type QualityAdjustmentReason,
-  type QualityRegime,
-} from "./adaptiveBudget";
-
-export {
-  createViewGovernor,
-  type CapacitySampleMetrics,
-  type FrameVerdict,
-  type GovernorWorkState,
-  type HostFrameMetrics,
-  type MotionReference,
-  type MotionSourceKind,
-  type TransientFrameMetrics,
-  type ViewGovernor,
-  type ViewGovernorOptions,
-  type ViewGovernorStats,
-} from "./viewGovernor";
-
-export {
   createRequestAdmission,
   getPageRequestAdmission,
   type RequestAdmission,
 } from "./requestAdmission";
+
+export { createMotionSignal, type MotionState } from "./motionSignal";
+
+export {
+  deviceBudgets,
+  type DeviceBudgets,
+  type DeviceEnvironment,
+  type DeviceProfileInput,
+} from "./deviceBudgets";

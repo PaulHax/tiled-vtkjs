@@ -260,7 +260,6 @@ describe("example controls", () => {
   it("applies the first drag move after the pointer has been still", async () => {
     const session = await openExample({ cloud: MULTIPAGE_CLOUD.urlPath });
     try {
-      await session.setBudgetMode("fixed");
       const box = await session.page.locator("#viewer").boundingBox();
       if (box === null) throw new Error("the viewer has no box to pan in");
       const x = box.x + box.width / 2;
@@ -288,7 +287,6 @@ describe("example controls", () => {
   it("keeps an off-centre focal-plane point under the cursor through a long pan", async () => {
     const session = await openExample({ cloud: MULTIPAGE_CLOUD.urlPath });
     try {
-      await session.setBudgetMode("fixed");
       const box = await session.page.locator("#viewer").boundingBox();
       if (box === null) throw new Error("the viewer has no box to pan in");
       const local = { x: box.width * 0.25, y: box.height * 0.22 };
@@ -315,7 +313,6 @@ describe("example controls", () => {
   it("stops orbit pitch before either world-up pole", async () => {
     const session = await openExample({ cloud: MULTIPAGE_CLOUD.urlPath });
     try {
-      await session.setBudgetMode("fixed");
       const initial = await session.readCamera();
       const initialDistance = cameraDistance(initial);
       const box = await session.page.locator("#viewer").boundingBox();
@@ -364,7 +361,6 @@ describe("example controls", () => {
   it("keeps a centered pivot throughout a long orbit", async () => {
     const session = await openExample({ cloud: MULTIPAGE_CLOUD.urlPath });
     try {
-      await session.setBudgetMode("fixed");
       const initial = await session.readCamera();
       await wheelAtViewerCenter(session, 8, 0, 0.8, 0.25);
       const afterZoom = await session.readCamera();
@@ -422,7 +418,6 @@ describe("example controls", () => {
   it("reports presented FPS and stops wheel zoom before the focal point", async () => {
     const session = await openExample({ cloud: MULTIPAGE_CLOUD.urlPath });
     try {
-      await session.setBudgetMode("fixed");
       const initial = await session.readCamera();
       const initialDistance = cameraDistance(initial);
       const initialDirection = subtract(initial.focalPoint, initial.position);

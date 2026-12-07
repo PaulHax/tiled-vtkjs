@@ -1,31 +1,10 @@
-/**
- * tiled-vtkjs vtk.js example.
- *
- * Streams any COPC dataset through a source worker — a local file through
- * `Blob.slice()` range reads, a remote URL through HTTP Range — using the same
- * three pieces the trame bridge wires together: one LOD controller per cloud,
- * one renderer adapter, and one view governor owning normalized view quality.
- * Every knob (budget mode, frame-time targets, maximum points, projection) is
- * a runtime control, so a different cloud needs no code change.
- *
- * The governor never schedules a frame: this page paints, times the paint,
- * reports it, and asks `needsFrame()` whether another one is owed. That is the
- * entire adaptive contract, and it is why every render goes through the
- * interactor — its own animation loop paints the frames of a gesture, which
- * are exactly the frames the moving regime has to measure.
- */
-
+/** Instrumented COPC streaming and recording controls. */
 import { createInteractiveView } from "../webgpu/interactiveView";
 import type vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
-import {
-  createViewGovernor,
-  type CameraView,
-  type MotionReference,
-  type ViewGovernor,
-  type ViewGovernorOptions,
-  type ViewGovernorStats,
-} from "../../../src";
+import type { CameraView } from "../../../src";
+import { createMotionSignal } from "../../../src/core/motionSignal";
+import { sameCameraView } from "../../../src/core/camera";
 import {
   ROOT_KEY,
   createCopcWorkerTileSource,
@@ -36,7 +15,6 @@ import {
   type TileSource,
 } from "../../../src/points";
 import {
-  DEFAULT_MIN_POINT_BUDGET,
   createRendererAdapter,
   type RendererAdapter,
 } from "../../../src/points/vtk";
@@ -72,18 +50,12 @@ const sceneSelect = element<HTMLSelectElement>("#cloud-preset");
 const fileInput = element<HTMLInputElement>("#cloud-file");
 const urlInput = element<HTMLInputElement>("#cloud-url");
 const loadUrlButton = element<HTMLButtonElement>("#load-url");
-const budgetModeSelect = element<HTMLSelectElement>("#budget-mode");
 const projectionSelect = element<HTMLSelectElement>("#projection");
 const pointSizeModeSelect = element<HTMLSelectElement>("#point-size-mode");
 const pointSizeInput = element<HTMLInputElement>("#point-size");
 const pointSizeLabel = element<HTMLLabelElement>("#point-size-label");
 const pointSizeValue = element<HTMLOutputElement>("#point-size-value");
-const fixedControls = element<HTMLElement>("#fixed-controls");
-const adaptiveControls = element<HTMLElement>("#adaptive-controls");
 const pointBudgetInput = element<HTMLInputElement>("#point-budget");
-const movingTargetInput = element<HTMLInputElement>("#moving-target");
-const stationaryTargetInput = element<HTMLInputElement>("#stationary-target");
-const maxPointsInput = element<HTMLInputElement>("#max-points");
 const resetViewButton = element<HTMLButtonElement>("#reset-view");
 const message = element<HTMLOutputElement>("#message");
 const stats = element<HTMLElement>("#stats");
@@ -95,8 +67,6 @@ const frameRateValue = element<HTMLOutputElement>("#frame-rate-value");
 const frameRateFilteredValue = element<HTMLOutputElement>(
   "#frame-rate-filtered-value",
 );
-const frameRateTargetLine = element<SVGLineElement>("#frame-rate-target-line");
-const frameRateTarget = element<HTMLElement>("#frame-rate-target");
 const telemetryStatus = element<HTMLOutputElement>("#telemetry-status");
 const telemetryToggle = element<HTMLButtonElement>("#telemetry-toggle");
 const telemetryDownload = element<HTMLButtonElement>("#telemetry-download");
@@ -127,27 +97,17 @@ const interactorStyle = installCameraControls({
 /** The panel is an instrument, so it repaints on its own slower clock. */
 const DIAGNOSTICS_INTERVAL_MS = 100;
 
-type BudgetMode = "adaptive" | "fixed";
 type PointSizeMode = "fixed" | "auto";
 type Projection = "perspective" | "orthographic";
 
 let controller: LodController | null = null;
 let adapter: RendererAdapter | null = null;
 let loadedSource: TileSource | null = null;
-let governor: ViewGovernor | null = null;
-let governorKey: string | null = null;
-let explicitMotion: MotionReference | null = null;
 let loadedName = "";
 let loadedPointCount = 0;
-let controllerWorkPending = false;
 let frameQueued = false;
 let frameStartedAt: number | null = null;
 let lastFrameMs = 0;
-// When set, every frame reports this duration instead of its measured one, so
-// a check can drive the budget loop at a frame time this machine cannot
-// actually produce. It replaces the measurement rather than being added
-// alongside it: the loop must see one number per frame.
-let syntheticFrameMs: number | null = null;
 /**
  * The scale the host wants, which is not always the window's own: loading a
  * cloud builds a new adapter, and reading `window.devicePixelRatio` there
@@ -157,14 +117,6 @@ let currentDevicePixelRatio = window.devicePixelRatio;
 let loadGeneration = 0;
 let fixedPointDiameterCssPx = 2;
 let autoPointScale = 0.5;
-/**
- * The draw density fixed quality is asked for. Adaptive quality derives its
- * own from measured frame time and takes no preference.
- */
-let fixedDensityFraction = 1;
-/** Last settled quality retained as the moving selection/residency ceiling. */
-let stationaryQualityFraction = 1;
-
 const telemetryEnvironment = (): TelemetryEnvironment =>
   captureTelemetryEnvironment(gpuView.getDevice()?.getHandle()?.adapterInfo);
 const telemetry: TelemetryRecorder = createTelemetryRecorder({
@@ -175,9 +127,6 @@ const setMessage = (text: string, error = false): void => {
   message.textContent = text;
   message.classList.toggle("error", error);
 };
-
-const budgetMode = (): BudgetMode =>
-  budgetModeSelect.value === "fixed" ? "fixed" : "adaptive";
 
 const pointSizeMode = (): PointSizeMode =>
   pointSizeModeSelect.value === "auto" ? "auto" : "fixed";
@@ -275,17 +224,13 @@ const telemetryState = (): unknown => ({
     viewUp: [...camera.getViewUp()],
   },
   settings: {
-    budgetMode: budgetMode(),
     fixedPointBudget: fixedPointBudget(),
-    interactionTargetMs: numberFrom(movingTargetInput),
-    stationaryTargetMs: numberFrom(stationaryTargetInput),
-    maximumPoints: numberFrom(maxPointsInput),
+
     pointPresentation: pointPresentation(),
     devicePixelRatio: currentDevicePixelRatio,
   },
   controller: controller?.stats() ?? null,
   adapter: adapter?.stats() ?? null,
-  governor: governor?.stats() ?? null,
 });
 
 type CoreWorkSnapshot = {
@@ -334,152 +279,9 @@ const frameContamination = (): string[] => {
   return reasons;
 };
 
-// ---------------------------------------------------------------------------
-// Camera-motion inference
-//
-// Hand the governor the camera this page actually rendered and let it classify
-// the motion: it owns the jitter epsilon, the clip-z-row exclusion, the
-// inferred motion reference and the trailing stability timer. A host with
-// several views passes one entry per view; this page has one.
-// ---------------------------------------------------------------------------
-
-/** Any stable key identifies a view; this page's single renderer is one. */
-const renderedCameras = new Map<unknown, CameraView>();
-
-// ---------------------------------------------------------------------------
-// Budget mode and the view governor
-// ---------------------------------------------------------------------------
-
-/**
- * The governor throws on an unusable option rather than clamping, so the panel
- * is validated here — the same reconciliation the bridge does, without the
- * multi-cloud bookkeeping.
- */
-const readGovernorOptions = (): ViewGovernorOptions | null => {
-  const interactionTargetMs = numberFrom(movingTargetInput);
-  const stationaryTargetMs = numberFrom(stationaryTargetInput);
-  const maxBudget = numberFrom(maxPointsInput);
-  if (
-    interactionTargetMs === null ||
-    interactionTargetMs <= 0 ||
-    stationaryTargetMs === null ||
-    stationaryTargetMs <= 0 ||
-    (maxBudget !== null && maxBudget < DEFAULT_MIN_POINT_BUDGET)
-  ) {
-    return null;
-  }
-  return {
-    interactionTargetMs,
-    stationaryTargetMs,
-    // The default allows VTK 70% of a host frame, which is right for a view
-    // compositing a basemap and video underneath it. This page paints nothing
-    // but the point cloud, so VTK's whole-frame allowance is the whole frame;
-    // leaving the default would normalise every honest 33 ms frame up to 47 ms
-    // and walk the budget down to its floor while nothing was ever late.
-    vtkFrameFraction: 1,
-  };
-};
-
-/**
- * Map normalized view quality onto the point member's useful ceiling.
- *
- * A stationary allocation changes selection and draws it all. While moving,
- * the last stationary selection remains resident and only its point prefixes
- * thin, so returning to full quality does not fetch or rebuild existing tiles.
- */
-const applyAdaptiveQuality = (): void => {
-  if (!controller || !governor) return;
-  const inputs = controller.governorInputs();
-  const configuredMaximum = numberFrom(maxPointsInput);
-  const fullCeiling = Math.max(
-    0,
-    Math.min(
-      loadedPointCount,
-      inputs.memoryCeilingPoints,
-      configuredMaximum === null
-        ? Number.POSITIVE_INFINITY
-        : Math.floor(configuredMaximum),
-    ),
-  );
-  const qualityFraction = Math.min(
-    governor.qualityFraction(),
-    fullCeiling > 0 && inputs.demandPoints > 0
-      ? Math.min(1, inputs.demandPoints / fullCeiling)
-      : 1,
-  );
-  const budgetAt = (fraction: number): number => {
-    const requested = Math.floor(fullCeiling * fraction);
-    const demandCapped =
-      inputs.demandPoints > 0
-        ? Math.min(requested, inputs.demandPoints)
-        : requested;
-    return Math.min(
-      fullCeiling,
-      Math.max(DEFAULT_MIN_POINT_BUDGET, demandCapped),
-    );
-  };
-  if (governor.stats().regime === "stationary") {
-    stationaryQualityFraction = qualityFraction;
-    controller.setPointBudget(budgetAt(qualityFraction));
-    controller.setDensityFraction(1);
-    return;
-  }
-  const drawPoints = budgetAt(qualityFraction);
-  const selectionPoints = budgetAt(
-    Math.max(stationaryQualityFraction, qualityFraction),
-  );
-  controller.setPointBudget(selectionPoints);
-  controller.setDensityFraction(
-    selectionPoints > 0 ? drawPoints / selectionPoints : 0,
-  );
-};
-
-/** Adaptive quality is normalized; fixed point controls remain point-specific. */
-const applyBudgetMode = (): void => {
-  if (!controller) return;
-  if (budgetMode() === "adaptive" && governor) {
-    applyAdaptiveQuality();
-    return;
-  }
-  controller.setPointBudget(fixedPointBudget());
-  controller.setDensityFraction(fixedDensityFraction);
-};
-
-const syncGovernor = (): void => {
-  const adaptive = budgetMode() === "adaptive";
-  const wanted = adaptive ? readGovernorOptions() : null;
-  if (adaptive && !wanted) {
-    // An unusable option would throw out of the constructor; keep drawing to
-    // the governor the panel last described.
-    setMessage(
-      "Frame-time targets must be above 0 ms and any maximum at least " +
-        `${DEFAULT_MIN_POINT_BUDGET.toLocaleString()} points.`,
-      true,
-    );
-    return;
-  }
-  const key = wanted === null ? null : JSON.stringify(wanted);
-  if (key === governorKey) return;
-  governorKey = key;
-  if (wanted !== null && governor) {
-    // Re-target in place. Memberships, motion references, camera stability
-    // and the clock offset all survive a re-configuration, so a governor
-    // retargeted mid-drag never reads as a torn-down one and quality does not
-    // jump. Only the adaptive tracks restart, which is the point: their
-    // learned budgets measured the targets being replaced.
-    governor.setOptions(wanted);
-  } else {
-    // Switching quality policy entirely: the governor goes away, or comes back.
-    governor?.dispose();
-    governor = wanted === null ? null : createViewGovernor(wanted);
-    // A gesture in progress belongs to the view, not to the instance.
-    if (explicitMotion) {
-      explicitMotion.release();
-      explicitMotion = governor?.beginMotion("explicit") ?? null;
-    }
-  }
-  applyBudgetMode();
-};
+const motion = createMotionSignal();
+let renderedCamera: CameraView | undefined;
+const applyPointBudget = () => controller?.setPointBudget(fixedPointBudget());
 
 // ---------------------------------------------------------------------------
 // Diagnostics
@@ -585,16 +387,6 @@ const sampleFrameRate = (presentedAt: number): number | null => {
 
 /** Coalesce the synchronous costs of paints landing in one presentation. */
 let pendingVtkFrameMs: number | null = null;
-const adjustmentChanged = (
-  before: ViewGovernorStats["lastAdjustment"],
-  after: ViewGovernorStats["lastAdjustment"],
-): boolean =>
-  after !== null &&
-  (before === null ||
-    after.atMs !== before.atMs ||
-    after.reason !== before.reason ||
-    after.toFraction !== before.toFraction);
-
 const recordFrameRate = (vtkFrameMs: number): void => {
   pendingVtkFrameMs =
     pendingVtkFrameMs === null
@@ -612,40 +404,20 @@ const recordFrameRate = (vtkFrameMs: number): void => {
     const measuredVtkFrameMs = pendingVtkFrameMs;
     pendingVtkFrameMs = null;
     if (hostFrameMs === null || measuredVtkFrameMs === null) return;
-    const governorFrameMs = syntheticFrameMs ?? hostFrameMs;
-    const recording = telemetry.isActive();
-    const contamination = frameContamination();
-    const measuredGovernor = governor;
-    const governorStats = measuredGovernor?.stats() ?? null;
-    const capacityEligible =
-      contamination.length === 0 &&
-      governorStats?.activity.measurementEligible === true;
-    const beforeAdjustment = measuredGovernor?.stats().lastAdjustment ?? null;
-    measuredGovernor?.recordHostFrame({
-      hostFrameMs: governorFrameMs,
-      vtkFrameMs: measuredVtkFrameMs,
-      capacitySampleEligible: capacityEligible,
-      now: presentedAt,
-    });
-    if (recording) {
+    if (telemetry.isActive()) {
+      const contamination = frameContamination();
       telemetry.recordFrame({
         presentedAtMs: presentedAt,
         rafIntervalMs: hostFrameMs,
         vtkCpuMs: measuredVtkFrameMs,
-        governorFrameMs,
-        reportedToGovernor: measuredGovernor !== null,
-        capacitySampleEligible: capacityEligible,
+        governorFrameMs: hostFrameMs,
+        reportedToGovernor: false,
+        capacitySampleEligible: contamination.length === 0,
         capacitySamplePending: false,
         contamination,
         state: telemetryState(),
       });
     }
-    const afterAdjustment = measuredGovernor?.stats().lastAdjustment ?? null;
-    if (adjustmentChanged(beforeAdjustment, afterAdjustment)) {
-      telemetry.recordState("governor-adjustment", telemetryState());
-    }
-
-    if (measuredGovernor?.needsFrame()) scheduleRender();
   });
 };
 
@@ -687,20 +459,6 @@ const updateFrameRateIdle = (now: number): void => {
   );
 };
 
-const updateFrameRateTarget = (frameMs: number | null): void => {
-  if (frameMs === null || !Number.isFinite(frameMs) || frameMs <= 0) {
-    frameRateTargetLine.setAttribute("hidden", "");
-    frameRateTarget.textContent = "No target";
-    return;
-  }
-  const targetFps = 1000 / frameMs;
-  const y = frameRateY(targetFps).toFixed(1);
-  frameRateTargetLine.setAttribute("y1", y);
-  frameRateTargetLine.setAttribute("y2", y);
-  frameRateTargetLine.removeAttribute("hidden");
-  frameRateTarget.textContent = `Target ${formatFrameRate(targetFps)}`;
-};
-
 /**
  * One diagnostics line, kept as label and value rather than as padded text.
  *
@@ -714,58 +472,6 @@ type StatRow = { label: string; value: string };
 type StatSection = { title: string; rows: StatRow[] };
 
 const row = (label: string, value: string): StatRow => ({ label, value });
-
-const governorLines = (view: ViewGovernorStats): StatSection => {
-  const adjustment = view.lastAdjustment;
-  return {
-    title: "Budget chain",
-    rows: [
-      row(
-        "status",
-        view.activity.inputActive
-          ? "moving"
-          : !view.activity.cameraStable
-            ? "stabilizing"
-            : view.activity.workPending
-              ? "refining"
-              : "settled",
-      ),
-      row("motion", view.motion.source ?? "none"),
-      row(
-        "references",
-        `${view.motion.explicitReferences} explicit, ` +
-          `${view.motion.inferredReferences} inferred`,
-      ),
-      row("target", millis(view.targetFrameTimeMs)),
-      row("estimate", `${millis(view.estimateMs)} of ${view.samples}`),
-      row(
-        "capacity samples",
-        `${view.capacitySamples.eligible} clean, ` +
-          `${view.capacitySamples.rejected} rejected`,
-      ),
-      row("view quality", `${(view.viewQualityFraction * 100).toFixed(1)}%`),
-      row(
-        "adjustment",
-        adjustment
-          ? `${adjustment.direction} · ${adjustment.reason}`
-          : "none yet",
-      ),
-      row(
-        "moved quality",
-        adjustment
-          ? `${(adjustment.fromFraction * 100).toFixed(1)}% → ` +
-              `${(adjustment.toFraction * 100).toFixed(1)}%`
-          : "—",
-      ),
-      row(
-        "physical work",
-        `${view.physicalTileOperations} tile, ` +
-          `${view.physicalHierarchyOperations} page`,
-      ),
-      row("needs frame", view.needsFrame ? "yes" : "no"),
-    ],
-  };
-};
 
 const cloudLines = (): StatSection | null => {
   const cloud = controller?.stats();
@@ -782,7 +488,6 @@ const cloudLines = (): StatSection | null => {
         `${points(selection.targetPoints)} in ${selection.targetTiles} tiles`,
       ),
       row("point budget", points(cloud.pointBudget)),
-      row("density", `${(cloud.densityFraction * 100).toFixed(0)}%`),
       row("importance", selection.projectedImportance.toFixed(2)),
       row(
         "resident",
@@ -869,17 +574,9 @@ const updateTelemetryStatus = (): void => {
 };
 
 const updateDiagnostics = (): void => {
-  const view = governor?.stats() ?? null;
   updateFrameRateIdle(performance.now());
-  updateFrameRateTarget(view?.targetFrameTimeMs ?? null);
-  renderStats(
-    [
-      view
-        ? governorLines(view)
-        : { title: "Budget chain", rows: [row("mode", "fixed budget")] },
-      cloudLines(),
-    ].filter((section): section is StatSection => section !== null),
-  );
+  const cloud = cloudLines();
+  renderStats(cloud ? [cloud] : []);
   if (telemetry.isActive()) updateTelemetryStatus();
 };
 
@@ -918,68 +615,31 @@ const scheduleRender = (): void => {
   });
 };
 
-/**
- * The per-frame report. View quality is normalized, so point demand and the
- * memory ceiling stay in the point-member mapping above. The governor only
- * needs the physical work state that decides whether a capacity sample is
- * clean; `governorInputs()` provides it without a diagnostic selected-set walk.
- */
 const updateMember = (): void => {
   if (!controller || !adapter) return;
-  const inputs = controller.governorInputs();
-  adapter.setResourceCeilingBytes(inputs.memoryBudgetBytes);
-  governor?.setWorkState({
-    workPending: controllerWorkPending,
-    physicalTileOperations: inputs.physicalTileOperations,
-    physicalHierarchyOperations: inputs.physicalHierarchyOperations,
-  });
-  if (budgetMode() === "adaptive") applyAdaptiveQuality();
+  adapter.setResourceCeilingBytes(controller.workInputs().memoryBudgetBytes);
 };
 
-/**
- * `workPending` is the one governor input that costs a walk of the selected
- * set, and it is also the one that cannot change without the controller
- * reporting a work change — so it rides the `onWorkChange` path instead of the
- * frame, and a member that has just been registered is told once.
- */
-const reportWorkPending = (): void => {
-  if (!controller) return;
-  controllerWorkPending = controller.stats().workPending;
-  const inputs = controller.governorInputs();
-  governor?.setWorkState({
-    workPending: controllerWorkPending,
-    physicalTileOperations: inputs.physicalTileOperations,
-    physicalHierarchyOperations: inputs.physicalHierarchyOperations,
-  });
-};
-
-// Every paint the interactor drives ends here — ours and the ones its own
-// animation loop runs during a gesture — so one place measures synchronous vtk
-// work and feeds the rendered camera to LOD. The following presentation tick
-// reports full displayed cadence to the governor because CPU submission time
-// alone cannot say whether the frame made presentation.
 interactor.onRenderEvent(() => {
   const startedAt = frameStartedAt;
   const completedAt = performance.now();
   frameStartedAt = null;
   if (startedAt !== null) {
-    lastFrameMs = syntheticFrameMs ?? completedAt - startedAt;
+    lastFrameMs = completedAt - startedAt;
   }
   const view = cameraView();
   controller?.setCamera(view);
   updateMember();
-  renderedCameras.set(renderer, view);
-  governor?.noteRenderedCameras(renderedCameras, scheduleRender);
-  if (budgetMode() === "adaptive") applyAdaptiveQuality();
+  if (renderedCamera && !sameCameraView(renderedCamera, view))
+    motion.cameraChanged();
+  renderedCamera = view;
   if (startedAt !== null) {
     if (controller) recordFrameRate(lastFrameMs);
   }
-  if (governor?.needsFrame()) scheduleRender();
 });
 
 interactor.onStartAnimation(() => {
-  explicitMotion?.release();
-  explicitMotion = governor?.beginMotion("explicit") ?? null;
+  motion.begin();
   controller?.beginInteraction();
 });
 
@@ -988,8 +648,7 @@ interactor.onAnimation(() => {
 });
 
 interactor.onEndAnimation(() => {
-  explicitMotion?.release();
-  explicitMotion = null;
+  motion.end();
   controller?.endInteraction();
   const focalPoint = camera.getFocalPoint();
   interactorStyle.setCenterOfRotation(
@@ -1020,14 +679,12 @@ const disposeCloud = (): void => {
   loadedSource = null;
   loadedName = "";
   loadedPointCount = 0;
-  controllerWorkPending = false;
-  stationaryQualityFraction = 1;
+
   framing = null;
   resetFrameRate();
   // Framing the next cloud is not motion the user asked for: this view stops
   // feeding cameras, so its baseline has to go with it.
-  renderedCameras.clear();
-  governor?.resetMotionBaselines();
+  renderedCamera = undefined;
 };
 
 const VIEW_ANGLE = 38;
@@ -1193,7 +850,6 @@ const loadSource = async (
     });
     controller = createLodController({
       source,
-      // No pointBudget here: applyBudgetMode owns that number in both modes
       // and runs before the first camera reaches the controller, so nothing is
       // ever selected against a budget the panel did not ask for.
       fetchConcurrency: 6,
@@ -1227,8 +883,6 @@ const loadSource = async (
       onDrawPlan: (plan) => adapter?.applyDrawPlan(plan),
       onWorkChange: () => {
         updateMember();
-        reportWorkPending();
-        if (governor?.needsFrame()) scheduleRender();
       },
       onError: (error) => {
         console.error(error);
@@ -1236,7 +890,7 @@ const loadSource = async (
       },
       scheduleRender,
     });
-    applyBudgetMode();
+    applyPointBudget();
     controller.setCamera(cameraView());
     setMessage(`${name}: ${points(loadedPointCount)} points`);
     if (telemetry.isActive()) {
@@ -1326,12 +980,6 @@ const syncProjection = (): void => {
   scheduleRender();
 };
 
-const syncBudgetControls = (): void => {
-  const adaptive = budgetMode() === "adaptive";
-  fixedControls.hidden = adaptive;
-  adaptiveControls.hidden = !adaptive;
-};
-
 fileInput.addEventListener("change", () => {
   const file = fileInput.files?.[0];
   if (!file) return;
@@ -1388,14 +1036,7 @@ telemetryClear.addEventListener("click", () => {
   updateTelemetryStatus();
 });
 
-budgetModeSelect.addEventListener("change", () => {
-  syncBudgetControls();
-  syncGovernor();
-  applyBudgetMode();
-  scheduleRender();
-});
-
-pointBudgetInput.addEventListener("change", applyBudgetMode);
+pointBudgetInput.addEventListener("change", applyPointBudget);
 
 pointSizeModeSelect.addEventListener("change", () => {
   syncPointSizeControl();
@@ -1411,17 +1052,6 @@ pointSizeInput.addEventListener("input", () => {
   applyPointPresentation();
 });
 
-for (const input of [
-  movingTargetInput,
-  stationaryTargetInput,
-  maxPointsInput,
-]) {
-  input.addEventListener("change", () => {
-    syncGovernor();
-    scheduleRender();
-  });
-}
-
 projectionSelect.addEventListener("change", syncProjection);
 
 window.addEventListener("resize", () => {
@@ -1430,9 +1060,7 @@ window.addEventListener("resize", () => {
   scheduleRender();
 });
 
-syncBudgetControls();
 syncPointSizeControl();
-syncGovernor();
 // The panel runs on its own clock: driving it from the render loop would leave
 // it a frame stale exactly when the view stops painting, and would charge its
 // cost to the budget it is reporting on.
@@ -1442,11 +1070,6 @@ setInterval(updateDiagnostics, DIAGNOSTICS_INTERVAL_MS);
 // Every browser check passes an explicit `?url=`, so the default below is the
 // interactive opening scene only and nothing under test observes it.
 const initialParameters = new URLSearchParams(window.location.search);
-const initialFrameMs = initialParameters.get("syntheticFrameMs");
-if (initialFrameMs !== null) {
-  const duration = Number(initialFrameMs);
-  if (Number.isFinite(duration) && duration > 0) syntheticFrameMs = duration;
-}
 const initialUrl = initialParameters.get("url") ?? HOSTED_POINT_CLOUDS[0]!.url;
 urlInput.value = initialUrl;
 const exampleSceneSelect = installExampleSceneSelect(sceneSelect, {
@@ -1503,8 +1126,9 @@ Object.assign(window, {
     stats: () => ({
       controller: controller?.stats() ?? null,
       adapter: adapter?.stats() ?? null,
-      governor: governor?.stats() ?? null,
+
       lastFrameMs,
+      motion: motion.state(),
       source: loadedName || null,
       sourcePoints: loadedPointCount,
     }),
@@ -1572,11 +1196,9 @@ Object.assign(window, {
       projectionSelect.value = projection;
       syncProjection();
     },
-    setBudgetMode: (mode: BudgetMode) => {
-      budgetModeSelect.value = mode;
-      syncBudgetControls();
-      syncGovernor();
-      applyBudgetMode();
+    setPointBudget: (budget: number) => {
+      pointBudgetInput.value = String(budget);
+      applyPointBudget();
       scheduleRender();
     },
     dispose: disposeCloud,
@@ -1669,23 +1291,6 @@ Object.assign(window, {
       adapter?.setDevicePixelRatio(ratio);
       scheduleRender();
     },
-    /**
-     * Fixed point quality bypasses the normalized adaptive governor, so this
-     * point-specific presentation control writes the controller directly.
-     */
-    setDensityFraction: (fraction: number) => {
-      fixedDensityFraction = fraction;
-      if (budgetMode() === "fixed") {
-        controller?.setDensityFraction(fraction);
-      }
-      scheduleRender();
-    },
-    /** Report every frame as this duration; null restores real measurement. */
-    setSyntheticFrameMs: (ms: number | null) => {
-      syntheticFrameMs = ms;
-      scheduleRender();
-    },
-    needsFrame: () => governor?.needsFrame() ?? false,
     render: () => scheduleRender(),
   },
 });

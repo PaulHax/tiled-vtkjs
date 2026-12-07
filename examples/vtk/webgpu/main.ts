@@ -188,6 +188,11 @@ const memory = createMemoryPool(
     : {},
 );
 const host = createSceneHost({
+  deviceProfile: {
+    cacheBytes: 1.5e9,
+    budgets: { points: 8e6, splats: 3e6, triangles: 8e6 },
+    maxPixelRatio: 2,
+  },
   container,
   memory,
   translucency: showSourceOver || showSplats ? "source-over" : undefined,
@@ -549,9 +554,7 @@ const { mesh, splats } =
             workers,
             adapter,
           );
-          registrations.push(
-            host.addActorMember(member, { id, qualityManaged: true }),
-          );
+          registrations.push(host.addActorMember(member, { id }));
           return member;
         };
 
@@ -655,7 +658,7 @@ const pointCloud = showPoints
               maxDiameterCssPx: PCT1_DIAMETER_CSS_PX,
             }
           : { mode: "fixed", diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4 },
-        adaptive: false,
+
         refinementCutoffPx: 0,
         selectionDelayMs: 0,
         onError: reportError,
@@ -1109,7 +1112,7 @@ if (surface) {
         rasterTargets,
       );
     },
-    { id: "surface", qualityManaged: true },
+    { id: "surface" },
   );
 } else {
   host.addLayer(layer);
@@ -1452,7 +1455,7 @@ loop = createFrameLoop({
       if (showPresidio) {
         const loading =
           result.uploadsPending ||
-          (surface?.governorInputs().work.operations ?? 0) > 0;
+          (surface?.workInputs().work.operations ?? 0) > 0;
         const detail = selection?.rasterLayers?.[1] ?? [];
         status.value = detail.length
           ? `Presidio imagery z${Math.max(...detail.map(({ tile }) => tile.z))}${loading ? " loading" : ""}`

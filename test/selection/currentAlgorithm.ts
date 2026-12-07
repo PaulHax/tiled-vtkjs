@@ -273,8 +273,8 @@ export const createCurrentAlgorithm = (
     return traverse({
       root: tileset.traversalRoot,
       camera: camera!,
-      maximumScreenSpaceErrorPx,
-      qualityFraction,
+      maximumScreenSpaceErrorPx:
+        maximumScreenSpaceErrorPx / Math.max(qualityFraction, 0.05),
       modelMatrix: tileset.modelMatrix,
       readiness,
       ...(splat

@@ -36,9 +36,7 @@ export type HarnessActivity = {
 export type HarnessDatasetControls = {
   setVisible(visible: boolean): void;
   setScreenSpaceErrorPx?(px: number): void;
-  setBudgetMode?(mode: "adaptive" | "fixed"): void;
   setFixedPointBudget?(points: number): void;
-  setMaximumPoints?(points: number | null): void;
   setPointSize?(mode: "auto" | "fixed", value: number): void;
 };
 
@@ -68,14 +66,6 @@ export type SceneHandle = {
   /** Datasets still loading. Zero, with every dataset settled, is converged. */
   loading(): number;
   error(): string | null;
-  qualityTargets(): {
-    readonly interactionTargetMs: number;
-    readonly stationaryTargetMs: number;
-  };
-  setQualityTargets(targets: {
-    readonly interactionTargetMs?: number;
-    readonly stationaryTargetMs?: number;
-  }): void;
   /** Frame the whole scene, as the page's own reset control does. */
   resetCamera(): void;
 };

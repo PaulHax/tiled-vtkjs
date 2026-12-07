@@ -228,9 +228,7 @@ describe("createTiles3dMember", () => {
       try {
         for (const member of members) {
           member.applyAllocation({
-            qualityFraction: 1,
             memoryBudgetBytes: 4096,
-            regime: "stationary",
           });
           member.setCamera(view);
         }
@@ -299,9 +297,7 @@ describe("createTiles3dMember", () => {
           h.services,
         );
         member.applyAllocation({
-          qualityFraction: 1,
           memoryBudgetBytes: 4096,
-          regime: "stationary",
         });
         member.setCamera(view);
         return member;
@@ -378,9 +374,7 @@ describe("createTiles3dMember", () => {
         );
         members.push(member);
         member.applyAllocation({
-          qualityFraction: 1,
           memoryBudgetBytes: 4096,
-          regime: "stationary",
         });
         member.setCamera(view);
         await flush();
@@ -416,30 +410,24 @@ describe("createTiles3dMember", () => {
         for (let i = 0; i < 15; i++) {
           await settle();
           while (h.submissions.hasPending()) h.submissions.prepareFrame();
-          if (member.governorInputs().work.operations === 0) break;
+          if (member.workInputs().work.operations === 0) break;
         }
       };
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: 4096,
-        regime: "stationary",
       });
       member.setCamera(view);
       await drain();
       expect(member.stats()).toMatchObject({
-        memoryConstrained: false,
         renderer: { drawnTiles: 2 },
       });
       member.setCamera({ ...view, position: [0, 0, -1000] });
       await drain();
       expect(member.stats()).toMatchObject({
-        memoryConstrained: false,
         renderer: { drawnTiles: 1 },
       });
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: budget,
-        regime: "stationary",
       });
       await drain();
       const away = [...IDENTITY];
@@ -447,13 +435,11 @@ describe("createTiles3dMember", () => {
       member.setCamera({ ...view, viewProj: away });
       await drain();
       expect(member.stats()).toMatchObject({
-        memoryConstrained: false,
         renderer: { drawnTiles: 0 },
       });
       member.setCamera(view);
       await drain();
       expect(member.stats()).toMatchObject({
-        memoryConstrained: false,
         renderer: { drawnTiles: 2, drawnTileIds: ["root/0", "root/1"] },
       });
       expect(member.pick(view, 50, 50)?.status).toBe("hit");
@@ -472,15 +458,13 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     for (let i = 0; i < 15; i++) {
       await settle();
       while (h.submissions.hasPending()) h.submissions.prepareFrame();
-      if (member.governorInputs().work.operations === 0) break;
+      if (member.workInputs().work.operations === 0) break;
     }
     expect(member.stats()).toMatchObject({
       queue: { decodedBytes: 0 },
@@ -525,9 +509,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     for (
@@ -587,9 +569,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await flush();
@@ -641,9 +621,7 @@ describe("createTiles3dMember", () => {
     );
     try {
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: 4096,
-        regime: "stationary",
       });
       member.setCamera(view);
       await flush();
@@ -702,9 +680,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera({
       ...view,
@@ -727,7 +703,7 @@ describe("createTiles3dMember", () => {
       subtrees: { cached: 1, failed: 0, workPending: false },
       queue: { ready: 5, workPending: false },
     });
-    expect(member.governorInputs()).toMatchObject({
+    expect(member.workInputs()).toMatchObject({
       physicalHierarchyOperations: 0,
       work: { operations: expect.any(Number) },
     });
@@ -743,36 +719,6 @@ describe("createTiles3dMember", () => {
       renderer: { drawnTiles: 4 },
     });
     member.dispose();
-  });
-
-  it("weighs itself by how far its root sits above its own error cutoff", async () => {
-    // The governor can only read importance as a relative weight, so it has to
-    // arrive on the shared [0, 1] scale. A constant here is what let a mesh be
-    // water-filled down to the quality floor beneath a point cloud reporting
-    // raw pixels.
-    const h = harness(true);
-    const member = createTiles3dMember(
-      h.context,
-      {
-        ...h.config,
-        maximumScreenSpaceErrorPx: 16,
-      },
-      h.services,
-    );
-    member.applyAllocation({
-      qualityFraction: 1,
-      memoryBudgetBytes: 4096,
-      regime: "stationary",
-    });
-    member.setCamera(view);
-    await settle();
-
-    const importance = member.governorInputs().projectedImportance;
-    expect(importance).toBeGreaterThan(0);
-    expect(importance).toBeLessThanOrEqual(1);
-
-    member.setActive(false);
-    expect(member.governorInputs().projectedImportance).toBe(0);
   });
 
   it("ignores restatements of an unchanged camera and anchor matrix", async () => {
@@ -803,9 +749,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -833,9 +777,7 @@ describe("createTiles3dMember", () => {
     const h = harness();
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     const matrix = new Float64Array(IDENTITY);
     const camera = { ...view, viewProj: matrix };
@@ -864,17 +806,14 @@ describe("createTiles3dMember", () => {
     const member = createTiles3dMember(h.context, h.config, h.services);
     expect(h.memory.memberCount()).toBe(0);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
-    expect(member.governorInputs()).toMatchObject({
+    expect(member.workInputs()).toMatchObject({
       // This fixture's root has geometricError 0 — already exact, so it asks
       // the view for no refinement quality even though it is on screen.
-      projectedImportance: 0,
-      qualityDemand: 1,
+
       work: { operations: 1 },
     });
     expect(h.decodedRequests[0]).toMatchObject({
@@ -913,7 +852,7 @@ describe("createTiles3dMember", () => {
 
     member.setActive(false);
     expect(actorInstances[0]?.visibility).toBe(false);
-    expect(member.governorInputs().work.operations).toBe(0);
+    expect(member.workInputs().work.operations).toBe(0);
     member.setActive(true);
     member.prepareFrame();
     member.dispose();
@@ -926,9 +865,7 @@ describe("createTiles3dMember", () => {
     const h = harness();
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -973,9 +910,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -989,9 +924,7 @@ describe("createTiles3dMember", () => {
     const h = harness(true, 128);
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1032,9 +965,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1077,9 +1008,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1107,9 +1036,7 @@ describe("createTiles3dMember", () => {
     const h = harness(false, 16);
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1119,38 +1046,6 @@ describe("createTiles3dMember", () => {
     while (h.submissions.hasPending()) h.submissions.prepareFrame();
     expect(h.renderer.addActor).not.toHaveBeenCalled();
     expect(actorInstances.every((actor) => actor.deleted)).toBe(true);
-    member.dispose();
-  });
-
-  it("maps quality to SSE and contains source errors", async () => {
-    const h = harness();
-    const onError = vi.fn();
-    const member = createTiles3dMember(
-      h.context,
-      {
-        ...h.config,
-        fetchTileset: async () => {
-          throw new Error("offline");
-        },
-        onError,
-      },
-      h.services,
-    );
-    member.applyAllocation({
-      qualityFraction: 0.25,
-      memoryBudgetBytes: 2048,
-      regime: "moving",
-    });
-    member.setCamera(view);
-    await settle();
-    expect(onError).toHaveBeenCalledOnce();
-    expect(member.governorInputs().physicalHierarchyOperations).toBe(0);
-    expect(member.stats()).toMatchObject({
-      sourceState: "failed",
-      sseMultiplier: 4,
-      effectiveScreenSpaceErrorPx: 16,
-      errorCount: 1,
-    });
     member.dispose();
   });
 
@@ -1176,9 +1071,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1209,9 +1102,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1338,9 +1229,7 @@ describe("createTiles3dMember", () => {
         h.services,
       );
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: 1,
-        regime: "stationary",
       });
       member.setCamera(view);
       await settle();
@@ -1354,7 +1243,7 @@ describe("createTiles3dMember", () => {
       // something outside the member acts. Claiming pending work here stops the
       // view governor sampling capacity for every member in the view, so the
       // whole view's adaptive quality freezes behind one over-budget tileset.
-      expect(member.governorInputs().work.operations).toBe(0);
+      expect(member.workInputs().work.operations).toBe(0);
       expect(member.stats()).toMatchObject({
         irreducibleBudget: true,
         resourceState: {
@@ -1373,9 +1262,7 @@ describe("createTiles3dMember", () => {
       }
       expect(h.contentRequests).toHaveLength(refusedFetches);
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: 4096,
-        regime: "stationary",
       });
       // A bigger allowance clears the latch and the work resumes on its own.
       expect((member.stats() as Tiles3dMemberStats).irreducibleBudget).toBe(
@@ -1383,52 +1270,12 @@ describe("createTiles3dMember", () => {
       );
       await settle();
       expect(h.submissions.stats().queuedJobs).toBeGreaterThan(0);
-      expect(member.governorInputs().work.operations).toBeGreaterThan(0);
+      expect(member.workInputs().work.operations).toBeGreaterThan(0);
       h.submissions.prepareFrame();
       expect(h.renderer.addActor).toHaveBeenCalledOnce();
       member.dispose();
     },
   );
-
-  it("swaps submitted descendants for a fitting parent before enforcing a smaller byte share", async () => {
-    const h = harness(true, 128);
-    const member = createTiles3dMember(h.context, h.config, h.services);
-    member.applyAllocation({
-      qualityFraction: 1,
-      memoryBudgetBytes: 4096,
-      regime: "stationary",
-    });
-    member.setCamera(view);
-    await settle();
-    while (h.submissions.hasPending()) h.submissions.prepareFrame();
-    expect(member.stats()).toMatchObject({
-      memoryConstrained: false,
-      renderer: { drawnTiles: 2, submittedTiles: 2 },
-    });
-
-    member.applyAllocation({
-      qualityFraction: 1,
-      memoryBudgetBytes: 60,
-      regime: "stationary",
-    });
-    await settle();
-    expect(member.stats()).toMatchObject({
-      memoryConstrained: true,
-      renderer: { drawnTiles: 2, submittedTiles: 2, pendingTiles: 1 },
-    });
-    expect(member.governorInputs().work.operations).toBeGreaterThan(0);
-
-    h.submissions.prepareFrame();
-    const converged = member.stats() as Tiles3dMemberStats;
-    expect(converged.renderer).toMatchObject({
-      drawnTiles: 1,
-      submittedTiles: 1,
-      pendingTiles: 0,
-    });
-    expect(converged.renderer.residentBytes).toBeLessThanOrEqual(60);
-    expect(h.renderer.removeActor).toHaveBeenCalledTimes(3);
-    member.dispose();
-  });
 
   it("keeps its drawn detail when a smaller byte share still fits it", async () => {
     const h = harness(true, 1024);
@@ -1437,13 +1284,11 @@ describe("createTiles3dMember", () => {
       for (let round = 0; round < 15; round += 1) {
         await settle();
         while (h.submissions.hasPending()) h.submissions.prepareFrame();
-        if (member.governorInputs().work.operations === 0) break;
+        if (member.workInputs().work.operations === 0) break;
       }
     };
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await drain();
@@ -1452,13 +1297,10 @@ describe("createTiles3dMember", () => {
 
     // Both children, 52 bytes each, still fit; only the pooled root does not.
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 120,
-      regime: "stationary",
     });
     await drain();
     expect(member.stats()).toMatchObject({
-      memoryConstrained: false,
       renderer: { drawnTileIds: drawn },
     });
     member.dispose();
@@ -1564,9 +1406,7 @@ describe("createTiles3dMember", () => {
       }
     };
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 120,
-      regime: "stationary",
     });
     return { h, member, drain };
   };
@@ -1596,9 +1436,7 @@ describe("createTiles3dMember", () => {
         member.setConfig({ ...h.config, cacheBytes: 0, maxAttempts: 1 });
       if (fallback)
         member.applyAllocation({
-          qualityFraction: 1,
           memoryBudgetBytes: 180,
-          regime: "stationary",
         });
       // Pan until the second child leaves the view.
       const panned = [...IDENTITY];
@@ -1612,7 +1450,7 @@ describe("createTiles3dMember", () => {
       expect(
         (member.stats() as Tiles3dMemberStats).renderer.drawnTileIds,
       ).toEqual(["root/0"]);
-      expect(member.governorInputs().work.operations).toBe(0);
+      expect(member.workInputs().work.operations).toBe(0);
       expect(
         h.contentRequests.filter((url) => url.endsWith("/child-0.glb")),
       ).toHaveLength(1);
@@ -1659,7 +1497,7 @@ describe("createTiles3dMember", () => {
     expect(
       (member.stats() as Tiles3dMemberStats).renderer.drawnTileIds,
     ).toEqual(["root"]);
-    expect(member.governorInputs().work.operations).toBe(0);
+    expect(member.workInputs().work.operations).toBe(0);
     member.dispose();
   });
 
@@ -1677,11 +1515,9 @@ describe("createTiles3dMember", () => {
     };
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       // The parent retains 88 bytes and each child 52. Neither child can
       // coexist with the parent under 110, but the final 104-byte frontier fits.
       memoryBudgetBytes: 110,
-      regime: "stationary",
     });
     member.setCamera({
       ...view,
@@ -1694,7 +1530,6 @@ describe("createTiles3dMember", () => {
       await settle();
     }
     expect(member.stats()).toMatchObject({
-      memoryConstrained: false,
       renderer: { drawnTiles: 1, submittedTiles: 1, residentBytes: 88 },
     });
 
@@ -1718,72 +1553,8 @@ describe("createTiles3dMember", () => {
     h.submissions.prepareFrame();
     await settle();
     expect(member.stats()).toMatchObject({
-      memoryConstrained: false,
       renderer: { drawnTiles: 2, submittedTiles: 2, residentBytes: 104 },
     });
-    member.dispose();
-  });
-
-  it("recovers fine coverage when residency falls under an unchanged grant", async () => {
-    const h = harness(true);
-    let overlapBytes = 0;
-    const member = createTiles3dMember(h.context, h.config, {
-      ...h.services,
-      createContentAdapter(options) {
-        const adapter = createMeshContentAdapter(options);
-        return {
-          ...adapter,
-          workState() {
-            const state = adapter.workState();
-            return {
-              ...state,
-              residentBytes: state.residentBytes + overlapBytes,
-            };
-          },
-        };
-      },
-    });
-    const grant = {
-      qualityFraction: 1,
-      memoryBudgetBytes: 4096,
-      regime: "stationary" as const,
-    };
-    member.applyAllocation(grant);
-    member.setCamera(view);
-    await flush();
-    while (h.submissions.hasPending()) {
-      h.submissions.prepareFrame();
-      await flush();
-    }
-    expect(member.stats()).toMatchObject({ renderer: { drawnTiles: 2 } });
-
-    overlapBytes = 200;
-    member.applyAllocation({ ...grant, memoryBudgetBytes: 110 });
-    await flush();
-    while (h.submissions.hasPending()) {
-      h.submissions.prepareFrame();
-      await flush();
-    }
-    expect(member.stats()).toMatchObject({
-      memoryConstrained: true,
-      renderer: { drawnTileIds: ["root"] },
-    });
-
-    overlapBytes = 0;
-    member.prepareFrame();
-    await flush();
-    while (h.submissions.hasPending()) {
-      h.submissions.prepareFrame();
-      await flush();
-    }
-    expect(member.stats()).toMatchObject({
-      memoryConstrained: false,
-      renderer: { drawnTiles: 2 },
-    });
-    const { selectionPasses } = member.stats() as Tiles3dMemberStats;
-    member.prepareFrame();
-    member.prepareFrame();
-    expect(member.stats()).toMatchObject({ selectionPasses });
     member.dispose();
   });
 
@@ -1791,9 +1562,7 @@ describe("createTiles3dMember", () => {
     const h = harness(true, 128);
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 60,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1812,56 +1581,16 @@ describe("createTiles3dMember", () => {
     });
     await settle();
     expect(member.stats()).toMatchObject({
-      memoryConstrained: false,
       renderer: { drawnTiles: 1, residentBytes: 52 },
     });
     member.dispose();
   });
 
-  it.each([0, 1024])(
-    "surfaces permanent adapter rejection without refetching (cache=%s)",
-    async (cacheBytes) => {
-      // Geometry can be split into triangles, but one triangle is indivisible.
-      const h = harness(false, 16);
-      const member = createTiles3dMember(
-        h.context,
-        { ...h.config, cacheBytes },
-        h.services,
-      );
-      member.applyAllocation({
-        qualityFraction: 1,
-        memoryBudgetBytes: 4096,
-        regime: "stationary",
-      });
-      member.setCamera(view);
-      await settle();
-      expect((member.stats() as Tiles3dMemberStats).errorCount).toBe(1);
-      expect((member.stats() as Tiles3dMemberStats).lastError).toMatch(
-        /one mesh triangle requires .*submission cap/,
-      );
-      expect(member.governorInputs()).toMatchObject({
-        work: { operations: 0 },
-        physicalTileOperations: 0,
-      });
-      member.applyAllocation({
-        qualityFraction: 0.5,
-        memoryBudgetBytes: 4096,
-        regime: "moving",
-      });
-      await settle();
-      expect(h.decodedRequests).toHaveLength(1);
-      expect((member.stats() as Tiles3dMemberStats).errorCount).toBe(1);
-      member.dispose();
-    },
-  );
-
   it("drops old submitted/pick currency before revision, endpoint, or placement reload", async () => {
     const h = harness();
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1902,9 +1631,7 @@ describe("createTiles3dMember", () => {
     const anchor = [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] as const;
     member.setModelMatrix(anchor);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -1963,9 +1690,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -2002,9 +1727,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -2028,9 +1751,7 @@ describe("createTiles3dMember", () => {
     const h = harness(false, 64);
     const member = createTiles3dMember(h.context, h.config, h.services);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -2042,9 +1763,7 @@ describe("createTiles3dMember", () => {
     member.setConfig({ ...h.config, cacheBytes: 0 });
     expect((member.stats() as Tiles3dMemberStats).queue?.decodedBytes).toBe(0);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 1,
-      regime: "stationary",
     });
     await settle();
     expect((member.stats() as Tiles3dMemberStats).renderer.pendingTiles).toBe(
@@ -2052,9 +1771,7 @@ describe("createTiles3dMember", () => {
     );
     expect(h.decodedRequests).toHaveLength(1);
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     await settle();
     while (h.submissions.hasPending()) h.submissions.prepareFrame();
@@ -2150,9 +1867,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 4096,
-      regime: "stationary",
     });
     member.setCamera(view);
     await settle();
@@ -2198,17 +1913,15 @@ describe("createTiles3dMember", () => {
     );
     try {
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: 104,
-        regime: "stationary",
       });
       member.setCamera(view);
       for (let i = 0; i < 8; i++) {
         await settle();
         while (h.submissions.hasPending()) h.submissions.prepareFrame();
       }
-      expect(member.governorInputs().memoryDemand?.minimumBytes).toBe(0);
-      expect(member.governorInputs().work.operations).toBe(0);
+      expect(member.workInputs().memoryDemand?.minimumBytes).toBe(0);
+      expect(member.workInputs().work.operations).toBe(0);
       expect(member.stats()).toMatchObject({
         renderer: { drawnTileIds: ["root/0", "root/1"], residentBytes: 104 },
         irreducibleBudget: false,
@@ -2259,9 +1972,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 104,
-      regime: "stationary",
     });
     member.setCamera(view);
     const drain = async () => {
@@ -2279,15 +1990,14 @@ describe("createTiles3dMember", () => {
     releases.get("/tiles/left.glb")!();
     releases.get("/tiles/right.glb")!();
     await drain();
-    expect(member.governorInputs().work.operations).toBe(0);
+    expect(member.workInputs().work.operations).toBe(0);
     const stats = member.stats() as Tiles3dMemberStats;
     expect(stats.renderer.residentBytes).toBeLessThanOrEqual(104);
     expect([...stats.renderer.drawnTileIds].sort()).toEqual([
       "root/0/0",
       "root/1",
     ]);
-    expect(member.governorInputs().memoryDemand?.minimumBytes).toBe(0);
-    expect(stats.memoryConstrained).toBe(false);
+    expect(member.workInputs().memoryDemand?.minimumBytes).toBe(0);
     member.dispose();
   });
 
@@ -2345,9 +2055,7 @@ describe("createTiles3dMember", () => {
         h.services,
       );
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: budget,
-        regime: "stationary",
       });
       member.setCamera(view);
       const drain = async () => {
@@ -2369,7 +2077,7 @@ describe("createTiles3dMember", () => {
       releases.get("/tiles/child2.glb")!();
       releases.get("/tiles/child3.glb")!();
       await drain();
-      expect(member.governorInputs().work.operations).toBe(0);
+      expect(member.workInputs().work.operations).toBe(0);
       const stats = member.stats() as Tiles3dMemberStats;
       expect(stats.renderer.residentBytes).toBeLessThanOrEqual(budget);
       expect([...stats.renderer.drawnTileIds].sort()).toEqual(
@@ -2428,9 +2136,7 @@ describe("createTiles3dMember", () => {
         h.services,
       );
       member.applyAllocation({
-        qualityFraction: 1,
         memoryBudgetBytes: 180,
-        regime: "stationary",
       });
       member.setCamera(view);
       const drain = async () => {
@@ -2445,7 +2151,7 @@ describe("createTiles3dMember", () => {
       else await settle();
       releaseLarge();
       await drain();
-      expect(member.governorInputs().work.operations).toBe(0);
+      expect(member.workInputs().work.operations).toBe(0);
       expect(
         (member.stats() as Tiles3dMemberStats).renderer.drawnTileIds,
       ).toEqual(["root"]);
@@ -2503,9 +2209,7 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       memoryBudgetBytes: 180,
-      regime: "stationary",
     });
     member.setCamera(view);
     const drain = async () => {
@@ -2522,7 +2226,7 @@ describe("createTiles3dMember", () => {
     await drain();
     releaseLeaf();
     await drain();
-    expect(member.governorInputs().work.operations).toBe(0);
+    expect(member.workInputs().work.operations).toBe(0);
     const stats = member.stats() as Tiles3dMemberStats;
     expect([...stats.renderer.drawnTileIds].sort()).toEqual([
       "root/0",
@@ -2587,11 +2291,9 @@ describe("createTiles3dMember", () => {
       h.services,
     );
     member.applyAllocation({
-      qualityFraction: 1,
       // Room for the root and both branch frontiers at the ordinary size, and
       // nowhere near the 4000 bytes the left branch's pair would need.
       memoryBudgetBytes: 600,
-      regime: "stationary",
     });
     let observe = (): void => {};
     let inspectionQueued = false;
@@ -2626,12 +2328,10 @@ describe("createTiles3dMember", () => {
       (member.stats() as Tiles3dMemberStats).renderer.drawnTileIds,
     ).toEqual(["root/0", "root/1"]);
     releaseLeaves();
-    await waitForState(() => member.governorInputs().work.operations === 0);
+    await waitForState(() => member.workInputs().work.operations === 0);
 
     const stats = member.stats() as Tiles3dMemberStats;
-    expect(stats).toMatchObject({
-      memoryConstrained: false,
-    });
+    expect(stats).toMatchObject({});
     // The left branch holds at its own content; the right branch is refined
     // to its leaves, which a collapse to the root would have thrown away.
     expect([...stats.renderer.drawnTileIds].sort()).toEqual([

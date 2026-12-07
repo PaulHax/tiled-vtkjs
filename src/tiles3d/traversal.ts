@@ -58,8 +58,6 @@ export type TilesetTraversalOptions = {
   readonly camera: SelectionCamera;
   /** The finest threshold configured for this member. */
   readonly maximumScreenSpaceErrorPx: number;
-  /** Normalized allocation; the threshold relaxes by `1 / max(q, 0.05)`. */
-  readonly qualityFraction?: number;
   /** Caller-owned anchor × tileset-to-scene transform. */
   readonly modelMatrix?: readonly number[];
   /** Maximum-axis 3D Tiles convention, or local XY for terrain-derived error. */
@@ -542,17 +540,13 @@ const traverseHierarchy = (
   ) {
     throw new RangeError("maximumScreenSpaceErrorPx must be finite and > 0");
   }
-  const quality = options.qualityFraction ?? 1;
-  if (!Number.isFinite(quality) || quality < 0 || quality > 1) {
-    throw new RangeError("qualityFraction must be finite and in [0, 1]");
-  }
   const errorScale = options.geometricErrorScale ?? "maximum";
   if (errorScale !== "maximum" && errorScale !== "horizontal") {
     throw new RangeError(
       "geometricErrorScale must be 'maximum' or 'horizontal'",
     );
   }
-  const effective = options.maximumScreenSpaceErrorPx / Math.max(quality, 0.05);
+  const effective = options.maximumScreenSpaceErrorPx;
   const view = prepareSelectionCamera(options.camera);
   const neededSubtrees = new Map<string, TileContentRequest>();
 

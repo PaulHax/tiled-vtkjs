@@ -1,18 +1,4 @@
-/**
- * Telemetry for the streamed-scene examples.
- *
- * The point-cloud example records its own trace because it owns its governor
- * and drives its own frame loop. The scene examples do not: the coordinator
- * owns quality, and `SceneHost` owns the loop. So this attaches to the host's
- * frame probe instead of rebuilding a loop beside it, and produces the same
- * `TelemetryTrace` the point example writes — one schema, one analyzer.
- *
- * Nothing here is fed back into the coordinator. GPU durations are recorded as
- * observations only, while the governor keeps learning from exactly the host
- * frame intervals it always did, so a trace describes a session that behaved
- * as it would have with no recorder attached.
- */
-
+/** Observe scene submissions and work without changing the frame loop. */
 import {
   captureTelemetryEnvironment,
   createTelemetryRecorder,
@@ -49,9 +35,7 @@ export type SceneTelemetry = {
  * Why this presentation cannot describe steady-state cost.
  *
  * A frame drawn while tiles were decoding, uploading, or being swapped into
- * the renderer measures that work, not the cost of the view. The coordinator's
- * own activity gate covers the governor's needs; this is the finer-grained
- * account an analysis needs to say *what* a slow frame was busy with.
+ * the renderer measures that work, not the cost of the view. The work labels identify the concurrent activity.
  */
 const contaminationOf = (members: readonly SceneMemberSnapshot[]): string[] => {
   if (members.length === 0) return ["no-members"];
@@ -95,14 +79,14 @@ const memberSnapshot = (
       id,
       label,
       kind: "pointCloud",
-      adaptive: stats.adaptive,
+
       allocation: stats.allocation,
       drawnTiles: stats.renderer.drawnTiles,
       drawnPoints: stats.renderer.drawnPoints,
       submittedPoints: stats.renderer.submittedPoints,
       gpuResidentBytes: stats.renderer.gpuResidentBytes,
       rendererWorkRevision: stats.renderer.workRevision,
-      densityFraction: stats.controller.densityFraction,
+
       pointBudget: stats.controller.pointBudget,
       selection: stats.controller.selection,
       queuedTiles: stats.controller.queuedTiles,
@@ -124,7 +108,7 @@ const memberSnapshot = (
     maximumScreenSpaceErrorPx: stats.maximumScreenSpaceErrorPx,
     effectiveScreenSpaceErrorPx: stats.effectiveScreenSpaceErrorPx,
     sseMultiplier: stats.sseMultiplier,
-    memoryConstrained: stats.memoryConstrained,
+
     selectedTiles: stats.selectedTiles,
     requestedTiles: stats.requestedTiles,
     drawnTiles: stats.renderer.drawnTiles,
