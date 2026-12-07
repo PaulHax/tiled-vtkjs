@@ -281,7 +281,7 @@ type MaterializedHierarchy = {
   readonly unknownRequestByTileId: ReadonlyMap<string, TileContentRequest>;
 };
 
-const implicitTileId = (address: ImplicitTileAddress): string => {
+export const implicitTileId = (address: ImplicitTileAddress): string => {
   if (address.level === 0) return "root";
   const parts = ["root"];
   for (let bit = address.level - 1; bit >= 0; bit -= 1) {

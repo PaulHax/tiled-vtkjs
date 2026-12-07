@@ -57,12 +57,16 @@ export const createTilesetTreeBuilder = () => {
       tiles.set(key, tile);
       const transform = multiply(parentTransform, tile.transform);
       const cached = cache.get(tile);
+      const count = options.count?.(tile) ?? 0;
+      const bytes = options.bytes?.(tile) ?? 0;
       const pending = options.childrenPending?.(tile) ?? false;
       const children = pending
         ? null
         : tile.children.map((child) => build(child, transform));
       if (
         cached &&
+        cached.count === count &&
+        cached.bytes === bytes &&
         (cached.children === null
           ? children === null
           : children !== null &&
@@ -89,8 +93,8 @@ export const createTilesetTreeBuilder = () => {
         geometricError: tile.geometricError * scale,
         refine: "replace",
         hasContent: tile.contentUrl !== undefined,
-        count: options.count?.(tile) ?? 0,
-        bytes: options.bytes?.(tile) ?? 0,
+        count,
+        bytes,
         children,
       };
       cache.set(tile, node);

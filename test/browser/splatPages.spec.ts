@@ -1,0 +1,161 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { build } from "vite";
+import { expect, it } from "vitest";
+
+import {
+  browserFor,
+  closeBrowsers,
+  collectPageFailures,
+} from "./browserSession";
+import { startStaticServer } from "./server";
+import { gaussianGlb } from "../fixtures/gaussianGlb";
+
+it("keeps visible splats through page growth, removal and device recreation", async () => {
+  const directory = await mkdtemp(resolve(tmpdir(), "splat-pages-"));
+  try {
+    await build({
+      configFile: false,
+      base: "./",
+      logLevel: "silent",
+      build: {
+        outDir: directory,
+        lib: {
+          entry: resolve("test/browser/splatPagesPage.ts"),
+          fileName: "fixture",
+          formats: ["es"],
+        },
+      },
+    });
+    await writeFile(
+      resolve(directory, "index.html"),
+      `<!doctype html>
+<link rel="icon" href="data:,">
+<style>body{margin:0} #view{width:128px;height:128px}</style>
+<div id="view"></div><output role="status"></output>
+<button>Show both</button><button>Remove left</button><button>Recreate device</button>
+<script type="module" src="fixture.js"></script>`,
+    );
+    const server = await startStaticServer({
+      "/fixture": directory,
+      "/decoder": resolve("dist"),
+    });
+    try {
+      const browser = await browserFor(
+        process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
+          ? "headless-gpu"
+          : "software",
+      );
+      const page = await browser.newPage({
+        viewport: { width: 128, height: 240 },
+      });
+      const failures = collectPageFailures(page);
+      try {
+        await page.goto(server.origin + "/fixture/index.html");
+        const output = page.locator("output");
+        const expectColors = async (expected: readonly number[]) => {
+          try {
+            await page.waitForFunction((wanted) => {
+              const value = document.querySelector("output")?.textContent;
+              const pixels = value?.split(/[,/]/).map(Number) ?? [];
+              return (
+                pixels.length === wanted.length &&
+                pixels.every((value, i) => Math.abs(value - wanted[i]!) <= 2)
+              );
+            }, expected);
+          } catch (cause) {
+            throw new Error(
+              "Pixel output: " +
+                (await output.textContent()) +
+                "\n" +
+                failures.join("\n"),
+              { cause },
+            );
+          }
+        };
+        await expectColors([210, 30, 20, 16, 20, 28]);
+        await page.getByRole("button", { name: "Show both" }).click();
+        await expectColors([210, 30, 20, 20, 205, 40]);
+        await page.getByRole("button", { name: "Remove left" }).click();
+        await expectColors([16, 20, 28, 20, 205, 40]);
+        await page.getByRole("button", { name: "Recreate device" }).click();
+        await expectColors([16, 20, 28, 20, 205, 40]);
+        expect(failures).toEqual([]);
+        const box = (x: number, width: number) => ({
+          box: [x, 0, 0, width, 0, 0, 0, 0.3, 0, 0, 0, 0.3],
+        });
+        const tile = (uri: string, x: number) => ({
+          content: { uri },
+          boundingVolume: box(x, 0.3),
+          geometricError: 0,
+        });
+        const glb = (x: readonly [number, number], color: readonly number[]) =>
+          Buffer.from(
+            gaussianGlb({
+              mutate(_json, arrays) {
+                arrays.get("POSITION")!.set([x[0], 0, 0, x[1], 0, 0, 0, 50, 0]);
+                arrays.get("KHR_gaussian_splatting:SCALE")!.fill(0.24);
+                arrays.get("KHR_gaussian_splatting:OPACITY")!.fill(1);
+                const coefficients = color.map(
+                  (channel) => (channel / 255 - 0.5) / 0.2820947917738781,
+                );
+                arrays
+                  .get("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0")!
+                  .set([...coefficients, ...coefficients, ...coefficients]);
+              },
+            }),
+          );
+        await page.route("**/pyramid/tileset.json", (route) =>
+          route.fulfill({
+            json: {
+              asset: { version: "1.1" },
+              geometricError: 16,
+              root: {
+                boundingVolume: box(0, 1),
+                geometricError: 16,
+                refine: "REPLACE",
+                content: { uri: "root.glb" },
+                children: [tile("left.glb", -0.75), tile("right.glb", 0.75)],
+              },
+            },
+          }),
+        );
+        await page.route("**/pyramid/root.glb", (route) =>
+          route.fulfill({ body: glb([-0.75, 0.75], [210, 30, 20]) }),
+        );
+        const leftLoaded = page.waitForResponse("**/pyramid/left.glb");
+        await page.route("**/pyramid/left.glb", (route) =>
+          route.fulfill({ body: glb([-0.75, -0.75], [20, 40, 210]) }),
+        );
+        let releaseRight!: () => void;
+        const held = new Promise<void>((release) => {
+          releaseRight = release;
+        });
+        await page.route("**/pyramid/right.glb", async (route) => {
+          await held;
+          await route.fulfill({ body: glb([0.75, 0.75], [20, 205, 40]) });
+        });
+        try {
+          await page.goto(
+            server.origin + "/fixture/index.html?tileset=/pyramid",
+          );
+          await leftLoaded;
+          await expectColors([210, 30, 20, 210, 30, 20]);
+          releaseRight();
+          await expectColors([20, 40, 210, 20, 205, 40]);
+          expect(failures).toEqual([]);
+        } finally {
+          releaseRight();
+        }
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await closeBrowsers();
+      await server.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

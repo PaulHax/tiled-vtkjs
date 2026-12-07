@@ -16,7 +16,13 @@ export const pickGaussian = (
   camera: SceneCamera,
   cssX: number,
   cssY: number,
-  attributes: GaussianAttributes & { origin: Vec3 },
+  attributes: Pick<
+    GaussianAttributes,
+    "positions" | "scales" | "rotations" | "colors"
+  > & {
+    origin: Vec3;
+    packed?: boolean;
+  },
   ranges: readonly GaussianTupleRange[],
   lowpass: readonly number[],
   boundScale: number,
@@ -47,12 +53,15 @@ export const pickGaussian = (
   let distancePx = Infinity;
   for (const { offset, count } of ranges) {
     for (let i = offset; i < offset + count; i += 1) {
-      const alpha = colors[i * 4 + 3]!;
+      const position = attributes.packed ? i * 16 : i * 3;
+      const scaleOffset = attributes.packed ? position + 4 : position;
+      const rotation = attributes.packed ? position + 8 : i * 4;
+      const alpha = colors[(attributes.packed ? position : rotation) + 3]!;
       if (alpha < VISIBLE_ALPHA) continue;
       const point: Vec3 = [
-        positions[i * 3]! + origin[0],
-        positions[i * 3 + 1]! + origin[1],
-        positions[i * 3 + 2]! + origin[2],
+        positions[position]! + origin[0],
+        positions[position + 1]! + origin[1],
+        positions[position + 2]! + origin[2],
       ];
       const z = dot(point, forward);
       if (!(z >= near && z < depth)) continue;
@@ -69,19 +78,19 @@ export const pickGaussian = (
       const safePy = Math.max(-0.15 * height, Math.min(1.15 * height, py));
       const slopeX = (safePx - cx) / fx;
       const slopeY = (cy - safePy) / fy;
-      const scaleX = scales[i * 3]!;
-      const scaleY = scales[i * 3 + 1]!;
-      const scaleZ = scales[i * 3 + 2]!;
+      const scaleX = scales[scaleOffset]!;
+      const scaleY = scales[scaleOffset + 1]!;
+      const scaleZ = scales[scaleOffset + 2]!;
       const radius =
         ((Math.max(scaleX, scaleY, scaleZ) * Math.max(fx, fy)) / z) *
         (1 + Math.max(Math.abs(slopeX), Math.abs(slopeY)));
       const support = Math.SQRT2 * boundScale * (radius + blur);
       if (Math.abs(dx) > support || Math.abs(dy) > support) continue;
 
-      const qw = rotations[i * 4]!;
-      const qx = rotations[i * 4 + 1]!;
-      const qy = rotations[i * 4 + 2]!;
-      const qz = rotations[i * 4 + 3]!;
+      const qw = rotations[rotation]!;
+      const qx = rotations[rotation + 1]!;
+      const qy = rotations[rotation + 2]!;
+      const qz = rotations[rotation + 3]!;
       const qLength = Math.hypot(qw, qx, qy, qz);
       const w = qLength ? qw / qLength : 1;
       const a = qLength ? qx / qLength : 0;
