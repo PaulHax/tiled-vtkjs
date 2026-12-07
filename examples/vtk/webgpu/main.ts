@@ -122,12 +122,21 @@ const rasterSource = (path: string): RasterSource => ({
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
 const rasterProtocol = params.get("rasterProtocol");
+const presidioNorthwest = geodeticFromDegrees(-126, 41, 0);
+const presidioSoutheast = geodeticFromDegrees(-119, 34, 0);
+const presidioCoverage = {
+  west: presidioNorthwest.longitude,
+  north: presidioNorthwest.latitude,
+  east: presidioSoutheast.longitude,
+  south: presidioSoutheast.latitude,
+};
 const baseImagery: RasterSource = earthImagery
   ? {
       template:
         showGlobeAssets && params.get("imagery") !== "local"
           ? georeferencedImagery
           : `${presidioData}/imagery/{z}/{x}/{y}.jpg`,
+      coverage: showPresidio ? presidioCoverage : undefined,
       tileSize: rasterTileSize,
       maxZoom: rasterZoom,
       maximumTiles: rasterCapacity,
