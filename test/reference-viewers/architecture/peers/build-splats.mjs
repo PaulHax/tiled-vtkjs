@@ -4,10 +4,16 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 
 const outDir = resolve(process.argv[2]);
+const quality = process.argv[3];
 await build({
   configFile: false,
   root: join(dirname(fileURLToPath(import.meta.url)), "pages/splat-native"),
   base: "./",
+  define: {
+    SPLAT_BENCH_QUALITY: quality
+      ? JSON.stringify(JSON.parse(quality))
+      : "undefined",
+  },
   build: { outDir, emptyOutDir: true, target: "esnext" },
 });
 await cp(

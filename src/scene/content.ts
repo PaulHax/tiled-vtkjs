@@ -1,3 +1,4 @@
+import type { SplatQuality } from "../tiles3d/webgpu/splatPageLayer";
 import type { DecodeAssets } from "../assets/index";
 import { IDENTITY, multiply, type Mat16 } from "../core/mat4";
 import type { RasterSource } from "../surface/rasterImagery";
@@ -49,6 +50,7 @@ export type SceneContentContext = {
   readonly host: SceneHost;
   readonly assets: DecodeAssets;
   readonly tilesetWorkers: () => DecodeWorkerPoolHandle;
+  readonly splatQuality?: SplatQuality;
   readonly signal: AbortSignal;
   readonly onError?: (error: unknown) => void;
 };
@@ -275,6 +277,7 @@ export const tileset3d = ({
     frame,
     assets,
     tilesetWorkers,
+    splatQuality,
     onError,
   }: SceneContentContext) {
     const member = addPagedTileset(
@@ -289,6 +292,7 @@ export const tileset3d = ({
         onError: options.onError ?? onError,
       },
       tilesetWorkers(),
+      splatQuality,
     );
     return {
       setActive: member.setActive,

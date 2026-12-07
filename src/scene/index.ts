@@ -24,3 +24,4 @@ export {
   type SelectionEngine,
   type StreamTree,
 } from "../core/stream/selectionEngine";
+export type { SplatQuality } from "../tiles3d/webgpu/splatPageLayer";

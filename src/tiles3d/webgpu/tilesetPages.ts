@@ -14,6 +14,7 @@ import {
   type TilesetStreamOptions,
 } from "../selection/tilesetStream";
 import { createMeshPageLayer } from "./meshPageLayer";
+import type { SplatQuality } from "./splatPageLayer";
 import { registerSplatSource } from "./sharedSplatLayer";
 import { createTilesetSelection } from "../selection/tilesetSelection";
 
@@ -76,6 +77,7 @@ export const addPagedTileset = (
   host: SceneHost,
   options: PagedTilesetOptions,
   workers: DecodeWorkerPoolHandle,
+  splatQuality?: SplatQuality,
 ) => {
   let lastError: string | null = null;
   let errorCount = 0;
@@ -93,7 +95,12 @@ export const addPagedTileset = (
     onReady: () => member.changed(),
     onError,
   });
-  const splat = registerSplatSource(host, () => member.changed(), onError);
+  const splat = registerSplatSource(
+    host,
+    () => member.changed(),
+    onError,
+    splatQuality,
+  );
   const textureCapabilities = () => {
     const features = host.device()?.features;
     const compressedFormats: CompressedTextureFormat[] = [];
