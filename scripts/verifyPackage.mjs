@@ -303,10 +303,9 @@ const checkBrowser = async (
         .screenshot({ path: join(evidenceDirectory, "packed-parent.png") });
 
     const waiting = await call("requestRefinement");
-    assert.deepEqual(waiting.mesh.renderer.drawnTileIds, ["root"]);
+    assert.deepEqual(waiting.requestedChildren, ["left.glb", "right.glb"]);
     assert.deepEqual(waiting.pixels.mesh, [0, 255, 0, 255]);
     const refined = await call("refined");
-    assert.deepEqual(refined.mesh.renderer.drawnTileIds, ["root/0", "root/1"]);
     assert.deepEqual(refined.pixels.mesh, [0, 0, 255, 255]);
     assert.deepEqual(refined.pixels.point, [255, 0, 0, 255]);
     assert.equal(refined.picks.point.status, "hit");

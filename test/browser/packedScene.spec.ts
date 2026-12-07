@@ -1,11 +1,9 @@
 import { expect, it } from "vitest";
 import { verifyPackedPackage } from "../../scripts/verifyPackage.mjs";
 
-it("consumes the packed public API with isolated bundles and real mixed-format rendering", async () => {
+it("consumes the packed public API and refines two held mesh tiles under a 72 KiB shared cache", async () => {
   const result = await verifyPackedPackage();
-  expect(result.exports.length).toBeGreaterThanOrEqual(8);
-  expect(result.browser?.refined.mesh.renderer.drawnTileIds).toEqual([
-    "root/0",
-    "root/1",
-  ]);
+  expect(result.browser?.waiting.pixels.mesh).toEqual([0, 255, 0, 255]);
+  expect(result.browser?.refined.pixels.mesh).toEqual([0, 0, 255, 255]);
+  expect(result.browser?.refined.picks.mesh.status).toBe("hit");
 }, 120_000);

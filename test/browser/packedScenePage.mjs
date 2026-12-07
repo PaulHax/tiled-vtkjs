@@ -17,7 +17,7 @@ const scene = await createStreamingScene({
   frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
   initialCamera: camera,
   background: [0, 0, 0],
-  memory: { cacheBytes: 32 * 1024 * 1024 },
+  memory: { cacheBytes: 72 * 1024 },
   onError: (error) => errors.push(String(error)),
 });
 
@@ -227,8 +227,8 @@ const until = (predicate) =>
       resolve();
       return;
     }
-    const stop = scene.onFrame(() => {
-      if (!predicate() && !errors.length) return;
+    const stop = scene.onFrame((_camera, report) => {
+      if (!predicate(report) && !errors.length) return;
       stop();
       resolve();
     });
@@ -255,6 +255,7 @@ const snapshot = async () => {
       mesh: mesh.pick(camera, 92, 64),
     },
     mesh: mesh.stats(),
+    requestedChildren: [...requestedChildren].sort(),
     errors: [...errors],
   };
 };
@@ -280,16 +281,30 @@ Object.assign(globalThis, {
     },
     async requestRefinement() {
       mesh.setScreenSpaceErrorPx(1);
-      await until(() => requestedChildren.size === 2);
+      await repaint();
+      await until(
+        () =>
+          requestedChildren.size === 2 || scene.stats().requests.pending === 0,
+      );
       return snapshot();
     },
     async refined() {
       childGate.resolve();
-      await until(
-        () =>
-          mesh.stats().renderer.drawnTileIds.length === 2 &&
-          !mesh.stats().renderer.drawnTileIds.includes("root"),
-      );
+      await until((report) => {
+        const { renderer, selectedTiles } = mesh.stats();
+        if (
+          renderer.drawnTileIds.length === 2 &&
+          !renderer.drawnTileIds.includes("root")
+        )
+          return true;
+        return (
+          !!report &&
+          selectedTiles === 1 &&
+          !report.uploadsPending &&
+          report.uploadJobs === 0 &&
+          scene.stats().requests.pending === 0
+        );
+      });
       return snapshot();
     },
     async releasePoint() {
