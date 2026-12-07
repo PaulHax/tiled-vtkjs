@@ -48,6 +48,21 @@ const scene = await createStreamingScene({
   onError: (error) => errors.push(String(error)),
 });
 const { host, navigation } = scene;
+let lastFrame = 0;
+scene.onFrame((_camera, { frame }) => {
+  lastFrame = frame;
+  container.dataset.scenePending = "true";
+  queueMicrotask(() =>
+    requestAnimationFrame(() => {
+      if (
+        lastFrame === frame &&
+        !scene.stats().loop?.running &&
+        !host.diagnostics().workPending
+      )
+        container.dataset.scenePending = "false";
+    }),
+  );
+});
 const workers = new DecodeWorkerPool({
   workerUrl: new URL("./tiles3dDecodeWorker.classic.js", location.href),
 });

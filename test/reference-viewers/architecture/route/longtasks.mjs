@@ -8,6 +8,10 @@
 import { writeFileSync, mkdirSync, existsSync } from "node:fs";
 
 import { chromium } from "playwright";
+import {
+  waitForExplorerDataset,
+  waitForPublishedIdle,
+} from "../browserWaits.mjs";
 import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
 
 const [port, outDir, name, repsArg = "1"] = process.argv.slice(2);
@@ -15,8 +19,6 @@ const FOCUS = [455, 365];
 mkdirSync(outDir, { recursive: true });
 
 const install = () => {
-  const p = globalThis.__probe;
-  const host = p.map.host;
   globalThis.__longtasks = [];
   new PerformanceObserver((list) => {
     for (const e of list.getEntries())
@@ -26,22 +28,6 @@ const install = () => {
   globalThis.__mark = (label) => {
     globalThis.__marks.push([performance.now(), label]);
     return performance.now();
-  };
-  globalThis.__settled = () => {
-    const c = host.diagnostics();
-    const ga = p.gaussian.stats(p.renderer);
-    const ops = c.members.reduce(
-      (n, m) => n + m.governorInputs.work.operations,
-      0,
-    );
-    return (
-      ops === 0 &&
-      c.submissions.queuedJobs === 0 &&
-      !ga.pendingSort &&
-      !ga.pendingPreparation &&
-      c.governor.regime === "stationary" &&
-      !c.governor.activity.inputActive
-    );
   };
   globalThis.__alignMarker = function __alignMarker() {
     const t0 = performance.now();
@@ -81,34 +67,11 @@ const runOnce = async (browser, outPrefix, profile) => {
         ua: navigator.userAgent,
       };
     });
-    await page.waitForFunction(
-      () =>
-        globalThis.__probe?.datasets().length > 0 &&
-        globalThis.__probe.loading() === 0,
-      null,
-      { timeout: 90_000 },
-    );
+    await waitForExplorerDataset(page, 90_000);
     await page.evaluate(install);
     const mark = (l) => page.evaluate((x) => globalThis.__mark(x), l);
-    const waitSettled = async (maxMs, stableMs) => {
-      const s0 = Date.now();
-      let since = null;
-      while (Date.now() - s0 < maxMs) {
-        const ok = await page.evaluate(() => {
-          try {
-            return globalThis.__settled();
-          } catch {
-            return false;
-          }
-        });
-        if (ok) {
-          since ??= Date.now();
-          if (Date.now() - since >= stableMs) return Date.now() - s0;
-        } else since = null;
-        await page.waitForTimeout(100);
-      }
-      return null;
-    };
+    const waitSettled = (maxMs, idleMs = 1500) =>
+      waitForPublishedIdle(page, { maxMs, idleMs });
     const startProfile = async () => {
       await cdp.send("Profiler.enable");
       await cdp.send("Profiler.setSamplingInterval", {
@@ -125,12 +88,12 @@ const runOnce = async (browser, outPrefix, profile) => {
     }
     result.initialSettleMs = await waitSettled(90_000, 2000);
     await mark("initial-settled");
+    // Keep a stationary interval between startup and the profiled gesture.
     await page.waitForTimeout(800);
     if (profile && !fromLoad) await startProfile();
     const [fx, fy] = FOCUS;
     await mark("zoom-start");
     await page.mouse.move(fx, fy);
-    await page.waitForTimeout(200);
     for (let i = 0; i < 75; i++) {
       await page.mouse.wheel(0, -40);
       await page.waitForTimeout(25);

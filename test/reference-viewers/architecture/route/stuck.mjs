@@ -7,6 +7,10 @@
 import { writeFileSync, mkdirSync, existsSync } from "node:fs";
 
 import { chromium } from "playwright";
+import {
+  waitForExplorerDataset,
+  waitForPublishedIdle,
+} from "../browserWaits.mjs";
 import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
 
 const [port, outDir, name, repsArg = "1", extra = ""] = process.argv.slice(2);
@@ -106,17 +110,6 @@ const installSampler = () => {
     E.push({ t: epoch(), label });
     return epoch();
   };
-  globalThis.__settled = () => {
-    const s = globalThis.__snapshot();
-    return (
-      s.ops === 0 &&
-      s.subJobs === 0 &&
-      !s.pendingSort &&
-      !s.pendingPrep &&
-      s.regime === "stationary" &&
-      !s.inputActive
-    );
-  };
 };
 
 const runOnce = async (browser, outPrefix, observe) => {
@@ -169,13 +162,7 @@ const runOnce = async (browser, outPrefix, observe) => {
         ua: navigator.userAgent,
       };
     });
-    await page.waitForFunction(
-      () =>
-        globalThis.__probe?.datasets().length > 0 &&
-        globalThis.__probe.loading() === 0,
-      null,
-      { timeout: 90_000 },
-    );
+    await waitForExplorerDataset(page, 90_000);
     await page.evaluate(installSampler);
     const mark = async (label) => {
       const t = await page.evaluate((l) => globalThis.__mark(l), label);
@@ -184,33 +171,16 @@ const runOnce = async (browser, outPrefix, observe) => {
     const shot = async (tag) => {
       await page.evaluate((t) => globalThis.__grab(t), tag);
     };
-    const waitSettled = async (maxMs, stableMs) => {
-      const s0 = Date.now();
-      let since = null;
-      while (Date.now() - s0 < maxMs) {
-        const ok = await page.evaluate(() => {
-          try {
-            return globalThis.__settled();
-          } catch {
-            return false;
-          }
-        });
-        if (ok) {
-          since ??= Date.now();
-          if (Date.now() - since >= stableMs) return Date.now() - s0;
-        } else since = null;
-        await page.waitForTimeout(100);
-      }
-      return null;
-    };
+    const waitSettled = (maxMs, idleMs = 1500) =>
+      waitForPublishedIdle(page, { maxMs, idleMs });
     const [fx, fy] = FOCUS;
     result.initialSettleMs = await waitSettled(90_000, 2000);
+    // Preserve the fixed-age reference samples for this diagnostic route.
     await page.waitForTimeout(800);
     await mark("fitted");
     // Zoom, as pacing.mjs: 75 x -40 at 25 ms, 4 s, settle (40 s max, 2.5 s stable).
     await mark("zoom-start");
     await page.mouse.move(fx, fy);
-    await page.waitForTimeout(200);
     for (let i = 0; i < 75; i++) {
       await page.mouse.wheel(0, -40);
       await page.waitForTimeout(25);

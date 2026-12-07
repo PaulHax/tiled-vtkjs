@@ -6,14 +6,35 @@ The `assets` subpath resolves hosted decoder workers and codec files.
 
 | Subpath           | Responsibility                                  |
 | ----------------- | ----------------------------------------------- |
-| `/`               | Responsibility                                  |
+| `/`               | Renderer-free core exports                      |
 | `/core`           | Geometry, cameras and streamed-member contracts |
 | `/surface`        | Renderer-free terrain and imagery               |
 | `/surface/webgpu` | Surface rendering and picking                   |
 | `/webgpu`         | vtk.js WebGPU host and frame loop               |
+| `/scene`          | Streaming scene and content factories           |
 | `/points`         | Point sources and decoder integration           |
 | `/tiles3d`        | Tileset sources and decoder services            |
 | `/assets`         | Decoder and codec URLs                          |
+
+## Migrate from the vtk.js adapters
+
+The streaming scene requires a browser with WebGPU. Build the vtk.js fork at
+commit `6165f84aec9ec83f523992cfb8291b913c474f8a` identified in
+[`vtkjs-fork.env`](../vtkjs-fork.env) and make its ESM build available as
+`@kitware/vtk.js` in the consuming application.
+
+Create a scene with `createStreamingScene` from `tiled-vtkjs/scene` and
+register each data source with `scene.add(...)`.
+
+| Removed import                             | Replacement                                                                                                          |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| `tiled-vtkjs/points/vtk`                   | Pass a COPC URL or Blob as `copcPointCloud({ url })`, or pass a custom point source as `copcPointCloud({ source })`. |
+| `tiled-vtkjs/tiles3d/vtk`                  | Add `tileset3d({ url })` for mesh and Gaussian tilesets.                                                             |
+| `tiled-vtkjs/tiles3d/gaussian-sort-worker` | Remove the sort worker import or URL. The scene orders Gaussian splats on the GPU.                                   |
+
+Keep hosting the 3D Tiles decode worker and any codec assets required by
+your tiles. Use `decodeAssets` from `tiled-vtkjs/assets` to supply hosted URLs to the
+streaming scene. See [Workers and assets](#workers-and-assets).
 
 ## WebGPU scene
 
@@ -28,7 +49,8 @@ Before rendering through a different frame scheduler, await `host.ready()`
 once and track the in-flight count with `host.gpuTelemetry()`. Install
 `createSurfaceMember` from `/surface` and `createSurfaceLayer` from
 `/surface/webgpu` with `host.addMember`. The layer owns GPU resources and
-exposes picking and clearance against its presented frame. Clearance has no
+exposes picking and clearance against its presented frame. Its `stats()`
+reports selected and presented patch counts and any capacity excess. Clearance has no
 elevation to use where terrain has never loaded.
 
 Give orthometric terrain sources a geoid offset function. Surface geometry
