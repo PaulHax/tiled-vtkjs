@@ -517,10 +517,10 @@ describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
 
               if (usingRealGpu)
                 expect(
-                  trace.environment.webgl.unmaskedRenderer,
-                  "Hardware timing requires the unmasked WebGL renderer",
+                  trace.environment.webgpu.renderer,
+                  "Hardware timing requires the unmasked WebGPU adapter",
                 ).toBeTruthy();
-              expect(trace.environment.webgl.softwareRenderer).toBe(
+              expect(trace.environment.webgpu.softwareRenderer).toBe(
                 !usingRealGpu && allowSoftware,
               );
               expect(trace.summary.frames).toBeGreaterThan(0);

@@ -625,7 +625,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       ? {}
       : { maximumVisibleSplats: Number(referenceLimit) }),
     resourceBudgetBytes,
-    backend: "webgpu",
     getWebGpuDevice: host.webGpuDevice,
     createSortBackend: (onIdleFailure) =>
       createGaussianSortWorkerBackend(

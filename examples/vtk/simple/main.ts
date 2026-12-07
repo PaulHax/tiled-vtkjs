@@ -4,8 +4,7 @@
  * up adds adaptive quality, custom interaction, diagnostics, and telemetry.
  */
 
-import "@kitware/vtk.js/Rendering/Profiles/Geometry";
-import vtkFullScreenRenderWindow from "@kitware/vtk.js/Rendering/Misc/FullScreenRenderWindow";
+import { createInteractiveView } from "../webgpu/interactiveView";
 
 import type { Bounds, CameraView } from "../../../src";
 import {
@@ -32,12 +31,7 @@ const loadUrlButton = required<HTMLButtonElement>("#load-url");
 const fileInput = required<HTMLInputElement>("#cloud-file");
 const status = required<HTMLOutputElement>("#status");
 
-const fullScreen = vtkFullScreenRenderWindow.newInstance({
-  rootContainer: viewer,
-  background: [0.035, 0.055, 0.075],
-});
-const renderer = fullScreen.getRenderer();
-const interactor = fullScreen.getInteractor();
+const { renderer, interactor } = await createInteractiveView(viewer, status);
 const camera = renderer.getActiveCamera();
 
 let source: TileSource | null = null;

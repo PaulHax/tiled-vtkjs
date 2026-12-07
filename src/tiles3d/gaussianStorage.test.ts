@@ -48,36 +48,6 @@ it("plans the same coalesced growth ranges that allocation will use", () => {
   expect(projected).toBe(arena.capacity);
 });
 
-it("reports dirty texture ranges for packed live tuples", () => {
-  const arena = createGaussianStorage();
-  arena.grow(8);
-  const parent = arena.allocate("parent", 3);
-  const child = arena.allocate("child", 3);
-  arena.markPacked(
-    parent.revision,
-    [0, 1, 0, 1, 0, 1],
-    parent.offset,
-    parent.count,
-  );
-  arena.markPartial(child.revision, 1, [0, 1, 0, 1, 0, 1]);
-  expect(arena.takePackedUpdates()).toEqual([[parent.offset, parent.count]]);
-  arena.markPacked(
-    child.revision,
-    [0, 1, 0, 1, 0, 1],
-    child.offset,
-    child.count,
-  );
-  const retired = arena.allocate("retired", 2);
-  arena.markPacked(
-    retired.revision,
-    [0, 1, 0, 1, 0, 1],
-    retired.offset,
-    retired.count,
-  );
-  arena.retireExcept(new Set(["parent", "child"]));
-  expect(arena.takePackedUpdates()).toEqual([[child.offset, child.count]]);
-});
-
 it("charges only the missing tail space and bounds growth to the available capacity", () => {
   const arena = createGaussianStorage();
   arena.grow(65_536);

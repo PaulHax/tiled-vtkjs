@@ -163,7 +163,7 @@ export const createSceneTelemetry = (options: {
 }): SceneTelemetry => {
   const { view } = options;
   const environment = (): TelemetryEnvironment =>
-    captureTelemetryEnvironment(null);
+    captureTelemetryEnvironment(view.host.device()?.adapterInfo);
   const recorder: TelemetryRecorder = createTelemetryRecorder({ environment });
   let stopObserving: (() => void) | undefined;
   let presentedAt: number | undefined;

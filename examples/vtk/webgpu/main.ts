@@ -588,7 +588,6 @@ const { mesh, splats } =
                   ? new URL("splats", sampleAssets).href
                   : "/splat-fixture"),
               createGaussianContentAdapterFactory({
-                backend: "webgpu",
                 getWebGpuDevice: host.webGpuDevice,
                 gpuDepthSort: params.get("depthSort") === "gpu",
                 createSortBackend: (onIdleFailure) =>

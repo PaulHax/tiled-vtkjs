@@ -3311,7 +3311,7 @@ describe("WebGPU startup", () => {
                   },
           });
         }, failure);
-        await page.goto(`${server.origin}/webgpu/index.html`);
+        await page.goto(`${server.origin}/webgpu/index.html?scenario=globe`);
         const alert = page.getByRole("alert");
         await alert.waitFor({ state: "visible" });
         expect(await alert.textContent()).toMatch(/WebGPU is unavailable/);

@@ -39,7 +39,6 @@ export const createGaussianStorage = () => {
   >();
   let free: { offset: number; count: number }[] = [];
   let colorViews = new Map<number, readonly number[]>();
-  const packedUpdates = new Map<number, [number, number]>();
   const packed = new Map<number, GaussianBounds>();
   const progress = new Map<number, { count: number; bounds: GaussianBounds }>();
 
@@ -56,7 +55,6 @@ export const createGaussianStorage = () => {
     colorViews = new Map();
     packed.clear();
     progress.clear();
-    packedUpdates.clear();
   };
 
   const coalesce = (): void => {
@@ -157,15 +155,9 @@ export const createGaussianStorage = () => {
     isPacked: (revision: number): boolean => packed.has(revision),
     packedBounds: (revision: number) => packed.get(revision),
     packingProgress: (revision: number) => progress.get(revision),
-    markPacked(
-      revision: number,
-      bounds: GaussianBounds,
-      offset: number,
-      count: number,
-    ): void {
+    markPacked(revision: number, bounds: GaussianBounds): void {
       progress.delete(revision);
       packed.set(revision, bounds);
-      packedUpdates.set(revision, [offset, count]);
     },
     markPartial(revision: number, count: number, bounds: GaussianBounds): void {
       progress.set(revision, { count, bounds });
@@ -187,15 +179,9 @@ export const createGaussianStorage = () => {
           colorViews.delete(allocation.revision);
           packed.delete(allocation.revision);
           progress.delete(allocation.revision);
-          packedUpdates.delete(allocation.revision);
           free.push(allocation);
         }
       coalesce();
-    },
-    takePackedUpdates(): [number, number][] {
-      const ranges = [...packedUpdates.values()];
-      packedUpdates.clear();
-      return ranges;
     },
     clear(): void {
       bufferRevision++;
@@ -210,7 +196,6 @@ export const createGaussianStorage = () => {
       packed.clear();
       progress.clear();
       free = [];
-      packedUpdates.clear();
     },
   };
   return api;

@@ -138,17 +138,11 @@ const checkExampleBundle = () => {
     );
   };
 
-  const requiredFeatures = (text, webgpu) => ({
+  const requiredFeatures = (text) => ({
     // The mapper the renderer adapter instantiates.
     vtkPointSpriteMapper: registers(text, "vtkPointSpriteMapper"),
-    pointSpriteOverride: registers(
-      text,
-      webgpu ? "vtkWebGPUPointSpriteMapper" : "vtkOpenGLPointSpriteMapper",
-    ),
-    renderWindow: registers(
-      text,
-      webgpu ? "vtkWebGPURenderWindow" : "vtkOpenGLRenderWindow",
-    ),
+    vtkWebGPUPointSpriteMapper: registers(text, "vtkWebGPUPointSpriteMapper"),
+    vtkWebGPURenderWindow: registers(text, "vtkWebGPURenderWindow"),
     // World-space point sizing is the fork feature the pinned commit adds.
     worldSize:
       /["'`]pointSizeScale["'`]\s*,\s*["'`]circle["'`]\s*,\s*["'`]worldSize["'`]/.test(
@@ -163,10 +157,7 @@ const checkExampleBundle = () => {
     ["explorer", explorerEntry],
     ["simple", simpleEntry],
   ]) {
-    const required = requiredFeatures(
-      entryBundle(entry).toString("utf8"),
-      name === "explorer",
-    );
+    const required = requiredFeatures(entryBundle(entry).toString("utf8"));
     const missing = Object.entries(required)
       .filter(([, present]) => !present)
       .map(([feature]) => feature);
@@ -176,7 +167,7 @@ const checkExampleBundle = () => {
       );
     }
   }
-  const webgpuBundle = entryBundle(webgpuEntry).toString("utf8");
+  const webgpuBundle = entryBundle(webgpuEntry, true).toString("utf8");
   for (const className of [
     "vtkWebGPURenderWindow",
     "vtkWebGPUCamera",
@@ -185,7 +176,7 @@ const checkExampleBundle = () => {
     "vtkWebGPUSourceOverTranslucentPass",
   ]) {
     if (!registers(webgpuBundle, className)) {
-      fail(`WebGPU example is missing ${className} from its static bundle`);
+      fail(`WebGPU example is missing ${className} from its fixture bundle`);
     }
   }
 
@@ -255,7 +246,7 @@ const checkExampleBundle = () => {
     file,
     sha256: createHash("sha256").update(bytes).digest("hex"),
     bytes: bytes.length,
-    present: Object.keys(requiredFeatures(bytes.toString("utf8"), true)),
+    present: Object.keys(requiredFeatures(bytes.toString("utf8"))),
   };
 };
 

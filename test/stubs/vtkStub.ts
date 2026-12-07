@@ -15,6 +15,8 @@ export type StubActor = {
     setPointSize: (size: number) => void;
     setColor: (...color: number[]) => void;
     setOpacity: (opacity: number) => void;
+    setAlphaMode: (mode: number) => void;
+    setAlphaCutoff: (cutoff: number) => void;
     setLighting: (lighting: boolean) => void;
   };
   addTexture: (texture: unknown) => void;
@@ -78,6 +80,8 @@ export const makeActor = (): StubActor => {
         setColor(...color: number[]) {
           actor.color = color;
         },
+        setAlphaMode() {},
+        setAlphaCutoff() {},
         setOpacity(opacity: number) {
           actor.opacity = opacity;
         },
