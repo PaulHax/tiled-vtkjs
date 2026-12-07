@@ -243,6 +243,13 @@ export type FrameTrace = {
   readonly active: readonly { readonly tile: string; readonly done: number }[];
 };
 
+export type RegressionTrace = {
+  readonly frame: number;
+  readonly tile: string;
+  readonly replacement: string | null;
+  readonly replacementSse: number | null;
+};
+
 export type SimulationInput = {
   readonly tileset: SimTileset;
   readonly path: CameraPath;
@@ -256,6 +263,7 @@ export type SimulationInput = {
   /** Per-frame hook, for tests that inspect the drawn set. */
   readonly onFrame?: (frame: number, drawn: ReadonlySet<string>) => void;
   readonly trace?: (sample: FrameTrace) => void;
+  readonly onRegression?: (event: RegressionTrace) => void;
 };
 
 const depthOfId = (id: string) => id.split("/").length - 1;
@@ -400,9 +408,21 @@ export const simulate = (input: SimulationInput): RunMetrics => {
       const ancestor = drawnAncestor(id, drawn);
       // A coarser stand-in that meets the target is a correct merge; one
       // that misses it, or no cover at all, is a regression.
-      if (ancestor) {
-        if (geometry.sse(frame, ancestor) > errorTargetPx) regressions += 1;
-      } else if (!coveredBelow(frame, id, drawn)) regressions += 1;
+      const replacementSse = ancestor ? geometry.sse(frame, ancestor) : null;
+      if (
+        replacementSse === null
+          ? coveredBelow(frame, id, drawn)
+          : replacementSse <= errorTargetPx
+      )
+        continue;
+      regressions += 1;
+      if (frame >= path.motionStart)
+        input.onRegression?.({
+          frame,
+          tile: id,
+          replacement: ancestor ?? null,
+          replacementSse,
+        });
     }
     let depth = 0;
     for (const id of drawn) depth = Math.max(depth, depthOfId(id));

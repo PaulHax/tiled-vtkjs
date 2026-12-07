@@ -11,6 +11,7 @@ import {
   pathGeometry,
   simulate,
   type FrameTrace,
+  type RegressionTrace,
 } from "./simulate";
 import { syntheticCity } from "./tilesets";
 
@@ -36,6 +37,12 @@ it.runIf(evidence)(
     };
     const reference = await referenceTraversal();
     const results: GateRun[] = [];
+    const regressions: (RegressionTrace & {
+      readonly algorithm: string;
+      readonly path: string;
+      readonly concurrency: number;
+      readonly seed: number;
+    })[] = [];
     const paths = cameraPaths(tileset).filter(
       ({ name }) => name === "pan" || name === "zoom-in",
     );
@@ -71,6 +78,18 @@ it.runIf(evidence)(
               unwantedGraceFrames:
                 algorithm.name === "3DTilesRendererJS" ? 60 : 0,
               ...(collectTrace ? { trace: (frame) => trace.push(frame) } : {}),
+              ...(algorithm.name.startsWith("B-")
+                ? {
+                    onRegression: (event) =>
+                      regressions.push({
+                        ...event,
+                        algorithm: algorithm.name,
+                        path: path.name,
+                        concurrency,
+                        seed,
+                      }),
+                  }
+                : {}),
             });
             results.push({ seed, concurrency, ...row });
             if (collectTrace) {
@@ -92,6 +111,7 @@ it.runIf(evidence)(
         );
       }
     }
+    write("g1-regressions.json", regressions);
     expect(results).toHaveLength(
       paths.length * slots.length * seeds.length * 5,
     );
