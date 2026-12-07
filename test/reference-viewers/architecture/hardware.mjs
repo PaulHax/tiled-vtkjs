@@ -12,7 +12,7 @@ export async function launchBenchmarkGpu(chromium) {
     if (!/NVIDIA.*RTX 3000 Ada/i.test(renderer)) {
       throw new Error("Expected NVIDIA RTX 3000 Ada, got " + renderer);
     }
-    return gpu;
+    return { ...gpu, renderer };
   } catch (error) {
     await gpu.close();
     throw error;
