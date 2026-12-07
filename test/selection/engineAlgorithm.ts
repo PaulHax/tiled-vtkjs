@@ -1,0 +1,142 @@
+/** The selection engine with a byte-capped LRU, as a simulator algorithm. */
+
+import {
+  compareWanted,
+  compareWantedCoarseFirst,
+  createSelectionEngine,
+  type SelectionBudget,
+  type SelectionEngine,
+} from "../../src/core/stream/selectionEngine";
+import { createTileCache } from "../../src/core/stream/tileCache";
+import { createTilesetTreeBuilder } from "../../src/tiles3d/selection/tilesetTree";
+import type { AlgorithmSetup, SimAlgorithm } from "./algorithm";
+import { depthOf } from "./tilesets";
+
+export type EngineAlgorithmOptions = {
+  readonly name?: string;
+  readonly budget?: SelectionBudget;
+  readonly mergeRatio?: number;
+  readonly bestFirst?: boolean;
+  /**
+   * `leaves`: the used set's leaves and their siblings (3DTilesRendererJS).
+   * `all`: every used level, coarse first. `skip`: the leaves plus only the
+   * nearest missing level below the displayed cut.
+   */
+  readonly requests?: "leaves" | "all" | "skip";
+  /** Frames to publish a changed displayed set; the screen shows the last. */
+  readonly publishFrames?: number;
+};
+
+export type EngineAlgorithm = SimAlgorithm & {
+  readonly engine: SelectionEngine;
+};
+
+export const createEngineAlgorithm = (
+  setup: AlgorithmSetup,
+  options: EngineAlgorithmOptions = {},
+): EngineAlgorithm => {
+  const { tileset, errorTargetPx, uploadFrames } = setup;
+  const tree = createTilesetTreeBuilder()({
+    root: tileset.root,
+    modelMatrix: tileset.modelMatrix,
+    bytes: (tile) => tileset.bytes.get(tile.id) ?? 0,
+    count: (tile) => tileset.splats.get(tile.id) ?? 0,
+  });
+  let frame = 0;
+  const readyAt = new Map<string, number>();
+  const uploading = new Map<string, number>();
+  const cache = createTileCache({
+    maxBytes: setup.cacheBytes,
+    onEvict: (key) => {
+      readyAt.delete(key);
+      uploading.delete(key);
+    },
+  });
+  const engine = createSelectionEngine({
+    trees: [{ root: tree.root }],
+    errorTargetPx,
+    ...(options.budget ? { budget: options.budget } : {}),
+    ...(options.mergeRatio ? { mergeRatio: options.mergeRatio } : {}),
+    ...(options.bestFirst ? { bestFirst: true } : {}),
+    ...(options.requests && options.requests !== "leaves"
+      ? { progressive: true }
+      : {}),
+    contentState: (node) => {
+      const at = readyAt.get(node.key);
+      return at === undefined ? "unloaded" : at <= frame ? "ready" : "loading";
+    },
+  });
+  let drawn = new Set<string>();
+  let screen = new Set<string>();
+  let publishing: { readonly ids: Set<string>; readonly done: number } | null =
+    null;
+
+  return {
+    name: options.name ?? "engine",
+    engine,
+    delivered(id, at) {
+      frame = at;
+      if (readyAt.has(id)) return;
+      cache.add(id, tileset.bytes.get(id) ?? 0, depthOf(id), at);
+      readyAt.set(id, at + uploadFrames);
+      uploading.set(id, at + uploadFrames);
+    },
+    step(camera, at) {
+      frame = at;
+      for (const [id, ready] of uploading)
+        if (ready <= at) {
+          uploading.delete(id);
+          engine.invalidate();
+        }
+      engine.update(camera, at);
+      for (let i = 0; i < engine.used.size; i += 1)
+        cache.markUsed(engine.used.get(i).key, at);
+      cache.trim(at);
+      const next = new Set<string>();
+      for (let i = 0; i < engine.displayed.size; i += 1)
+        next.add(engine.displayed.get(i).key);
+      drawn = next;
+      const lag = options.publishFrames;
+      if (lag === undefined) {
+        screen = drawn;
+        return;
+      }
+      if (publishing && publishing.done <= at) {
+        screen = publishing.ids;
+        publishing = null;
+      }
+      const same =
+        drawn.size === screen.size && [...drawn].every((id) => screen.has(id));
+      if (!publishing && !same) publishing = { ids: drawn, done: at + lag };
+    },
+    drawn: () => screen,
+    requests() {
+      const list = [];
+      for (let i = 0; i < engine.wanted.size; i += 1) {
+        const selected = engine.wanted.get(i);
+        if (cache.has(selected.key)) continue;
+        if (
+          options.requests === "skip" &&
+          !selected.leaf &&
+          selected.belowDisplayed !== 1
+        )
+          continue;
+        list.push(selected);
+      }
+      return list
+        .sort(
+          options.requests && options.requests !== "leaves"
+            ? compareWantedCoarseFirst
+            : compareWanted,
+        )
+        .map((s) => s.key);
+    },
+    counters: () => ({
+      passes: engine.stats.passes,
+      visits: engine.stats.nodesVisited,
+      residentBytes: cache.bytes,
+      gpuBytes: cache.bytes,
+      decodedBytes: 0,
+    }),
+  };
+};

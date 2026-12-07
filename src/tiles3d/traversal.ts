@@ -341,7 +341,7 @@ const explicitHierarchy = (root: TilesetTile): MaterializedHierarchy => {
   };
 };
 
-const implicitHierarchy = (
+export const implicitHierarchy = (
   documentRoot: TilesetTile,
   snapshot: SubtreeHierarchyState | null | undefined,
 ): MaterializedHierarchy => {
