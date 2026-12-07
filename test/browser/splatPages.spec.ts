@@ -198,6 +198,20 @@ it("keeps visible splats through page growth, removal and device recreation", as
         expect(await readOverlap("exact-reversed")).toEqual(exact);
         expect(await readOverlap("compact")).toEqual(exact);
         expect(await readOverlap("compact-reversed")).toEqual(exact);
+
+        await page.goto(server.origin + "/fixture/index.html?sort=fade");
+        const transition = output.filter({
+          hasText: /^\d+,\d+,\d+ \/ \d+,\d+,\d+ \/ \d+,\d+,\d+$/,
+        });
+        await transition.waitFor();
+        const [beforeFade, midpoint, afterFade] =
+          (await transition.textContent())!
+            .split(" / ")
+            .map((sample) => sample.split(",").map(Number));
+        expect(beforeFade![0]!).toBeGreaterThan(180);
+        expect(afterFade![1]!).toBeGreaterThan(180);
+        expect(midpoint![0]!).toBeGreaterThan(afterFade![0]! + 25);
+        expect(midpoint![1]!).toBeGreaterThan(beforeFade![1]! + 25);
       } finally {
         await page.close();
       }

@@ -49,6 +49,41 @@ type Options = {
   readonly onError?: (error: unknown) => void;
   readonly alphaCutoff?: number;
   readonly keyBits?: 16 | 24;
+  readonly sameSource?: (a: SplatTilePages, b: SplatTilePages) => boolean;
+};
+
+type RangeFade = {
+  readonly tile: SplatTilePages;
+  readonly from: number;
+  readonly to: number;
+};
+
+type CutFade = {
+  readonly ranges: readonly RangeFade[];
+  readonly start: number;
+};
+
+const FADE_MS = 250;
+
+const progress = (fade: CutFade, timestamp: number) =>
+  Math.min(1, Math.max(0, (timestamp - fade.start) / FADE_MS));
+
+const opacityAt = ({ from, to }: RangeFade, amount: number) =>
+  from + (to - from) * amount;
+
+const rangeOpacities = (fade: CutFade, amount: number) => {
+  const count = fade.ranges.reduce(
+    (total, { tile }) => total + tile.pages.length,
+    0,
+  );
+  const alpha = new Float32Array(count);
+  let offset = 0;
+  for (const range of fade.ranges) {
+    const next = offset + range.tile.pages.length;
+    alpha.fill(opacityAt(range, amount), offset, next);
+    offset = next;
+  }
+  return alpha;
 };
 
 const quantizedRange = (
@@ -118,6 +153,8 @@ export const createSplatPageLayer = (options: Options) => {
     ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance> | undefined;
   let sorter: GaussianDepthSorter | undefined;
   let preparedPages: PreparedPointPages | undefined;
+  let fade: CutFade | undefined;
+  let presented: readonly SplatTilePages[] = [];
   let previousSorter: GaussianDepthSorter | undefined;
   let recovery:
     | {
@@ -147,6 +184,8 @@ export const createSplatPageLayer = (options: Options) => {
     actor.setVisibility(false);
     mapper.setPreparedPointPages(null);
     preparedPages = undefined;
+    fade = undefined;
+    presented = [];
     for (const [tile, entry] of resident) remove(tile, entry);
     sorter?.release();
     previousSorter?.release();
@@ -218,7 +257,7 @@ export const createSplatPageLayer = (options: Options) => {
             let capacity = storage.getAllocatedPageCount() + tile.pages.length;
             if (capacity > maxPages) {
               for (const [candidate, retained] of resident) {
-                if (wanted.has(candidate) || drawn.includes(candidate))
+                if (wanted.has(candidate) || presented.includes(candidate))
                   continue;
                 remove(candidate, retained);
                 capacity -= retained.slots.length;
@@ -282,6 +321,52 @@ export const createSplatPageLayer = (options: Options) => {
     queuePage();
   };
 
+  const related = (a: SplatTilePages, b: SplatTilePages) =>
+    (options.sameSource?.(a, b) ?? true) &&
+    (a.id.startsWith(b.id + "/") || b.id.startsWith(a.id + "/"));
+
+  const replacementFade = (
+    next: readonly SplatTilePages[],
+    timestamp: number,
+  ): CutFade | undefined => {
+    const previous = new Map<SplatTilePages, number>();
+    if (fade) {
+      const amount = progress(fade, timestamp);
+      for (const range of fade.ranges)
+        previous.set(range.tile, opacityAt(range, amount));
+    } else {
+      for (const tile of drawn) previous.set(tile, 1);
+    }
+    const retained = new Set(next);
+    const outgoing = [...previous].filter(
+      ([tile, alpha]) => alpha > 0 && !retained.has(tile),
+    );
+    const ranges = next.map((tile) => ({
+      tile,
+      from:
+        previous.get(tile) ??
+        (outgoing.some(([prior]) => related(tile, prior)) ? 0 : 1),
+      to: 1,
+    }));
+    for (const [tile, from] of outgoing) {
+      if (next.some((nextTile) => related(tile, nextTile)))
+        ranges.push({ tile, from, to: 0 });
+    }
+    if (ranges.some(({ from, to }) => from !== to))
+      return { ranges, start: timestamp };
+  };
+
+  const visibleTiles = () => {
+    const opacities = preparedPages?.rangeOpacities;
+    if (!opacities) return presented;
+    let first = 0;
+    return presented.filter((tile) => {
+      const alpha = opacities[first]!;
+      first += tile.pages.length;
+      return alpha > 0;
+    });
+  };
+
   const layer = {
     pass: "splat",
     setTiles(load: readonly SplatTilePages[], show: readonly SplatTilePages[]) {
@@ -302,6 +387,7 @@ export const createSplatPageLayer = (options: Options) => {
         resources.cache.markUsed(entry.cacheKey, resources.frame);
     },
     drawnTiles: () => drawn,
+    visibleTiles,
     applyColors(tile: SplatTilePages, updates: readonly SplatColorUpdate[]) {
       for (const { page, colors } of updates) {
         resources.uploads.enqueue({
@@ -328,7 +414,7 @@ export const createSplatPageLayer = (options: Options) => {
       includes?: (tile: SplatTilePages) => boolean,
     ) {
       let nearest: MemberPickResult | null = null;
-      for (const tile of drawn) {
+      for (const tile of visibleTiles()) {
         if (includes && !includes(tile)) continue;
         for (const page of tile.pages) {
           const hit = pickGaussian(
@@ -352,7 +438,7 @@ export const createSplatPageLayer = (options: Options) => {
       const device = options.device();
       if (!device) return;
       if (storage?.getDevice() && storage.getDevice() !== device) release();
-      for (const tile of drawn) {
+      for (const tile of presented) {
         const entry = resident.get(tile);
         if (entry) resources.cache.markUsed(entry.cacheKey, resources.frame);
       }
@@ -362,70 +448,88 @@ export const createSplatPageLayer = (options: Options) => {
         else stage(tile, device);
       }
     },
-    commit({ camera }: FrameContext) {
-      if (!storage || !sorter || !requested.every(layer.ready)) return;
+    commit({ camera, timestamp }: FrameContext) {
+      if (!storage || !sorter) return;
+      const target = requested.every(layer.ready) ? requested : drawn;
+      const sameCut =
+        target === drawn ||
+        (target.length === drawn.length &&
+          target.every((tile, i) => tile === drawn[i]));
+      const amount = fade ? progress(fade, timestamp) : 1;
       if (
+        sameCut &&
         !previousSorter &&
         !sorter.getFailure() &&
-        requested.length === drawn.length &&
-        requested.every((tile, i) => tile === drawn[i])
+        (!fade || amount < 1)
       ) {
         const gpuSort = preparedPages?.gpuSort;
-        if (preparedPages && gpuSort?.keyBits) {
-          const distanceRange = quantizedRange(
-            requested,
-            camera.eye,
-            gpuSort.distanceRange,
-          );
-          if (distanceRange !== gpuSort.distanceRange) {
+        if (preparedPages && gpuSort) {
+          const distanceRange = gpuSort.keyBits
+            ? quantizedRange(presented, camera.eye, gpuSort.distanceRange)
+            : undefined;
+          if (fade || distanceRange !== gpuSort.distanceRange) {
             preparedPages = {
               ...preparedPages,
-              gpuSort: { ...gpuSort, distanceRange },
+              gpuSort:
+                distanceRange === gpuSort.distanceRange
+                  ? gpuSort
+                  : { ...gpuSort, distanceRange },
+              rangeOpacities: fade ? rangeOpacities(fade, amount) : undefined,
             };
             mapper.setPreparedPointPages(preparedPages);
           }
         }
+        if (fade) resources.invalidate();
         return;
       }
-      const ranges: number[] = [];
-      let count = 0;
-      for (const tile of requested) {
-        const entry = resident.get(tile)!;
-        count += entry.count;
-        entry.slots.forEach((slot, i) => {
-          ranges.push(slot, 0, tile.pages[i]!.tuples.length / TUPLE_FLOATS);
-        });
+      const budget = Math.min(
+        (typeof options.maximumSplats === "function"
+          ? options.maximumSplats()
+          : options.maximumSplats) ?? 2_000_000,
+        maxPages * SPLAT_PAGE_TUPLES,
+      );
+      const targetCount = target.reduce(
+        (total, tile) => total + resident.get(tile)!.count,
+        0,
+      );
+      if (targetCount > budget) {
+        const message =
+          "Splat sort capacity " +
+          budget +
+          " cannot hold " +
+          targetCount +
+          " splats";
+        if (capacityFailure !== message) {
+          capacityFailure = message;
+          fail(new RangeError(message));
+        }
+        return;
       }
-      if (count) {
+      capacityFailure = undefined;
+
+      const nextFade = sameCut
+        ? amount < 1
+          ? fade
+          : undefined
+        : replacementFade(target, timestamp);
+      const visible = nextFade
+        ? nextFade.ranges.map(({ tile }) => tile)
+        : target;
+      if (targetCount) {
         const buffer = storage.getBuffer()?.getHandle();
         if (!buffer) return;
         const keyBits = options.keyBits;
-        const sortCapacity = Math.min(
-          (typeof options.maximumSplats === "function"
-            ? options.maximumSplats()
-            : options.maximumSplats) ?? 2_000_000,
-          maxPages * SPLAT_PAGE_TUPLES,
+        const count = visible.reduce(
+          (total, tile) => total + resident.get(tile)!.count,
+          0,
         );
-        if (count > sortCapacity) {
-          const message =
-            "Splat sort capacity " +
-            sortCapacity +
-            " cannot hold " +
-            count +
-            " splats";
-          if (capacityFailure !== message) {
-            capacityFailure = message;
-            fail(new RangeError(message));
-          }
-          return;
-        }
-        capacityFailure = undefined;
+        const sortCapacity = Math.max(budget, count);
         const failure = sorter.getFailure();
         if (failure) {
           if (
             recovery?.capacity === sortCapacity &&
-            recovery.tiles.length === requested.length &&
-            recovery.tiles.every((tile, index) => tile === requested[index])
+            recovery.tiles.length === target.length &&
+            recovery.tiles.every((tile, index) => tile === target[index])
           ) {
             if (!recovery.reported) {
               recovery.reported = true;
@@ -437,11 +541,7 @@ export const createSplatPageLayer = (options: Options) => {
           if (previousSorter) sorter.release();
           else previousSorter = sorter;
           sorter = createDepthSorter(device, resources.invalidate);
-          recovery = {
-            tiles: requested,
-            capacity: sortCapacity,
-            reported: false,
-          };
+          recovery = { tiles: target, capacity: sortCapacity, reported: false };
         }
         const rangeCapacity = Math.min(maxPages, sortCapacity);
         const maximumBytes = getDepthSortScratchBytes(
@@ -462,13 +562,18 @@ export const createSplatPageLayer = (options: Options) => {
           )
         )
           return;
+        const ranges: number[] = [];
+        for (const tile of visible)
+          resident.get(tile)!.slots.forEach((slot, i) => {
+            ranges.push(slot, 0, tile.pages[i]!.tuples.length / TUPLE_FLOATS);
+          });
         const gpuSort: PreparedPointPages["gpuSort"] = {
           preparedSorter: sorter,
           maxScratchBytes: maximumBytes,
           keyBits,
           distanceRange: keyBits
             ? quantizedRange(
-                requested,
+                visible,
                 camera.eye,
                 preparedPages?.gpuSort?.distanceRange,
               )
@@ -479,17 +584,22 @@ export const createSplatPageLayer = (options: Options) => {
           storage,
           ranges: Uint32Array.from(ranges),
           gpuSort,
+          rangeOpacities: nextFade
+            ? rangeOpacities(nextFade, progress(nextFade, timestamp))
+            : undefined,
         };
         mapper.setPreparedPointPages(preparedPages);
       } else {
-        capacityFailure = undefined;
         preparedPages = undefined;
         mapper.setPreparedPointPages(null);
       }
       previousSorter?.release();
       previousSorter = undefined;
-      actor.setVisibility(count > 0);
-      drawn = requested;
+      fade = nextFade;
+      presented = visible;
+      actor.setVisibility(targetCount > 0);
+      drawn = target;
+      if (fade) resources.invalidate();
     },
     residentBytes: () =>
       (storage?.getByteLength() ?? 0) + (sorter?.getScratchBytes() ?? 0),
@@ -508,6 +618,7 @@ export const createSplatPageLayer = (options: Options) => {
     ready(tile: SplatTilePages): boolean;
     retain(tile: SplatTilePages): void;
     drawnTiles(): readonly SplatTilePages[];
+    visibleTiles(): readonly SplatTilePages[];
     pick(camera: SceneCamera, x: number, y: number): MemberPickResult | null;
     applyColors(
       tile: SplatTilePages,

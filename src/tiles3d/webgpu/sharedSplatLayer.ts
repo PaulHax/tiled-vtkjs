@@ -19,6 +19,7 @@ const createSharedSplatLayer = (host: SceneHost) => {
     resources: host.resources,
     maximumSplats: () => host.budgets()?.budgets.splats ?? 2_000_000,
     onReady: (tile) => owners.get(tile)?.onReady(),
+    sameSource: (a, b) => owners.get(a) === owners.get(b),
     onError(error) {
       for (const source of sources) source.onError(error);
     },
