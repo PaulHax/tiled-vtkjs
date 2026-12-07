@@ -67,6 +67,10 @@ export type SurfaceLayerOptions = {
   readonly capMode?: "stretch" | "flat";
   readonly rasterLayers?: readonly RasterPageOptions[];
   readonly capColor?: Rgba;
+  readonly residentReferenceHeight?: (
+    longitude: number,
+    latitude: number,
+  ) => { height: number; zoom: number } | undefined;
   readonly referenceHeight?: (
     longitude: number,
     latitude: number,
@@ -394,6 +398,8 @@ export const createSurfaceLayer = (
         height = candidate;
         zoom = patch.tile.z;
       }
+      const resident = options.residentReferenceHeight?.(longitude, latitude);
+      if (resident && resident.zoom > zoom) height = resident.height;
       return options.referenceHeight?.(longitude, latitude, height) ?? height;
     },
     prepare(context) {

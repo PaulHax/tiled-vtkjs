@@ -7,6 +7,25 @@ import {
 import { lookAt } from "../../src/webgpu/index";
 import triangleSource from "../fixtures/tiles3d-decode/unlit-triangle.gltf?raw";
 
+const measureSlabs = new URLSearchParams(location.search).has("slabs");
+const buffers = new Map();
+const createBuffer = GPUDevice.prototype.createBuffer;
+const destroyBuffer = GPUBuffer.prototype.destroy;
+if (measureSlabs) {
+  GPUDevice.prototype.createBuffer = function (descriptor) {
+    const buffer = createBuffer.call(this, descriptor);
+    if (
+      descriptor.label === "mesh vertex slab" ||
+      descriptor.label === "mesh index slab"
+    )
+      buffers.set(buffer, descriptor.size);
+    return buffer;
+  };
+  GPUBuffer.prototype.destroy = function () {
+    buffers.delete(this);
+    return destroyBuffer.call(this);
+  };
+}
 Object.defineProperty(navigator, "hardwareConcurrency", { value: 2 });
 const output = document.querySelector("output");
 const failures = [];
@@ -84,7 +103,7 @@ const add = (name, color, x) => {
         }),
       fetchContent: async () => {
         const response = new Response(content);
-        if (name === "subject" && ++deliveries === 1) {
+        if (name === "subject" && ++deliveries === 1 && !measureSlabs) {
           const read = response.arrayBuffer.bind(response);
           response.arrayBuffer = async () => {
             bodyRead.resolve();
@@ -99,7 +118,45 @@ const add = (name, color, x) => {
   );
 };
 
-try {
+const visibleGreen = async () => {
+  const { data } = await scene.host.readColorPixels();
+  for (let i = 0; i < data.length; i += 4)
+    if (data[i] === 0 && data[i + 1] === 255 && data[i + 2] === 0) return true;
+  return false;
+};
+const slabBytes = () =>
+  [...buffers.values()].reduce((total, bytes) => total + bytes, 0);
+
+const releaseSlabs = async () => {
+  const subject = add("subject", [0, 1, 0], 0);
+  const tiles = await subject.ready;
+  await painted(
+    () => {},
+    () => tiles.stats().renderer.drawnTiles === 1,
+  );
+  const before = {
+    visible: await visibleGreen(),
+    managed: scene.stats().cacheBytes,
+    slabs: slabBytes(),
+  };
+  await painted(() => {
+    subject.setVisible(false);
+    scene.setBudgets({ ...scene.host.budgets(), cacheBytes: 0 });
+  });
+  await painted(
+    () => {},
+    () => scene.stats().cacheBytes === 0,
+  );
+  const evicted = {
+    visible: await visibleGreen(),
+    managed: scene.stats().cacheBytes,
+    slabs: slabBytes(),
+  };
+  subject.release();
+  return { before, evicted, released: slabBytes() };
+};
+
+const queuedDecode = async () => {
   phase("requested subject");
   const subject = add("subject", [0, 1, 0], 0);
   const tiles = await subject.ready;
@@ -126,15 +183,18 @@ try {
     () => decoderRelease.resolve(),
     () => tiles.stats().renderer.drawnTiles === 1,
   );
-  const { data } = await scene.host.readColorPixels();
-  let greenPixels = 0;
-  for (let i = 0; i < data.length; i += 4)
-    if (data[i] === 0 && data[i + 1] === 255 && data[i + 2] === 0)
-      greenPixels += 1;
-  output.value = JSON.stringify({ deliveries, visible: greenPixels > 0 });
+  return { deliveries, visible: await visibleGreen() };
+};
+
+try {
+  output.value = JSON.stringify(
+    await (measureSlabs ? releaseSlabs() : queuedDecode()),
+  );
 } catch (error) {
   output.value = JSON.stringify({ error: String(error) });
 } finally {
   Worker.prototype.postMessage = post;
+  GPUDevice.prototype.createBuffer = createBuffer;
+  GPUBuffer.prototype.destroy = destroyBuffer;
   output.dataset.ready = "true";
 }
