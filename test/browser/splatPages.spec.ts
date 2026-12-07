@@ -132,6 +132,28 @@ it("keeps visible splats through page growth, removal and device recreation", as
               },
             }),
           );
+        await page.addInitScript(() => {
+          const send = Worker.prototype.postMessage;
+          Worker.prototype.postMessage = function (message: unknown, options?) {
+            if (
+              message &&
+              typeof message === "object" &&
+              "request" in message
+            ) {
+              const request = message.request;
+              if (
+                request &&
+                typeof request === "object" &&
+                "prepareTileset" in request &&
+                "contentUrl" in request &&
+                typeof request.contentUrl === "string" &&
+                request.contentUrl.endsWith("/pyramid/tileset.json")
+              )
+                document.body.dataset.manifestWorker = "true";
+            }
+            return Reflect.apply(send, this, [message, options]);
+          };
+        });
         await page.route("**/pyramid/tileset.json", (route) =>
           route.fulfill({
             json: {
@@ -167,6 +189,9 @@ it("keeps visible splats through page growth, removal and device recreation", as
             page.goto(server.origin + "/fixture/index.html?tileset=/pyramid"),
           ]);
           await expectColors([210, 30, 20, 210, 30, 20]);
+          expect(
+            await page.locator("body").getAttribute("data-manifest-worker"),
+          ).toBe("true");
           releaseRight();
           await page.waitForFunction(() => {
             const v = document

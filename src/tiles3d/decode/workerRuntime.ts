@@ -5,6 +5,8 @@ import {
   MESH_VERTEX_STRIDE,
 } from "../meshPageData";
 import { packSplatPages, relightSplatPages } from "../splatPageData";
+import { placeTileset } from "../selection/tilesetTree";
+import { parseTileset } from "../tilesetSource";
 import type { DecodedGaussianPrimitive, DecodedTileContent } from "./types";
 import { decodeTileContent } from "./decoder";
 import {
@@ -125,18 +127,42 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           });
         }
       : undefined;
-    const relight = message.request.relightSplatPages;
-    const run: Promise<DecodedTileContent> = relight
+    const { prepareTileset, relightSplatPages: relight } = message.request;
+    const run: Promise<DecodedTileContent> = prepareTileset
       ? Promise.resolve().then(() => {
-          const splatColors = relightSplatPages(relight.sources, relight.eye);
+          const source = parseTileset(
+            prepareTileset.document === undefined
+              ? JSON.parse(new TextDecoder().decode(message.request.content))
+              : prepareTileset.document,
+            prepareTileset.endpoint,
+          );
           return {
             primitives: [],
             origin: [0, 0, 0],
             byteEstimate: { geometry: 0, textures: 0 },
-            splatColors,
+            tileset: {
+              source,
+              placed: source.root.implicitTiling
+                ? undefined
+                : placeTileset(
+                    source.tileById,
+                    message.request.tilesetToScene,
+                    prepareTileset.geometricErrorScale,
+                  ),
+            },
           };
         })
-      : decodeTileContent(message.request, { reserveMemory });
+      : relight
+        ? Promise.resolve().then(() => {
+            const splatColors = relightSplatPages(relight.sources, relight.eye);
+            return {
+              primitives: [],
+              origin: [0, 0, 0],
+              byteEstimate: { geometry: 0, textures: 0 },
+              splatColors,
+            };
+          })
+        : decodeTileContent(message.request, { reserveMemory });
     void run
       .then(async (result) => {
         const prepare = message.request.prepareSplatPages;
