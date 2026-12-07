@@ -15,6 +15,7 @@ export type FrameContext = {
   readonly camera: SceneCamera;
   /** Monotonic paint counter. */
   readonly frame: number;
+  readonly timestamp: number;
 };
 
 /**

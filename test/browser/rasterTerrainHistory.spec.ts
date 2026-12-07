@@ -6,10 +6,12 @@ import sharp from "sharp";
 import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
+import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer, type StaticServer } from "./server";
 
 let browser: Browser;
 let server: StaticServer;
+let closeGpu: (() => Promise<void>) | undefined;
 let directory: string;
 
 beforeAll(async () => {
@@ -33,6 +35,12 @@ beforeAll(async () => {
 <div id="view"></div><script type="module" src="fixture.js"></script>`,
   );
   server = await startStaticServer({ "/fixture": directory });
+  if (process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1") {
+    const launched = await launchHeadlessGpu(chromium);
+    browser = launched.browser;
+    closeGpu = launched.close;
+    return;
+  }
   browser = await chromium.launch({
     headless: true,
     args: [
@@ -47,7 +55,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await browser?.close();
+  if (closeGpu) await closeGpu();
+  else await browser?.close();
   await server?.close();
   if (directory) await rm(directory, { recursive: true, force: true });
 });
@@ -59,7 +68,7 @@ const tile = (size: number, [r, g, b]: readonly [number, number, number]) =>
     .png()
     .toBuffer();
 
-it("draws the same imagery detail after visiting finer terrain", async () => {
+it("draws the same settled pixels and elevation after different camera and input histories", async () => {
   const detail = [35, 155, 220] as const;
   const [coarseDem, fineDem, overview, detailed] = await Promise.all([
     tile(32, [128, 0, 0]),
@@ -67,7 +76,7 @@ it("draws the same imagery detail after visiting finer terrain", async () => {
     tile(128, [210, 50, 25]),
     tile(128, detail),
   ]);
-  const view = async (visitedDetail: boolean) => {
+  const view = async (history: string) => {
     const page = await browser.newPage({
       viewport: { width: 128, height: 128 },
     });
@@ -90,9 +99,7 @@ it("draws the same imagery detail after visiting finer terrain", async () => {
       );
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(
-        `${server.origin}/fixture/index.html${visitedDetail ? "?visitedDetail" : ""}`,
-      );
+      await page.goto(`${server.origin}/fixture/index.html?history=${history}`);
       await page
         .locator("body:is([data-result],[data-error])")
         .waitFor({ state: "attached" })
@@ -109,14 +116,31 @@ it("draws the same imagery detail after visiting finer terrain", async () => {
     }
   };
 
-  expect(await view(false)).toEqual({
-    initialElevation: 0,
-    elevation: 0,
-    color: detail,
-  });
-  expect(await view(true)).toEqual({
-    initialElevation: -1800,
-    elevation: 0,
-    color: detail,
-  });
+  const direct = await view("direct");
+  expect(direct).toEqual({ elevation: -1800, color: detail });
+  for (const history of ["zoom", "pan", "gesture", "zoom-pan"])
+    expect(await view(history)).toEqual(direct);
+});
+
+it("cross-fades a replaced imagery tile without uncovering the surface", async () => {
+  const page = await browser.newPage({ viewport: { width: 128, height: 128 } });
+  try {
+    await page.goto(`${server.origin}/fixture/index.html?fade`);
+    await page
+      .locator("body:is([data-result],[data-error])")
+      .waitFor({ state: "attached" });
+    const result = await page.evaluate(() => {
+      if (document.body.dataset.error)
+        throw new Error(document.body.dataset.error);
+      return JSON.parse(document.body.dataset.result!);
+    });
+    expect(result).toEqual({
+      before: [240, 0, 0],
+      start: [240, 0, 0],
+      middle: [120, 0, 120],
+      end: [0, 0, 240],
+    });
+  } finally {
+    await page.close();
+  }
 });

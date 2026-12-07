@@ -67,10 +67,11 @@ const downsamplers = new WeakMap<
   ReturnType<typeof createDownsampler>
 >();
 
-export const generateRasterMipmaps = (
+export const encodeRasterMipmaps = (
   device: GPUDevice,
   texture: GPUTexture,
   layer: number,
+  encoder: GPUCommandEncoder,
 ): void => {
   if (texture.mipLevelCount <= 1) return;
   let downsampler = downsamplers.get(device);
@@ -79,9 +80,6 @@ export const generateRasterMipmaps = (
     downsamplers.set(device, downsampler);
   }
   const { pipeline, layout, sampler } = downsampler;
-  const encoder = device.createCommandEncoder({
-    label: "surface raster mipmaps",
-  });
   const view = (level: number) =>
     texture.createView({
       dimension: "2d",
@@ -112,5 +110,4 @@ export const generateRasterMipmaps = (
     pass.end();
     source = destination;
   }
-  device.queue.submit([encoder.finish()]);
 };

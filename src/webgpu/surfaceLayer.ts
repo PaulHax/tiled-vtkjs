@@ -1,12 +1,11 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
-
-import { indexCoverageDescendants } from "../core/coverage";
 import type { Vec3 } from "../core/geometry";
-import type { MemoryPool } from "../core/memoryPool";
-import { resourcePolicyError, type MemoryLease } from "../core/memoryResources";
 import { boxIntersectsPlanes } from "../core/orientedBox";
-import { RASTER_GRID_SIDE, type RasterImage } from "../core/rasterImagery";
+import type { RasterImage } from "../core/rasterImagery";
 import type { FrameContext, RenderLayer } from "../core/renderLayer";
+import { cullingPlanes, viewRotationMatrix } from "../core/sceneCamera";
+import { sceneToGeodetic, type SceneFrame } from "../core/sceneFrame";
+import type { ResourcePipeline } from "../core/stream/resourcePipeline";
 import {
   layoutSurfaceClips,
   prepareFootprints,
@@ -14,72 +13,39 @@ import {
   type SurfaceFootprint,
 } from "../core/surfaceClipping";
 import {
-  pickSurface,
-  surfaceHeightAt,
-  type SurfaceHit,
-} from "../core/surfacePicking";
-import {
-  cameraRelativeOffset,
-  cullingPlanes,
-  viewRotationMatrix,
-} from "../core/sceneCamera";
-import { sceneToGeodetic, type SceneFrame } from "../core/sceneFrame";
-import type {
-  Submission,
-  SubmissionScheduler,
-} from "../core/submissionScheduler";
-import {
   patchReferenceHeight,
   patchVertexCount,
   type SurfacePatch,
 } from "../core/surfacePatch";
 import {
-  createSurfaceSeamStitcher,
-  packSurfaceSeam,
-} from "../core/surfaceSeams";
+  pickSurface,
+  surfaceHeightAt,
+  type SurfaceHit,
+} from "../core/surfacePicking";
+import { latitudeToMercatorY, tileKey, type TileId } from "../core/webMercator";
 import {
-  latitudeToMercatorY,
-  tileAncestorKeys,
-  tileKey,
-  type TileId,
-} from "../core/webMercator";
-import { createRasterEdgeLayout } from "./rasterEdges";
-import { rasterTileBytes } from "./rasterMipmaps";
-import {
-  createRasterLayer,
-  MAX_ENCODED_RASTER_PAGES,
-  RASTER_EDGE_FLAG,
-  rasterCell,
+  createRasterPages,
+  rasterTransform,
+  type RasterBinding,
   type RasterPageOptions,
-  type RasterPatchCells,
+  type RasterTexturePages,
 } from "./rasterPage";
-import {
-  appendRasterSubtree,
-  RASTER_BYTES_PER_IMAGE,
-  RASTER_NODE_BYTES,
-  rasterCellIntersectsPlanes,
-} from "./rasterRefinement";
 import {
   MAX_RASTER_LAYERS,
   newSurfaceMapper,
   PATCH_RECORD_BYTES,
-  type SurfaceDrawState,
 } from "./surfaceMapper";
 
-import { createSurfaceStorage } from "./surfaceStorage";
-
 type Rgba = readonly [number, number, number, number];
+const white: Rgba = [0.85, 0.88, 0.92, 1];
+const fadeSeconds = 0.25;
 
 export type SurfaceEntry = {
-  /** Stable identity for residency; usually the tile key. */
   readonly id: string;
-  /** Replace this immutable patch object to publish a new geometry revision. */
   readonly patch: SurfacePatch;
   readonly colorA: Rgba;
   readonly colorB: Rgba;
-  /** Patch u below which `colorA` is used. */
   readonly split: number;
-  /** Checker cells per side for orientation; 0 for none. */
   readonly checks: number;
 };
 
@@ -89,10 +55,8 @@ export type SurfaceLayerOptions = {
     removeActor(actor: unknown): void;
   };
   readonly device: () => GPUDevice | null;
-  readonly submissions: SubmissionScheduler;
-  readonly memory: MemoryPool;
+  readonly resources: ResourcePipeline;
   readonly segments: number;
-  /** Patch slots in the vertex pool. */
   readonly capacity: number;
   readonly capMode?: "stretch" | "flat";
   readonly rasterLayers?: readonly RasterPageOptions[];
@@ -102,386 +66,291 @@ export type SurfaceLayerOptions = {
     latitude: number,
     patchHeight: number | undefined,
   ) => number | undefined;
-  /** Match the boundary of a finer terrain patch to its resident coarser neighbor. */
-  readonly stitchLodEdges?: boolean;
+};
+
+type PresentedSurfaceEntry = SurfaceEntry & { readonly rasterTile?: TileId };
+
+export type SurfacePresentation = FrameContext & {
+  readonly entries: readonly PresentedSurfaceEntry[];
 };
 
 export type SurfaceLayer = RenderLayer & {
   setEntries(
     entries: readonly SurfaceEntry[],
     images?: readonly (readonly RasterImage[])[],
-    targets?: readonly (readonly TileId[])[],
   ): void;
-  /** Replace the terrain exclusions with the footprints of the meshes being drawn. */
   setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
-  capacityBytes(): number;
-  /** Geometry and the first texture array of each imagery layer. */
-  minimumBytes(): number;
   presentedFrame(): SurfacePresentation | null;
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
   heightAt(frame: SceneFrame, point: Vec3): number | undefined;
-  /** Terrain clearance measured above the ellipsoid, before mesh chord sag. */
   referenceHeightAt(frame: SceneFrame, point: Vec3): number | undefined;
 };
 
-type PresentedSurfaceEntry = SurfaceEntry & { readonly rasterTile?: TileId };
-
-export type SurfacePresentation = FrameContext & {
-  /** Exact entries and geometry revisions submitted with this frame's camera. */
-  readonly entries: readonly PresentedSurfaceEntry[];
+type Fade = {
+  previous?: RasterBinding;
+  current?: RasterBinding;
+  start: number;
 };
 
 type Resident = {
-  slot: number;
-  uploaded?: SurfacePatch;
-  pending?: { patch: SurfacePatch; submission: Submission };
+  readonly slot: number;
+  readonly patch: SurfacePatch;
+  readonly fades: Fade[];
+  entry?: SurfaceEntry;
+  clip?: readonly [number, number];
+  cancel?: () => void;
+  ready: boolean;
 };
 
-type SurfacePage = {
-  device: GPUDevice;
-  positions: GPUBuffer;
-  uvs: GPUBuffer;
-  patches: GPUBuffer;
-  lease: MemoryLease;
-  residents: Map<string, Resident>;
-  free: number[];
+type Buffers = {
+  readonly device: GPUDevice;
+  readonly positions: GPUBuffer;
+  readonly uvs: GPUBuffer;
+  readonly records: GPUBuffer;
+  readonly indices: GPUBuffer;
+  clipping: GPUBuffer;
 };
 
-type CoverageSwap = {
-  readonly before: readonly SurfaceEntry[];
-  readonly after: readonly SurfaceEntry[];
-  readonly coarsening: boolean;
-};
-
-const coverageSwaps = (
-  presented: readonly SurfaceEntry[],
-  wanted: readonly SurfaceEntry[],
-  wantedIds: ReadonlySet<string>,
-): CoverageSwap[] => {
-  const beforeIds = new Set(presented.map(({ id }) => id));
-  const departing = presented.filter(({ id }) => !wantedIds.has(id));
-  const arriving = wanted.filter(({ id }) => !beforeIds.has(id));
-  if (!departing.length || !arriving.length) return [];
-  const byAncestor = (cut: readonly SurfaceEntry[]) =>
-    indexCoverageDescendants(cut, ({ patch }) => tileAncestorKeys(patch.tile));
-  const previousDescendants = byAncestor(departing);
-  const nextDescendants = byAncestor(arriving);
-  const groups: CoverageSwap[] = [];
-  for (const entry of departing) {
-    const descendants = nextDescendants.get(tileKey(entry.patch.tile));
-    if (descendants)
-      groups.push({ before: [entry], after: descendants, coarsening: false });
-  }
-  for (const entry of arriving) {
-    const descendants = previousDescendants.get(tileKey(entry.patch.tile));
-    if (descendants)
-      groups.push({ before: descendants, after: [entry], coarsening: true });
-  }
-  return groups;
-};
-
-const POSITION_BYTES = 16;
-const UV_BYTES = 8;
+let nextLayer = 0;
 
 export const createSurfaceLayer = (
   options: SurfaceLayerOptions,
 ): SurfaceLayer => {
   const rasterOptions = options.rasterLayers ?? [];
-  if (rasterOptions.length > MAX_RASTER_LAYERS) {
-    throw new RangeError(
-      `A surface supports up to ${MAX_RASTER_LAYERS} raster layers`,
-    );
-  }
+  if (rasterOptions.length > MAX_RASTER_LAYERS)
+    throw new RangeError("Too many surface raster layers");
   const mapper = newSurfaceMapper();
   const actor = vtkActor.newInstance({ pickable: false, useBounds: false });
   actor.setMapper(mapper as never);
   options.renderer.addActor(actor);
+
+  const resources = options.resources;
+  const cacheKey = "surface-gpu:" + nextLayer++;
   const vertices = patchVertexCount(options.segments);
-  const memory = options.memory.createOwner();
-  const clipStorage = createSurfaceStorage(memory, "terrain footprint edges");
-  const seamStorage = createSurfaceStorage(memory, "terrain stitched edges");
-  const rasterEdgeStorage = createSurfaceStorage(
-    memory,
-    "surface raster edges",
-  );
-  let rasterEdgesFor = createRasterEdgeLayout();
-  const finerStorage = createSurfaceStorage(
-    memory,
-    "surface raster refinement",
-  );
-  const refinementBytes = rasterOptions.reduce(
-    (bytes, { capacity }) => bytes + capacity * RASTER_BYTES_PER_IMAGE,
-    0,
-  );
-  const rasterPages = rasterOptions.map((page) =>
-    createRasterLayer(page, options.memory, options.submissions),
-  );
-  let rasterDevice: GPUDevice | undefined;
-  let activePage: SurfacePage | undefined;
-  let replacementPage: SurfacePage | undefined;
-  let wanted: readonly SurfaceEntry[] = [];
-  let images: readonly (readonly RasterImage[])[] = [];
-  let targets: readonly (readonly TileId[])[] = [];
+  const slots = options.capacity * 2;
+  const row = new ArrayBuffer(PATCH_RECORD_BYTES);
+  const floats = new Float32Array(row);
+  const words = new Uint32Array(row);
+  const drawIndices = new Uint32Array(options.capacity);
+  const free: number[] = [];
+  const resident = new Map<SurfacePatch, Resident>();
+  let buffers: Buffers | undefined;
+  let raster: RasterTexturePages | undefined;
+  let createBuffers: (() => void) | undefined;
+  let entries: readonly SurfaceEntry[] = [];
+  let requested: readonly SurfaceEntry[] = [];
+  let imagery: readonly (readonly RasterImage[])[] = [];
+  let footprints: ReturnType<typeof prepareFootprints> = [];
+  let packedFootprints: ReturnType<typeof prepareFootprints> | undefined;
+  let clipLayout: SurfaceClipLayout | undefined;
+  let clipOrder: SurfacePatch[] = [];
   let presented: SurfacePresentation | null = null;
-  let visiblePrevious: readonly SurfaceEntry[] = [];
-  let footprints = prepareFootprints([]);
-  let clipLayout:
-    | {
-        source: typeof footprints;
-        keys: readonly string[];
-        data: SurfaceClipLayout;
-      }
-    | undefined;
-  let stitchSurfaceSeams = createSurfaceSeamStitcher();
-  let seamLayout:
-    | {
-        source: readonly SurfacePatch[];
-        stitched: ReadonlyMap<SurfacePatch, SurfacePatch>;
-        offsets: ReadonlyMap<SurfacePatch, number>;
-        packed: Float32Array<ArrayBuffer>;
-      }
-    | undefined;
-  let uploadedClips: SurfaceClipLayout | undefined;
-  let swaps: readonly CoverageSwap[] = [];
-  const records = new ArrayBuffer(options.capacity * PATCH_RECORD_BYTES);
-  const floats = new Float32Array(records);
-  const words = new Uint32Array(records);
-  const positionsBytes = options.capacity * vertices * POSITION_BYTES;
-  const uvBytes = options.capacity * vertices * UV_BYTES;
-  const geometryBytes = positionsBytes + uvBytes + records.byteLength;
-  // One header per image and at most four spans per cell in the drawn cut.
-  const rasterEdgeBytes =
-    rasterOptions.reduce((bytes, { capacity }) => bytes + capacity * 16, 0) +
-    (options.capacity * rasterOptions.length * RASTER_GRID_SIDE ** 2 +
-      (3 * refinementBytes) / RASTER_NODE_BYTES) *
-      4 *
-      16;
-  const minimumBytes = rasterOptions.reduce(
-    (bytes, { tileSize, capacity, slotsPerPage = capacity }) =>
-      bytes + rasterTileBytes(tileSize) * Math.min(slotsPerPage, capacity),
-    geometryBytes,
-  );
-  const capacityBytes = rasterOptions.reduce(
-    (bytes, page) => bytes + rasterTileBytes(page.tileSize) * page.capacity,
-    geometryBytes + refinementBytes + rasterEdgeBytes,
-  );
+  let drawnPatches: SurfacePatch[] = [];
+  let indexCount = 0;
+  let cameraForCull: FrameContext["camera"] | undefined;
+  let previousEntries: readonly SurfaceEntry[] | undefined;
 
-  const releasePage = (page: SurfacePage | undefined) => {
-    if (!page) return;
-    for (const resident of page.residents.values())
-      resident.pending?.submission.cancel();
-    page.positions.destroy();
-    page.uvs.destroy();
-    page.patches.destroy();
-    page.lease.release();
-  };
-
-  const clipsFor = (
-    entries: readonly SurfaceEntry[],
-  ): SurfaceClipLayout | undefined => {
-    if (!footprints.length) {
-      clipLayout = undefined;
-      return;
-    }
-    const tiles = entries.map(({ patch }) => patch.tile);
-    const keys = tiles.map(tileKey);
-    const cached = clipLayout;
-    if (
-      cached?.source === footprints &&
-      cached.keys.length === keys.length &&
-      keys.every((key, index) => key === cached.keys[index])
-    )
-      return cached.data;
-    const data = layoutSurfaceClips(footprints, tiles);
-    clipLayout = { source: footprints, keys, data };
-    return data;
-  };
-
-  const seamsFor = (entries: readonly SurfaceEntry[]) => {
-    if (!options.stitchLodEdges) return;
-    const source = entries.map(({ patch }) => patch);
-    const cached = seamLayout;
-    if (
-      cached?.source.length === source.length &&
-      source.every((patch, index) => patch === cached.source[index])
-    ) {
-      return cached;
-    }
-    const stitched = stitchSurfaceSeams(source, cached?.stitched);
-    const bands = [...stitched].map(
-      ([patch, next]) => [patch, packSurfaceSeam(next)] as const,
-    );
-    const packed = new Float32Array(
-      bands.reduce((count, [, band]) => count + band.length, 0),
-    );
-    const offsets = new Map<SurfacePatch, number>();
-    let cursor = 0;
-    for (const [patch, band] of bands) {
-      packed.set(band, cursor);
-      offsets.set(patch, cursor / 4 + 1);
-      cursor += band.length;
-    }
-    seamLayout = { source, stitched, offsets, packed };
-    return seamLayout;
-  };
+  const storage = (device: GPUDevice, label: string, size: number) =>
+    device.createBuffer({
+      size: Math.max(16, size),
+      label,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+  const bytes = () =>
+    buffers
+      ? buffers.positions.size +
+        buffers.uvs.size +
+        buffers.records.size +
+        buffers.indices.size +
+        buffers.clipping.size +
+        (raster?.bytes() ?? 0)
+      : 0;
 
   const release = () => {
+    createBuffers?.();
+    createBuffers = undefined;
+    for (const entry of resident.values()) entry.cancel?.();
+    resident.clear();
     mapper.setDrawState(null);
+    if (buffers) {
+      buffers.positions.destroy();
+      buffers.uvs.destroy();
+      buffers.records.destroy();
+      buffers.indices.destroy();
+      buffers.clipping.destroy();
+    }
+    raster?.dispose();
+    raster = undefined;
+    buffers = undefined;
+    resources.cache.remove(cacheKey);
+    free.length = 0;
+    indexCount = 0;
     presented = null;
-    visiblePrevious = [];
-    clipStorage.release();
-    seamStorage.release();
-    seamLayout = undefined;
-    stitchSurfaceSeams = createSurfaceSeamStitcher();
-    finerStorage.release();
-    rasterEdgeStorage.release();
-    rasterEdgesFor = createRasterEdgeLayout();
-    uploadedClips = undefined;
-    swaps = [];
-    for (const raster of rasterPages) raster.release();
-    releasePage(replacementPage);
-    releasePage(activePage);
-    replacementPage = activePage = undefined;
+    drawnPatches = [];
+    clipOrder = [];
+    packedFootprints = undefined;
+    clipLayout = undefined;
   };
 
-  const allocatePage = (
-    device: GPUDevice,
-    replacing?: MemoryLease,
-  ): SurfacePage | undefined => {
-    const largestBuffer = Math.max(positionsBytes, uvBytes, records.byteLength);
-    if (
-      largestBuffer >
-      Math.min(
-        device.limits.maxStorageBufferBindingSize,
-        device.limits.maxBufferSize,
-      )
-    ) {
-      throw new RangeError("Surface buffer size exceeds the device limit");
-    }
-    let lease: MemoryLease;
-    try {
-      lease = memory.reserveRenderer(
-        geometryBytes,
-        replacing ? { replacing: [replacing] } : undefined,
+  const stage = (entry: SurfaceEntry) => {
+    if (resident.has(entry.patch)) return;
+    const slot = free.pop();
+    if (slot === undefined) return;
+    const patch = entry.patch;
+    if (patch.segments !== options.segments)
+      throw new RangeError(
+        "Surface patches must use the layer's segment count",
       );
-    } catch (error) {
-      if (resourcePolicyError(error)) return undefined;
-      throw error;
-    }
-    const created: GPUBuffer[] = [];
-    const allocate = (label: string, size: number) => {
-      const buffer = device.createBuffer({
-        label,
-        size,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      created.push(buffer);
-      return buffer;
-    };
-    try {
-      return {
-        device,
-        lease,
-        positions: allocate("surface positions", positionsBytes),
-        uvs: allocate("surface uvs", uvBytes),
-        patches: allocate("surface patches", records.byteLength),
-        residents: new Map(),
-        free: Array.from(
-          { length: options.capacity },
-          (_, i) => options.capacity - 1 - i,
-        ),
-      };
-    } catch (error) {
-      for (const buffer of created) buffer.destroy();
-      lease.release();
-      throw error;
-    }
-  };
-
-  const updateGeometry = (
-    page: SurfacePage,
-    resident: Resident,
-    patch: SurfacePatch,
-  ) => {
-    if (resident.pending?.patch === patch) return;
-    resident.pending?.submission.cancel();
-    resident.pending = undefined;
-    if (resident.uploaded === patch) return;
-    const submission = options.submissions.enqueue({
-      bytes: vertices * (POSITION_BYTES + UV_BYTES),
-      run: () => {
-        resident.pending = undefined;
-        const { device, positions, uvs } = page;
-        const { offsets, uvs: uv } = patch;
-        device.queue.writeBuffer(
-          positions,
-          resident.slot * vertices * POSITION_BYTES,
-          offsets,
+    const item: Resident = { slot, patch, fades: [], ready: false };
+    item.cancel = resources.uploads.enqueue({
+      priority: () => 3,
+      run() {
+        if (!buffers) return;
+        item.cancel = undefined;
+        buffers.device.queue.writeBuffer(
+          buffers.positions,
+          slot * vertices * 16,
+          patch.offsets as Float32Array<ArrayBuffer>,
         );
-        device.queue.writeBuffer(uvs, resident.slot * vertices * UV_BYTES, uv);
-        resident.uploaded = patch;
+        buffers.device.queue.writeBuffer(
+          buffers.uvs,
+          slot * vertices * 8,
+          patch.uvs as Float32Array<ArrayBuffer>,
+        );
+        item.ready = true;
       },
     });
-    resident.pending = { patch, submission };
+    resident.set(patch, item);
   };
 
-  const evictUnwanted = (
-    page: SurfacePage,
-    retain: (id: string) => boolean,
+  const uploadClips = (draw: readonly SurfaceEntry[]) => {
+    if (
+      packedFootprints === footprints &&
+      (!footprints.length ||
+        (clipOrder.length === draw.length &&
+          draw.every(({ patch }, i) => patch === clipOrder[i])))
+    )
+      return;
+    packedFootprints = footprints;
+    clipOrder = footprints.length ? draw.map(({ patch }) => patch) : [];
+    clipLayout = footprints.length
+      ? layoutSurfaceClips(
+          footprints,
+          clipOrder.map(({ tile }) => tile),
+        )
+      : undefined;
+    if (!buffers || !clipLayout?.records.length) return;
+    if (clipLayout.records.byteLength > buffers.clipping.size) {
+      buffers.clipping.destroy();
+      buffers.clipping = storage(
+        buffers.device,
+        "surface footprints",
+        clipLayout.records.byteLength,
+      );
+    }
+    buffers.device.queue.writeBuffer(
+      buffers.clipping,
+      0,
+      clipLayout.records as Float32Array<ArrayBuffer>,
+    );
+  };
+
+  const writeRow = (
+    entry: SurfaceEntry,
+    item: Resident,
+    frame: number,
+    time: number,
   ) => {
-    for (const [id, resident] of page.residents) {
-      if (retain(id)) continue;
-      resident.pending?.submission.cancel();
-      page.residents.delete(id);
-      page.free.push(resident.slot);
+    const pages = raster?.layers ?? [];
+    let dirty =
+      item.entry?.colorA !== entry.colorA ||
+      item.entry?.colorB !== entry.colorB ||
+      item.entry?.split !== entry.split ||
+      item.entry?.checks !== entry.checks;
+    let rasterTile: TileId | undefined;
+    let fading = false;
+    for (let i = 0; i < pages.length; i += 1) {
+      const page = pages[i]!;
+      const next = page.bind(entry.patch.tile);
+      let fade = item.fades[i];
+      if (!fade) {
+        item.fades[i] = fade = { current: next, start: time - fadeSeconds };
+        dirty = true;
+      }
+      const hasCurrent = page.retain(fade.current, frame);
+      if (next && next !== fade.current) {
+        fade.previous = hasCurrent ? fade.current : undefined;
+        fade.current = next;
+        fade.start = hasCurrent ? time : time - fadeSeconds;
+        dirty = true;
+      } else if (!hasCurrent && fade.current) {
+        fade.current = undefined;
+        dirty = true;
+      }
+      if (
+        fade.previous &&
+        (time >= fade.start + fadeSeconds || !page.retain(fade.previous, frame))
+      ) {
+        fade.previous = undefined;
+        dirty = true;
+      }
+      fading ||= !!fade.previous;
+      page.retain(fade.current, frame);
+      const tile = fade.current?.image.tile;
+      if (tile && (rasterTile === undefined || tile.z > rasterTile.z))
+        rasterTile = tile;
     }
-  };
-
-  const stage = (page: SurfacePage, entry: SurfaceEntry) => {
-    let resident = page.residents.get(entry.id);
-    if (!resident) {
-      const slot = page.free.pop();
-      if (slot === undefined) return;
-      resident = { slot };
-      page.residents.set(entry.id, resident);
+    const range = clipLayout?.ranges.get(tileKey(entry.patch.tile));
+    dirty ||= item.clip?.[0] !== range?.[0] || item.clip?.[1] !== range?.[1];
+    if (dirty && buffers) {
+      item.entry = entry;
+      item.clip = range;
+      const origin = item.patch.origin;
+      for (let i = 0; i < 3; i += 1) {
+        floats[i] = Math.fround(origin[i]!);
+        floats[i + 4] = origin[i]! - floats[i]!;
+      }
+      floats.set(entry.colorA, 8);
+      floats.set(entry.colorB, 12);
+      floats[16] = entry.split;
+      floats[17] = entry.checks;
+      words[20] = item.slot * vertices;
+      words[21] = range?.[0] ?? 0;
+      words[22] = range?.[1] ?? 0;
+      for (const [i, fade] of item.fades.entries()) {
+        const base = 24 + i * 12;
+        floats.set(rasterTransform(item.patch.tile, fade.previous), base);
+        floats.set(rasterTransform(item.patch.tile, fade.current), base + 4);
+        floats[base + 8] = fade.start;
+      }
+      buffers.device.queue.writeBuffer(
+        buffers.records,
+        item.slot * PATCH_RECORD_BYTES,
+        row,
+      );
     }
-    updateGeometry(page, resident, entry.patch);
+    if (fading) resources.invalidate();
+    return rasterTile;
   };
-
-  const geometryReady = (page: SurfacePage, entry: SurfaceEntry) =>
-    page.residents.get(entry.id)?.uploaded === entry.patch;
 
   return {
     pass: "ground",
-    setEntries(entries, rasterImages = [], rasterTargets = []) {
-      wanted = entries;
-      images = rasterImages;
-      targets = rasterTargets;
+    setEntries(next, images = []) {
+      entries = next;
+      imagery = images;
     },
     setClipFootprints(next) {
       footprints = prepareFootprints(next);
     },
-    capacityBytes: () => capacityBytes,
-    minimumBytes: () => minimumBytes,
     presentedFrame: () => presented,
     pick(cssX, cssY) {
-      if (!presented) return undefined;
-      return pickSurface(
-        presented.camera,
-        presented.entries.map(({ patch }) => patch),
-        cssX,
-        cssY,
-        uploadedClips,
-      );
+      return presented && drawnPatches.length
+        ? pickSurface(presented.camera, drawnPatches, cssX, cssY, clipLayout)
+        : undefined;
     },
     heightAt(frame, point) {
-      if (!presented) return undefined;
-      return surfaceHeightAt(
-        frame,
-        point,
-        presented.entries.map(({ patch }) => patch),
-        uploadedClips,
-      );
+      if (drawnPatches.length)
+        return surfaceHeightAt(frame, point, drawnPatches, clipLayout);
     },
     referenceHeightAt(frame, point) {
       const { longitude, latitude } = sceneToGeodetic(frame, point);
@@ -489,7 +358,7 @@ export const createSurfaceLayer = (
       const y = Math.max(0, Math.min(1, latitudeToMercatorY(latitude)));
       let height: number | undefined;
       let zoom = -1;
-      for (const { patch } of presented?.entries ?? []) {
+      for (const patch of drawnPatches) {
         if (patch.tile.z <= zoom) continue;
         const candidate = patchReferenceHeight(patch, x, y);
         if (candidate === undefined) continue;
@@ -498,404 +367,120 @@ export const createSurfaceLayer = (
       }
       return options.referenceHeight?.(longitude, latitude, height) ?? height;
     },
-    prepare({ camera }) {
+    prepare(context) {
       const device = options.device();
-      if (!wanted.length) {
+      if (!entries.length || !device) {
         release();
         return;
       }
-      if (!device) return;
-      if (activePage && activePage.device !== device) release();
-      if (rasterDevice !== device) {
-        const arrays = rasterPages.reduce(
-          (count, layer) => count + layer.arrayCount(device),
-          0,
-        );
-        const limit = Math.min(
-          device.limits.maxSampledTexturesPerShaderStage,
-          device.limits.maxSamplersPerShaderStage,
-          MAX_ENCODED_RASTER_PAGES,
-        );
-        if (arrays > limit)
-          throw new RangeError(
-            `Raster layers need ${arrays} texture arrays, device supports ${limit}`,
-          );
-        rasterDevice = device;
+      if (buffers && buffers.device !== device) release();
+      if (previousEntries !== entries || cameraForCull !== context.camera) {
+        const planes = cullingPlanes(context.camera);
+        requested = entries
+          .filter(({ patch }) => boxIntersectsPlanes(patch.bounds, planes))
+          .slice(0, options.capacity);
+        previousEntries = entries;
+        cameraForCull = context.camera;
       }
-      activePage ??= allocatePage(device);
-      if (!activePage) return;
-      const previous = presented?.entries ?? [];
-      const planes =
-        presented?.camera === camera ? undefined : cullingPlanes(camera);
-      visiblePrevious = planes
-        ? previous.filter(({ patch }) =>
-            boxIntersectsPlanes(patch.bounds, planes),
-          )
-        : previous;
-      const visiblePatches = new Map(
-        visiblePrevious.map(({ patch }) => [tileKey(patch.tile), patch]),
-      );
-      let rasterPlanes = planes;
-      const previouslyVisible = (key: string, cell: TileId) => {
-        const patch = visiblePatches.get(key);
-        return (
-          patch !== undefined &&
-          rasterCellIntersectsPlanes(
-            patch,
-            cell,
-            (rasterPlanes ??= cullingPlanes(camera)),
-          )
-        );
-      };
-      const ids = new Set(wanted.map((entry) => entry.id));
-      swaps = coverageSwaps(visiblePrevious, wanted, ids);
-      const protectedIds = new Set(
-        swaps.flatMap(({ before }) => before.map(({ id }) => id)),
-      );
-      const needsReplacementPage =
-        protectedIds.size > 0 &&
-        ids.size <= options.capacity &&
-        ids.size + protectedIds.size > options.capacity;
-      if (needsReplacementPage) {
-        replacementPage ??= allocatePage(device, activePage.lease);
-      } else if (replacementPage) {
-        releasePage(replacementPage);
-        replacementPage = undefined;
+      if (!buffers && !createBuffers) {
+        createBuffers = resources.uploads.enqueue({
+          priority: () => 4,
+          run() {
+            createBuffers = undefined;
+            buffers = {
+              device,
+              positions: storage(
+                device,
+                "surface positions",
+                slots * vertices * 16,
+              ),
+              uvs: storage(device, "surface uv", slots * vertices * 8),
+              records: storage(
+                device,
+                "surface patches",
+                slots * PATCH_RECORD_BYTES,
+              ),
+              indices: storage(
+                device,
+                "surface draw indices",
+                drawIndices.byteLength,
+              ),
+              clipping: storage(device, "surface footprints", 16),
+            };
+            raster = createRasterPages(device, resources, rasterOptions);
+            for (let slot = slots - 1; slot >= 0; slot -= 1) free.push(slot);
+            resources.invalidate();
+          },
+        });
+        return;
       }
-      if (replacementPage) {
-        evictUnwanted(replacementPage, (id) => ids.has(id));
-        for (const entry of wanted) stage(replacementPage, entry);
-      } else {
-        const page = activePage;
-        evictUnwanted(page, (id) => ids.has(id) || protectedIds.has(id));
-        const replacements = new Set(
-          swaps.flatMap(({ after }) => after.map(({ id }) => id)),
-        );
-        for (const { after } of swaps) {
-          const missing = after.filter(({ id }) => !page.residents.has(id));
-          if (missing.length <= page.free.length) {
-            for (const entry of after) stage(page, entry);
-          }
-        }
-        for (const entry of wanted) {
-          if (!replacements.has(entry.id)) stage(page, entry);
-        }
+      const keep = new Set<SurfacePatch>(drawnPatches);
+      for (const { patch } of requested) keep.add(patch);
+      for (const [patch, item] of resident) {
+        if (keep.has(patch)) continue;
+        item.cancel?.();
+        resident.delete(patch);
+        free.push(item.slot);
       }
-
-      // Admit geometry coverage before imagery so the next view can use
-      // its resident textures even when new raster uploads need another frame.
-      const patches = wanted.map(({ patch }) => patch.tile);
-      rasterPages.forEach((raster, index) =>
-        raster.prepare(
-          device,
-          images[index] ?? [],
-          patches,
-          targets[index] ?? [],
-          previouslyVisible,
-          finerStorage.residentBytes() > 0,
-        ),
+      for (const entry of requested) stage(entry);
+      raster?.layers.forEach((layer, index) =>
+        layer.prepare(imagery[index] ?? [], context.frame),
       );
     },
     commit(context) {
-      if (!activePage) return;
-      const { camera } = context;
-      const { device } = activePage;
-      const bindingLimit =
-        Math.floor(
-          Math.min(
-            device.limits.maxStorageBufferBindingSize,
-            device.limits.maxBufferSize,
-            2 ** 24 * RASTER_NODE_BYTES,
-          ) / RASTER_NODE_BYTES,
-        ) * RASTER_NODE_BYTES;
-      // Positions, UVs, patch records, clips, seams, and the refinement table.
-      const finerCapacity =
-        device.limits.maxStorageBuffersPerShaderStage >= 6
-          ? Math.min(refinementBytes, bindingLimit)
-          : 0;
-      let finerAvailable: boolean | undefined;
-      const reserveFiner = () => {
-        // Keep capacity for all atlas paths once admitted, so a new view can
-        // publish finer cells without displacing the previous table.
-        finerAvailable ??=
-          finerCapacity > 0 &&
-          Boolean(finerStorage.reserve(device, finerCapacity));
-        return finerAvailable;
-      };
-      const canPresent = (swap: CoverageSwap) =>
-        !swap.coarsening ||
-        swap.after.every(({ patch }) =>
-          rasterPages.every((raster) =>
-            raster.preserves(patch.tile, reserveFiner),
-          ),
+      if (!buffers || !raster) return;
+      const { camera, frame, timestamp } = context;
+      raster.submit();
+      for (const layer of raster.layers) layer.commit();
+      const ready = requested.every(({ patch }) => resident.get(patch)?.ready);
+      const nextDraw = ready ? [...requested] : [...(presented?.entries ?? [])];
+      uploadClips(nextDraw);
+      const time = timestamp / 1000;
+      let indicesChanged = nextDraw.length !== indexCount;
+      const visible = nextDraw.map((entry, i) => {
+        const item = resident.get(entry.patch)!;
+        indicesChanged ||= drawIndices[i] !== item.slot;
+        drawIndices[i] = item.slot;
+        return { ...entry, rasterTile: writeRow(entry, item, frame, time) };
+      });
+      if (indicesChanged && nextDraw.length)
+        buffers.device.queue.writeBuffer(
+          buffers.indices,
+          0,
+          drawIndices,
+          0,
+          nextDraw.length,
         );
-      let drawEntries = wanted;
-      if (replacementPage) {
-        const next = replacementPage;
-        if (
-          swaps.every(canPresent) &&
-          wanted.every((entry) => geometryReady(next, entry))
-        ) {
-          const previous = activePage;
-          activePage = next;
-          replacementPage = undefined;
-          swaps = [];
-          releasePage(previous);
-        } else {
-          drawEntries = visiblePrevious;
-        }
-      }
-      const page = activePage;
-      const drawn: PresentedSurfaceEntry[] = [];
-      const pendingReplacement = new Set<string>();
-      const stillVisible: SurfaceEntry[] = [];
-      for (const swap of replacementPage ? [] : swaps) {
-        const { before, after } = swap;
-        if (
-          !before.every(({ id }) => page.residents.get(id)?.uploaded) ||
-          (canPresent(swap) &&
-            after.every((entry) => geometryReady(page, entry)))
-        )
-          continue;
-        stillVisible.push(...before);
-        for (const { id } of after) pendingReplacement.add(id);
-      }
-      // Old geometry may still sample a coarser image that the new cut
-      // can dispense with. Retire that image only with the geometry handoff.
-      if (
-        !replacementPage &&
-        !pendingReplacement.size &&
-        wanted.every((entry) => geometryReady(page, entry))
-      ) {
-        for (const raster of rasterPages) raster.retireUnused(reserveFiner);
-      }
-      const entries = [
-        ...drawEntries.filter(({ id }) => !pendingReplacement.has(id)),
-        ...stillVisible,
-      ];
-      const patches = entries.flatMap(({ id }) => {
-        const uploaded = page.residents.get(id)?.uploaded;
-        return uploaded ? [uploaded.tile] : [];
-      });
-      const finerSamples =
-        finerCapacity > 0 && finerAvailable !== false
-          ? rasterPages.map((raster) => raster.fineSamples(patches))
-          : [];
-      const hasFinerSamples = finerSamples.some(Boolean);
-      const rasterSamplers = rasterPages.map((raster) => raster.sampler());
-      const finerRecords: number[] = [];
-      const finerRoots: { offset: number; index: number; layer: number }[] = [];
-      const bindings = rasterPages.map(() => [] as RasterPatchCells[]);
-      const finerBindings = rasterPages.map(
-        () => new Map<string, RasterPatchCells>(),
-      );
-      const finerCoarsest: (TileId | undefined)[] = [];
-      for (const entry of entries) {
-        const resident = page.residents.get(entry.id);
-        if (!resident?.uploaded) continue;
-        const patch = resident.uploaded;
-        const patchKey = tileKey(patch.tile);
-        const base = (drawn.length * PATCH_RECORD_BYTES) / 4;
-        floats.set(cameraRelativeOffset(patch.origin, camera.eye), base);
-        floats.set(entry.colorA, base + 4);
-        floats.set(entry.colorB, base + 8);
-        floats[base + 12] = entry.split;
-        floats[base + 13] = entry.checks;
-        words[base + 16] = resident.slot * vertices;
-        let coarsest: TileId | undefined;
-        let refinedCoarsest: TileId | undefined;
-        rasterSamplers.forEach((sampleCell, index) => {
-          const detail = finerSamples[index];
-          const cells: RasterPatchCells["cells"][number][] = [];
-          let refined: RasterPatchCells["cells"][number][] | undefined;
-          const rasterOffset = base + 20 + index * RASTER_GRID_SIDE ** 2 * 4;
-          for (let row = 0; row < RASTER_GRID_SIDE; row += 1) {
-            for (let column = 0; column < RASTER_GRID_SIDE; column += 1) {
-              const region = rasterCell(patch.tile, column, row);
-              const sample = sampleCell(patch.tile, region);
-              const cell = rasterOffset + (row * RASTER_GRID_SIDE + column) * 4;
-              const fine = detail?.get(tileKey(region));
-              if (fine) {
-                refined ??= [...cells];
-                const root = appendRasterSubtree(
-                  finerRecords,
-                  region,
-                  sample,
-                  fine,
-                  refined,
-                );
-                finerRoots.push({
-                  offset: cell + 3,
-                  index: root,
-                  layer: index,
-                });
-              } else if (sample) {
-                refined?.push(sample);
-              }
-              if (sample) {
-                cells.push(sample);
-                floats[cell] = sample.u;
-                floats[cell + 1] = sample.v;
-                floats[cell + 2] = sample.scale;
-                floats[cell + 3] = sample.address;
-                if (!coarsest || sample.tile.z < coarsest.z)
-                  coarsest = sample.tile;
-              } else {
-                floats[cell + 3] = 0;
-              }
-            }
-          }
-          if (cells.length) bindings[index]!.push({ patch: patchKey, cells });
-          if (refined)
-            finerBindings[index]!.set(patchKey, {
-              patch: patchKey,
-              cells: refined,
-            });
-          if (hasFinerSamples) {
-            for (const { image } of refined ?? cells)
-              if (!refinedCoarsest || image.tile.z < refinedCoarsest.z)
-                refinedCoarsest = image.tile;
-          }
-        });
-        finerCoarsest.push(refinedCoarsest);
-        drawn.push({
-          ...entry,
-          patch,
-          rasterTile: coarsest,
-        });
-      }
-      const layout = clipsFor(drawn);
-      const clipping = clipStorage.write(page.device, layout?.records);
-      uploadedClips = clipping ? layout : undefined;
-      const seams = seamsFor(drawn);
-      const stitched = seamStorage.write(page.device, seams?.packed);
-      const finerData = finerRecords.length
-        ? Float32Array.from(finerRecords)
-        : undefined;
-      const finerRaster =
-        finerData && finerData.byteLength <= finerCapacity && reserveFiner()
-          ? finerStorage.reserve(device, finerData.byteLength)
-          : undefined;
-      if (finerRaster)
-        for (const { offset, index } of finerRoots) floats[offset] = -index;
-      const rasterCoverage = rasterPages.map((raster, index) => {
-        const normal = bindings[index]!;
-        const detail = finerBindings[index]!;
-        if (!finerRaster || !detail.size) {
-          raster.presented(normal);
-          return normal;
-        }
-        const kept = normal.map((record) => {
-          const refined = detail.get(record.patch);
-          detail.delete(record.patch);
-          return refined ?? record;
-        });
-        const displayed = [...kept, ...detail.values()];
-        raster.presented(displayed);
-        return displayed;
-      });
-      const rasterTextures = rasterPages.flatMap((page, layer) =>
-        page.textures().map((entry) => ({ ...entry, layer })),
-      );
-      const edgeLayout = rasterEdgesFor(rasterCoverage, rasterTextures);
-      const rasterEdges = rasterEdgeStorage.write(device, edgeLayout?.records);
-      if (rasterEdges && edgeLayout) {
-        const layerStride = RASTER_GRID_SIDE ** 2 * 4;
-        const patchStride = PATCH_RECORD_BYTES / 4;
-        for (const [layer, addresses] of edgeLayout.addresses.entries()) {
-          if (!addresses.size) continue;
-          for (let patch = 0; patch < drawn.length; patch += 1) {
-            const start = patch * patchStride + 23 + layer * layerStride;
-            for (let cell = start; cell < start + layerStride; cell += 4) {
-              if (addresses.has(floats[cell]!))
-                floats[cell]! += RASTER_EDGE_FLAG;
-            }
-          }
-        }
-        if (finerData && finerRaster) {
-          const nodeWords = RASTER_NODE_BYTES / Float32Array.BYTES_PER_ELEMENT;
-          for (const [i, { index, layer }] of finerRoots.entries()) {
-            const addresses = edgeLayout.addresses[layer]!;
-            if (!addresses.size) continue;
-            const end = finerRoots[i + 1]?.index;
-            const stop =
-              end === undefined ? finerData.length : (end - 1) * nodeWords;
-            for (
-              let word = (index - 1) * nodeWords + 3;
-              word < stop;
-              word += nodeWords
-            ) {
-              if (addresses.has(finerData[word]!))
-                finerData[word]! += RASTER_EDGE_FLAG;
-            }
-          }
-        }
-      }
-      if (finerRaster) finerStorage.write(device, finerData);
-      const visible = drawn.map((entry, index) => {
-        const { patch } = entry;
-        const range = uploadedClips?.ranges.get(tileKey(patch.tile));
-        const base = (index * PATCH_RECORD_BYTES) / 4;
-        words[base + 17] = range?.[0] ?? 0;
-        words[base + 18] = range?.[1] ?? 0;
-        words[base + 19] = stitched ? (seams?.offsets.get(patch) ?? 0) : 0;
-        const next = stitched && seams?.stitched.get(patch);
-        return {
-          ...entry,
-          patch: next || patch,
-          rasterTile: finerRaster ? finerCoarsest[index] : entry.rasterTile,
-        };
-      });
-      page.device.queue.writeBuffer(
-        page.patches,
-        0,
-        records,
-        0,
-        drawn.length * PATCH_RECORD_BYTES,
-      );
+      indexCount = nextDraw.length;
+      drawnPatches = visible.map(({ patch }) => patch);
       presented = { ...context, entries: visible };
-      const state: SurfaceDrawState = {
-        patches: page.patches,
-        positions: page.positions,
-        uvs: page.uvs,
-        clipping,
-        stitched,
-        finerRaster,
-        instanceCount: drawn.length,
+      const eyeHigh = camera.eye.map(Math.fround);
+      const eyeLow = camera.eye.map((value, i) => value - eyeHigh[i]!);
+      mapper.setDrawState({
+        patches: buffers.records,
+        positions: buffers.positions,
+        uvs: buffers.uvs,
+        clipping: buffers.clipping,
+        indices: buffers.indices,
+        instanceCount: nextDraw.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
+        rasterTextures: raster.layers.map((layer) => layer.textures()),
         capMode: options.capMode ?? "flat",
-        rasterEdges,
-        rasterTextures: rasterTextures.map((entry, index) => ({
-          ...entry,
-          edgeOffset: rasterEdges
-            ? edgeLayout?.textureOffsets[index]
-            : undefined,
-        })),
-        capColor: options.capColor ?? [0.85, 0.88, 0.92, 1],
-      };
-      mapper.setDrawState(state);
+        capColor: options.capColor ?? white,
+        eyeHigh,
+        eyeLow,
+        time,
+      });
+      resources.cache.add(cacheKey, bytes(), 0, resources.frame);
     },
-    residentBytes: () =>
-      [activePage, replacementPage].reduce(
-        (bytes, page) =>
-          bytes +
-          (page ? page.positions.size + page.uvs.size + page.patches.size : 0),
-        rasterPages.reduce(
-          (bytes, page) => bytes + page.residentBytes(),
-          clipStorage.residentBytes() +
-            seamStorage.residentBytes() +
-            finerStorage.residentBytes() +
-            rasterEdgeStorage.residentBytes(),
-        ),
-      ),
+    residentBytes: bytes,
     releaseGraphicsResources: release,
     dispose() {
       release();
       options.renderer.removeActor(actor);
       actor.delete();
       mapper.delete();
-      memory.close();
     },
   };
 };

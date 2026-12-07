@@ -19,3 +19,12 @@ export const requestPriorityClass = (
     ? -1
     : 0;
 };
+
+const schedule: RequestSchedule = "all";
+
+export const selectionRequestRank = (
+  node: SelectedNode,
+  order: number,
+  isReady: (key: string) => boolean,
+): number =>
+  requestPriorityClass(node, schedule, isReady) < 0 ? -1 : 1 / (1 + order);

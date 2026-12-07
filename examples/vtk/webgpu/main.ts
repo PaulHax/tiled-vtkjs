@@ -5,7 +5,6 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
 import { createMemoryPool, type MemberPickResult } from "tiled-vtkjs/core";
-import type { RasterImage } from "../../../src/core/rasterImagery";
 import type { TileContentAdapterFactory } from "tiled-vtkjs/tiles3d/vtk";
 import {
   WGS84_A,
@@ -63,7 +62,6 @@ const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
 const coverageTransition = scenario === "coverage-transition";
-const rasterCoverage = coverageTransition && params.get("raster") === "1";
 const streamedSurface = scenario === "streamed-surface";
 const showGlobeAssets = scenario === "globe-assets";
 const showSite = scenario === "site" || showGlobeAssets;
@@ -113,7 +111,6 @@ const rasterSource = (path: string): RasterSource => ({
   tileSize: rasterTileSize,
   maxZoom: rasterZoom,
   maximumTiles: rasterCapacity,
-  levelRule: params.get("levelRule") === "nearest" ? "nearest" : undefined,
   texelUnits: params.get("texels") === "device" ? "device" : "css",
 });
 const rasterProtocol = params.get("rasterProtocol");
@@ -126,7 +123,6 @@ const baseImagery: RasterSource = earthImagery
       tileSize: rasterTileSize,
       maxZoom: rasterZoom,
       maximumTiles: rasterCapacity,
-      levelRule: "nearest",
     }
   : {
       ...rasterSource(
@@ -180,7 +176,7 @@ const geoid = geoidUrl
     })
   : undefined;
 const memory = createMemoryPool(
-  sharedMemory || (coverageTransition && !rasterCoverage)
+  sharedMemory || coverageTransition
     ? {
         totalBytes: 160_000,
         transitionBytes: params.get("transition") === "1" ? 160_000 : 0,
@@ -199,23 +195,13 @@ const host = createSceneHost({
   // One geometry upload per frame leaves intermediate frames to inspect.
   maxUploadBytesPerFrame:
     Number(params.get("uploadSlice")) ||
-    (rasterCoverage ? 65_536 : coverageTransition ? 30_000 : undefined),
-  scheduleRender:
-    streamedSurface ||
-    rasterCoverage ||
-    showRaster ||
-    showTerrain ||
-    showMesh ||
-    showPoints ||
-    showSplats
-      ? schedulePaint
-      : undefined,
+    (coverageTransition ? 30_000 : undefined),
+  scheduleRender: schedulePaint,
 });
 const surfaceLayerOptions = {
-  memory: host.memory,
+  resources: host.resources,
   renderer: host.renderer,
   device: host.device,
-  submissions: host.submissions,
   segments: SEGMENTS,
   capacity: coverageTransition
     ? Number(params.get("slots") ?? 5)
@@ -228,19 +214,16 @@ const surfaceLayerOptions = {
           : showTerrain
             ? 16
             : 1024,
-  stitchLodEdges: showTerrain,
   capMode: params.get("cap") === "stretch" ? "stretch" : "flat",
-  rasterLayers: rasterCoverage
-    ? [{ tileSize: 128, capacity: 2, slotsPerPage: 1 }]
-    : showRaster
-      ? rasterSources.map(({ tileSize, maximumTiles }) => ({
-          tileSize,
-          capacity: maximumTiles,
-          slotsPerPage: params.has("rasterPageSlots")
-            ? Number(params.get("rasterPageSlots"))
-            : undefined,
-        }))
-      : undefined,
+  rasterLayers: showRaster
+    ? rasterSources.map(({ tileSize, maximumTiles }) => ({
+        tileSize,
+        capacity: maximumTiles,
+        slotsPerPage: params.has("rasterPageSlots")
+          ? Number(params.get("rasterPageSlots"))
+          : undefined,
+      }))
+    : undefined,
 } as const;
 const layer = createSurfaceLayer(surfaceLayerOptions);
 const secondLayer = sharedMemory
@@ -981,7 +964,7 @@ const fixtureSource: SurfaceGeometrySource = {
   describe: (tile) => tessellatePatch(frame, tile, { segments: SEGMENTS }),
   request: (tile) => ({
     lane: "network",
-    async start(signal) {
+    async run(signal) {
       const url = new URL("../webgpu-fixtures/height.json", location.href);
       url.searchParams.set("tile", tileKey(tile));
       const response = await fetch(url, { signal });
@@ -990,8 +973,8 @@ const fixtureSource: SurfaceGeometrySource = {
       const body = await response.text();
       return {
         next: {
-          lane: "compute",
-          start() {
+          lane: "decode",
+          run() {
             const { height } = JSON.parse(body);
             if (!Number.isFinite(height))
               throw new Error("Invalid surface height");
@@ -1025,11 +1008,6 @@ const surface = manualSurface
       frame,
       geometry: { segments: SEGMENTS, dataError: fixtureDataError },
       maximumPatches: surfaceLayerOptions.capacity,
-      rendererBytes: layer.capacityBytes(),
-      refineForImagery: showGlobeAssets,
-      presentedPatches: earthImagery
-        ? () => layer.presentedFrame()?.entries.map(({ patch }) => patch) ?? []
-        : undefined,
       ...(showRaster
         ? {
             ...(earthImagery
@@ -1087,7 +1065,7 @@ if (surface) {
   host.addMember(
     surface,
     layer,
-    ({ drawn, rasterLayers, rasterTargets }) => {
+    ({ drawn, rasterLayers }) => {
       layer.setEntries(
         drawn.map((patch) => {
           const color = showRaster
@@ -1109,7 +1087,6 @@ if (surface) {
           };
         }),
         rasterLayers,
-        rasterTargets,
       );
     },
     { id: "surface" },
@@ -1150,26 +1127,10 @@ const patchFor = (tile: TileId) => {
   return patch;
 };
 
-const rasterCoverageImages = (() => {
-  if (!rasterCoverage) return [];
-  const make = (x: number, y: number, rgba: readonly number[]): RasterImage => {
-    const pixels = new Uint8Array(128 * 128 * 4);
-    for (let i = 0; i < pixels.length; i += 4) pixels.set(rgba, i);
-    return { tile: { z: 1, x, y }, size: 128, pixels };
-  };
-  return [
-    make(0, 0, [24, 196, 68, 255]),
-    make(1, 0, [221, 172, 42, 255]),
-    make(0, 1, [20, 60, 219, 255]),
-    make(0, 0, [170, 42, 206, 255]),
-  ];
-})();
-
 type Prepared = {
   camera: SceneCamera;
   entries: SurfaceEntry[];
   report: Record<string, unknown>;
-  imagery?: readonly RasterImage[];
 };
 
 const prepare = (): Prepared => {
@@ -1189,22 +1150,6 @@ const prepare = (): Prepared => {
     return { camera: fixtureCamera, entries: mixedTerrainEntries, report: {} };
   if (coverageTransition) {
     const root = { z: 0, x: 0, y: 0 };
-    if (rasterCoverage) {
-      const step = hashNumber("step", 0);
-      return {
-        camera: calibratedGlobe(),
-        entries: tileChildren(root).map((tile) => ({
-          ...split(tileKey(tile), patchFor(tile)),
-          colorA: RASTER_BACKGROUND,
-          colorB: RASTER_BACKGROUND,
-        })),
-        imagery: [
-          rasterCoverageImages[1]!,
-          rasterCoverageImages[step === 0 ? 0 : step === 1 ? 2 : 3]!,
-        ],
-        report: {},
-      };
-    }
     const refined = hashNumber("refined", 0) === 1;
     return {
       camera: calibratedGlobe(),
@@ -1290,31 +1235,31 @@ loop = createFrameLoop({
   beforeRender(now) {
     navigation?.advance(now);
     pending = { hash: window.location.hash, value: prepare() };
-    const { camera, entries, imagery } = pending.value;
+    const { camera, entries } = pending.value;
     host.setCamera(camera);
-    if (!surface) layer.setEntries(entries, imagery ? [imagery] : undefined);
+    if (!surface) layer.setEntries(entries);
   },
   afterRender(result) {
     const {
       hash,
       value: { camera, report },
     } = pending;
+    if (result.uploadsPending && !earthImagery && !coverageTransition) return;
+    const selection = surface?.drawSet();
     if (
-      result.uploadsPending &&
-      !earthImagery &&
-      !rasterCoverage &&
-      !coverageTransition
+      surface &&
+      !showRaster &&
+      !showTerrain &&
+      !streamedSurface &&
+      surface.workInputs().work.operations > 0
     )
       return;
-    const selection = surface?.drawSet();
     document.body.dataset.report = JSON.stringify({
       ...report,
       ...(selection
         ? {
             drawn: selection.drawn.length,
             visited: selection.visited,
-            frustumCulled: selection.frustumCulled,
-            horizonCulled: selection.horizonCulled,
             deepestZoom: Math.max(
               ...selection.drawn.map((patch) => patch.tile.z),
             ),
@@ -1381,7 +1326,7 @@ loop = createFrameLoop({
         document.querySelector<HTMLOutputElement>(
           "#globe-memory-summary",
         )!.value =
-          `Renderer memory ${(totals.rendererBytes / 1048576).toFixed(1)} MB · Budget ${(totals.totalBytes / 1048576).toFixed(1)} MB`;
+          `Renderer memory ${((totals.rendererBytes + result.residentBytes) / 1048576).toFixed(1)} MB · Budget ${(totals.totalBytes / 1048576).toFixed(1)} MB`;
         renderDiagnostics(
           details,
           {

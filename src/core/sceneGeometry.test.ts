@@ -35,7 +35,7 @@ import {
   f32Step,
   tessellatePatch,
 } from "./surfacePatch";
-import { selectSurfacePatches } from "./surfaceSelection";
+import { createSurfaceCut, surfaceDescription } from "./surfaceCut";
 import {
   MAX_MERCATOR_LATITUDE,
   tileContaining,
@@ -300,6 +300,23 @@ describe("surface selection", () => {
     return p;
   };
 
+  const select = (camera: ReturnType<typeof lookAt>) => {
+    const cut = createSurfaceCut({
+      frame,
+      maximumPatches: 384,
+      maximumZoom: 24,
+      maximumDataZoom: 24,
+      maximumErrorCssPx: 1,
+      describe: patch,
+      imagery: () => [],
+      contentState: () => "ready",
+    });
+    cut.update(camera, 1);
+    const list = cut.engine.displayed;
+    return { drawn: Array.from({ length: list.size }, (_, i) =>
+      surfaceDescription(list.get(i).node)) };
+  };
+
   const cameraAbove = (altitude: number) =>
     lookAt(
       geodeticToScene(frame, geodeticFromDegrees(-122.4194, 37.7749, altitude)),
@@ -310,7 +327,7 @@ describe("surface selection", () => {
 
   it("keeps a whole-earth view round with a handful of patches", () => {
     const camera = cameraAbove(2e7);
-    const selection = selectSurfacePatches(frame, camera, { patch });
+    const selection = select(camera);
     expect(selection.drawn.length).toBeGreaterThan(0);
     expect(selection.drawn.length).toBeLessThanOrEqual(16);
     for (const drawn of selection.drawn) {
@@ -326,10 +343,6 @@ describe("surface selection", () => {
   });
 
   it("horizon-culls only patches with no visible vertex", () => {
-    const camera = cameraAbove(1_000_000);
-    expect(
-      selectSurfacePatches(frame, camera, { patch }).horizonCulled,
-    ).toBeGreaterThan(0);
     const cameraEcef = geodeticToEcef(
       geodeticFromDegrees(-122.4194, 37.7749, 1_000_000),
     );
@@ -381,7 +394,7 @@ describe("surface selection", () => {
         viewportCssPx: [640, 480],
       },
     );
-    const selection = selectSurfacePatches(frame, camera, { patch });
+    const selection = select(camera);
     const below = tileContaining(ground.longitude, ground.latitude, 15);
     const deepest = Math.max(...selection.drawn.map((p) => p.tile.z));
     expect(deepest).toBeGreaterThan(below.z);

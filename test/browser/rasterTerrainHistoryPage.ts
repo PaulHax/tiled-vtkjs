@@ -1,3 +1,5 @@
+import type { RasterImage } from "../../src/core/rasterImagery";
+import { tessellatePatch } from "../../src/core/surfacePatch";
 import { lookAt } from "../../src/core/sceneCamera";
 import { createSceneFrame, sceneToGeodetic } from "../../src/core/sceneFrame";
 import { createSurfaceMember } from "../../src/core/surfaceMember";
@@ -38,8 +40,7 @@ const run = async () => {
   const layer = createSurfaceLayer({
     renderer: host.renderer,
     device: host.device,
-    submissions: host.submissions,
-    memory: host.memory,
+    resources: host.resources,
     segments,
     capacity: 64,
     rasterLayers: [
@@ -61,15 +62,12 @@ const run = async () => {
     }),
     maximumPatches: 64,
     maximumZoom: globeTile.z,
-    rendererBytes: layer.capacityBytes(),
     rasterLayers: [
       { ...imagery, template: "/seed/{z}/{x}/{y}.png", maxZoom: 0 },
     ],
-    presentedPatches: () =>
-      layer.presentedFrame()?.entries.map(({ patch }) => patch) ?? [],
   });
   const color = [0.2, 0.2, 0.2, 1] as const;
-  host.addMember(member, layer, ({ drawn, rasterLayers, rasterTargets }) => {
+  host.addMember(member, layer, ({ drawn, rasterLayers }) => {
     layer.setEntries(
       drawn.map((patch) => ({
         id: tileKey(patch.tile),
@@ -80,7 +78,6 @@ const run = async () => {
         checks: 0,
       })),
       rasterLayers,
-      rasterTargets,
     );
   });
 
@@ -110,17 +107,24 @@ const run = async () => {
   };
 
   try {
-    const visitedDetail = new URLSearchParams(location.search).has(
-      "visitedDetail",
-    );
+    const history = new URLSearchParams(location.search).get("history");
     const finalCamera = camera(3000);
-    host.setCamera(visitedDetail ? camera(1000) : finalCamera);
-    await settle();
-    const initialElevation = elevationAtCenter();
-    if (visitedDetail) {
-      host.setCamera(finalCamera);
+    if (history === "gesture") host.beginInteraction();
+    if (history === "zoom" || history === "zoom-pan") {
+      host.setCamera(camera(1000));
       await settle();
     }
+    if (history === "pan" || history === "zoom-pan") {
+      host.setCamera(
+        lookAt([700, 400, 2800], [700, 400, 0], [0, 1, 0], {
+          viewportCssPx: viewport,
+        }),
+      );
+      await settle();
+    }
+    host.setCamera(finalCamera);
+    await settle();
+    if (history === "gesture") host.endInteraction();
     // Start both final views with the same imagery history.
     member.setRasterSource(0, {
       ...imagery,
@@ -131,7 +135,6 @@ const run = async () => {
     const { data, width, height } = await host.readColorPixels();
     const offset = 4 * (Math.floor(height / 2) * width + Math.floor(width / 2));
     return {
-      initialElevation,
       elevation: elevationAtCenter(),
       color: Array.from(data.subarray(offset, offset + 3)),
     };
@@ -140,7 +143,60 @@ const run = async () => {
   }
 };
 
-run().then(
+const fade = async () => {
+  const host = createSceneHost({
+    container: document.querySelector<HTMLElement>("#view")!,
+  });
+  const layer = createSurfaceLayer({
+    renderer: host.renderer,
+    device: host.device,
+    resources: host.resources,
+    segments: 16,
+    capacity: 1,
+    rasterLayers: [{ tileSize: 1, capacity: 2 }],
+  });
+  const patch = tessellatePatch(frame, globeTile, { segments: 16 });
+  const color = [0, 0, 0, 1] as const;
+  const entry = {
+    id: tileKey(globeTile),
+    patch,
+    colorA: color,
+    colorB: color,
+    checks: 0,
+    split: 0,
+  };
+  const image = (red: number, blue: number): RasterImage => ({
+    tile: globeTile,
+    size: 1,
+    pixels: new Uint8Array([red, 0, blue, 255]),
+  });
+  const sample = async () => {
+    const { data, width, height } = await host.readColorPixels();
+    const index = 4 * (Math.floor(height / 2) * width + Math.floor(width / 2));
+    return Array.from(data.subarray(index, index + 3));
+  };
+  try {
+    host.addLayer(layer);
+    host.setCamera(camera(1000));
+    await host.ready();
+    layer.setEntries([entry], [[image(240, 0)]]);
+    host.render({ timestamp: 0, intervalMs: null });
+    host.render({ timestamp: 500, intervalMs: null });
+    const before = await sample();
+    layer.setEntries([entry], [[image(0, 240)]]);
+    host.render({ timestamp: 1000, intervalMs: null });
+    const start = await sample();
+    host.render({ timestamp: 1125, intervalMs: null });
+    const middle = await sample();
+    host.render({ timestamp: 1250, intervalMs: null });
+    const end = await sample();
+    return { before, start, middle, end };
+  } finally {
+    host.dispose();
+  }
+};
+
+(new URLSearchParams(location.search).has("fade") ? fade() : run()).then(
   (result) => {
     document.body.dataset.result = JSON.stringify(result);
   },
