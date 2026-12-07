@@ -49,7 +49,7 @@ export const attachHarness = (handle: SceneHandle): void => {
         label: dataset.label,
         stats: dataset.stats(),
       })),
-    settings: () => ({ preset: handle.preset, ...handle.qualityTargets() }),
+    settings: () => ({ preset: handle.preset }),
   });
 
   if (recordingRequested()) {

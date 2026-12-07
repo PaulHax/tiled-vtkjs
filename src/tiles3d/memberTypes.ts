@@ -127,7 +127,6 @@ export type Tiles3dMemberStats = {
   readonly maximumScreenSpaceErrorPx: number;
   readonly effectiveScreenSpaceErrorPx: number;
   readonly sseMultiplier: number;
-  readonly memoryConstrained: boolean;
   readonly resourceState: Tiles3dResourceState;
   /** Submitted tiles whose replacement group did not fit the allowance. */
   readonly blockedGroups: number;

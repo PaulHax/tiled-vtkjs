@@ -27,10 +27,8 @@ import {
 } from "../core/memoryResources";
 import { buildTransferList } from "./decode/transfer";
 import {
-  CULLED,
-  importanceFromRootSseCssPx,
   type Allocation,
-  type GovernorInputs,
+  type StreamedWorkInputs,
   type StreamedMember,
   type StreamedMemberContext,
 } from "../core/streamedMember";
@@ -203,12 +201,9 @@ export const createTiles3dMember = (
   let modelMatrix: readonly number[] | null = null;
   let devicePixelRatio = context.devicePixelRatio;
   let allocation: Allocation = {
-    qualityFraction: 1,
     memoryBudgetBytes: 0,
-    regime: "stationary",
   };
   let interactionDepth = 0;
-  let memoryConstrained = false;
   /** A fallback constrains its own subtree. An unaffordable representation
    * can still have affordable descendants.
    */
@@ -261,9 +256,7 @@ export const createTiles3dMember = (
     context.onWorkChange?.();
   };
   const noteResourceRecovery = (): void => {
-    const residentBytes = memoryConstrained
-      ? adapter.workState().residentBytes
-      : 0;
+    const residentBytes = adapter.workState().residentBytes;
     const exceedsGrant = residentBytes > allocation.memoryBudgetBytes;
     // A covering tile already on screen may be too large for the new grant.
     // It remains visible without needing a new adapter admission to report it.
@@ -464,12 +457,6 @@ export const createTiles3dMember = (
     syncPickPresentation();
   };
 
-  const traversalMaximumSse = (): number =>
-    memoryConstrained ? Number.MAX_VALUE : config.maximumScreenSpaceErrorPx;
-
-  const traversalQualityFraction = (): number =>
-    memoryConstrained ? 1 : allocation.qualityFraction;
-
   const setSubtreeSnapshot = (snapshot: ContentQueueSnapshot | null): void => {
     subtreeSnapshot = snapshot;
     subtreeHierarchy =
@@ -484,13 +471,10 @@ export const createTiles3dMember = (
   };
 
   const availablePresentedCoverage = () =>
-    memoryConstrained || rendererRefusal
-      ? undefined
-      : adapter.presentedCoverage?.();
+    rendererRefusal ? undefined : adapter.presentedCoverage?.();
 
   const select = (
     maximumScreenSpaceErrorPx: number,
-    qualityFraction: number,
     honourBlockedGroups = true,
   ): TilesetTraversalResult => {
     const presented = adapter.presentedTileIds?.();
@@ -499,7 +483,6 @@ export const createTiles3dMember = (
       root: source!.root,
       camera: camera!,
       maximumScreenSpaceErrorPx,
-      qualityFraction,
       modelMatrix: traversalModelMatrix(),
       geometricErrorScale: config.geometricErrorScale,
       readiness,
@@ -727,15 +710,12 @@ export const createTiles3dMember = (
     // Deliberately blind to both backoffs: this is the frontier the camera
     // would ask for if nothing were blocked, and it is the only thing that can
     // tell a genuinely new view from the one that was already refused.
-    return select(
-      config.maximumScreenSpaceErrorPx,
-      allocation.qualityFraction,
-      false,
-    ).desiredTileIds.join("\n");
+    return select(config.maximumScreenSpaceErrorPx, false).desiredTileIds.join(
+      "\n",
+    );
   };
 
   const clearBudgetConstraint = (): void => {
-    memoryConstrained = false;
     blockedGroupAncestors.clear();
     constrainedDesiredSignature = null;
     for (const tile of demand.values()) tile.blocked = undefined;
@@ -743,17 +723,6 @@ export const createTiles3dMember = (
     adapter.clearRequiredBytes();
     if (resourceState.status === "blocked")
       setResourceState({ status: "ready" });
-  };
-
-  const releaseAffordableConstraint = (): boolean => {
-    if (
-      !memoryConstrained ||
-      adapter.workState().residentBytes > allocation.memoryBudgetBytes
-    )
-      return false;
-    memoryConstrained = false;
-    if (!blockedGroupAncestors.size) constrainedDesiredSignature = null;
-    return true;
   };
 
   const clearDemand = (): void => {
@@ -767,7 +736,7 @@ export const createTiles3dMember = (
   };
 
   const retryIfDesiredSelectionChanged = (): void => {
-    if (!memoryConstrained && blockedGroupAncestors.size === 0) return;
+    if (blockedGroupAncestors.size === 0) return;
     if (constrainedDesiredSignature === unconstrainedDesiredSignature()) return;
     clearBudgetConstraint();
   };
@@ -808,8 +777,7 @@ export const createTiles3dMember = (
       return;
     }
     if (!coverage) selectionPasses += 1;
-    traversal =
-      coverage ?? select(traversalMaximumSse(), traversalQualityFraction());
+    traversal = coverage ?? select(config.maximumScreenSpaceErrorPx);
     adapter.setDrawnTiles(traversal.drawnTileIds);
     pickSet.replaceDrawn(adapter.pickableMeshTiles());
   };
@@ -834,7 +802,7 @@ export const createTiles3dMember = (
       selectionPasses += 1;
       const submission = adapter.submissionRevision();
       const hierarchy = subtreeHierarchy;
-      const next = select(traversalMaximumSse(), traversalQualityFraction());
+      const next = select(config.maximumScreenSpaceErrorPx);
       prioritizedPresentation = adapter.presentedTileIds?.() ?? [];
       const previousDesired = traversal?.desiredTileIds;
       if (
@@ -1373,7 +1341,7 @@ export const createTiles3dMember = (
           subtreeQueue?.retryBlocked();
           refreshSelection();
         } else {
-          let retry = releaseAffordableConstraint();
+          let retry = false;
           if (availability !== lastAvailability) {
             if (retryRealizations("availability")) retry = true;
             if (
@@ -1392,18 +1360,9 @@ export const createTiles3dMember = (
       if (!disposed && drawSetDirty) updateDrawSet();
     },
 
-    governorInputs(): GovernorInputs {
+    workInputs(): StreamedWorkInputs {
       const renderer = adapter.workState();
-      const hasContent = !!traversal && traversal.requestedTileIds.length > 0;
       return {
-        projectedImportance:
-          active && hasContent
-            ? importanceFromRootSseCssPx(
-                traversal!.rootScreenSpaceErrorPx,
-                config.maximumScreenSpaceErrorPx,
-              )
-            : CULLED,
-        qualityDemand: active && hasContent ? 1 : 0,
         work: {
           operations:
             active &&
@@ -1451,21 +1410,9 @@ export const createTiles3dMember = (
         unavailableRepresentations.clear();
         clearBudgetConstraint();
       } else {
-        const renderer = adapter.workState();
-        const shrank = allocation.memoryBudgetBytes < previousMemoryBudgetBytes;
-        if (
-          (shrank || renderer.pendingJobs === 0) &&
-          renderer.residentBytes > allocation.memoryBudgetBytes
-        ) {
-          if (!memoryConstrained) {
-            memoryConstrained = true;
-            constrainedDesiredSignature = unconstrainedDesiredSignature();
-          }
-        } else {
-          releaseAffordableConstraint();
-          retryIfDesiredSelectionChanged();
-        }
+        retryIfDesiredSelectionChanged();
       }
+      noteResourceRecovery();
       refreshSelection();
     },
 
@@ -1493,8 +1440,7 @@ export const createTiles3dMember = (
       const submissions = context.submissions.stats();
       const effectiveSse =
         traversal?.effectiveScreenSpaceErrorPx ??
-        config.maximumScreenSpaceErrorPx /
-          Math.max(allocation.qualityFraction, 0.05);
+        config.maximumScreenSpaceErrorPx;
       return {
         kind: "tiles3d",
         active,
@@ -1516,7 +1462,6 @@ export const createTiles3dMember = (
         maximumScreenSpaceErrorPx: config.maximumScreenSpaceErrorPx,
         effectiveScreenSpaceErrorPx: effectiveSse,
         sseMultiplier: effectiveSse / config.maximumScreenSpaceErrorPx,
-        memoryConstrained,
         resourceState,
         blockedGroups: blockedGroupAncestors.size,
         selectedTiles: traversal?.desiredTileIds.length ?? 0,

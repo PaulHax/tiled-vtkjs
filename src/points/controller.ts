@@ -2,7 +2,7 @@
  * LOD controller: turns camera movement into a bounded set of submitted tiles.
  *
  * Its decisions are pure functions over read-only views of the state it
- * holds: `selectPoints` chooses the tiles, `planDraw` thins them,
+ * holds: `selectPoints` chooses the tiles, `planDraw` publishes their point counts,
  * `largestTerminalSpacing` sizes Auto points and `pointCapacity` bounds the
  * budget by memory. Two loaders read hierarchy pages and tiles, and a payload
  * residency holds what they deliver and hands the consumer deltas. The
@@ -71,7 +71,7 @@ import {
   type PreparedPointView,
   type PointSelection,
 } from "./pointSelection";
-import { pointCapacity } from "./pointQuality";
+import { pointCapacity } from "./budget";
 import type { RetryPolicy } from "../core/retryPolicy";
 import {
   immutablePointSources,
@@ -243,8 +243,6 @@ export type LodControllerStats = {
   readonly hierarchyConcurrency: number;
   /** Effective visible-point budget currently driving selection. */
   readonly pointBudget: number;
-  /** Fraction of selected points supplied to the per-tile draw allocator. */
-  readonly densityFraction: number;
   /** Points actually participating in drawing across the submitted set. */
   readonly drawnPoints: number;
   /** Current per-tile allocation and its uniform-density counterfactual. */
@@ -286,7 +284,7 @@ export type LodControllerStats = {
  * does to answer questions no frame asks, so it is cheap to read on every
  * frame. Every field here is the same value under the same name there.
  */
-export type LodGovernorInputs = {
+export type LodWorkInputs = {
   readonly memoryDemand: {
     readonly minimumBytes: number;
     readonly desiredBytes: number;
@@ -387,14 +385,6 @@ export type LodController = {
    * Negative and non-finite values are ignored.
    */
   setPointBudget(points: number): void;
-  /**
-   * Redistribute this fraction of selected points into progressive prefixes
-   * without changing tile selection.
-   * Values outside [0, 1] and non-finite values are ignored.
-   */
-  setDensityFraction(densityFraction: number): void;
-  /** Apply each valid value before publishing their combined draw plan. */
-  setPointAllocation(points: number, densityFraction: number): void;
   /** Update a coordinator-owned byte allowance (ignored in pool-owned mode). */
   setMemoryBudgetBytes(bytes: number): void;
   /**
@@ -426,7 +416,7 @@ export type LodController = {
    * to `stats()` in a render loop: `stats()` is a diagnostic snapshot and
    * builds the whole thing.
    */
-  governorInputs(): LodGovernorInputs;
+  workInputs(): LodWorkInputs;
   stats(): LodControllerStats;
   /**
    * Read-only pick against exactly the tile set last handed to the consumer
@@ -557,7 +547,6 @@ export const createLodController = (
     options.pointBudget ?? 2_000_000,
     1,
   );
-  let densityFraction = 1;
   let refinementCutoffPx = finiteAtLeast(
     "refinementCutoffPx",
     options.refinementCutoffPx ?? 1,
@@ -877,7 +866,7 @@ export const createLodController = (
 
   /** Re-plan the prefixes, and hand them on only when one of them moved. */
   const updateDrawPlan = (): void => {
-    const next = planDraw(selection.target, nodes, densityFraction);
+    const next = planDraw(selection.target, nodes);
     const changed = !samePrefixes(plan.prefixes, next.prefixes);
     plan = next;
     if (!changed) return;
@@ -1134,43 +1123,6 @@ export const createLodController = (
       reselectForBudget(previousBudget);
     },
 
-    setDensityFraction(nextDensityFraction) {
-      if (
-        disposed ||
-        !finiteNonNegative(nextDensityFraction) ||
-        nextDensityFraction > 1 ||
-        nextDensityFraction === densityFraction
-      ) {
-        return;
-      }
-      densityFraction = nextDensityFraction;
-      updateDrawPlan();
-      updateAutoDiameter();
-    },
-
-    setPointAllocation(points, nextDensityFraction) {
-      if (disposed) return;
-      const nextBudget = finiteNonNegative(points)
-        ? Math.floor(points)
-        : pointBudget;
-      const nextDensity =
-        finiteNonNegative(nextDensityFraction) && nextDensityFraction <= 1
-          ? nextDensityFraction
-          : densityFraction;
-      const densityChanged = densityFraction !== nextDensity;
-      if (nextBudget === pointBudget && !densityChanged) return;
-
-      const previousBudget = currentBudget();
-      pointBudget = nextBudget;
-      densityFraction = nextDensity;
-      if (currentBudget() !== previousBudget) {
-        reselectForBudget(previousBudget);
-      } else if (densityChanged) {
-        updateDrawPlan();
-        updateAutoDiameter();
-      }
-    },
-
     setMemoryBudgetBytes(bytes) {
       if (disposed || !finiteNonNegative(bytes)) return;
       const next = Math.floor(bytes);
@@ -1244,7 +1196,7 @@ export const createLodController = (
       scheduleFlush();
     },
 
-    governorInputs() {
+    workInputs() {
       const tileCounts = tiles.counts();
       const pageCounts = pages.counts();
       return {
@@ -1306,11 +1258,10 @@ export const createLodController = (
         fetchConcurrency,
         hierarchyConcurrency,
         pointBudget: currentBudget(),
-        densityFraction,
         drawnPoints,
         drawPlan: {
           revision: drawPlanRevision,
-          pointBudget: Math.floor(selection.targetPoints * densityFraction),
+          pointBudget: selection.targetPoints,
           plannedPoints: plan.plannedPoints,
         },
         memoryBudgetBytes: memoryBudgetBytes(),

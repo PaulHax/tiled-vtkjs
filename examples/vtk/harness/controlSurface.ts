@@ -104,11 +104,6 @@ export const createControlSurface = (
       reset: () => handle.resetCamera(),
     },
     settings: {
-      read: () => handle.qualityTargets(),
-      setQualityTargets: (targets: {
-        interactionTargetMs?: number;
-        stationaryTargetMs?: number;
-      }) => handle.setQualityTargets(targets),
       setVisible: (id: string, visible: boolean) =>
         datasetById(id).controls.setVisible(visible),
       setScreenSpaceErrorPx: (id: string, px: number) => {
@@ -119,23 +114,11 @@ export const createControlSurface = (
           "3D Tiles",
         )(px);
       },
-      setBudgetMode: (id: string, mode: "adaptive" | "fixed") => {
-        const dataset = datasetById(id);
-        required(dataset, dataset.controls.setBudgetMode, "point-cloud")(mode);
-      },
       setFixedPointBudget: (id: string, points: number) => {
         const dataset = datasetById(id);
         required(
           dataset,
           dataset.controls.setFixedPointBudget,
-          "point-cloud",
-        )(points);
-      },
-      setMaximumPoints: (id: string, points: number | null) => {
-        const dataset = datasetById(id);
-        required(
-          dataset,
-          dataset.controls.setMaximumPoints,
           "point-cloud",
         )(points);
       },

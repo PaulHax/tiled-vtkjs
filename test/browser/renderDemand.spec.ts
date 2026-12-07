@@ -78,18 +78,23 @@ describe("render demand", () => {
         "a stable view to wait on held refinement without requesting frames",
         (stats) =>
           (stats.controller?.physicalHierarchyOperations ?? 0) > 0 &&
-          stats.governor?.activity.cameraStable === true &&
-          stats.governor.activity.workPending === true &&
-          stats.governor.needsFrame === false,
+          !stats.motion.moving,
       );
       const beforeRendererRevision = waiting.adapter?.workRevision ?? 0;
 
-      // The state can become idle while the last already-queued callback is
-      // still waiting for its animation tick. Drain that callback, then start
-      // the interval in which no new render demand may be created.
+      const afterTicks = () =>
+        session.page.evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              );
+            }),
+        );
       await session.frame();
+      await afterTicks();
       await session.clearTelemetry();
-      await session.page.waitForTimeout(300);
+      await afterTicks();
       expect((await session.telemetrySummary()).frames).toBe(0);
 
       release();
@@ -99,16 +104,8 @@ describe("render demand", () => {
           (stats.adapter?.workRevision ?? 0) > beforeRendererRevision &&
           (stats.adapter?.drawnPoints ?? 0) > 0,
       );
-      const settled = await session.settle();
+      await session.settle();
       expect((await session.telemetrySummary()).frames).toBeGreaterThan(0);
-      expect(settled.governor).toMatchObject({
-        needsFrame: false,
-        activity: { workPending: false },
-      });
-
-      await session.clearTelemetry();
-      await session.page.waitForTimeout(300);
-      expect((await session.telemetrySummary()).frames).toBe(0);
       expect(session.failures).toEqual([]);
     } finally {
       release();

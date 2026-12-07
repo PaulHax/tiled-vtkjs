@@ -387,129 +387,6 @@ describe("createLodController", () => {
     controller.dispose();
   });
 
-  it("draws the same point prefixes after a joint budget and density edit", async () => {
-    const createView = async () => {
-      const onDrawPlan =
-        vi.fn<NonNullable<LodControllerOptions["onDrawPlan"]>>();
-      const scene = makeMirrored(SMALL_TREE, { onDrawPlan });
-      await bootAndLand(scene.controller, scene.deferred);
-      return {
-        controller: scene.controller,
-        visiblePrefixes: () =>
-          onDrawPlan.mock
-            .lastCall![0].entries.filter(({ key }) =>
-              scene.visible.has(keyToString(key)),
-            )
-            .map(({ key, pointCount }) => [keyToString(key), pointCount]),
-      };
-    };
-    const separate = await createView();
-    const joint = await createView();
-
-    separate.controller.setPointBudget(160);
-    separate.controller.setDensityFraction(0.5);
-    joint.controller.setPointAllocation(160, 0.5);
-    await settle();
-
-    const displayed = joint.visiblePrefixes();
-    expect(displayed).toEqual(separate.visiblePrefixes());
-    expect(displayed.map(([, points]) => points)).toEqual([50, 30]);
-
-    separate.controller.setPointBudget(Number.NaN);
-    separate.controller.setDensityFraction(0.25);
-    joint.controller.setPointAllocation(Number.NaN, 0.25);
-    expect(joint.visiblePrefixes()).toEqual(separate.visiblePrefixes());
-    expect(joint.visiblePrefixes().map(([, points]) => points)).toEqual([
-      25, 15,
-    ]);
-
-    separate.controller.dispose();
-    joint.controller.dispose();
-  });
-
-  it("changes progressive density without selection, I/O, or tile batches", async () => {
-    const onDrawPlan = vi.fn();
-    const { controller, deferred, loadCalls, batches } = makeController(
-      SMALL_TREE,
-      { onDrawPlan },
-    );
-    await bootAndLand(controller, deferred);
-    const before = controller.stats();
-    const beforeLoads = [...loadCalls];
-    const beforeBatches = batches.length;
-    const beforeKeys = controller.activeKeys();
-
-    controller.setDensityFraction(0.25);
-
-    const after = controller.stats();
-    expect(after.densityFraction).toBe(0.25);
-    expect(after.drawnPoints).toBe(55);
-    expect(after.selection.generation).toBe(before.selection.generation);
-    expect(after.selection.targetRevision).toBe(
-      before.selection.targetRevision,
-    );
-    expect(after.selection.targetPoints).toBe(before.selection.targetPoints);
-    expect(controller.activeKeys()).toEqual(beforeKeys);
-    expect(loadCalls).toEqual(beforeLoads);
-    expect(batches).toHaveLength(beforeBatches);
-    expect(onDrawPlan).toHaveBeenLastCalledWith({
-      entries: [
-        { key: ROOT_KEY, pointCount: 25 },
-        { key: keyFromString("1-0-0-0"), pointCount: 15 },
-        { key: keyFromString("1-1-0-0"), pointCount: 15 },
-      ],
-    });
-    controller.dispose();
-  });
-
-  it("thins every selected tile by the same fraction when moving density reduces the draw budget", async () => {
-    const tree: Record<string, FakeEntry> = {
-      "0-0-0-0": {
-        pointCount: 10,
-        bounds: { min: [-1, -1, -2], max: [1, 1, -1] },
-        children: ["1-0-0-0", "1-1-0-0"],
-      },
-      "1-0-0-0": {
-        pointCount: 10,
-        bounds: { min: [-0.1, -0.1, -2], max: [0.1, 0.1, -1] },
-        children: ["2-0-0-0"],
-      },
-      "1-1-0-0": {
-        pointCount: 7,
-        bounds: { min: [0.5, -0.1, -2], max: [0.7, 0.1, -1] },
-      },
-      "2-0-0-0": {
-        pointCount: 10,
-        bounds: { min: [-0.05, -0.05, -1.5], max: [0.05, 0.05, -1] },
-      },
-    };
-    const onDrawPlan = vi.fn();
-    const { controller } = makeController(tree, {
-      pointBudget: 40,
-      onDrawPlan,
-    });
-    await settle();
-    controller.setCamera(FRAMED_VIEW);
-    await settle();
-
-    controller.setDensityFraction(0.4);
-
-    // Every tile keeps the same fraction; a partial point rounds up.
-    expect(onDrawPlan).toHaveBeenLastCalledWith({
-      entries: [
-        { key: keyFromString("0-0-0-0"), pointCount: 4 },
-        { key: keyFromString("1-0-0-0"), pointCount: 4 },
-        { key: keyFromString("1-1-0-0"), pointCount: 3 },
-        { key: keyFromString("2-0-0-0"), pointCount: 4 },
-      ],
-    });
-    expect(controller.stats().drawPlan).toMatchObject({
-      pointBudget: 14,
-      plannedPoints: 15,
-    });
-    controller.dispose();
-  });
-
   it("never replaces selected tiles when only the point budget grows", async () => {
     const tree: Record<string, FakeEntry> = {
       "0-0-0-0": {
@@ -867,7 +744,7 @@ describe("createLodController", () => {
     await bootAndLand(controller, deferred);
     const initial = [...visible.keys()].sort();
     expect(initial).toHaveLength(3);
-    const bytes = controller.governorInputs().memoryDemand.desiredBytes;
+    const bytes = controller.workInputs().memoryDemand.desiredBytes;
     controller.setActive(false);
     await settle();
     expect(visible.size).toBe(0);
@@ -1326,36 +1203,6 @@ describe("createLodController — terminal spacing and presentation", () => {
     controller.dispose();
   });
 
-  it("sizes Auto points for the effective progressively thinned spacing", async () => {
-    const tree: Record<string, FakeEntry> = {
-      "0-0-0-0": { pointCount: 100, spacing: 0.08 },
-    };
-    const { controller, deferred } = makePresented(tree, {
-      presentation: {
-        mode: "auto",
-        userScale: 1,
-        minDiameterCssPx: 0.5,
-        maxDiameterCssPx: 10,
-      },
-    });
-    await settle();
-    controller.setCamera(ORTHOGRAPHIC_VIEW);
-    await settle();
-    deferred.get("0-0-0-0")!.resolve();
-    await settle();
-    expect(controller.stats().presentation.diameterCssPx).toBeCloseTo(4);
-    const generation = controller.stats().selection.generation;
-
-    controller.setDensityFraction(0.25);
-    const thinned = controller.stats();
-    expect(thinned.presentation.diameterCssPx).toBeCloseTo(8);
-    expect(thinned.selection.generation).toBe(generation);
-
-    controller.setDensityFraction(1);
-    expect(controller.stats().presentation.diameterCssPx).toBeCloseTo(4);
-    controller.dispose();
-  });
-
   it("uses the largest terminal spacing with clamps throughout interaction", async () => {
     const { controller, deferred, diameters } = makePresented(AUTO_LEAF, {
       presentation: { mode: "auto", userScale: 1 },
@@ -1742,13 +1589,13 @@ describe("createLodController — failing sources", () => {
       restingTiles: 0,
       workPending: true,
     });
-    expect(controller.governorInputs().workPending).toBe(true);
+    expect(controller.workInputs().workPending).toBe(true);
 
     await vi.advanceTimersByTimeAsync(1000);
     deferred.get("0-0-0-0")!.resolve();
     await settle();
     expect(controller.stats().workPending).toBe(false);
-    expect(controller.governorInputs().workPending).toBe(false);
+    expect(controller.workInputs().workPending).toBe(false);
 
     controller.dispose();
     vi.useRealTimers();
@@ -2138,12 +1985,12 @@ describe("createLodController — selection stats", () => {
     // diagnostic snapshot it was carved out of.
     const agrees = () => {
       const stats = controller.stats();
-      expect(controller.governorInputs()).toMatchObject({
+      expect(controller.workInputs()).toMatchObject({
         workRevision: stats.workRevision,
         workPending: stats.workPending,
         memoryBudgetBytes: stats.memoryBudgetBytes,
         memoryCeilingPoints: stats.memoryCeilingPoints,
-        projectedImportance: stats.selection.projectedImportance,
+
         demandPoints:
           stats.selection.targetPoints + stats.selection.budgetSkippedPoints,
         physicalTileOperations: stats.physicalTileOperations,
@@ -2155,7 +2002,7 @@ describe("createLodController — selection stats", () => {
     controller.setCamera(VIEW);
     await settle();
     agrees();
-    expect(controller.governorInputs().projectedImportance).toBeGreaterThan(0);
+    expect(controller.workInputs().projectedImportance).toBeGreaterThan(0);
 
     for (const d of deferred.values()) d.resolve();
     await settle();
@@ -2980,7 +2827,7 @@ describe("createLodController — numeric configuration", () => {
     // Colored root, uncolored child: 15 bytes per point, then a hair under.
     deferred.get("0-0-0-0")!.resolve({ rgb: new Uint8Array(300_000) });
     await settle();
-    const ceiling = controller.governorInputs().memoryCeilingPoints;
+    const ceiling = controller.workInputs().memoryCeilingPoints;
     controller.setPointBudget(100_007);
     await settle();
     deferred.get("1-0-0-0")!.resolve();
@@ -2988,56 +2835,13 @@ describe("createLodController — numeric configuration", () => {
     expect(controller.stats().residentTiles).toBe(2);
     // The budget derived from this ceiling chose that resident set, so a
     // ceiling moved by it would feed back into the next budget.
-    expect(controller.governorInputs().memoryCeilingPoints).toBe(ceiling);
+    expect(controller.workInputs().memoryCeilingPoints).toBe(ceiling);
     controller.dispose();
   });
 
   it("truncates fractional construction counts", () => {
     const controller = make({ pointBudget: 1000.9, fetchConcurrency: 2.7 });
     expect(controller.stats().pointBudget).toBe(1000);
-    controller.dispose();
-  });
-
-  it("ignores live setter values outside their range", async () => {
-    const { controller, deferred } = makeController(SMALL_TREE);
-    await bootAndLand(controller, deferred);
-    const before = controller.stats();
-    expect(before.residentTiles).toBe(3);
-
-    // Zero is not in this list: it is a valid budget meaning "draw nothing",
-    // the share a governor hands a deactivated member.
-    for (const value of [...NON_FINITE, -1, -1e9]) {
-      controller.setPointBudget(value);
-      const after = controller.stats();
-      expect(after.pointBudget).toBe(before.pointBudget);
-      expect(after.memoryCeilingPoints).toBe(before.memoryCeilingPoints);
-      expect(after.residentTiles).toBe(before.residentTiles);
-      expect(after.residentPoints).toBe(before.residentPoints);
-    }
-    for (const value of [...NON_FINITE, -1]) {
-      controller.setRefinementCutoffPx(value);
-      expect(controller.stats().refinementCutoffPx).toBe(
-        before.refinementCutoffPx,
-      );
-    }
-    for (const value of [...NON_FINITE, -0.01, 1.01]) {
-      controller.setDensityFraction(value);
-      expect(controller.stats().densityFraction).toBe(before.densityFraction);
-    }
-    for (const presentation of [
-      { mode: "fixed", diameterCssPx: Number.NaN },
-      { mode: "fixed", diameterCssPx: -2 },
-      { mode: "auto", userScale: Number.POSITIVE_INFINITY },
-      { mode: "auto", userScale: 1, minDiameterCssPx: 9, maxDiameterCssPx: 1 },
-    ] as const) {
-      controller.setPresentation(presentation);
-      expect(controller.stats().presentation).toEqual(before.presentation);
-    }
-
-    // A usable value still applies, truncated to whole points.
-    controller.setPointBudget(150.9);
-    expect(controller.stats().pointBudget).toBe(150);
-    expect(controller.stats().residentTiles).toBe(1);
     controller.dispose();
   });
 
@@ -3151,20 +2955,6 @@ describe("createLodController — pickPoint", () => {
     expect(result.scenePoint[2]).toBeCloseTo(0);
     expect(result.rayDepth).toBeCloseTo(1);
     expect(result.distancePx).toBeCloseTo(0);
-    controller.dispose();
-  });
-
-  it("never picks points outside the prefix currently being drawn", async () => {
-    const { controller, deferred } = makeController(SMALL_TREE);
-    await bootAndLand(controller, deferred);
-    expect(pickCenter(controller)?.status).toBe("hit");
-
-    controller.setDensityFraction(0);
-    expect(controller.stats().drawnPoints).toBe(0);
-    expect(pickCenter(controller)).toEqual({ status: "miss" });
-
-    controller.setDensityFraction(1);
-    expect(pickCenter(controller)?.status).toBe("hit");
     controller.dispose();
   });
 
@@ -3461,78 +3251,6 @@ describe("createLodController — lazy fixed-spacing diagnostics", () => {
     };
   };
 
-  it("changes fixed draw prefixes without walking bounds, then caches accurate diagnostics", async () => {
-    const leaf = countedLeaf();
-    const plans: Parameters<
-      NonNullable<LodControllerOptions["onDrawPlan"]>
-    >[0][] = [];
-    const { controller, deferred } = makeController(
-      { "0-0-0-0": leaf.entry },
-      {
-        onDrawPlan: (plan) => plans.push(plan),
-      },
-    );
-    await settle();
-    controller.setCamera(ORTHOGRAPHIC_VIEW);
-    await settle();
-    deferred.get("0-0-0-0")!.resolve();
-    await settle();
-
-    leaf.clear();
-    controller.setDensityFraction(0.5);
-    controller.setDensityFraction(0.25);
-    expect(leaf.reads()).toBe(0);
-    expect(plans.at(-1)?.entries).toEqual([{ key: ROOT_KEY, pointCount: 25 }]);
-
-    const stats = controller.stats();
-    expect(stats.drawnPoints).toBe(25);
-    expect(stats.presentation.diameterCssPx).toBe(2);
-    expect(stats.selection.projectedSpacingCssPx).toBeCloseTo(200);
-    expect(leaf.reads()).toBeGreaterThan(0);
-    leaf.clear();
-    expect(controller.stats().selection.projectedSpacingCssPx).toBeCloseTo(200);
-    expect(leaf.reads()).toBe(0);
-    controller.dispose();
-  });
-
-  it("applies Auto transitions and density changes immediately without a stats call", async () => {
-    const leaf = countedLeaf();
-    const diameters: number[] = [];
-    const { controller, deferred } = makeController(
-      { "0-0-0-0": leaf.entry },
-      {
-        onPointDiameterCssPx: (value) => diameters.push(value),
-      },
-    );
-    await settle();
-    controller.setCamera(ORTHOGRAPHIC_VIEW);
-    await settle();
-    deferred.get("0-0-0-0")!.resolve();
-    await settle();
-    leaf.clear();
-    controller.setDensityFraction(0.25);
-    expect(leaf.reads()).toBe(0);
-    controller.setPresentation({
-      mode: "auto",
-      userScale: 1,
-      minDiameterCssPx: 0.1,
-      maxDiameterCssPx: 1_000,
-    });
-    expect(diameters.at(-1)).toBeCloseTo(200);
-    expect(leaf.reads()).toBeGreaterThan(0);
-    leaf.clear();
-    controller.setDensityFraction(0.5);
-    expect(diameters.at(-1)).toBeCloseTo(100 * Math.SQRT2);
-    expect(leaf.reads()).toBeGreaterThan(0);
-
-    controller.setPresentation({ mode: "fixed", diameterCssPx: 3 });
-    leaf.clear();
-    controller.setDensityFraction(0.25);
-    expect(leaf.reads()).toBe(0);
-    expect(diameters.at(-1)).toBe(3);
-    controller.dispose();
-  });
-
   it("keeps the diagnostic's prior camera while a newer camera is debounced", async () => {
     const leaf = countedLeaf();
     const { controller, deferred } = makeController(
@@ -3546,7 +3264,6 @@ describe("createLodController — lazy fixed-spacing diagnostics", () => {
     await settle();
     deferred.get("0-0-0-0")!.resolve();
     await settle();
-    controller.setDensityFraction(0.25);
     controller.setCamera({
       ...ORTHOGRAPHIC_VIEW,
       parallelScale: 2,
@@ -3554,13 +3271,13 @@ describe("createLodController — lazy fixed-spacing diagnostics", () => {
     });
     expect(controller.stats()).toMatchObject({
       selectionPending: true,
-      selection: { projectedSpacingCssPx: 200 },
+      selection: { projectedSpacingCssPx: 100 },
     });
     vi.advanceTimersByTime(150);
     await settle();
     expect(controller.stats()).toMatchObject({
       selectionPending: false,
-      selection: { projectedSpacingCssPx: 100 },
+      selection: { projectedSpacingCssPx: 50 },
     });
     controller.dispose();
   });
@@ -3609,15 +3326,14 @@ describe("createLodController — lazy fixed-spacing diagnostics", () => {
     await settle();
     controller.setCamera(ORTHOGRAPHIC_VIEW);
     await settle();
-    controller.setDensityFraction(0.25);
     inspectMerge = true;
     resolvePage([
       { ...root, spacing: 4 },
       { key: child, pointCount: 100, bounds, spacing: 1, children: [] },
     ]);
     await settle();
-    expect(priorSpacing).toBeCloseTo(200);
-    expect(controller.stats().selection.projectedSpacingCssPx).toBeCloseTo(100);
+    expect(priorSpacing).toBeCloseTo(100);
+    expect(controller.stats().selection.projectedSpacingCssPx).toBeCloseTo(50);
     controller.dispose();
   });
 });

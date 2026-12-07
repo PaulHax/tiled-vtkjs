@@ -212,7 +212,7 @@ const endReadTrace = (session: ExampleSession): Promise<ReadTrace> =>
 const openSlowly = async (urlPath: string): Promise<ExampleSession> => {
   const session = await openExample({ cloud: urlPath });
   await withReadLatency(session);
-  await session.setBudgetMode("fixed");
+
   return session;
 };
 

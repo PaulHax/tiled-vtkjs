@@ -41,7 +41,7 @@ export const renderExplorerShell = (preset: ExplorerPreset): void => {
             <span class="heading-line">
               <strong>View governor</strong>
               <span class="info-tip" tabindex="0" title="The view governor adjusts rendering quality across the loaded datasets to keep interaction responsive and refine the view when it settles." aria-label="The view governor adjusts rendering quality across the loaded datasets to keep interaction responsive and refine the view when it settles." data-tooltip="The view governor adjusts rendering quality across the loaded datasets to keep interaction responsive and refine the view when it settles.">i</span>
-              <span id="governor-activity" class="activity-indicator" data-state="loading" role="status" aria-label="Starting">
+              <span id="scene-activity" class="activity-indicator" data-state="loading" role="status" aria-label="Starting">
                 <span class="activity-spinner" aria-hidden="true"></span>
                 <span data-role="activity-label">Starting</span>
               </span>
@@ -50,23 +50,7 @@ export const renderExplorerShell = (preset: ExplorerPreset): void => {
           </span>
         </summary>
         <div class="dataset-body">
-          <div class="field-grid">
-            <div>
-              <label for="moving-target">Moving target <span class="info-tip" tabindex="0" title="Frame-time target while the camera is moving. Lower values favor responsiveness over detail." aria-label="Frame-time target while the camera is moving. Lower values favor responsiveness over detail." data-tooltip="Frame-time target while the camera is moving. Lower values favor responsiveness over detail.">i</span></label>
-              <div class="input-with-unit">
-                <input id="moving-target" type="number" min="1" step="1" value="16" />
-                <span>ms</span>
-              </div>
-            </div>
-            <div>
-              <label for="stationary-target">Settled target <span class="info-tip" tabindex="0" title="Frame-time target after camera motion stops. A larger value allows more detail per frame while the view refines." aria-label="Frame-time target after camera motion stops. A larger value allows more detail per frame while the view refines." data-tooltip="Frame-time target after camera motion stops. A larger value allows more detail per frame while the view refines.">i</span></label>
-              <div class="input-with-unit">
-                <input id="stationary-target" type="number" min="1" step="1" value="33" />
-                <span>ms</span>
-              </div>
-            </div>
-          </div>
-          <p id="target-note" class="field-note" hidden></p>
+
           <details class="governor-diagnostics">
             <summary>Advanced diagnostics</summary>
             <div id="stats" aria-label="Shared streaming diagnostics"></div>

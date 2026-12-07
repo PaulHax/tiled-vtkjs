@@ -8,15 +8,9 @@ import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU
 import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
-import type { CameraView } from "../core/camera";
-import { multiply } from "../core/mat4";
 import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
 import type { RenderLayer } from "../core/renderLayer";
-import {
-  projectionMatrix,
-  viewRotationMatrix,
-  type SceneCamera,
-} from "../core/sceneCamera";
+import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
 import type {
   SceneStreamedMember,
   SceneWorkMember,
@@ -24,7 +18,6 @@ import type {
 } from "../core/streamedMember";
 import {
   createStreamedSceneCoordinator,
-  type AdaptiveQualityTargets,
   type StreamedMemberRegistrationOptions,
   type StreamedWorkRegistration,
 } from "../core/streamedSceneCoordinator";
@@ -84,7 +77,6 @@ export type SceneHost = {
   addLayer(layer: RenderLayer): void;
   removeLayer(layer: RenderLayer): void;
   setCamera(camera: SceneCamera): void;
-  setQualityTargets(targets: AdaptiveQualityTargets): void;
   beginInteraction(): void;
   endInteraction(): void;
   /** Replace this view's device at the next frame without resetting its members. */
@@ -115,21 +107,6 @@ const emptyGpuTelemetry = () => ({
   completedFrames: 0,
   lastCompletionMs: null as number | null,
 });
-
-const movementView = (camera: SceneCamera): CameraView => {
-  const {
-    fy,
-    viewport: [, , width, height],
-  } = camera.projection;
-  return {
-    viewProj: multiply(projectionMatrix(camera), viewRotationMatrix(camera)),
-    position: camera.eye,
-    viewportWidthCssPx: width,
-    viewportHeightCssPx: height,
-    projection: "perspective",
-    fovY: 2 * Math.atan(height / (2 * fy)),
-  };
-};
 
 export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const renderWindow = vtkRenderWindow.newInstance();
@@ -383,10 +360,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       camera = next;
     },
     diagnostics: coordinator.stats,
-    setQualityTargets(targets) {
-      coordinator.setQualityTargets(targets);
-      if (onFrameCadence) scheduleRender();
-    },
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
     requestDeviceReset() {
@@ -428,16 +401,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
       frame += 1;
       const context = { camera, frame };
-      if (
-        !document.hidden &&
-        (options.maxUploadBytesPerInteractionFrame !== undefined ||
-          (onFrameCadence && context.camera !== lastCamera))
-      ) {
-        lastCamera = context.camera;
-        coordinator.noteRenderedCameras(
-          new Map([[renderer, movementView(context.camera)]]),
-        );
-      }
+      if (lastCamera && lastCamera !== camera) coordinator.cameraChanged();
+      lastCamera = camera;
       for (const member of members.values()) member.setCamera(context.camera);
       for (const member of actorMembers.keys())
         member.setSceneCamera(context.camera);
@@ -454,18 +419,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       const sent = performance.now();
       const managedUploadBytes = submissions.stats().lastFrameAdmittedBytes;
       watchSubmission(current, sent);
-      if (onFrameCadence && !document.hidden) {
-        if (intervalMs !== null) {
-          coordinator.recordHostFrame({
-            hostFrameMs: intervalMs,
-            frameStartedAt: start,
-            vtkFrameMs: sent - start,
-            now: timestamp,
-          });
-        }
-        onFrameCadence(timestamp, intervalMs);
-        if (coordinator.needsFrame()) scheduleRender();
-      }
+      if (!document.hidden) onFrameCadence?.(timestamp, intervalMs);
+      if (coordinator.needsFrame()) scheduleRender();
       return {
         frame: context.frame,
         managedUploadBytes,

@@ -9,8 +9,7 @@
  *
  * Headless WebGPU uses SwiftShader, so frame times measure a software rasteriser
  * and mean nothing in absolute terms. Nothing here asserts on wall-clock
- * speed; where a check needs a frame time it states one through
- * `setSyntheticFrameMs`.
+ * speed.
  */
 
 import { resolve } from "node:path";
@@ -35,7 +34,6 @@ import {
 import type { LodControllerStats } from "../../src/points/controller";
 import type { PointPickResult } from "../../src/points/picking";
 import type { RendererAdapterStats } from "../../src/points/rendererAdapter";
-import type { ViewGovernorStats } from "../../src/core/viewGovernor";
 import type {
   TelemetryEnvironment,
   TelemetrySummary,
@@ -162,7 +160,7 @@ export type ServedRange = ByteRange & {
 export type ExampleStats = {
   controller: LodControllerStats | null;
   adapter: RendererAdapterStats | null;
-  governor: ViewGovernorStats | null;
+  motion: { held: boolean; moving: boolean };
   lastFrameMs: number;
   source: string | null;
   /** Points the loaded asset holds in total, per its COPC header. */
@@ -229,12 +227,9 @@ export type ExampleSession = {
   azimuth(degrees: number): Promise<void>;
   dolly(factor: number): Promise<void>;
   setProjection(projection: "perspective" | "orthographic"): Promise<void>;
-  setBudgetMode(mode: "fixed" | "adaptive"): Promise<void>;
   setVisible(visible: boolean): Promise<void>;
   setActive(active: boolean): Promise<void>;
   setDevicePixelRatio(ratio: number): Promise<void>;
-  setDensityFraction(fraction: number): Promise<void>;
-  setSyntheticFrameMs(ms: number | null): Promise<void>;
   startTelemetry(): Promise<void>;
   stopTelemetry(): Promise<void>;
   clearTelemetry(): Promise<void>;
@@ -569,14 +564,6 @@ export const openExample = async (
           ),
         projection,
       ),
-    setBudgetMode: (mode) =>
-      page.evaluate(
-        (value) =>
-          (window as never as ExampleWindow).pointCloudExample.setBudgetMode(
-            value,
-          ),
-        mode,
-      ),
     setVisible: (visible) =>
       page.evaluate(
         (value) =>
@@ -598,22 +585,6 @@ export const openExample = async (
             window as never as ExampleWindow
           ).pointCloudExample.setDevicePixelRatio(value),
         ratio,
-      ),
-    setDensityFraction: (fraction) =>
-      page.evaluate(
-        (value) =>
-          (
-            window as never as ExampleWindow
-          ).pointCloudExample.setDensityFraction(value),
-        fraction,
-      ),
-    setSyntheticFrameMs: (ms) =>
-      page.evaluate(
-        (value) =>
-          (
-            window as never as ExampleWindow
-          ).pointCloudExample.setSyntheticFrameMs(value),
-        ms,
       ),
     startTelemetry: () =>
       page.evaluate(() =>
@@ -683,8 +654,7 @@ export const openExample = async (
           cloud.physicalTileOperations === 0 &&
           cloud.physicalHierarchyOperations === 0 &&
           cloud.queuedTiles === 0 &&
-          cloud.queuedPages === 0 &&
-          (last.governor === null || !last.governor.needsFrame);
+          cloud.queuedPages === 0;
         // The controller reports its trailing selection timer directly, so
         // convergence does not need to be inferred from a wall-clock pause.
         if (drained) return last;
@@ -795,12 +765,9 @@ export type ExampleWindow = {
       dolly(factor: number): void;
     };
     setProjection(projection: "perspective" | "orthographic"): void;
-    setBudgetMode(mode: "fixed" | "adaptive"): void;
     setVisible(visible: boolean): void;
     setActive(active: boolean): void;
     setDevicePixelRatio(ratio: number): void;
-    setDensityFraction(fraction: number): void;
-    setSyntheticFrameMs(ms: number | null): void;
     telemetry: {
       start(): void;
       stop(): void;

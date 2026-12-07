@@ -577,7 +577,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   ) => ({
     ...host.addActorMember(member, {
       id,
-      qualityManaged: true,
+
       active: !map || mappedMode === !!region,
     }),
     setConfig(config: object) {
@@ -642,14 +642,12 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     viewHost,
     element<HTMLElement>("#frame-rate"),
   );
-  const governorActivity = element<HTMLElement>("#governor-activity");
+  const sceneActivity = element<HTMLElement>("#scene-activity");
   const datasetList = element<HTMLElement>("#dataset-list");
   const message = element<HTMLOutputElement>("#message");
   const stats = element<HTMLElement>("#stats");
   const resetView = element<HTMLButtonElement>("#reset-view");
-  const targetNote = element<HTMLElement>("#target-note");
-  const movingTarget = element<HTMLInputElement>("#moving-target");
-  const stationaryTarget = element<HTMLInputElement>("#stationary-target");
+
   const dialog = element<HTMLDialogElement>("#add-dataset-dialog");
   const addForm = element<HTMLFormElement>("#add-dataset-form");
   const datasetType = element<HTMLSelectElement>("#dataset-type");
@@ -671,16 +669,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   let sceneError: string | null = null;
   let pendingTilesFrame: Dataset | null = null;
   let replacing: Dataset | null = null;
-
-  const syncTargets = (): void => {
-    host.setQualityTargets({
-      interactionTargetMs: Math.max(1, Number(movingTarget.value)),
-      stationaryTargetMs: Math.max(1, Number(stationaryTarget.value)),
-    });
-  };
-  movingTarget.addEventListener("change", syncTargets);
-  stationaryTarget.addEventListener("change", syncTargets);
-  syncTargets();
 
   const syncUrl = (): void => {
     const url = new URL(window.location.href);
@@ -776,10 +764,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         </div>
         <div class="field-grid">
           <div>
-            <label>Point budget ${infoTip("Adaptive lets the view governor vary this dataset's point count to meet the frame-time target. Fixed always requests the entered budget.")}</label>
-            <select data-role="budget-mode"><option value="adaptive">Adaptive</option><option value="fixed">Fixed</option></select>
-          </div>
-          <div>
             <label>Point size ${infoTip("Auto derives a screen-space point diameter from projected density. Fixed uses one CSS-pixel diameter at every zoom level.")}</label>
             <select data-role="size-mode"><option value="auto">Auto</option><option value="fixed">Fixed</option></select>
           </div>
@@ -791,13 +775,9 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
             <output data-role="size-value">0.50×</output>
           </div>
         </div>
-        <div data-role="fixed-controls" hidden>
-          <label>Fixed budget (points) ${infoTip("Maximum number of points selected when Point budget is Fixed.")}</label>
+        <div>
+          <label>Point budget ${infoTip("Maximum number of points selected for this dataset.")}</label>
           <input data-role="fixed-budget" type="number" min="1000" step="100000" value="2000000" />
-        </div>
-        <div data-role="adaptive-controls">
-          <label>Maximum budget ${infoTip("Optional ceiling for adaptive point selection. Leave blank to let the shared memory limit be the ceiling.")} <span class="optional">blank = memory only</span></label>
-          <input data-role="max-points" type="number" min="200000" step="100000" placeholder="none" />
         </div>
       `;
       built.body.append(built.stats);
@@ -806,15 +786,14 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       const query = <T extends Element>(role: string): T =>
         built.body.querySelector<T>(`[data-role="${role}"]`)!;
       const visible = query<HTMLInputElement>("visible");
-      const budgetMode = query<HTMLSelectElement>("budget-mode");
+
       const sizeMode = query<HTMLSelectElement>("size-mode");
       const size = query<HTMLInputElement>("size");
       const sizeLabel = query<HTMLElement>("size-label");
       const sizeValue = query<HTMLOutputElement>("size-value");
-      const fixedControls = query<HTMLElement>("fixed-controls");
-      const adaptiveControls = query<HTMLElement>("adaptive-controls");
+
       const fixedBudget = query<HTMLInputElement>("fixed-budget");
-      const maxPoints = query<HTMLInputElement>("max-points");
+
       let autoSize = 0.5;
       let fixedSize = 2;
       let config: PointCloudMemberConfig = {
@@ -823,7 +802,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
           : { refinementCutoffPx: benchmarkSse }),
         source,
         presentation: pointPresentation("auto", 0.5),
-        adaptive: true,
       };
       const member = createPointCloudMember(host.memberContext(), config);
       const placement = map ? hostedPointPlacement(input.source) : undefined;
@@ -868,18 +846,9 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
             visible.checked = next;
             fire(visible, "change");
           },
-          setBudgetMode: (mode) => {
-            budgetMode.value = mode;
-            fire(budgetMode, "change");
-          },
           setFixedPointBudget: (points) => {
             fixedBudget.value = String(Math.max(1_000, Math.floor(points)));
             fire(fixedBudget, "change");
-          },
-          setMaximumPoints: (points) => {
-            maxPoints.value =
-              points === null ? "" : String(Math.max(1, Math.floor(points)));
-            fire(maxPoints, "change");
           },
           setPointSize: (mode, value) => {
             sizeMode.value = mode;
@@ -899,19 +868,13 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       syncUrl();
 
       const updateConfig = (): void => {
-        const adaptive = budgetMode.value === "adaptive";
         const pointMode = sizeMode.value as "auto" | "fixed";
         const pointValue = Number(size.value);
         config = {
           ...config,
-          adaptive,
           presentation: pointPresentation(pointMode, pointValue),
           pointBudget: Math.max(1_000, Number(fixedBudget.value)),
-          adaptiveOptions: maxPoints.value
-            ? { maxBudget: Math.max(1, Number(maxPoints.value)) }
-            : {},
         };
-        registration.setQualityPolicy(adaptive);
         registration.setConfig(config);
       };
       const syncSize = (): void => {
@@ -934,12 +897,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       query<HTMLButtonElement>("frame").addEventListener("click", () =>
         frameDataset(dataset),
       );
-      budgetMode.addEventListener("change", () => {
-        const adaptive = budgetMode.value === "adaptive";
-        fixedControls.hidden = adaptive;
-        adaptiveControls.hidden = !adaptive;
-        updateConfig();
-      });
       sizeMode.addEventListener("change", () => {
         size.value = String(sizeMode.value === "auto" ? autoSize : fixedSize);
         syncSize();
@@ -950,7 +907,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         syncSize();
       });
       fixedBudget.addEventListener("change", updateConfig);
-      maxPoints.addEventListener("change", updateConfig);
+
       query<HTMLButtonElement>("remove").addEventListener("click", () =>
         removeDataset(dataset),
       );
@@ -1201,7 +1158,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
                   }
                 : activities.some(
                       (activity) => activity.state === "processing",
-                    ) || coordinator.governor.activity.workPending
+                    ) || coordinator.workPending
                   ? {
                       state: "processing",
                       label: "Processing data",
@@ -1214,7 +1171,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
                       detail:
                         "All loaded datasets are up to date for the current view",
                     };
-    setActivity(governorActivity, overall);
+    setActivity(sceneActivity, overall);
     renderDiagnostics(
       stats,
       {
@@ -1230,19 +1187,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         datasets.map((dataset) => [dataset.id, dataset.statsElement]),
       ),
     );
-    frameRate.setTargetFrameMs(coordinator.governor.targetFrameTimeMs);
-    // A target below what the display can present is one the governor can
-    // never be shown to have met, so it steers to a reachable one instead.
-    // Say which, rather than leaving the box reading 16 while the view aims
-    // at something else.
-    const quantum = coordinator.governor.displayQuantumMs;
-    const steering = coordinator.governor.targetFrameTimeMs;
-    const asked = coordinator.governor.configuredFrameTimeMs;
-    const raised = quantum !== null && steering > asked;
-    targetNote.hidden = !raised;
-    targetNote.textContent = raised
-      ? `Steering to ${steering.toFixed(0)} ms while ${coordinator.governor.regime === "interaction" ? "moving" : "settled"}: one display refresh takes about ${quantum.toFixed(1)} ms.`
-      : "";
     message.hidden =
       sceneError === null && (loading > 0 || datasets.length > 0);
     message.textContent =
@@ -1525,19 +1469,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
           })),
         loading: () => loading,
         error: () => sceneError,
-        qualityTargets: () => ({
-          interactionTargetMs: Number(movingTarget.value),
-          stationaryTargetMs: Number(stationaryTarget.value),
-        }),
-        setQualityTargets: (targets) => {
-          if (targets.interactionTargetMs !== undefined) {
-            movingTarget.value = String(targets.interactionTargetMs);
-          }
-          if (targets.stationaryTargetMs !== undefined) {
-            stationaryTarget.value = String(targets.stationaryTargetMs);
-          }
-          syncTargets();
-        },
         resetCamera: () => {
           if (datasets.length === 1) frameDataset(datasets[0]!);
           else viewHost.frameVisible();
