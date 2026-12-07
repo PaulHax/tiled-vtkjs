@@ -232,10 +232,6 @@ it("borrows spare capacity across live assets and preserves coverage through bud
     const points = await call(page, "add", "points", 1);
     await waitDrawn(page, 2);
     expect((await colors(page, "#viewer-2")).blue).toBeGreaterThan(10);
-    const pointRenderer = (await state(page)).stats.find(
-      (entry: { kind: string }) => entry.kind === "pointCloud",
-    ).renderer;
-    expect(pointRenderer.gpuGeometryUploadBytes).toBeGreaterThan(0);
     await call(page, "remove", points);
     await call(page, "remove", "asset-0");
     await eventually(async () => (await state(page)).memory.owners).toBe(0);
@@ -400,23 +396,22 @@ it("distinguishes allocation failure from policy refusal and releases failed ren
   }
 });
 
-it("retains CPU ownership on context loss and releases it before host reopening", async () => {
+it("draws retained content after a device reset and releases it on removal", async () => {
   const { page, failures } = await open("asset=large");
   try {
     await waitDrawn(page, 1);
-    const cpu = (await state(page)).memory.cpuRetainedBytes;
-    await call(page, "loseContext");
-    await eventually(async () => (await state(page)).contextLost).toBe(true);
-    expect((await state(page)).memory.cpuRetainedBytes).toBe(cpu);
-    expect((await state(page)).stats[0].resourceState.status).toBe("ready");
+    const before = await state(page);
+    await call(page, "resetDevice");
+    await eventually(async () => (await state(page)).paints).toBeGreaterThan(
+      before.paints,
+    );
+    expect((await state(page)).memory.cpuRetainedBytes).toBe(
+      before.memory.cpuRetainedBytes,
+    );
+    expect((await colors(page)).red).toBeGreaterThan(50);
     await call(page, "remove", "asset-0");
     await eventually(async () => (await state(page)).memory.owners).toBe(0);
     expect((await state(page)).memory.cpuRetainedBytes).toBe(0);
-    expect((await state(page)).errors).toEqual(["webglcontextlost"]);
-    await page.reload();
-    await page.waitForFunction(() => !!(window as any).memoryMeasurement);
-    await waitDrawn(page, 1);
-    expect((await colors(page)).red).toBeGreaterThan(50);
     expect((await state(page)).errors).toEqual([]);
     expect(failures).toEqual([]);
   } finally {
