@@ -14,7 +14,14 @@ export type TileCacheOptions = {
 };
 
 export type TileCache = {
-  add(id: string, bytes: number, depth: number, frame: number): void;
+  add(
+    id: string,
+    bytes: number,
+    depth: number,
+    frame: number,
+    onEvict?: () => void,
+  ): void;
+  clear(): void;
   has(id: string): boolean;
   remove(id: string): boolean;
   markUsed(id: string, frame: number): void;
@@ -31,8 +38,9 @@ export type TileCache = {
 
 type Entry = {
   readonly id: string;
-  readonly bytes: number;
+  bytes: number;
   readonly depth: number;
+  readonly onEvict?: () => void;
   usedFrame: number;
 };
 
@@ -55,14 +63,22 @@ export const createTileCache = (options: TileCacheOptions): TileCache => {
   };
 
   const cache: TileCache = {
-    add(id, size, depth, frame) {
+    add(id, size, depth, frame, onEvict) {
       const existing = entries.get(id);
       if (existing) {
         existing.usedFrame = frame;
+        bytes += size - existing.bytes;
+        existing.bytes = size;
         return;
       }
-      entries.set(id, { id, bytes: size, depth, usedFrame: frame });
+      entries.set(id, { id, bytes: size, depth, usedFrame: frame, onEvict });
       bytes += size;
+    },
+    clear() {
+      for (const entry of entries.values()) {
+        drop(entry);
+        entry.onEvict?.();
+      }
     },
     has: (id) => entries.has(id),
     remove(id) {
@@ -87,6 +103,7 @@ export const createTileCache = (options: TileCacheOptions): TileCache => {
         const entry = candidates[i]!;
         drop(entry);
         evicted += 1;
+        entry.onEvict?.();
         options.onEvict?.(entry.id);
       }
       candidates.length = 0;
