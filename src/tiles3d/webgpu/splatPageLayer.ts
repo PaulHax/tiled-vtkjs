@@ -81,8 +81,7 @@ export const createSplatPageLayer = (options: Options) => {
   const failed = new WeakSet<SplatTilePages>();
   let availableRevision = 0;
   let storage:
-    | ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance>
-    | undefined;
+    ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance> | undefined;
   let sorter: GaussianDepthSorter | undefined;
   let wanted: ReadonlySet<SplatTilePages> = new Set();
   let requested: readonly SplatTilePages[] = [];
@@ -237,6 +236,11 @@ export const createSplatPageLayer = (options: Options) => {
       requested = show;
     },
     ready: (tile: SplatTilePages) => resident.get(tile)?.uploaded === true,
+    retain(tile: SplatTilePages) {
+      const entry = resident.get(tile);
+      if (entry?.uploaded)
+        resources.cache.markUsed(entry.cacheKey, resources.frame);
+    },
     drawnTiles: () => drawn,
     applyColors(tile: SplatTilePages, updates: readonly SplatColorUpdate[]) {
       for (const { page, colors } of updates) {
@@ -374,6 +378,7 @@ export const createSplatPageLayer = (options: Options) => {
       show: readonly SplatTilePages[],
     ): void;
     ready(tile: SplatTilePages): boolean;
+    retain(tile: SplatTilePages): void;
     drawnTiles(): readonly SplatTilePages[];
     pick(camera: SceneCamera, x: number, y: number): MemberPickResult | null;
     applyColors(
