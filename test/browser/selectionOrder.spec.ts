@@ -39,7 +39,7 @@ afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-const requestsFor = async (mode: "sibling" | "first") => {
+const observe = async (mode: "sibling" | "first" | "implicit" | "gaussian") => {
   const browser = await browserFor(
     process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
       ? "headless-gpu"
@@ -51,20 +51,50 @@ const requestsFor = async (mode: "sibling" | "first") => {
     url.searchParams.set("test", mode);
     await page.goto(url.href);
     const output = page.locator("output[data-ready=true]");
-    await output.waitFor({ state: "attached" });
-    const result = JSON.parse((await output.textContent())!);
-    expect(result.failures).toEqual([]);
-    return result.requests;
+    await output.waitFor({ state: "attached" }).catch(async (cause) => {
+      const fixture = await page
+        .locator("output")
+        .evaluate((element) => ({ ...element.dataset }));
+      throw new Error(JSON.stringify(fixture), { cause });
+    });
+    return JSON.parse((await output.textContent())!);
   } finally {
     await page.close();
   }
 };
 
 it("requests the offscreen replacement sibling before deeper visible detail", async () => {
-  const requests = await requestsFor("sibling");
+  const { requests, failures } = await observe("sibling");
+  expect(failures).toEqual([]);
   expect(requests).toEqual(["sibling.gltf", "detail.gltf"]);
 });
 
 it("requests only the coarse terrain cut on the first frame under a one-patch limit", async () => {
-  expect(await requestsFor("first")).toEqual(["0/0/0"]);
+  const { requests, failures } = await observe("first");
+  expect(failures).toEqual([]);
+  expect(requests).toEqual(["0/0/0"]);
+});
+
+it("renders the healthy implicit branch after the adjacent subtree fails", async () => {
+  const result = await observe("implicit");
+  expect(result).toMatchObject({
+    drawn: ["root/0/0/0/1"],
+    errors: [expect.stringMatching(/subtree.*404/i)],
+  });
+});
+
+it("delivers implicit subtree parsing to the decoder worker", async () => {
+  const { workerRequests } = await observe("implicit");
+  expect(workerRequests).toEqual(["0/0/0.subtree", "4/1/0.subtree"]);
+});
+
+it("reports physical Gaussian page saturation and retains the painted member", async () => {
+  const { before, saturated, errors, drawn } = await observe("gaussian");
+  expect(before[0]).toBeGreaterThan(120);
+  expect(before[1]).toBeLessThan(30);
+  expect(saturated).toEqual(before);
+  expect(drawn).toBe(0);
+  expect(errors.join("\n")).toMatch(
+    /splat page capacity 1 cannot hold 2 pages/i,
+  );
 });

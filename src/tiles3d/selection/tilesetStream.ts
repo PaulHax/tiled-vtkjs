@@ -28,7 +28,7 @@ import {
   type SplatTilePages,
 } from "../splatPageData";
 import type { MeshTilePages } from "../meshPageData";
-import { parseSubtree, type ParsedSubtree } from "../subtree";
+import type { ParsedSubtree } from "../subtree";
 import {
   type GeometricErrorScale,
   type TilesetContentFetch,
@@ -309,18 +309,36 @@ export const createTilesetStream = (
           return {
             next: {
               lane: "decode",
-              run() {
-                return {
-                  value: {
-                    id: request.id,
-                    parsed: parseSubtree(
-                      buffer,
-                      descriptor.subtreeLevels,
-                      descriptor.metadataSchema,
-                    ),
-                    bytes: buffer.byteLength,
+              canStart: () => options.workers.hasCapacity?.() ?? true,
+              async run(signal) {
+                const bytes = buffer.byteLength;
+                const placement = Array.from(
+                  options.tilesetToScene,
+                ) as DecodeTileRequest["tilesetToScene"];
+                const job = options.workers.decode({
+                  content: buffer,
+                  contentUrl: request.url,
+                  revision: options.revision,
+                  accumulatedTransform: placement,
+                  tilesetToScene: placement,
+                  textureCapabilities: {
+                    capabilityKey: "webgpu-rgba",
+                    compressedFormats: [],
                   },
-                };
+                  prepareSubtree: {
+                    levels: descriptor.subtreeLevels,
+                    schema: descriptor.metadataSchema,
+                  },
+                });
+                signal.addEventListener("abort", job.cancel, { once: true });
+                try {
+                  const { subtree } = await job.promise;
+                  if (!subtree)
+                    throw new Error("The worker did not prepare the subtree");
+                  return { value: { id: request.id, parsed: subtree, bytes } };
+                } finally {
+                  signal.removeEventListener("abort", job.cancel);
+                }
               },
             },
           };

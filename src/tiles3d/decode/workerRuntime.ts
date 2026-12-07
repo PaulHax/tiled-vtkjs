@@ -1,3 +1,4 @@
+import { parseSubtree } from "../subtree";
 import { TileAttemptsExhausted } from "../../core/retryPolicy";
 import {
   meshTexturePreparationBytes,
@@ -127,43 +128,61 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           });
         }
       : undefined;
-    const { prepareTileset, relightSplatPages: relight } = message.request;
-    const run: Promise<DecodedTileContent> = prepareTileset
-      ? Promise.resolve().then(() => {
-          const source = parseTileset(
-            prepareTileset.document === undefined
-              ? JSON.parse(new TextDecoder().decode(message.request.content))
-              : prepareTileset.document,
-            prepareTileset.endpoint,
-          );
-          return {
-            primitives: [],
-            origin: [0, 0, 0],
-            byteEstimate: { geometry: 0, textures: 0 },
-            tileset: {
-              tree: JSON.stringify(source.root),
-              placed: source.root.implicitTiling
-                ? undefined
-                : placeTileset(
-                    source.root,
-                    source.tileById.size,
-                    message.request.tilesetToScene,
-                    prepareTileset.geometricErrorScale,
-                  ),
-            },
-          };
-        })
-      : relight
+    const {
+      prepareSubtree,
+      prepareTileset,
+      relightSplatPages: relight,
+    } = message.request;
+    const run: Promise<DecodedTileContent> = prepareSubtree
+      ? Promise.resolve().then(() => ({
+          primitives: [],
+          origin: [0, 0, 0],
+          byteEstimate: { geometry: 0, textures: 0 },
+          subtree: parseSubtree(
+            message.request.content,
+            prepareSubtree.levels,
+            prepareSubtree.schema,
+          ),
+        }))
+      : prepareTileset
         ? Promise.resolve().then(() => {
-            const splatColors = relightSplatPages(relight.sources, relight.eye);
+            const source = parseTileset(
+              prepareTileset.document === undefined
+                ? JSON.parse(new TextDecoder().decode(message.request.content))
+                : prepareTileset.document,
+              prepareTileset.endpoint,
+            );
             return {
               primitives: [],
               origin: [0, 0, 0],
               byteEstimate: { geometry: 0, textures: 0 },
-              splatColors,
+              tileset: {
+                tree: JSON.stringify(source.root),
+                placed: source.root.implicitTiling
+                  ? undefined
+                  : placeTileset(
+                      source.root,
+                      source.tileById.size,
+                      message.request.tilesetToScene,
+                      prepareTileset.geometricErrorScale,
+                    ),
+              },
             };
           })
-        : decodeTileContent(message.request, { reserveMemory });
+        : relight
+          ? Promise.resolve().then(() => {
+              const splatColors = relightSplatPages(
+                relight.sources,
+                relight.eye,
+              );
+              return {
+                primitives: [],
+                origin: [0, 0, 0],
+                byteEstimate: { geometry: 0, textures: 0 },
+                splatColors,
+              };
+            })
+          : decodeTileContent(message.request, { reserveMemory });
     void run
       .then(async (result) => {
         const prepare = message.request.prepareSplatPages;

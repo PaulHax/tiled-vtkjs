@@ -311,7 +311,10 @@ describe("surface selection", () => {
       imagery: () => [],
       contentState: () => "ready",
     });
-    cut.update(camera, 1);
+    let frameNumber = 0;
+    do {
+      cut.update(camera, ++frameNumber);
+    } while (cut.descriptionPending());
     const list = cut.engine.displayed;
     return {
       drawn: Array.from({ length: list.size }, (_, i) =>

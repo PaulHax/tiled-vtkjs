@@ -11,7 +11,7 @@ import {
 export type SubtreeAvailability = {
   readonly length: number;
   readonly availableCount: number;
-  isAvailable(index: number): boolean;
+  readonly bits: boolean | Uint8Array<ArrayBuffer>;
 };
 
 export type ParsedSubtree = {
@@ -67,20 +67,16 @@ const boxFrom = (values: readonly number[], path: string): TilesetBox => {
 
 type BufferView = { readonly offset: number; readonly length: number };
 
-const immutableAvailability = (
-  length: number,
-  availableCount: number,
-  available: (index: number) => boolean,
-): SubtreeAvailability =>
-  Object.freeze({
-    length,
-    availableCount,
-    isAvailable(index: number): boolean {
-      return Number.isSafeInteger(index) && index >= 0 && index < length
-        ? available(index)
-        : false;
-    },
-  });
+export const subtreeAvailable = (
+  { length, bits }: SubtreeAvailability,
+  index: number,
+): boolean => {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= length)
+    return false;
+  return typeof bits === "boolean"
+    ? bits
+    : ((bits[index >> 3]! >> (index & 7)) & 1) === 1;
+};
 
 const availabilityAt = (
   rawValue: unknown,
@@ -109,7 +105,11 @@ const availabilityAt = (
         `expected ${count}`,
       );
     }
-    return immutableAvailability(expectedBits, count, () => raw.constant === 1);
+    return {
+      length: expectedBits,
+      availableCount: count,
+      bits: raw.constant === 1,
+    };
   }
 
   const viewIndex = integerAtLeast(raw.bitstream, 0, `${path}.bitstream`);
@@ -150,7 +150,7 @@ const availabilityAt = (
       );
     }
   }
-  return immutableAvailability(expectedBits, count, bit);
+  return { length: expectedBits, availableCount: count, bits: bytes.slice() };
 };
 
 const parseMetadataBounds = (
@@ -274,7 +274,7 @@ const parseMetadataBounds = (
   });
   let row = 0;
   for (let tileIndex = 0; tileIndex < availability.length; tileIndex += 1) {
-    if (!availability.isAvailable(tileIndex)) continue;
+    if (!subtreeAvailable(availability, tileIndex)) continue;
     const boxValues = Array.from({ length: 12 }, () => 0);
     for (let component = 0; component < 12; component += 1) {
       const offset = (row * 12 + component) * bytesPerComponent;
@@ -455,7 +455,7 @@ export const parseSubtree = (
     views,
     binary,
   );
-  if (!tileAvailability.isAvailable(0)) {
+  if (!subtreeAvailable(tileAvailability, 0)) {
     throw new TilesetValidationError(
       "subtree.tileAvailability",
       "the subtree root tile must be available",
@@ -480,8 +480,8 @@ export const parseSubtree = (
   );
   for (let index = 0; index < tileCount; index += 1) {
     if (
-      contentAvailability.isAvailable(index) &&
-      !tileAvailability.isAvailable(index)
+      subtreeAvailable(contentAvailability, index) &&
+      !subtreeAvailable(tileAvailability, index)
     ) {
       throw new TilesetValidationError(
         "subtree.contentAvailability[0]",

@@ -2,6 +2,7 @@ import { IDENTITY } from "../../core/mat4";
 import type { TileContentRequest } from "../tilesetSource";
 import {
   quadtreeMortonIndex,
+  subtreeAvailable,
   subtreeTileIndex,
   type ParsedSubtree,
 } from "../subtree";
@@ -138,7 +139,8 @@ export const implicitHierarchy = (
               childLocalX,
               childLocalY,
             );
-            if (!parsed.tileAvailability.isAvailable(childIndex)) continue;
+            if (!subtreeAvailable(parsed.tileAvailability, childIndex))
+              continue;
             children.push(
               buildTile(
                 localLevel + 1,
@@ -157,14 +159,14 @@ export const implicitHierarchy = (
               childLocalX,
               childLocalY,
             );
-            if (!parsed.childSubtreeAvailability.isAvailable(childIndex))
+            if (!subtreeAvailable(parsed.childSubtreeAvailability, childIndex))
               continue;
             const nextAddress = childAddress(address, quadrant);
             children.push(buildSubtree(nextAddress, bounds));
           }
         }
       }
-      const content = parsed.contentAvailability.isAvailable(tileIndex)
+      const content = subtreeAvailable(parsed.contentAvailability, tileIndex)
         ? implicitContent(descriptor, address)
         : undefined;
       const id = implicitTileId(address);
