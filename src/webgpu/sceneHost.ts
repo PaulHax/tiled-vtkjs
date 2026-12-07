@@ -9,7 +9,11 @@ import type { WebGPUFrameTimes } from "@kitware/vtk.js/Rendering/WebGPU/FrameTim
 import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
-import { deviceBudgets, type DeviceBudgets } from "../core/deviceBudgets";
+import {
+  deviceBudgets,
+  framebufferPixelRatio,
+  type DeviceBudgets,
+} from "../core/deviceBudgets";
 import type { RenderLayer } from "../core/renderLayer";
 import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
 import type { SceneStreamedMember } from "../core/streamedMember";
@@ -221,6 +225,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     Math.min(
       camera?.devicePixelRatio ?? window.devicePixelRatio ?? 1,
       profile?.maxPixelRatio ?? Infinity,
+      framebufferPixelRatio(width * height),
     );
 
   const watchSubmission = (current: GPUDevice, submittedAt: number) => {
@@ -306,7 +311,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         {
           logicalProcessors: environment.hardwareConcurrency,
           memoryGiB: environment.deviceMemory,
-          canvasPixels: width * height,
         },
       );
       setBudgets({

@@ -6,7 +6,7 @@ export type DeviceProfileInput = {
 export type DeviceEnvironment = {
   readonly logicalProcessors?: number;
   readonly memoryGiB?: number;
-  readonly canvasPixels: number;
+  readonly canvasPixels?: number;
 };
 
 export type DeviceBudgets = {
@@ -45,6 +45,11 @@ const profiles: readonly DeviceBudgets[] = [
   },
 ];
 
+export const framebufferPixelRatio = (canvasPixels: number): number => {
+  const pixelLimit = 8_294_400;
+  return Math.max(1, Math.sqrt(pixelLimit / Math.max(1, canvasPixels)));
+};
+
 export const deviceBudgets = (
   adapter: DeviceProfileInput,
   environment: DeviceEnvironment,
@@ -61,12 +66,9 @@ export const deviceBudgets = (
           (memory === undefined || memory >= 8)
         ? profiles[3]!
         : profiles[2]!;
-  const pixelLimit = 8_294_400;
   const maxPixelRatio = Math.min(
     profile.maxPixelRatio,
-    environment.canvasPixels > pixelLimit
-      ? 1
-      : Math.sqrt(pixelLimit / Math.max(1, environment.canvasPixels)),
+    framebufferPixelRatio(environment.canvasPixels ?? 0),
   );
   return { ...profile, maxPixelRatio };
 };
