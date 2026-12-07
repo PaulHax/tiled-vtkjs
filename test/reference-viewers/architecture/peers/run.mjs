@@ -1,0 +1,805 @@
+// Runs one batch of the peer benchmark on the real GPU.
+//
+// node run.mjs --scene terrain|splats --viewers native,maplibre,cesium,three
+//   --mode route|refs|input --out DIR [--repeat N] [--net warm|cold]
+//   [--native-dist DIR | --native-url URL] [--native-query "a=1&b=2"] [--capture 0|1] [--label TEXT]
+//
+// route: drives each viewer's camera from the shared track every animation
+//   frame, records rAF and paint times, long tasks, requests and (capture=1)
+//   a compositor screencast. refs: settled screenshots at the track's
+//   reference poses. input: real wheel and drag events, camera pose per frame.
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { chromium } from "playwright";
+import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
+import { createBenchServer, listen } from "./server.mjs";
+import { makeTrack, makeRecordedTrack } from "./track.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const EVIDENCE = resolve(
+  process.env.TILED_VTKJS_PEER_DATA ?? join(here, "data"),
+);
+
+const { values: args } = parseArgs({
+  options: {
+    scene: { type: "string" },
+    viewers: { type: "string" },
+    mode: { type: "string", default: "route" },
+    out: { type: "string" },
+    repeat: { type: "string", default: "1" },
+    net: { type: "string", default: "warm" },
+    "native-dist": {
+      type: "string",
+      default: join(EVIDENCE, "builds/native-15bcc0b"),
+    },
+    "native-url": { type: "string" },
+    "native-query": { type: "string", default: "" },
+    capture: { type: "string", default: "1" },
+    label: { type: "string", default: "" },
+    width: { type: "string", default: "1280" },
+    height: { type: "string", default: "720" },
+  },
+});
+const recordedPath = join(EVIDENCE, "tracks", args.scene + ".json");
+const track =
+  args.scene === "city"
+    ? args.mode === "record"
+      ? null
+      : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
+    : makeTrack(args.scene);
+const out = resolve(args.out);
+mkdirSync(out, { recursive: true });
+const capture = args.capture === "1";
+const NET = {
+  warm: { latency: 20, mbps: 0 },
+  cold: { latency: 100, mbps: 40 },
+}[args.net];
+
+const tls = {
+  key: readFileSync(process.env.TILED_VTKJS_BENCH_TLS_KEY),
+  cert: readFileSync(process.env.TILED_VTKJS_BENCH_TLS_CERT),
+};
+const bench = createBenchServer({
+  cacheDir: join(EVIDENCE, "cache"),
+  roots: [],
+  latencyMs: NET.latency,
+});
+bench.net.mbps = NET.mbps;
+const peerModules = resolve(here, "../../node_modules");
+const nativeServer = await listen(
+  bench.handler([["/", resolve(args["native-dist"])]]),
+  0,
+  tls,
+);
+const peerServer = await listen(
+  bench.handler([
+    ["/cesium/", join(peerModules, "cesium/Build/Cesium")],
+    ["/maplibre/", join(peerModules, "maplibre-gl/dist")],
+    ["/", join(EVIDENCE, "builds/peers")],
+  ]),
+  0,
+  tls,
+);
+const nativeOrigin = args["native-url"]
+  ? new URL(args["native-url"]).origin
+  : `https://127.0.0.1:${nativeServer.address().port}`;
+const peerOrigin = `https://127.0.0.1:${peerServer.address().port}`;
+const serverLog = (clear = true) => bench.requests(clear);
+
+const trackSource = readFileSync(join(here, "track.mjs"), "utf8").replace(
+  /^export /gm,
+  "",
+);
+const COPC = "https://s3.amazonaws.com/hobu-lidar/autzen-classified.copc.laz";
+const nativeQuery = {
+  terrain: { native: `?url=${encodeURIComponent(COPC)}` },
+  city: {
+    native: "?basemap=jastrzebia-gora",
+    "native-gpusort": "?basemap=jastrzebia-gora&depthSort=gpu",
+    "native-nobasemap": "?basemap=jastrzebia-gora",
+  },
+  splats: {
+    native: "?basemap=jastrzebia-gora",
+    "native-gpusort": "?basemap=jastrzebia-gora&depthSort=gpu",
+    "native-nobasemap": "?basemap=jastrzebia-gora",
+  },
+}[args.scene];
+
+// In-page adapter for the probe-enabled explorer build (build-native.mjs).
+const installNative = (options) => {
+  const P = globalThis.__probe;
+  const m = P.map;
+  const b = m.bench;
+  const T = globalThis.__track;
+  const epoch = () => performance.timeOrigin + performance.now();
+  const paints = [];
+  const frames = [];
+  const inner = m.host.renderFrame;
+  m.host.renderFrame = async (...a) => {
+    const t = epoch();
+    paints.push(t);
+    const report = await inner.apply(m.host, a);
+    frames.push([
+      t,
+      epoch(),
+      report.cpuPrepareMs,
+      report.cpuSubmitMs,
+      report.queueWaitMs,
+      report.managedUploadBytes,
+      report.uploadsPending ? 1 : 0,
+    ]);
+    return report;
+  };
+  // A free-running frame loop calls its own renderFrame reference, so the
+  // wrapper above sees nothing; then submissions are read from the GPU
+  // telemetry counter once per animation frame.
+  let wrapped = 0,
+    submitted = m.host.gpuTelemetry?.().submittedFrames ?? 0;
+  const poll = () => {
+    const n = m.host.gpuTelemetry?.().submittedFrames ?? 0;
+    if (n > submitted && paints.length === wrapped) paints.push(epoch());
+    submitted = n;
+    wrapped = paints.length;
+    requestAnimationFrame(poll);
+  };
+  requestAnimationFrame(poll);
+  const toScene = (ecef) => {
+    const g = T.ecefToGeodetic(ecef);
+    return b.geodeticToScene(b.frame, b.geodeticFromDegrees(g.lon, g.lat, g.h));
+  };
+  const telemetry = [];
+  setInterval(() => {
+    try {
+      const d = m.host.diagnostics();
+      const g = d.governor;
+      const ds = P.datasets()[0];
+      const st = ds?.stats?.();
+      telemetry.push([
+        epoch(),
+        g.viewQualityFraction,
+        g.regime,
+        g.activity.workPending ? 1 : 0,
+        st?.effectiveScreenSpaceErrorPx ?? null,
+        st?.renderer?.drawnTiles ?? null,
+        P.gaussian?.stats?.(P.renderer)?.displayedSplats ?? null,
+      ]);
+    } catch (e) {
+      telemetry.push([epoch(), "err", String(e)]);
+    }
+  }, 100);
+  window.bench = {
+    name: "native",
+    ready: true,
+    paints,
+    frames,
+    telemetry,
+    errors: [],
+    setPose(p) {
+      const c = T.poseToEcef(p, 0);
+      const eye = toScene(c.eye),
+        target = toScene(c.target);
+      const upTip = toScene(c.eye.map((v, i) => v + c.up[i] * 10));
+      const up = upTip.map((v, i) => v - eye[i]);
+      const cur = b.navigation.camera();
+      b.navigation.setCamera(
+        b.lookAt(eye, target, up, {
+          viewportCssPx: cur.viewportCssPx,
+          verticalFov: options.fovy,
+          devicePixelRatio: cur.devicePixelRatio,
+        }),
+      );
+    },
+    cameraEcef() {
+      const cam = b.navigation.camera();
+      const toEcef = (s) => {
+        const g = b.sceneToGeodetic(b.frame, s);
+        return T.geodeticToEcef(
+          (g.longitude * 180) / Math.PI,
+          (g.latitude * 180) / Math.PI,
+          g.height,
+        );
+      };
+      const eye = toEcef(cam.eye);
+      const ahead = toEcef(cam.eye.map((v, i) => v + cam.forward[i] * 100));
+      const top = toEcef(cam.eye.map((v, i) => v + cam.up[i] * 100));
+      return {
+        eye,
+        forward: ahead.map((v, i) => (v - eye[i]) / 100),
+        up: top.map((v, i) => (v - eye[i]) / 100),
+      };
+    },
+    idle() {
+      const g = m.host.diagnostics().governor;
+      return !m.renderPending() && !g.activity.workPending && P.loading() === 0;
+    },
+    gpuInfo() {
+      const i = m.host.device()?.adapterInfo;
+      return i
+        ? {
+            api: "WebGPU",
+            vendor: i.vendor,
+            architecture: i.architecture,
+            device: i.device,
+            description: i.description,
+            isFallbackAdapter: i.isFallbackAdapter,
+          }
+        : null;
+    },
+    interaction(on) {
+      if (on) b.navigation.beginInteraction();
+      else b.navigation.endInteraction();
+    },
+    enableInput(on) {
+      b.navigation.setEnabled(on);
+    },
+    settings: {
+      renderer: "tiled-vtkjs WebGPU explorer",
+      pixelRatio: devicePixelRatio,
+      basemap: document.querySelector("#show-basemap")?.checked,
+      tilesSse: P.datasets()[0]?.stats?.()?.maximumScreenSpaceErrorPx ?? null,
+      terrainMaximumErrorCssPx: 1,
+      imageryTexels: "css",
+    },
+  };
+};
+
+// Common in-page instrumentation: rAF cadence, long tasks, camera driver.
+const installCommon = () => {
+  const epoch = () => performance.timeOrigin + performance.now();
+  const raf = (globalThis.__raf = []);
+  const tick = (ts) => {
+    raf.push(performance.timeOrigin + ts);
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  const longtasks = (globalThis.__longtasks = []);
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries())
+        longtasks.push([performance.timeOrigin + e.startTime, e.duration]);
+    }).observe({ type: "longtask", buffered: false });
+  } catch {}
+  globalThis.__drive = (trackJson, useInteraction) =>
+    new Promise((resolve) => {
+      const tr = JSON.parse(trackJson);
+      const log = [];
+      let t0 = null;
+      let kind = "hold";
+      const step = (ts) => {
+        const now = performance.timeOrigin + ts;
+        if (t0 === null) t0 = now;
+        const t = now - t0;
+        const at = globalThis.__track.poseAt(tr, Math.min(t, tr.duration));
+        if (useInteraction && at.kind !== kind) {
+          window.bench.interaction?.(at.kind === "gesture");
+          kind = at.kind;
+        }
+        window.bench.setPose(at.pose);
+        log.push([now, t]);
+        if (t >= tr.duration) {
+          if (useInteraction && kind === "gesture")
+            window.bench.interaction?.(false);
+          resolve({ t0, log });
+          return;
+        }
+        requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    });
+  let rec = null;
+  globalThis.__camRecStart = () => {
+    rec = [];
+    const step = (ts) => {
+      if (!rec) return;
+      const c = window.bench.cameraEcef();
+      rec.push([performance.timeOrigin + ts, ...c.eye, ...c.forward, ...c.up]);
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  };
+  globalThis.__camRecStop = () => {
+    const r = rec;
+    rec = null;
+    return r;
+  };
+  globalThis.__sampleCamera = (ms) =>
+    new Promise((resolve) => {
+      const samples = [];
+      const end = epoch() + ms;
+      const step = (ts) => {
+        try {
+          const c = window.bench.cameraEcef();
+          samples.push([
+            performance.timeOrigin + ts,
+            ...c.eye,
+            ...(c.forward ?? c.target),
+          ]);
+        } catch (e) {
+          samples.error ??= String(e?.stack ?? e);
+        }
+        if (epoch() < end) requestAnimationFrame(step);
+        else
+          resolve(samples.error ? { error: samples.error, samples } : samples);
+      };
+      requestAnimationFrame(step);
+    });
+  const events = (globalThis.__inputEvents = []);
+  for (const type of ["wheel", "pointerdown", "pointermove", "pointerup"])
+    addEventListener(
+      type,
+      (e) =>
+        events.push([
+          type,
+          performance.timeOrigin + e.timeStamp,
+          e.clientX,
+          e.clientY,
+        ]),
+      { capture: true, passive: true },
+    );
+};
+
+const viewerUrl = (viewer, layout) => {
+  if (viewer.startsWith("native"))
+    return (
+      (args["native-url"] ?? nativeOrigin + "/") +
+      nativeQuery[viewer] +
+      (args["native-query"] ? "&" + args["native-query"] : "")
+    );
+  const [name, backend] = viewer.split("-");
+  const q = new URLSearchParams({
+    viewer: name,
+    scene: args.scene,
+    x: layout.x,
+    y: layout.y,
+    w: layout.width,
+    h: layout.height,
+    fovy: FOVY,
+  });
+  if (backend) q.set("backend", backend);
+  else if (name === "three")
+    q.set("backend", args.scene === "terrain" ? "webgl" : "webgpu");
+  return `${peerOrigin}/?${q}`;
+};
+
+const gpu = await launchBenchmarkGpu(chromium);
+const W = Number(args.width),
+  H = Number(args.height);
+const FOVY = args.scene === "city" ? Math.PI / 4 : 2 * Math.atan(1 / 3);
+
+async function openViewer(viewer, layout) {
+  const context = await gpu.browser.newContext({
+    viewport: { width: W, height: H },
+    deviceScaleFactor: 1,
+    ignoreHTTPSErrors: true,
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  const consoleLog = [];
+  page.on("console", (m) => {
+    if (consoleLog.length < 300)
+      consoleLog.push(m.type() + ": " + m.text().slice(0, 300));
+  });
+  page.on("pageerror", (e) => consoleLog.push("pageerror: " + e.message));
+  if (viewer.startsWith("native") && args.scene === "terrain")
+    await page.route("**/hobu-lidar/**", (r) => r.abort());
+  await page.addInitScript(
+    `globalThis.__track = (() => { ${trackSource}; return { SCENES, makeTrack, interpolate, poseAt, geodeticToEcef, ecefToGeodetic, enuBasis, poseToEcef }; })();`,
+  );
+  const url = viewerUrl(viewer, layout);
+  const loadStart = Date.now();
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  if (viewer.startsWith("native")) {
+    await page.waitForFunction(() => globalThis.__probe?.map?.bench, null, {
+      timeout: 60_000,
+    });
+    if (viewer === "native-nobasemap")
+      await page.evaluate(() => {
+        const c = document.querySelector("#show-basemap");
+        if (c.checked) c.click();
+      });
+    await page.evaluate(installNative, { fovy: FOVY });
+  } else {
+    await page.waitForFunction(() => window.bench, null, { timeout: 90_000 });
+    const ok = await page.evaluate(() => window.bench.ready);
+    if (!ok)
+      throw new Error(
+        viewer +
+          " failed: " +
+          JSON.stringify(await page.evaluate(() => window.bench.errors)),
+      );
+  }
+  await page.evaluate(installCommon);
+  const rect = await page.evaluate(() => {
+    const r = document.querySelector("#viewer").getBoundingClientRect();
+    return {
+      x: Math.round(r.x),
+      y: Math.round(r.y),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
+  });
+  return { context, page, cdp, url, consoleLog, rect, loadStart };
+}
+
+async function waitIdle(
+  page,
+  { minMs = 1500, idleMs = 1000, maxMs = 60_000 } = {},
+) {
+  const t0 = Date.now();
+  let since = null;
+  while (Date.now() - t0 < maxMs) {
+    const idle = await page.evaluate(() => {
+      try {
+        return window.bench.idle();
+      } catch {
+        return false;
+      }
+    });
+    if (idle) {
+      since ??= Date.now();
+      if (Date.now() - since >= idleMs && Date.now() - t0 >= minMs)
+        return Date.now() - t0;
+    } else since = null;
+    await page.waitForTimeout(100);
+  }
+  return null;
+}
+
+const jpeg = async (cdp) =>
+  Buffer.from(
+    (await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 85 }))
+      .data,
+    "base64",
+  );
+
+// Settled when the viewer reports idle and three consecutive screenshots
+// 250 ms apart agree within 0.4 grey levels on average (sampled bytes).
+async function settleShot(page, cdp, maxMs = 30_000) {
+  const t0 = Date.now();
+  let prev = null,
+    stable = 0,
+    shot = null;
+  const sharp = require("sharp");
+  const grey = async (buf) =>
+    new Uint8Array(
+      await sharp(buf).greyscale().resize(320, 180).raw().toBuffer(),
+    );
+  while (Date.now() - t0 < maxMs) {
+    await page.waitForTimeout(250);
+    const idle = await page.evaluate(() => {
+      try {
+        return window.bench.idle();
+      } catch {
+        return false;
+      }
+    });
+    shot = await jpeg(cdp);
+    const g = await grey(shot);
+    if (prev && g.length === prev.length) {
+      let sum = 0;
+      for (let i = 0; i < g.length; i++) sum += Math.abs(g[i] - prev[i]);
+      stable = idle && sum / g.length < 0.4 ? stable + 1 : 0;
+    }
+    prev = g;
+    if (stable >= 3) return { shot, ms: Date.now() - t0, settled: true };
+  }
+  return { shot, ms: Date.now() - t0, settled: false };
+}
+
+const layoutPath = join(EVIDENCE, `layout-${args.scene}.json`);
+async function layout() {
+  if (existsSync(layoutPath))
+    return JSON.parse(readFileSync(layoutPath, "utf8"));
+  const v = await openViewer(Object.keys(nativeQuery)[0], {
+    x: 0,
+    y: 0,
+    width: W,
+    height: H,
+  });
+  writeFileSync(layoutPath, JSON.stringify(v.rect));
+  await v.context.close();
+  return v.rect;
+}
+
+const viewers = args.viewers.split(",");
+const L = await withMachineLock(layout);
+const results = [];
+let failed = false;
+for (const viewer of viewers)
+  await withMachineLock(async () => {
+    const dir = join(
+      out,
+      viewer +
+        (args.mode === "route"
+          ? `-r${args.repeat}-${args.net}${capture ? "" : "-nocap"}`
+          : ""),
+    );
+    mkdirSync(dir, { recursive: true });
+    const record = {
+      viewer,
+      scene: args.scene,
+      mode: args.mode,
+      repeat: Number(args.repeat),
+      net: NET,
+      capture,
+      label: args.label,
+      started: new Date().toISOString(),
+      layout: L,
+    };
+    let v;
+    try {
+      await serverLog(true);
+      v = await openViewer(viewer, L);
+      Object.assign(record, { url: v.url, rect: v.rect });
+      record.gpu = await v.page.evaluate(() => window.bench.gpuInfo());
+      record.adapter = await v.page.evaluate(async () => {
+        const a = await navigator.gpu?.requestAdapter();
+        const c = document.createElement("canvas").getContext("webgl2");
+        const x = c?.getExtension("WEBGL_debug_renderer_info");
+        const r = {
+          webgpu: a
+            ? {
+                vendor: a.info.vendor,
+                architecture: a.info.architecture,
+                description: a.info.description,
+                isFallbackAdapter: a.info.isFallbackAdapter,
+              }
+            : null,
+          webgl: x ? c.getParameter(x.UNMASKED_RENDERER_WEBGL) : null,
+        };
+        c?.getExtension("WEBGL_lose_context")?.loseContext();
+        return r;
+      });
+      record.settings = await v.page.evaluate(() => window.bench.settings);
+      record.userAgent = await v.page.evaluate(() => navigator.userAgent);
+      if (args.mode === "route") {
+        await v.page.evaluate(
+          (p) => window.bench.setPose(p),
+          track.segments[0].from,
+        );
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 2000,
+          idleMs: 1500,
+          maxMs: 90_000,
+        });
+        record.loadToSettledMs = Date.now() - v.loadStart;
+        await v.page.waitForTimeout(500);
+        await serverLog(true);
+        const frames = [];
+        if (capture) {
+          v.cdp.on("Page.screencastFrame", ({ data, metadata, sessionId }) => {
+            frames.push({ ts: metadata.timestamp * 1000, data });
+            v.cdp
+              .send("Page.screencastFrameAck", { sessionId })
+              .catch(() => {});
+          });
+          await v.cdp.send("Page.startScreencast", {
+            format: "jpeg",
+            quality: 80,
+            maxWidth: W,
+            maxHeight: H,
+            everyNthFrame: 1,
+          });
+          await v.page.waitForTimeout(300);
+        }
+        record.clock = await v.page.evaluate(() => ({
+          page: performance.timeOrigin + performance.now(),
+          date: Date.now(),
+        }));
+        const marks = await v.page.evaluate(
+          (json) =>
+            globalThis
+              .__drive(json, true)
+              .then((r) => ({ t0: r.t0, poses: r.log })),
+          JSON.stringify(track),
+        );
+        if (capture) {
+          await v.page.waitForTimeout(200);
+          await v.cdp.send("Page.stopScreencast");
+        }
+        Object.assign(record, marks);
+        record.requests = await serverLog(true);
+        Object.assign(
+          record,
+          await v.page.evaluate(
+            (t0) => ({
+              raf: globalThis.__raf.filter((t) => t >= t0 - 2000),
+              paints: window.bench.paints.filter((t) => t >= t0 - 2000),
+              frames: window.bench.frames?.filter((f) => f[0] >= t0 - 2000),
+              telemetry: window.bench.telemetry?.filter(
+                (f) => f[0] >= t0 - 2000,
+              ),
+              longtasks: globalThis.__longtasks.filter(([t]) => t >= t0 - 2000),
+              errors: window.bench.errors,
+            }),
+            record.t0,
+          ),
+        );
+        mkdirSync(join(dir, "frames"), { recursive: true });
+        record.screencast = frames.map((f, i) => {
+          const file = `frames/${String(i).padStart(5, "0")}.jpg`;
+          writeFileSync(join(dir, file), Buffer.from(f.data, "base64"));
+          return { file, ts: f.ts };
+        });
+        record.track = track;
+      } else if (args.mode === "debug") {
+        // Prints window.bench.debug() at the first reference pose; for bringing up a viewer.
+        await v.page.evaluate(
+          (p) => window.bench.setPose(p),
+          track.refs[1].pose,
+        );
+        await v.page.waitForTimeout(6000);
+        console.log(
+          viewer,
+          JSON.stringify(
+            await v.page.evaluate(() => window.bench.debug?.() ?? null),
+            null,
+            1,
+          ),
+        );
+        console.log(viewer, v.consoleLog.slice(-20).join("\n"));
+        writeFileSync(join(dir, "debug.jpg"), await jpeg(v.cdp));
+      } else if (args.mode === "refs") {
+        record.refs = [];
+        await v.page.evaluate(
+          (p) => window.bench.setPose(p),
+          track.segments[0].from,
+        );
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 2000,
+          idleMs: 1500,
+          maxMs: 90_000,
+        });
+        for (const ref of track.refs) {
+          await v.page.evaluate((p) => window.bench.setPose(p), ref.pose);
+          const s = await settleShot(v.page, v.cdp, 40_000);
+          writeFileSync(join(dir, ref.name + ".jpg"), s.shot);
+          record.refs.push({
+            name: ref.name,
+            t: ref.t,
+            settled: s.settled,
+            ms: s.ms,
+            file: ref.name + ".jpg",
+          });
+          console.log(viewer, ref.name, s.settled, s.ms);
+        }
+        record.requests = (await serverLog(true)).length;
+        record.track = track;
+      } else if (args.mode === "record") {
+        // The route/route.mjs gestures, on the explorer's own fitted view.
+        const ZOOM_AT = JSON.parse(process.env.ZOOM_AT ?? "[455,365]");
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 3000,
+          idleMs: 2000,
+          maxMs: 120_000,
+        });
+        await v.page.waitForTimeout(1000);
+        const now = () =>
+          v.page.evaluate(() => performance.timeOrigin + performance.now());
+        const marks = [];
+        const mark = async (label) => marks.push({ label, t: await now() });
+        await v.page.evaluate(() => globalThis.__camRecStart());
+        await v.page.mouse.move(ZOOM_AT[0], ZOOM_AT[1]);
+        await v.page.waitForTimeout(300);
+        await mark("zoom-start");
+        for (let i = 0; i < 75; i++) {
+          await v.page.mouse.wheel(0, Number(process.env.ZOOM_DELTA ?? -40));
+          await v.page.waitForTimeout(25);
+        }
+        await mark("zoom-end");
+        await v.page.waitForTimeout(6000);
+        record.zoomSettleMs = await waitIdle(v.page, {
+          minMs: 0,
+          idleMs: 3000,
+          maxMs: 60_000,
+        });
+        record.closeCamZ = await v.page.evaluate(
+          () => globalThis.__probe.map.bench.navigation.camera().eye[2],
+        );
+        await mark("orbit-start");
+        await v.page.mouse.down({ button: "right" });
+        for (let i = 1; i <= 30; i++) {
+          await v.page.mouse.move(ZOOM_AT[0] + (120 * i) / 30, ZOOM_AT[1], {
+            steps: 1,
+          });
+          await v.page.waitForTimeout(33);
+        }
+        await v.page.mouse.up({ button: "right" });
+        await mark("orbit-end");
+        await v.page.waitForTimeout(3000);
+        const samples = await v.page.evaluate(() => globalThis.__camRecStop());
+        const t0 = marks[0].t - 2000;
+        const rec = {
+          source: v.url,
+          zoomAt: ZOOM_AT,
+          fovy: FOVY,
+          viewport: [W, H],
+          rect: v.rect,
+          marks: marks.map((m) => ({ label: m.label, t: m.t - t0 })),
+          samples: samples
+            .filter((r) => r[0] >= t0)
+            .map((r) => [r[0] - t0, ...r.slice(1)]),
+        };
+        mkdirSync(dirname(recordedPath), { recursive: true });
+        writeFileSync(recordedPath, JSON.stringify(rec));
+        record.recorded = recordedPath;
+        // Eye height above the ellipsoid at the close pose, for comparison with route.mjs finalCamZ.
+        const closeTrack = makeRecordedTrack(rec);
+        record.closePose = closeTrack.refs[1].pose;
+        record.trackSegments = closeTrack.segments.map(({ name, dur }) => ({
+          name,
+          dur,
+        }));
+      } else if (args.mode === "input") {
+        const start = track.input.start;
+        await v.page.evaluate((p) => window.bench.setPose(p), start);
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 2000,
+          idleMs: 1500,
+          maxMs: 60_000,
+        });
+        await v.page.evaluate(() => window.bench.enableInput(true));
+        const cx = v.rect.x + v.rect.width / 2,
+          cy = v.rect.y + v.rect.height / 2;
+        await v.page.mouse.move(cx, cy);
+        await v.page.waitForTimeout(300);
+        const phases = [];
+        const sample = (ms) =>
+          v.page.evaluate((ms) => globalThis.__sampleCamera(ms), ms);
+        // One wheel notch in, then one out.
+        for (const [name, dy] of [
+          ["wheel-in", -100],
+          ["wheel-out", 100],
+        ]) {
+          const p = sample(2000);
+          await v.page.waitForTimeout(150);
+          await v.page.mouse.wheel(0, dy);
+          phases.push({ name, samples: await p });
+          await v.page.waitForTimeout(300);
+        }
+        // A left-button flick: 300 px in about 100 ms, released while moving.
+        {
+          await v.page.mouse.move(cx - 150, cy);
+          const p = sample(3500);
+          await v.page.waitForTimeout(150);
+          await v.page.mouse.down();
+          for (let i = 1; i <= 6; i++) {
+            await v.page.mouse.move(cx - 150 + 50 * i, cy);
+            await v.page.waitForTimeout(16);
+          }
+          await v.page.mouse.up();
+          phases.push({ name: "flick", samples: await p });
+        }
+        record.phases = phases;
+        record.events = await v.page.evaluate(() =>
+          globalThis.__inputEvents.filter(
+            (e) => e[0] !== "pointermove" || true,
+          ),
+        );
+      }
+      record.console = v.consoleLog;
+    } catch (error) {
+      failed = true;
+      record.error = String(error?.stack ?? error);
+      console.log("ERROR", viewer, record.error);
+      if (v) record.console = v.consoleLog;
+    } finally {
+      writeFileSync(join(dir, "run.json"), JSON.stringify(record));
+      if (v) await v.context.close().catch(() => {});
+    }
+    console.log(
+      "done",
+      viewer,
+      args.mode,
+      dir,
+      record.error ? "ERROR" : "",
+      record.gpu ? JSON.stringify(record.gpu) : "",
+    );
+    results.push(dir);
+  });
+await gpu.close();
+nativeServer.close();
+peerServer.close();
+process.exitCode = failed ? 1 : 0;
