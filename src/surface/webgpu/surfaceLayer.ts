@@ -495,6 +495,7 @@ export const createSurfaceLayer = (
         drawIndices[i] = item.slot;
         return { ...entry, rasterTile: writeRow(entry, item, frame, time) };
       });
+      for (const layer of raster.layers) layer.finish(frame);
       if (indicesChanged) {
         drawnByTile.clear();
         for (const { patch } of nextDraw) {

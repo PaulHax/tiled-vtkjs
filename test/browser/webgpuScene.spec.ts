@@ -974,6 +974,29 @@ const routeSplats = async (
 };
 
 describe("WebGPU streamed splats", () => {
+  it("reports a splat cut that exceeds the configured sort capacity", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await routeSplats(
+        page,
+        "GLB",
+        new Float32Array([3, 15, 0, 2, 15, 0, 1, 15, 0]),
+      );
+      await page.goto(
+        server.origin + "/webgpu/fixtures.html?scenario=splats&splatBudget=1",
+      );
+      const staged = page.locator('body[data-splats-selected="true"]');
+      const alert = page.getByRole("alert");
+      await staged.or(alert).first().waitFor();
+      expect(await alert.isVisible()).toBe(true);
+      expect(await alert.textContent()).toMatch(/splat.*sort.*capacity/i);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("draws and picks the last streamed page after a GPU sort", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -2482,6 +2505,88 @@ describe("WebGPU XYZ imagery", () => {
         expect(isBackground(rgb(image, x, 210))).toBe(false);
       }
     } finally {
+      await page.close();
+    }
+  });
+
+  it("becomes idle with ancestor imagery when the raster page is full", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=1&rasterCapacity=1&observeRasterIdle=1",
+      );
+      await page.getByText("Imagery z0", { exact: true }).waitFor();
+      const idle = page.locator('body[data-raster-idle="true"]');
+      const churn = page.locator('body[data-raster-steady-frames="4"]');
+      await idle.or(churn).first().waitFor();
+      expect(isBackground(rgb(await pixels(page), 420, 340))).toBe(false);
+      expect(await idle.count()).toBe(1);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("keeps intermediate imagery while finer tiles cannot acquire a raster slot", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const colors = [
+      [220, 70, 15],
+      [15, 210, 45],
+      [20, 35, 220],
+    ] as const;
+    const images = await Promise.all(
+      colors.map(([r, g, b]) =>
+        sharp({
+          create: {
+            width: 128,
+            height: 128,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer(),
+      ),
+    );
+    try {
+      await page.route(
+        /\/webgpu-fixtures\/imagery\/[234]\.png\?/,
+        async (route) => {
+          const zoom = Number(new URL(route.request().url()).pathname.at(-5));
+          if (zoom === 4) await held;
+          await route.fulfill({
+            contentType: "image/png",
+            body: images[zoom - 2],
+          });
+        },
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=13",
+      );
+      const intermediate = page.getByText("Imagery z3 loading", {
+        exact: true,
+      });
+      await intermediate.waitFor();
+      release();
+      const settled = page.getByText(/^Imagery z[0-9]+$/);
+      await settled.waitFor();
+      expect(await page.locator("#surface-status").textContent()).toBe(
+        "Imagery z3",
+      );
+      await waitForSurface(page);
+      expect(rgb(await pixels(page), 320, 240)).toEqual(colors[1]);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
       await page.close();
     }
   });
