@@ -1,7 +1,9 @@
-import { createInteractiveView } from "../../examples/vtk/webgpu/interactiveView";
-import { createSubmissionScheduler } from "../../src/core/submissionScheduler";
-import { createMeshAdapter } from "../../src/tiles3d/meshAdapter";
-import { createMeshPickSet } from "../../src/tiles3d/meshPicking";
+import { createSceneHost } from "../../src/webgpu/sceneHost";
+import { lookAt } from "../../src/core/sceneCamera";
+import { occlusionFromPick } from "../../src/core/streamedMember";
+import { packMeshPages } from "../../src/tiles3d/meshPageData";
+import { pickSubmittedTriangles } from "../../src/tiles3d/meshPicking";
+import { createMeshPageLayer } from "../../src/tiles3d/webgpu/meshPageLayer";
 
 const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode");
@@ -16,23 +18,24 @@ if (
 }
 
 const container = document.querySelector("#view");
-const { renderer, interactor } = await createInteractiveView(
-  container,
-  container,
-);
-const scheduler = createSubmissionScheduler({
-  scheduleRender: () => {},
-  maxBytesPerFrame: 1_000_000,
-  maxTimeMsPerFrame: 100,
-  now: () => 0,
+const host = createSceneHost({ container, translucency: "source-over" });
+const camera = lookAt([0, 0, 3], [0, 0, 0], [0, 1, 0], {
+  viewportCssPx: [96, 48],
+  verticalFov: 2 * Math.atan(1 / 3),
 });
+await host.ready();
+host.setCamera(camera);
 const adapterErrors = [];
-const adapter = createMeshAdapter({
-  renderer,
-  scheduleRender: () => {},
-  submissions: scheduler,
-  onError: (error) => adapterErrors.push(String(error)),
+const layer = createMeshPageLayer({
+  device: host.device,
+  renderer: host.renderer,
+  resources: host.resources,
+  onReady() {},
+  onError(error) {
+    adapterErrors.push(String(error));
+  },
 });
+host.addLayer(layer);
 const sampler = {
   magFilter: 9728,
   minFilter: 9728,
@@ -152,41 +155,30 @@ const foreground = {
     textures: mode === "UNLIT" ? 0 : texture.rgba.byteLength,
   },
 };
-adapter.submitTile("background", background);
-adapter.submitTile("foreground", foreground);
-scheduler.prepareFrame();
-adapter.setDrawnTiles(["background", "foreground"]);
-const camera = renderer.getActiveCamera();
-camera.setParallelProjection(true);
-camera.setPosition(0, 0, 1);
-camera.setFocalPoint(0, 0, 0);
-camera.setViewUp(0, 1, 0);
-camera.setParallelScale(1);
-camera.setClippingRange(0.01, 10);
-interactor.render();
+const tiles = [background, foreground].map(({ primitives, origin }, i) =>
+  packMeshPages(primitives, origin, {
+    id: i === 0 ? "background" : "foreground",
+    depth: 0,
+  }),
+);
+layer.setTiles(tiles, tiles);
+do {
+  await new Promise(requestAnimationFrame);
+  host.render({ timestamp: performance.now(), intervalMs: null });
+} while (!adapterErrors.length && layer.drawnTiles().length < tiles.length);
 if (mode === "VERTEX_MASK") {
-  const matrix = camera.getCompositeProjectionMatrix(2, -1, 1);
-  const view = {
-    projection: "orthographic",
-    viewProj: Array.from(
-      { length: 16 },
-      (_, i) => matrix[(i % 4) * 4 + Math.floor(i / 4)],
+  const samples = [24, 72].map((x) =>
+    pickSubmittedTriangles(
+      camera,
+      x,
+      24,
+      tiles.map(({ pick }) => pick),
     ),
-    position: [...camera.getPosition()],
-    parallelScale: camera.getParallelScale(),
-    viewportWidthCssPx: 96,
-    viewportHeightCssPx: 48,
-  };
-  const picks = createMeshPickSet();
-  picks.replaceDrawn(adapter.submittedTiles());
-  const samples = [24, 72];
-  document.documentElement.dataset.picks = JSON.stringify(
-    samples.map((x) => picks.pick(view, x, 24)),
   );
+  document.documentElement.dataset.picks = JSON.stringify(samples);
   document.documentElement.dataset.occlusion = JSON.stringify(
-    samples.map((x) => picks.occlusionDepth(view, x, 24)),
+    samples.map(occlusionFromPick),
   );
 }
-document.documentElement.dataset.stats = JSON.stringify(adapter.stats());
 document.documentElement.dataset.adapterErrors = JSON.stringify(adapterErrors);
 document.documentElement.dataset.ready = "true";

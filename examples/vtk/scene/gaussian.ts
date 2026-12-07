@@ -1,5 +1,5 @@
 import { parseTileset } from "../../../src/tiles3d/tilesetSource";
-import type { Tiles3dMemberConfig } from "../../../src/tiles3d/memberTypes";
+import type { TilesetOptions } from "tiled-vtkjs/scene";
 import { DATASETS } from "./gaussianDatasets";
 import { tilesetPlacement } from "./tilesetPlacement";
 
@@ -26,7 +26,7 @@ export const createGaussianSource = () => {
       const endpoint = new URL(".", request).href.replace(/\/$/, "");
       const parsed = parseTileset(document, endpoint);
       const placement = tilesetPlacement(parsed.root, true);
-      const fetchTileset: Tiles3dMemberConfig["fetchTileset"] = async (
+      const fetchTileset: TilesetOptions["fetchTileset"] = async (
         _url,
         { signal },
       ) => {

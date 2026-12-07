@@ -44,7 +44,7 @@ type Options = {
   readonly device: () => vtkWebGPUDevice | null;
   readonly resources: ResourcePipeline;
   readonly initialPages?: number;
-  readonly maximumSplats?: number;
+  readonly maximumSplats?: number | (() => number);
   readonly onReady?: (tile: SplatTilePages) => void;
   readonly onError?: (error: unknown) => void;
   readonly alphaCutoff?: number;
@@ -257,23 +257,21 @@ export const createSplatPageLayer = (options: Options) => {
         });
       }
     },
-    pick(camera: SceneCamera, x: number, y: number) {
+    pick(
+      camera: SceneCamera,
+      x: number,
+      y: number,
+      includes?: (tile: SplatTilePages) => boolean,
+    ) {
       let nearest: MemberPickResult | null = null;
       for (const tile of drawn) {
-        for (const { origin, tuples } of tile.pages) {
+        if (includes && !includes(tile)) continue;
+        for (const page of tile.pages) {
           const hit = pickGaussian(
             camera,
             x,
             y,
-            {
-              origin,
-              positions: tuples,
-              scales: tuples,
-              rotations: tuples,
-              colors: tuples,
-              packed: true,
-            },
-            [{ offset: 0, count: tuples.length / TUPLE_FLOATS }],
+            page,
             mapper.getLowpassMatrix(),
             mapper.getBoundScale(),
           );
@@ -321,7 +319,9 @@ export const createSplatPageLayer = (options: Options) => {
         if (!buffer) return;
         const keyBits = options.keyBits;
         const sortCapacity = Math.min(
-          options.maximumSplats ?? 2_000_000,
+          (typeof options.maximumSplats === "function"
+            ? options.maximumSplats()
+            : options.maximumSplats) ?? 2_000_000,
           maxPages * SPLAT_PAGE_TUPLES,
         );
         if (count > sortCapacity) return;

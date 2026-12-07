@@ -35,7 +35,8 @@ type Dataset = {
   readonly id: string;
   readonly source: TileSource;
   readonly placement: Mat16;
-  readonly presentation: NormalizedPresentation;
+  presentation: NormalizedPresentation;
+  readonly errorTarget?: number;
   readonly onError?: (error: unknown) => void;
   active: boolean;
 };
@@ -191,7 +192,14 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       [...datasets.values()].flatMap((dataset) => {
         const key = namespaced(dataset.id, rootKey);
         return dataset.active && entries.has(key)
-          ? [{ root: makeNode(key), expand, budgetGroup: budget }]
+          ? [
+              {
+                root: makeNode(key),
+                expand,
+                errorTargetPx: dataset.errorTarget,
+                budgetGroup: budget,
+              },
+            ]
           : [];
       }),
     );
@@ -209,6 +217,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     resources,
     byteLength: (page) => page.nodes.length * 192,
     change: rebuild,
+    onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
       const dataset = datasetFor(key);
       const voxel = localKey(key);
@@ -231,6 +240,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     resources,
     byteLength: ({ data }) => tileBytes(data),
     change: changed,
+    onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
       const { dataset, info } = entries.get(key)!;
       return {
@@ -356,7 +366,13 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         dataset.active = active;
         rebuild();
       },
+      setPresentation(value: PointPresentation) {
+        dataset.presentation = normalizePresentation(value);
+        changed();
+      },
       setPointBudget(points: number) {
+        if (!Number.isFinite(points) || points < 0)
+          throw new RangeError("Point budget must be finite and non-negative");
         pointBudget = points;
         changed();
       },
@@ -367,6 +383,9 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
           .filter(({ tile }) => tile.key.startsWith(stem));
         return {
           kind: "points" as const,
+          pointBudget,
+          loadPending: pages.pendingFor(stem) + payloads.pendingFor(stem),
+          residentBytes: layer.residentBytes(),
           renderer: {
             drawnPoints: visible.reduce((sum, { count }) => sum + count, 0),
             drawnTileIds: visible.map(({ tile }) =>
@@ -411,6 +430,10 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
 
 const scenes = new WeakMap<SceneHost, ReturnType<typeof createPointScene>>();
 
+export type PagedPointStats = ReturnType<
+  ReturnType<typeof addPagedPointCloud>["stats"]
+>;
+
 export const addPagedPointCloud = (
   host: SceneHost,
   options: {
@@ -418,6 +441,7 @@ export const addPagedPointCloud = (
     source: TileSource;
     placement?: Mat16;
     presentation?: PointPresentation;
+    errorTarget?: number;
     onError?: (error: unknown) => void;
   },
 ) => {

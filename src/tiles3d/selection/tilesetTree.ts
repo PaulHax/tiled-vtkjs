@@ -8,7 +8,7 @@
 import { IDENTITY, multiply } from "../../core/mat4";
 import type { StreamNode } from "../../core/stream/selectionEngine";
 import { createTileVolume } from "../../core/stream/tileVolume";
-import type { GeometricErrorScale } from "../memberTypes";
+import type { GeometricErrorScale } from "../tilesetSource";
 import { encloseTilesetVolume, type TilesetTile } from "../tilesetSource";
 
 export type TilesetTreeOptions = {
@@ -19,6 +19,7 @@ export type TilesetTreeOptions = {
   readonly bytes?: (tile: TilesetTile) => number;
   /** Primitive count of a tile's content, for count budgets. */
   readonly count?: (tile: TilesetTile) => number;
+  readonly triangles?: (tile: TilesetTile) => number;
   /** Tiles whose children are not known yet, such as unloaded subtrees. */
   readonly childrenPending?: (tile: TilesetTile) => boolean;
   /** Prefix that keeps keys unique when trees share one engine. */
@@ -95,6 +96,9 @@ export const createTilesetTreeBuilder = () => {
         hasContent: tile.contentUrl !== undefined,
         get count() {
           return options.count?.(tile) ?? 0;
+        },
+        get triangles() {
+          return options.triangles?.(tile) ?? 0;
         },
         bytes,
         children,

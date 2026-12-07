@@ -48,7 +48,6 @@ export const createControlSurface = (
     stats: () => ({
       coordinator: view.host.diagnostics(),
       memory: handle.memoryStats?.(),
-      gaussian: handle.gaussianStats?.(),
       members: handle.datasets().map((dataset) => ({
         id: dataset.id,
         kind: dataset.kind,

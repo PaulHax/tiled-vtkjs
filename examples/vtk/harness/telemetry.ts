@@ -7,14 +7,13 @@ import {
   type TelemetrySummary,
   type TelemetryTrace,
 } from "./telemetryRecorder";
-import type { PointCloudMemberStats } from "../../../src/points/pointCloudMember";
-import type { Tiles3dMemberStats } from "../../../src/tiles3d/memberTypes";
+import type { MemberStats } from "../scene/diagnostics";
 import { cameraPose, type SceneHandle } from "./sceneHandle";
 
 export type SceneMemberSnapshot = {
   readonly id: string;
   readonly label: string;
-  readonly stats: PointCloudMemberStats | Tiles3dMemberStats;
+  readonly stats: MemberStats;
 };
 
 export type SceneTelemetry = {
@@ -41,23 +40,12 @@ const contaminationOf = (members: readonly SceneMemberSnapshot[]): string[] => {
   if (members.length === 0) return ["no-members"];
   const reasons: string[] = [];
   for (const { id, stats } of members) {
-    if (stats.kind === "pointCloud") {
-      const controller = stats.controller;
-      if (controller.physicalTileOperations > 0) reasons.push(`${id}:tiles`);
-      if (controller.physicalHierarchyOperations > 0)
-        reasons.push(`${id}:hierarchy`);
-      if (controller.queuedTiles > 0 || controller.queuedPages > 0)
-        reasons.push(`${id}:queued`);
-      if (controller.selectionPending) reasons.push(`${id}:selecting`);
-      continue;
+    if (stats.kind === "points") {
+      if (stats.loadPending > 0) reasons.push(id + ":points");
+    } else {
+      if (stats.sourceState === "loading") reasons.push(id + ":source");
+      if (stats.pending > 0) reasons.push(id + ":tiles");
     }
-    if (stats.sourceState === "loading") reasons.push(`${id}:source`);
-    if ((stats.queue?.active ?? 0) > 0) reasons.push(`${id}:fetching`);
-    if ((stats.queue?.queued ?? 0) + (stats.queue?.retrying ?? 0) > 0)
-      reasons.push(`${id}:queued`);
-    if ((stats.decode?.activeJobs ?? 0) > 0) reasons.push(`${id}:decoding`);
-    if (stats.submissions.queuedJobs > 0 || stats.renderer.pendingJobs > 0)
-      reasons.push(`${id}:submitting`);
   }
   return reasons;
 };
@@ -74,66 +62,31 @@ const memberSnapshot = (
   member: SceneMemberSnapshot,
 ): Record<string, unknown> => {
   const { id, label, stats } = member;
-  if (stats.kind === "pointCloud") {
+  if (stats.kind === "points") {
     return {
       id,
       label,
-      kind: "pointCloud",
-
-      allocation: stats.allocation,
-      drawnTiles: stats.renderer.drawnTiles,
+      kind: stats.kind,
+      drawnTiles: stats.renderer.drawnTileIds.length,
       drawnPoints: stats.renderer.drawnPoints,
-      submittedPoints: stats.renderer.submittedPoints,
-      gpuResidentBytes: stats.renderer.gpuResidentBytes,
-      rendererWorkRevision: stats.renderer.workRevision,
-
-      pointBudget: stats.controller.pointBudget,
-      selection: stats.controller.selection,
-      queuedTiles: stats.controller.queuedTiles,
-      queuedPages: stats.controller.queuedPages,
-      physicalTileOperations: stats.controller.physicalTileOperations,
-      physicalHierarchyOperations: stats.controller.physicalHierarchyOperations,
-      selectionPending: stats.controller.selectionPending,
-      workRevision: stats.controller.workRevision,
+      gpuResidentBytes: stats.residentBytes,
+      pointBudget: stats.pointBudget,
+      loadPending: stats.loadPending,
     };
   }
   return {
     id,
     label,
-    kind: "tiles3d",
-    active: stats.active,
-    allocation: stats.allocation,
+    kind: stats.kind,
     sourceState: stats.sourceState,
-    irreducibleBudget: stats.irreducibleBudget,
     maximumScreenSpaceErrorPx: stats.maximumScreenSpaceErrorPx,
-    effectiveScreenSpaceErrorPx: stats.effectiveScreenSpaceErrorPx,
-    sseMultiplier: stats.sseMultiplier,
-
     selectedTiles: stats.selectedTiles,
     requestedTiles: stats.requestedTiles,
     drawnTiles: stats.renderer.drawnTiles,
     drawnTriangles: stats.renderer.drawnTriangles,
-    residentGeometryBytes: stats.renderer.residentGeometryBytes,
-    residentTextureBytes: stats.renderer.residentTextureBytes,
-    pendingJobs: stats.renderer.pendingJobs,
-    queuedSubmissionBytes: stats.submissions.queuedBytes,
-    queue:
-      stats.queue === null || stats.queue === undefined
-        ? null
-        : {
-            selected: stats.queue.selected,
-            active: stats.queue.active,
-            queued: stats.queue.queued,
-            retrying: stats.queue.retrying,
-            ready: stats.queue.ready,
-            failed: stats.queue.failed,
-            decodedBytes: stats.queue.decodedBytes,
-            cacheHits: stats.queue.cacheHits,
-            cacheMisses: stats.queue.cacheMisses,
-            cacheEvictions: stats.queue.cacheEvictions,
-            workPending: stats.queue.workPending,
-          },
-    decode: stats.decode ?? null,
+    drawnSplats: stats.renderer.drawnSplats,
+    gpuResidentBytes: stats.renderer.residentBytes,
+    pending: stats.pending,
     errorCount: stats.errorCount,
   };
 };

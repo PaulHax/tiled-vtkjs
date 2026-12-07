@@ -1,11 +1,11 @@
-import type { ContentQueueFetch } from "../../../src/tiles3d/contentQueue";
+import type { TilesetContentFetch } from "../../../src/tiles3d/tilesetSource";
 import type { TilesetFetch } from "../../../src/tiles3d/tilesetSource";
 
 export type LocalTilesSource = {
   readonly endpoint: string;
   readonly label: string;
   readonly fetchTileset: TilesetFetch;
-  readonly fetchContent: ContentQueueFetch;
+  readonly fetchContent: TilesetContentFetch;
 };
 
 const relativeName = (file: File): string =>
@@ -66,7 +66,7 @@ export const createLocalTilesSource = (
           json: async () => null,
         };
   };
-  const fetchContent: ContentQueueFetch = async (url) => {
+  const fetchContent: TilesetContentFetch = async (url) => {
     const file = fileFor(url);
     return file
       ? {

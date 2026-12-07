@@ -9,7 +9,6 @@ import { selectionRequestRank } from "../../core/stream/requestPriority";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import {
   compareWantedCoarseFirst,
-  createSelectionEngine,
   type BudgetGroup,
   type SelectionEngine,
 } from "../../core/stream/selectionEngine";
@@ -25,21 +24,23 @@ import {
   type SplatTilePages,
 } from "../splatPageData";
 import type { MeshTilePages } from "../meshPageData";
-import type { SubmittedMeshTile } from "../meshPicking";
-import type { GeometricErrorScale } from "../memberTypes";
-import type { ContentQueueFetch } from "../contentQueue";
 import { parseSubtree, type ParsedSubtree } from "../subtree";
 import {
   parseTileset,
+  type GeometricErrorScale,
+  type TilesetContentFetch,
   type TilesetFetch,
   type TilesetSource,
 } from "../tilesetSource";
 import { implicitHierarchy, implicitTileId } from "./implicitTileset";
+import {
+  createTilesetSelection,
+  type TilesetSelection,
+} from "./tilesetSelection";
 import { createTilesetTreeBuilder, type TilesetTree } from "./tilesetTree";
 
 export type TilesetPageTile = {
   readonly mesh?: MeshTilePages;
-  readonly meshPick?: SubmittedMeshTile;
   readonly splat?: SplatTilePages;
   readonly bytes: number;
 };
@@ -49,7 +50,7 @@ export type TilesetDrawSet = {
   readonly displayed: readonly TilesetPageTile[];
 };
 
-type Options = {
+export type TilesetStreamOptions = {
   readonly endpoint: string;
   readonly revision: string;
   readonly tilesetToScene: readonly number[];
@@ -59,6 +60,7 @@ type Options = {
   readonly wasm?: DecodeTileRequest["wasm"];
   readonly maximumErrorCssPx?: number;
   readonly budget: BudgetGroup;
+  readonly selection?: TilesetSelection;
   readonly resources: ResourcePipeline;
   readonly isReady: (data: TilesetPageTile) => boolean;
   readonly applyColors?: (
@@ -66,8 +68,8 @@ type Options = {
     updates: readonly SplatColorUpdate[],
   ) => void;
   readonly fetchTileset?: TilesetFetch;
-  readonly fetchContent?: ContentQueueFetch;
-  readonly fetchSubtree?: ContentQueueFetch;
+  readonly fetchContent?: TilesetContentFetch;
+  readonly fetchSubtree?: TilesetContentFetch;
   readonly onError?: (error: unknown) => void;
 };
 
@@ -76,7 +78,7 @@ const sameEye = (a: Vec3 | undefined, b: Vec3) =>
   !!a && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 
 export const createTilesetStream = (
-  options: Options,
+  options: TilesetStreamOptions,
 ): SceneStreamedMember<TilesetDrawSet> & {
   readonly engine: SelectionEngine;
   changed(): void;
@@ -128,34 +130,43 @@ export const createTilesetStream = (
       : undefined;
     unknownSubtrees = hierarchy?.unknownRequestByTileId ?? new Map();
     tree = buildTree({
+      keyPrefix: selection.prefix,
       root: hierarchy?.root ?? root,
       modelMatrix: options.tilesetToScene,
       geometricErrorScale: options.geometricErrorScale,
-      count: (tile) => counts.get(tile.id) ?? 0,
+      count: (tile) => counts.get(selection.prefix + tile.id) ?? 0,
+      triangles: (tile) => triangles.get(selection.prefix + tile.id) ?? 0,
       childrenPending: (tile) => unknownSubtrees.has(tile.id),
     });
-    engine.setTrees([
-      {
-        root: tree.root,
-        errorTargetPx: errorTarget,
-        budgetGroup: options.budget,
-      },
-    ]);
+    publishTree();
     changed();
   };
 
   let errorTarget = options.maximumErrorCssPx ?? 16;
   const counts = new Map<string, number>();
-  const engine = createSelectionEngine({
-    trees: [],
-    errorTargetPx: options.maximumErrorCssPx ?? 16,
-    progressive: true,
-    contentState({ key }) {
-      const packed = contents.get(key);
-      if (packed) return options.isReady(packed) ? "ready" : "loading";
-      return contents.state(key);
-    },
+  const triangles = new Map<string, number>();
+  const shared = options.selection ?? createTilesetSelection();
+  const { engine } = shared;
+  const selection = shared.register((key) => {
+    const packed = contents.get(key);
+    return packed
+      ? options.isReady(packed)
+        ? "ready"
+        : "loading"
+      : contents.state(key);
   });
+  const publishTree = () =>
+    selection.setTree(
+      tree && active
+        ? {
+            root: tree.root,
+            errorTargetPx: errorTarget,
+            budgetGroup: options.budget,
+          }
+        : undefined,
+    );
+  const owns = (key: string) => key.startsWith(selection.prefix);
+  let selectionPass = -1;
   const contents = createTileData<TilesetPageTile>({
     resources,
     byteLength: ({ bytes }) => bytes,
@@ -179,7 +190,7 @@ export const createTilesetStream = (
               canStart: () => options.workers.hasCapacity?.() ?? true,
               async run(signal) {
                 const depth =
-                  tile.implicitAddress?.level ?? key.split("/").length - 1;
+                  tile.implicitAddress?.level ?? tile.id.split("/").length - 1;
                 const job = options.workers.decode({
                   content,
                   contentUrl: new URL(contentUrl, absoluteEndpoint).href,
@@ -197,9 +208,9 @@ export const createTilesetStream = (
                   },
                   gaussianColorSpaces: ["srgb_rec709_display"],
                   wasm: options.wasm,
-                  prepareMeshPages: { id: key, depth },
+                  prepareMeshPages: { id: tile.id, depth },
                   prepareSplatPages: {
-                    id: key,
+                    id: tile.id,
                     depth,
                     eye: camera?.eye ?? [0, 0, 0],
                   },
@@ -211,8 +222,12 @@ export const createTilesetStream = (
                     ? result.splatPages
                     : undefined;
                   const mesh = result.meshPages;
-                  const meshes = result.primitives.filter(
-                    (primitive) => primitive.kind === "mesh",
+                  triangles.set(
+                    key,
+                    mesh?.primitives.reduce(
+                      (total, { indices }) => total + indices.length / 3,
+                      0,
+                    ) ?? 0,
                   );
                   if (!splat && !mesh)
                     throw new Error("Tile contains no supported geometry");
@@ -224,52 +239,9 @@ export const createTilesetStream = (
                       0,
                     ) ?? 0,
                   );
-                  const meshPick = mesh && {
-                    id: key,
-                    origin: mesh.origin,
-                    primitives: meshes.map(
-                      ({ positions, indices, uvs, material, colors }) => {
-                        if (material.raw.alphaMode !== "MASK")
-                          return { positions, indices, uvs };
-                        const source = material.baseColorTexture;
-                        const mask = {
-                          cutoff: material.raw.alphaCutoff,
-                          factorAlpha: material.baseColorFactor[3],
-                          vertexColors: colors,
-                        };
-                        if (source?.kind === "compressed")
-                          return {
-                            positions,
-                            indices,
-                            uvs,
-                            alphaMask: { ...mask, kind: "unknown" as const },
-                          };
-                        const texture = source && {
-                          width: source.width,
-                          height: source.height,
-                          sampler: source.sampler,
-                          alpha: Uint8Array.from(
-                            { length: source.width * source.height },
-                            (_, i) => source.rgba[i * 4 + 3]!,
-                          ),
-                        };
-                        return {
-                          positions,
-                          indices,
-                          uvs,
-                          alphaMask: {
-                            ...mask,
-                            kind: "known" as const,
-                            texture,
-                          },
-                        };
-                      },
-                    ),
-                  };
                   return {
                     value: {
                       mesh,
-                      meshPick,
                       splat,
                       bytes:
                         result.byteEstimate.geometry +
@@ -297,7 +269,7 @@ export const createTilesetStream = (
     onError: options.onError,
     byteLength: (record) => record.bytes,
     stage(key) {
-      const request = unknownSubtrees.get(key)!;
+      const request = unknownSubtrees.get(key.slice(selection.prefix.length))!;
       const descriptor = scene!.root.implicitTiling!;
       return {
         lane: "network",
@@ -440,14 +412,7 @@ export const createTilesetStream = (
       if (!Number.isFinite(value) || value <= 0)
         throw new RangeError("Tile screen-space error must be positive");
       errorTarget = value;
-      if (tree)
-        engine.setTrees([
-          {
-            root: tree.root,
-            errorTargetPx: errorTarget,
-            budgetGroup: options.budget,
-          },
-        ]);
+      publishTree();
       changed();
     },
     sceneBounds() {
@@ -466,7 +431,9 @@ export const createTilesetStream = (
       camera = next;
     },
     setActive(next) {
+      if (next === active) return;
       active = next;
+      publishTree();
       if (!active) {
         current = empty;
         contents.update(new Map());
@@ -483,9 +450,10 @@ export const createTilesetStream = (
     },
     prepareFrame() {
       if (!active || disposed || !camera || !tree) return;
-      const updated = engine.update(camera, resources.frame);
+      engine.update(camera, resources.frame);
       for (let index = 0; index < engine.used.size; index += 1) {
         const entry = engine.used.get(index);
+        if (!owns(entry.key)) continue;
         contents.use(entry.key);
         const tile = tree.tileOf(entry.key);
         for (
@@ -503,17 +471,20 @@ export const createTilesetStream = (
           const divisor = 2 ** (address.level - level);
           const x = Math.floor(address.x / divisor);
           const y = Math.floor(address.y / divisor);
-          subtreeRecords.use(implicitTileId({ level, x, y }));
+          subtreeRecords.use(
+            selection.prefix + implicitTileId({ level, x, y }),
+          );
         }
       }
-      if (!updated) {
+      if (selectionPass === engine.stats.passes) {
         updateColors(camera.eye);
         return;
       }
+      selectionPass = engine.stats.passes;
       const subtreeDemand = new Map<string, TileDemand>();
       for (let index = 0; index < engine.pendingChildren.size; index += 1) {
         const { key, depth } = engine.pendingChildren.get(index);
-        subtreeDemand.set(key, { depth, priority: 2 });
+        if (owns(key)) subtreeDemand.set(key, { depth, priority: 2 });
       }
       subtreeRecords.update(subtreeDemand);
 
@@ -524,6 +495,7 @@ export const createTilesetStream = (
       );
       ordered.sort(compareWantedCoarseFirst);
       for (const [order, entry] of ordered.entries()) {
+        if (!owns(entry.key)) continue;
         const data = contents.get(entry.key);
         if (data) wanted.push(data);
         else {
@@ -540,6 +512,7 @@ export const createTilesetStream = (
       const displayed: TilesetPageTile[] = [];
       for (let index = 0; index < engine.displayed.size; index += 1) {
         const entry = engine.displayed.get(index);
+        if (!owns(entry.key)) continue;
         const data = contents.get(entry.key);
         if (entry.inFrustum && data) displayed.push(data);
       }
@@ -566,6 +539,7 @@ export const createTilesetStream = (
     },
     dispose() {
       disposed = true;
+      selection.release();
       source.cancel();
       relighting?.cancel();
       contents.dispose();

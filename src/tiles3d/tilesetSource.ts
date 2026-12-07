@@ -17,6 +17,25 @@ import type { MemoryWork } from "../core/memoryResources";
 
 import { regionBounds } from "./regionBounds";
 
+export type GeometricErrorScale = "maximum" | "horizontal";
+
+export type TilesetContentFetch = (
+  url: string,
+  options: { readonly signal: AbortSignal },
+) => Promise<
+  BufferedResponse & {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly statusText: string;
+    arrayBuffer(): Promise<ArrayBuffer>;
+  }
+>;
+
+export type TileContentRequest = {
+  readonly id: string;
+  readonly url: string;
+};
+
 export type TilesetFetchResponse = Partial<BufferedResponse> & {
   readonly ok: boolean;
   readonly status: number;

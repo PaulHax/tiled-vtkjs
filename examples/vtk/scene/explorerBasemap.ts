@@ -1,3 +1,4 @@
+import { decodeAssets } from "tiled-vtkjs/assets";
 import { createStreamingScene, globe, terrainRgb } from "tiled-vtkjs/scene";
 import { decodeGeoidGrid, type RasterSource } from "tiled-vtkjs/surface";
 import {
@@ -183,6 +184,10 @@ export const createExplorerBasemap = async (
     container,
     frame,
     memoryPool: memory,
+    assets: decodeAssets({
+      base: window.location.origin + "/",
+      tilesetWorker: "tiles3d-decode-worker.js",
+    }),
     initialCamera,
     onError,
   });
@@ -307,6 +312,7 @@ export const createExplorerBasemap = async (
   };
   return {
     host,
+    add: scene.add,
     ecefToScene,
     camera: navigation.camera,
     setCamera(eye: Vec3, target: Vec3, up: Vec3) {

@@ -1,35 +1,45 @@
 /** Pure camera-driven traversal for explicit and implicit REPLACE hierarchies. */
 
-import type { Bounds } from "../core/geometry";
-import type { Plane } from "../core/sceneCamera";
+import type { Bounds } from "../../src/core/geometry";
+import type { Plane } from "../../src/core/sceneCamera";
 import {
   prepareSelectionCamera,
   type PreparedSelectionCamera,
   type SelectionCamera,
-} from "../core/selectionCamera";
+} from "../../src/core/selectionCamera";
 import {
   IDENTITY,
   multiply,
   transformPoint,
   transformVector,
-} from "../core/mat4";
+} from "../../src/core/mat4";
 import {
   encloseTilesetVolume,
   type TilesetBoundingVolume,
   type TilesetBox,
   type TilesetTile,
-} from "./tilesetSource";
-import type { ParsedSubtree } from "./subtree";
+} from "../../src/tiles3d/tilesetSource";
+import type { ParsedSubtree } from "../../src/tiles3d/subtree";
 import {
   explicitHierarchy,
   implicitHierarchy,
   type MaterializedHierarchy,
-} from "./selection/implicitTileset";
+} from "../../src/tiles3d/selection/implicitTileset";
 import type {
-  ContentQueueEntrySnapshot,
+  GeometricErrorScale,
   TileContentRequest,
-} from "./contentQueue";
-import type { GeometricErrorScale } from "./memberTypes";
+} from "../../src/tiles3d/tilesetSource";
+
+type ContentQueueEntrySnapshot = TileContentRequest & {
+  readonly status:
+    | "queued"
+    | "fetching"
+    | "retrying"
+    | "ready"
+    | "blocked"
+    | "failed";
+  readonly attempt: number;
+};
 
 /** Immutable implicit-hierarchy state sampled at the start of one pass. */
 export type SubtreeHierarchyState = {

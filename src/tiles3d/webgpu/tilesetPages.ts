@@ -1,4 +1,3 @@
-import type { RenderLayer } from "../../core/renderLayer";
 import type { SceneCamera } from "../../core/sceneCamera";
 import { occlusionFromPick } from "../../core/streamedMember";
 import type { SceneHost } from "../../webgpu/sceneHost";
@@ -9,19 +8,46 @@ import {
   createTilesetStream,
   type TilesetDrawSet,
   type TilesetPageTile,
+  type TilesetStreamOptions,
 } from "../selection/tilesetStream";
-import type { Tiles3dMemberConfig } from "../memberTypes";
 import { createMeshPageLayer } from "./meshPageLayer";
-import { createSplatPageLayer } from "./splatPageLayer";
+import { registerSplatSource } from "./sharedSplatLayer";
+import { createTilesetSelection } from "../selection/tilesetSelection";
+
+const sceneSelections = new WeakMap<
+  SceneHost,
+  {
+    readonly selection: ReturnType<typeof createTilesetSelection>;
+    readonly budget: import("../../core/stream/selectionEngine").BudgetGroup;
+  }
+>();
+
+const selectionFor = (host: SceneHost) => {
+  let scene = sceneSelections.get(host);
+  if (!scene) {
+    scene = {
+      selection: createTilesetSelection(),
+      budget: {
+        get maxCount() {
+          return host.budgets()?.budgets.splats ?? 2_000_000;
+        },
+        get maxTriangles() {
+          return host.budgets()?.budgets.triangles ?? 4_000_000;
+        },
+      },
+    };
+    sceneSelections.set(host, scene);
+  }
+  return scene;
+};
 
 export type PagedTilesetOptions = Pick<
-  Tiles3dMemberConfig,
+  TilesetStreamOptions,
   | "endpoint"
   | "revision"
   | "tilesetToScene"
   | "wasm"
   | "geometricErrorScale"
-  | "maximumScreenSpaceErrorPx"
   | "fetchTileset"
   | "fetchContent"
   | "fetchSubtree"
@@ -29,12 +55,17 @@ export type PagedTilesetOptions = Pick<
 > & {
   readonly id: string;
   readonly active?: boolean;
+  readonly maximumScreenSpaceErrorPx?: number;
 };
 
 const meshPages = (tiles: readonly TilesetPageTile[]) =>
   tiles.flatMap(({ mesh }) => (mesh ? [mesh] : []));
 const splatPages = (tiles: readonly TilesetPageTile[]) =>
   tiles.flatMap(({ splat }) => (splat ? [splat] : []));
+
+export type PagedTilesetStats = ReturnType<
+  ReturnType<typeof addPagedTileset>["stats"]
+>;
 
 export const addPagedTileset = (
   host: SceneHost,
@@ -48,7 +79,7 @@ export const addPagedTileset = (
     lastError = error instanceof Error ? error.message : String(error);
     options.onError?.(error);
   };
-  const maximumSplats = host.budgets()?.budgets.splats ?? 2_000_000;
+  const { selection, budget } = selectionFor(host);
   let errorTarget = options.maximumScreenSpaceErrorPx ?? 16;
   const mesh = createMeshPageLayer({
     renderer: host.renderer,
@@ -57,19 +88,13 @@ export const addPagedTileset = (
     onReady: () => member.changed(),
     onError,
   });
-  const splat = createSplatPageLayer({
-    renderer: host.renderer,
-    device: host.webGpuDevice,
-    resources: host.resources,
-    maximumSplats,
-    onReady: () => member.changed(),
-    onError,
-  });
+  const splat = registerSplatSource(host, () => member.changed(), onError);
   const member = createTilesetStream({
     ...options,
     resources: host.resources,
     maximumErrorCssPx: errorTarget,
-    budget: { maxCount: maximumSplats },
+    selection,
+    budget,
     workers,
     onError,
     isReady: (tile) =>
@@ -77,50 +102,30 @@ export const addPagedTileset = (
       (!tile.splat || splat.ready(tile.splat)),
     applyColors: splat.applyColors,
   });
-  const layer: RenderLayer = {
-    pass: "opaque",
-    prepare() {
-      mesh.prepare();
-      splat.prepare();
-    },
-    commit(context) {
-      mesh.commit(context);
-      splat.commit();
-    },
-    residentBytes: () => mesh.residentBytes() + splat.residentBytes(),
+  const layer = {
+    ...mesh,
     releaseGraphicsResources() {
       mesh.releaseGraphicsResources();
-      splat.releaseGraphicsResources();
       member.changed();
     },
     dispose() {
       mesh.dispose();
-      splat.dispose();
+      splat.release();
     },
   };
   let latest: TilesetDrawSet = member.drawSet();
-  const meshForPick = new WeakMap<
-    NonNullable<TilesetPageTile["mesh"]>,
-    NonNullable<TilesetPageTile["meshPick"]>
-  >();
   const registration = host.addMember(
     member,
     layer,
     (drawSet) => {
       latest = drawSet;
-      for (const tile of drawSet.wanted)
-        if (tile.mesh && tile.meshPick)
-          meshForPick.set(tile.mesh, tile.meshPick);
       mesh.setTiles(meshPages(drawSet.wanted), meshPages(drawSet.displayed));
       splat.setTiles(splatPages(drawSet.wanted), splatPages(drawSet.displayed));
     },
     { id: options.id, active: options.active },
   );
   const pick = (camera: SceneCamera, x: number, y: number) => {
-    const candidates = mesh.drawnTiles().flatMap((page) => {
-      const tile = meshForPick.get(page);
-      return tile ? [tile] : [];
-    });
+    const candidates = mesh.drawnTiles().map(({ pick }) => pick);
     const surface = pickSubmittedTriangles(camera, x, y, candidates);
     const gaussian = splat.pick(camera, x, y);
     return gaussian?.status === "hit" &&

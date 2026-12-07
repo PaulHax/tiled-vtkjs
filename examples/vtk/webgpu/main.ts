@@ -5,7 +5,8 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 
 import { createMemoryPool, type MemberPickResult } from "tiled-vtkjs/core";
-import type { TileContentAdapterFactory } from "tiled-vtkjs/tiles3d/vtk";
+import { addPagedTileset } from "../../../src/tiles3d/webgpu/tilesetPages";
+import { addPagedPointCloud } from "../../../src/points/webgpu/pointScene";
 import {
   WGS84_A,
   cameraRight,
@@ -511,17 +512,8 @@ if (meshFootprint) {
 const { mesh, splats } =
   showMesh || showSplats
     ? await (async () => {
-        const [
-          {
-            createWebGpuTiles3dMember,
-            createGaussianContentAdapterFactory,
-            createGaussianSortWorkerBackend,
-          },
-          { createEcefToEnuTransform },
-        ] = await Promise.all([
-          import("tiled-vtkjs/tiles3d/vtk"),
-          import("tiled-vtkjs/tiles3d"),
-        ]);
+        const { createEcefToEnuTransform } =
+          await import("tiled-vtkjs/tiles3d");
         const workers = new DecodeWorkerPool({
           admission: host.memory.admission,
           workerUrl: assets.tilesetWorker,
@@ -531,15 +523,12 @@ const { mesh, splats } =
           (frame.origin.latitude * 180) / Math.PI,
           frame.origin.height,
         );
-        const registrations: ReturnType<typeof host.addActorMember>[] = [];
-        const register = (
-          id: string,
-          endpoint: string,
-          adapter?: TileContentAdapterFactory,
-        ) => {
-          const member = createWebGpuTiles3dMember(
-            host.memberContext(),
+        const registrations: { release(): void }[] = [];
+        const register = (id: string, endpoint: string) => {
+          const member = addPagedTileset(
+            host,
             {
+              id,
               endpoint: new URL(endpoint, window.location.href).href,
               revision: "scene",
               maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
@@ -548,9 +537,8 @@ const { mesh, splats } =
               onError: reportError,
             },
             workers,
-            adapter,
           );
-          registrations.push(host.addActorMember(member, { id }));
+          registrations.push(member);
           return member;
         };
 
@@ -579,21 +567,6 @@ const { mesh, splats } =
                 (showGlobeAssets
                   ? new URL("splats", sampleAssets).href
                   : "/splat-fixture"),
-              createGaussianContentAdapterFactory({
-                getWebGpuDevice: host.webGpuDevice,
-                gpuDepthSort: params.get("depthSort") === "gpu",
-                createSortBackend: (onIdleFailure) =>
-                  createGaussianSortWorkerBackend(
-                    new Worker(
-                      new URL(
-                        "../../../src/tiles3d/gaussianSort.worker.ts",
-                        import.meta.url,
-                      ),
-                      { type: "module" },
-                    ),
-                    onIdleFailure,
-                  ),
-              }),
             )
           : undefined;
         return { mesh, splats };
@@ -601,13 +574,8 @@ const { mesh, splats } =
     : {};
 const pointCloud = showPoints
   ? await (async () => {
-      const [
-        { createPointCloudMember },
-        { createCopcWorkerTileSource, createHttpTileSource },
-      ] = await Promise.all([
-        import("tiled-vtkjs/points/vtk"),
-        import("tiled-vtkjs/points"),
-      ]);
+      const { createCopcWorkerTileSource, createHttpTileSource } =
+        await import("tiled-vtkjs/points");
       const origin: Vec3 = [6378137, -2000000, 1000000];
       const isHttp = showSite || params.get("format") === "pct1";
       const source = isHttp
@@ -644,21 +612,6 @@ const pointCloud = showPoints
       const cy = (bounds.min[1] + bounds.max[1]) / 2;
       const cz = (bounds.min[2] + bounds.max[2]) / 2;
       const scale = showGlobeAssets ? 1 : 0.25;
-      const member = createPointCloudMember(host.memberContext(), {
-        source,
-        presentation: showGlobeAssets
-          ? {
-              mode: "auto",
-              userScale: 1,
-              minDiameterCssPx: 0.25,
-              maxDiameterCssPx: PCT1_DIAMETER_CSS_PX,
-            }
-          : { mode: "fixed", diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4 },
-
-        refinementCutoffPx: 0,
-        selectionDelayMs: 0,
-        onError: reportError,
-      });
       const placement = [
         -scale,
         0,
@@ -677,16 +630,23 @@ const pointCloud = showPoints
         (showGlobeAssets ? 20 : 15) - cz * scale,
         1,
       ];
-      member.setModelMatrix(placement);
-      const registration = host.addActorMember(member, { id: "points" });
-      window.addEventListener(
-        "pagehide",
-        () => {
-          registration.release();
-          source.dispose?.();
-        },
-        { once: true },
-      );
+      const member = addPagedPointCloud(host, {
+        id: "points",
+        source,
+        placement: placement as import("../../../src/core/mat4").Mat16,
+        errorTarget: 0.001,
+        presentation: showGlobeAssets
+          ? {
+              mode: "auto",
+              userScale: 1,
+              minDiameterCssPx: 0.25,
+              maxDiameterCssPx: PCT1_DIAMETER_CSS_PX,
+            }
+          : { mode: "fixed", diameterCssPx: isHttp ? PCT1_DIAMETER_CSS_PX : 4 },
+
+        onError: reportError,
+      });
+      window.addEventListener("pagehide", member.release, { once: true });
       return member;
     })().catch((error) => {
       reportError(error);

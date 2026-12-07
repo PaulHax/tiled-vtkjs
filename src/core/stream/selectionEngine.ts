@@ -50,6 +50,7 @@ export type StreamNode = {
   readonly hasContent: boolean;
   /** Primitives drawn by the node's own content: points, splats. */
   readonly count: number;
+  readonly triangles?: number;
   readonly bytes: number;
   /** `null` while the children are not known, for example an unread page. */
   readonly children: readonly StreamNode[] | null;
@@ -82,6 +83,7 @@ export type ErrorMetric = (
 export type BudgetGroup = {
   /** Upper bound on the summed `count` of displayed content. */
   readonly maxCount?: number;
+  readonly maxTriangles?: number;
   /** Upper bound on the number of displayed content nodes. */
   readonly maxNodes?: number;
   /**
@@ -197,6 +199,7 @@ type State = {
   refinePass: number;
   score: number;
   deltaCount: number;
+  deltaTriangles: number;
   deltaNodes: number;
 };
 
@@ -257,7 +260,10 @@ export const createSelectionEngine = (
   const merge = options.mergeRatio ?? 1;
   const budget = options.budget;
   let bestFirst = !!budget || !!options.bestFirst;
-  const totals = new Map<BudgetGroup, { count: number; nodes: number }>();
+  const totals = new Map<
+    BudgetGroup,
+    { count: number; triangles: number; nodes: number }
+  >();
   let distances = new Float64Array(256);
   let errors = new Float64Array(256);
   let centerOffsets = new Float64Array(256);
@@ -353,6 +359,7 @@ export const createSelectionEngine = (
         refinePass: 0,
         score: 0,
         deltaCount: 0,
+        deltaTriangles: 0,
         deltaNodes: 0,
       };
       states.set(node.key, state);
@@ -632,6 +639,8 @@ export const createSelectionEngine = (
   };
 
   const ownCount = (s: State) => (s.node.hasContent ? s.node.count : 0);
+  const ownTriangles = (s: State) =>
+    s.node.hasContent ? (s.node.triangles ?? 0) : 0;
   const ownNodes = (s: State) => (s.node.hasContent ? 1 : 0);
 
   /** Queue a node for refinement with its cost and score. */
@@ -640,22 +649,31 @@ export const createSelectionEngine = (
     const children = childrenOf(s);
     if (children.length === 0) return;
     let count = 0;
+    let triangles = 0;
     let nodes = 0;
     for (let i = 0; i < children.length; i += 1) {
       const child = children[i]!;
       reset(child);
       if (child.inFrustum) nodes += ownNodes(child);
-      if (child.inFrustum || (loadSiblings && !additive(s)))
+      if (child.inFrustum || (loadSiblings && !additive(s))) {
         count += ownCount(child);
+        triangles += ownTriangles(child);
+      }
     }
     const replaces = !additive(s);
     s.deltaCount = count - (replaces ? ownCount(s) : 0);
+    s.deltaTriangles = triangles - (replaces ? ownTriangles(s) : 0);
     s.deltaNodes = nodes - (replaces ? ownNodes(s) : 0);
     const group = s.tree.budgetGroup ?? budget;
     const kept = s.refinePass === pass - 1 ? 1 + (group?.hysteresis ?? 0) : 1;
     s.score = unconditional(s)
       ? Number.POSITIVE_INFINITY
-      : (kept * s.error) / Math.max(1, group?.maxCount ? s.deltaCount : 1);
+      : (kept * s.error) /
+        Math.max(
+          1,
+          group?.maxCount ? s.deltaCount : 1,
+          group?.maxTriangles ? s.deltaTriangles : 1,
+        );
     heapPush(s);
   };
 
@@ -664,6 +682,7 @@ export const createSelectionEngine = (
     heap.clear();
     for (const total of totals.values()) {
       total.count = 0;
+      total.triangles = 0;
       total.nodes = 0;
     }
     let count = 0;
@@ -680,10 +699,11 @@ export const createSelectionEngine = (
       if (group) {
         let total = totals.get(group);
         if (!total) {
-          total = { count: 0, nodes: 0 };
+          total = { count: 0, triangles: 0, nodes: 0 };
           totals.set(group, total);
         }
         total.count += rootCount;
+        total.triangles += ownTriangles(root);
         total.nodes += rootNodes;
       }
       offer(root);
@@ -695,6 +715,8 @@ export const createSelectionEngine = (
         const total = totals.get(group)!;
         if (
           total.count + s.deltaCount > (group.maxCount ?? Infinity) ||
+          total.triangles + s.deltaTriangles >
+            (group.maxTriangles ?? Infinity) ||
           total.nodes + s.deltaNodes > (group.maxNodes ?? Infinity)
         )
           continue;
@@ -702,6 +724,7 @@ export const createSelectionEngine = (
       if (group) {
         const total = totals.get(group)!;
         total.count += s.deltaCount;
+        total.triangles += s.deltaTriangles;
         total.nodes += s.deltaNodes;
       }
       count += s.deltaCount;

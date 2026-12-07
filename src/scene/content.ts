@@ -19,6 +19,7 @@ import {
 } from "../surface/terrainHeight";
 import { tileKey } from "../core/webMercator";
 import { createCopcWorkerTileSource } from "../points/copcWorkerTileSource";
+import type { TileSource } from "../points/tileSource";
 import { addPagedPointCloud } from "../points/webgpu/pointScene";
 import type { PointPresentation } from "../points/pointPresentation";
 import type { DecodeWorkerPoolHandle } from "../tiles3d/decode";
@@ -297,18 +298,22 @@ export const tileset3d = ({
   },
 });
 
-export type CopcPointCloudOptions = {
-  readonly url: string | Blob;
+export type CopcPointCloudOptions = (
+  | { readonly url: string | Blob }
+  | { readonly source: TileSource }
+) & {
+  readonly errorTarget?: number;
   readonly placement?: { readonly crs: "EPSG:28992" | "EPSG:4978" } | Mat16;
   readonly presentation?: PointPresentation;
   readonly attribution?: Attribution;
 };
 
 export const copcPointCloud = ({
-  url,
   placement,
   presentation = { mode: "fixed", diameterCssPx: 2 },
   attribution,
+  errorTarget,
+  ...options
 }: CopcPointCloudOptions) => ({
   async mount({
     id,
@@ -318,13 +323,17 @@ export const copcPointCloud = ({
     assets,
     onError,
   }: SceneContentContext) {
-    const source = await createCopcWorkerTileSource({
-      signal,
-      admission: host.memory.admission,
-      source: url,
-      createWorker: () => new Worker(assets.copcWorker, { type: "module" }),
-      lazPerfWasmUrl: assets.lazPerfWasm,
-    });
+    const source =
+      "source" in options
+        ? options.source
+        : await createCopcWorkerTileSource({
+            signal,
+            admission: host.memory.admission,
+            source: options.url,
+            createWorker: () =>
+              new Worker(assets.copcWorker, { type: "module" }),
+            lazPerfWasmUrl: assets.lazPerfWasm,
+          });
     try {
       signal.throwIfAborted();
       const matrix =
@@ -338,6 +347,7 @@ export const copcPointCloud = ({
         source,
         placement: matrix,
         presentation,
+        errorTarget,
         onError,
       });
       return {

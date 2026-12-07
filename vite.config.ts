@@ -20,8 +20,6 @@ export default defineConfig({
         "points-vtk": "src/points/vtk.ts",
         copcWorker: "src/points/copcWorker.ts",
         tiles3d: "src/tiles3d/index.ts",
-        "tiles3d-vtk": "src/tiles3d/vtk.ts",
-        gaussianSortWorker: "src/tiles3d/gaussianSort.worker.ts",
       },
       formats: ["es"],
     },

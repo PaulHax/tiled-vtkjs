@@ -14,8 +14,7 @@
  * datasets change while the harness is attached stays described by it.
  */
 
-import type { PointCloudMemberStats } from "../../../src/points/pointCloudMember";
-import type { Tiles3dMemberStats } from "../../../src/tiles3d/memberTypes";
+import type { MemberStats } from "../scene/diagnostics";
 import type { SceneCamera, Vec3 } from "../../../src/webgpu";
 import type { createExplorerBasemap } from "../scene/explorerBasemap";
 
@@ -45,7 +44,7 @@ export type HarnessDataset = {
   readonly kind: "points" | "tiles";
   readonly label: string;
   readonly controls: HarnessDatasetControls;
-  stats(): PointCloudMemberStats | Tiles3dMemberStats;
+  stats(): MemberStats;
   activity(): HarnessActivity;
 };
 
@@ -56,9 +55,6 @@ export type SceneHandle = {
   readonly benchmarkCamera?: boolean;
   memoryStats?: () => ReturnType<
     import("../../../src/core").MemoryPool["stats"]
-  >;
-  gaussianStats?: () => ReturnType<
-    import("../../../src/tiles3d/gaussianAdapter").GaussianContentAdapterFactory["stats"]
   >;
   /** The element a gesture is aimed at; recorded coordinates are relative to it. */
   readonly viewer: HTMLElement;

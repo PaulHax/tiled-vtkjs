@@ -2,35 +2,20 @@ import { createDatasetOperations } from "./datasetOperations";
 import { createFreemanSource, FREEMAN_URL } from "./freeman";
 import type { Bounds } from "../../../src";
 import type { StreamedWorkRegistration } from "../../../src/core/streamedSceneCoordinator";
-import type { SceneWorkMember } from "../../../src/core/streamedMember";
 import {
   createCopcWorkerTileSource,
   type PointPresentation,
   type TileSource,
 } from "../../../src/points";
-import {
-  createGaussianSortWorkerBackend,
-  wgs84ToEcef,
-} from "../../../src/tiles3d";
-import { createPointCloudMember } from "../../../src/points/vtk";
-import {
-  createGaussianContentAdapterFactory,
-  createWebGpuTiles3dMember,
-} from "../../../src/tiles3d/vtk";
+import { wgs84ToEcef } from "../../../src/tiles3d";
+import { copcPointCloud, tileset3d } from "tiled-vtkjs/scene";
 import {
   createMemoryPool,
   defaultMemoryBudgetBytes,
 } from "../../../src/core/memoryPool";
 import { createGaussianSource, GAUSSIAN_CITY } from "./gaussian";
 import type { GaussianDataset } from "./gaussianDatasets";
-import type {
-  PointCloudMemberConfig,
-  PointCloudMemberStats,
-} from "../../../src/points/pointCloudMember";
-import type {
-  Tiles3dMemberConfig,
-  Tiles3dMemberStats,
-} from "../../../src/tiles3d/memberTypes";
+import type { TilesetOptions } from "tiled-vtkjs/scene";
 import {
   IDENTITY,
   invert,
@@ -39,8 +24,11 @@ import {
 } from "../../../src/core/mat4";
 import { createBag3dTilesetFetch } from "./bag3d";
 import { decodeAssets } from "tiled-vtkjs/assets";
-import { DecodeWorkerPool } from "../../../src/tiles3d/decode";
-import { renderDiagnostics, type MemberRow } from "./diagnostics";
+import {
+  renderDiagnostics,
+  type MemberRow,
+  type MemberStats,
+} from "./diagnostics";
 import { renderExplorerShell, type ExplorerPreset } from "./explorerShell";
 import { createFrameRateMonitor } from "./frameRate";
 import { harnessRequested } from "../harness/requested";
@@ -79,7 +67,7 @@ type Dataset = {
   readonly controls: HarnessDatasetControls;
   readonly view: ViewTarget | null;
   readonly sceneBounds?: () => Bounds | undefined;
-  stats(): PointCloudMemberStats | Tiles3dMemberStats;
+  stats(): MemberStats;
   release(): void;
 };
 
@@ -116,15 +104,15 @@ type PointSource = {
 type TilesSource = {
   readonly label: string;
   readonly endpoint: string;
-  readonly tilesetToScene?: Tiles3dMemberConfig["tilesetToScene"];
+  readonly tilesetToScene?: TilesetOptions["tilesetToScene"];
   readonly mapRegion?: MapRegion;
   readonly mapOrigin?: readonly [number, number, number];
   readonly view?: ViewTarget;
   readonly place?: Place;
   readonly prepare?: (signal: AbortSignal) => Promise<TilesSource>;
   readonly attribution?: GaussianDataset;
-  readonly fetchTileset?: Tiles3dMemberConfig["fetchTileset"];
-  readonly fetchContent?: Tiles3dMemberConfig["fetchContent"];
+  readonly fetchTileset?: TilesetOptions["fetchTileset"];
+  readonly fetchContent?: TilesetOptions["fetchContent"];
   readonly location: DatasetLocation | null;
 };
 
@@ -253,119 +241,33 @@ const setActivity = (element: HTMLElement, activity: Activity): void => {
   element.setAttribute("aria-label", activity.detail);
 };
 
-const datasetActivity = (
-  stats: PointCloudMemberStats | Tiles3dMemberStats,
-): Activity => {
-  if (stats.kind === "pointCloud") {
-    const controller = stats.controller;
-    // Selected content whose retry allowance is spent: the request failed
-    // three times and the key is waiting out a rest before trying again. It
-    // is no longer counted as work pending, so nothing else here would say
-    // anything is wrong.
-    const resting = controller.restingTiles + controller.restingPages;
-    if (resting > 0) {
-      return {
-        state: "error",
-        label: "Some data is not loading",
-        detail: `${resting} point-cloud request${resting === 1 ? "" : "s"} failed and ${resting === 1 ? "is" : "are"} waiting to be retried`,
-      };
-    }
-    const activeOperations =
-      controller.physicalTileOperations +
-      controller.physicalHierarchyOperations;
-    if (activeOperations > 0) {
-      return {
-        state: "loading",
-        label: "Fetching data",
-        detail: `${activeOperations} point-cloud network or decode operation${activeOperations === 1 ? "" : "s"} active`,
-      };
-    }
-    const queued = controller.queuedTiles + controller.queuedPages;
-    if (queued > 0) {
-      return {
-        state: "loading",
-        label: "Waiting to fetch",
-        detail: `${queued} point-cloud request${queued === 1 ? "" : "s"} waiting for a load slot`,
-      };
-    }
-    if (controller.selectionPending || controller.workPending) {
-      return {
-        state: "processing",
-        label: "Processing data",
-        detail:
-          "Selecting and preparing point-cloud detail for the current view",
-      };
-    }
-    return {
-      state: "settled",
-      label: "Up to date",
-      detail: "Point cloud is up to date for the current view",
-    };
-  }
-  if (stats.sourceState === "failed") {
+const datasetActivity = (stats: MemberStats): Activity => {
+  if (stats.kind === "tiles3d" && stats.errorCount > 0) {
     return {
       state: "error",
-      label: "Error",
-      detail: stats.lastError ?? "The 3D Tiles source failed to load",
+      label: "Some data is not loading",
+      detail: stats.lastError ?? "The 3D Tiles source reported an error",
     };
   }
-  if (stats.sourceState === "loading") {
+  if (stats.kind === "tiles3d" && stats.sourceState === "loading") {
     return {
       state: "loading",
       label: "Fetching data",
       detail: "Fetching the 3D Tiles tileset",
     };
   }
-  const failed = stats.queue?.failed ?? 0;
-  if (failed > 0) {
-    return {
-      state: "error",
-      label: "Some data is not loading",
-      detail: `${failed} 3D Tiles content request${failed === 1 ? "" : "s"} gave up after ${failed === 1 ? "its" : "their"} retries${stats.lastError === null || stats.lastError === undefined ? "" : `: ${stats.lastError}`}`,
-    };
-  }
-  const decodeJobs = stats.decode?.activeJobs ?? 0;
-  if (decodeJobs > 0) {
-    return {
-      state: "processing",
-      label: "Processing data",
-      detail: `${decodeJobs} 3D Tiles decode job${decodeJobs === 1 ? "" : "s"} active`,
-    };
-  }
-  if ((stats.queue?.active ?? 0) > 0) {
-    return {
-      state: "loading",
-      label: "Fetching data",
-      detail: `${stats.queue!.active} 3D Tiles content request${stats.queue!.active === 1 ? "" : "s"} active`,
-    };
-  }
-  if ((stats.queue?.queued ?? 0) + (stats.queue?.retrying ?? 0) > 0) {
-    return {
-      state: "loading",
-      label: "Waiting to fetch",
-      detail: "3D Tiles content is waiting for a network slot or retry",
-    };
-  }
-  if (stats.submissions.queuedJobs > 0 || stats.renderer.pendingJobs > 0) {
-    return {
-      state: "rendering",
-      label: "Updating renderer",
-      detail:
-        "Decoded 3D Tiles content is waiting to be submitted to the renderer",
-    };
-  }
-  if (stats.queue?.workPending) {
-    return {
-      state: "processing",
-      label: "Processing data",
-      detail: "Updating 3D Tiles detail for the current view",
-    };
-  }
-  return {
-    state: "settled",
-    label: "Up to date",
-    detail: "3D Tiles are up to date for the current view",
-  };
+  const pending = stats.kind === "points" ? stats.loadPending : stats.pending;
+  return pending
+    ? {
+        state: "processing",
+        label: "Processing data",
+        detail: pending + " streaming operations are pending",
+      }
+    : {
+        state: "settled",
+        label: "Up to date",
+        detail: "The dataset is up to date for the current view",
+      };
 };
 
 const infoTip = (description: string): string =>
@@ -569,29 +471,9 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   );
   const map = benchmarkParams ? null : viewHost;
   const { host } = viewHost;
-  const { renderer } = host;
   const assets = decodeAssets({
     base: window.location.origin + "/",
     tilesetWorker: "tiles3d-decode-worker.js",
-  });
-  const webGpuWorkers = new DecodeWorkerPool({
-    admission: memory.admission,
-    workerUrl: assets.tilesetWorker,
-  });
-  const registerMapped = (
-    member: SceneWorkMember & { setConfig(config: object): void },
-    id: string,
-    region: MapRegion | undefined,
-  ) => ({
-    ...host.addActorMember(member, {
-      id,
-
-      active: !map || mappedMode === !!region,
-    }),
-    setConfig(config: object) {
-      member.setConfig(config);
-      viewHost.scheduleRender();
-    },
   });
   if (cameraParam != null) {
     const pose = JSON.parse(cameraParam) as {
@@ -609,43 +491,15 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       );
     viewHost.setCamera(pose.position, pose.target, pose.up);
   }
-  let pendingPaint: Record<string, unknown> | undefined;
-  const trace = benchmarkParams?.has("benchmarkTrace")
-    ? (stage: string, detail: Record<string, unknown>) => {
-        performance.mark("tile-detail:" + stage, { detail });
-        if (stage === "commit") pendingPaint = detail;
-      }
-    : undefined;
-  if (trace) {
-    performance.setResourceTimingBufferSize(10000);
-    viewHost.onFrame((view) => {
-      if (pendingPaint) {
-        trace("paint", { ...pendingPaint, drawnCamera: view.eye });
-        pendingPaint = undefined;
-      }
-    });
-  }
   const referenceLimit = benchmarkParams?.get("referenceSplatLimit");
-  const gaussian = createGaussianContentAdapterFactory({
-    trace,
-    gpuDepthSort: parameters.get("depthSort") === "gpu",
-    ...(referenceLimit == null
-      ? {}
-      : { maximumVisibleSplats: Number(referenceLimit) }),
-    resourceBudgetBytes,
-    getWebGpuDevice: host.webGpuDevice,
-    createSortBackend: (onIdleFailure) =>
-      createGaussianSortWorkerBackend(
-        new Worker(
-          new URL(
-            "../../../src/tiles3d/gaussianSort.worker.ts",
-            import.meta.url,
-          ),
-          { type: "module" },
-        ),
-        onIdleFailure,
-      ),
-  });
+  if (referenceLimit != null) {
+    const current = host.budgets();
+    if (current)
+      host.setBudgets({
+        ...current,
+        budgets: { ...current.budgets, splats: Number(referenceLimit) },
+      });
+  }
   const frameRate = createFrameRateMonitor(
     viewHost,
     element<HTMLElement>("#frame-rate"),
@@ -804,26 +658,32 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
 
       let autoSize = 0.5;
       let fixedSize = 2;
-      let config: PointCloudMemberConfig = {
-        ...(benchmarkSse === undefined
-          ? {}
-          : { refinementCutoffPx: benchmarkSse }),
-        source,
-        presentation: pointPresentation("auto", 0.5),
-      };
-      const member = createPointCloudMember(host.memberContext(), config);
       const placement = map ? hostedPointPlacement(input.source) : undefined;
       const region = datasetMapLocation(input)?.region;
-      const registration = registerMapped(member, id, region);
       const localToScene =
         input.place && map
           ? multiply(map.ecefToScene, invert(ecefToEnu(input.place))!)
           : IDENTITY;
-      if (input.place)
-        member.setModelMatrix(multiply(localToScene, rdToScene(input.place)));
       const transform =
-        placement && projectedPointsToScene(placement, map!.ecefToScene);
-      if (transform) member.setModelMatrix(transform);
+        (placement && projectedPointsToScene(placement, map!.ecefToScene)) ||
+        (input.place
+          ? multiply(localToScene, rdToScene(input.place))
+          : undefined);
+      const mounted = viewHost.add(
+        copcPointCloud({
+          source,
+          placement: transform,
+          presentation: pointPresentation("auto", 0.5),
+          errorTarget: benchmarkSse,
+        }),
+        id,
+      );
+      const registration = {
+        setActive: mounted.setVisible,
+        release: mounted.release,
+      };
+      registration.setActive(!map || mappedMode === !!region);
+      const member = await mounted.ready;
       const view = boundsView(source.metadata().bounds);
       const mappedView =
         placement && view && transform
@@ -865,11 +725,8 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
             fire(size, "input");
           },
         },
-        stats: () => member.stats() as PointCloudMemberStats,
-        release: () => {
-          registration.release();
-          source.dispose?.();
-        },
+        stats: member.stats,
+        release: registration.release,
       };
       datasets.push(dataset);
       installPresetSwitcher(dataset, built.title);
@@ -878,12 +735,8 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       const updateConfig = (): void => {
         const pointMode = sizeMode.value as "auto" | "fixed";
         const pointValue = Number(size.value);
-        config = {
-          ...config,
-          presentation: pointPresentation(pointMode, pointValue),
-          pointBudget: Math.max(1_000, Number(fixedBudget.value)),
-        };
-        registration.setConfig(config);
+        member.setPresentation(pointPresentation(pointMode, pointValue));
+        member.setPointBudget(Math.max(1_000, Number(fixedBudget.value)));
       };
       const syncSize = (): void => {
         const auto = sizeMode.value === "auto";
@@ -1013,29 +866,28 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
               )!,
             )
           : IDENTITY;
-      let config: Tiles3dMemberConfig = {
-        endpoint: input.endpoint,
-        revision: `${id}:${Date.now()}`,
-        tilesetToScene:
-          map && region
-            ? input.mapOrigin
-              ? multiply(localToScene, localPlacement)
-              : map.ecefToScene
-            : localPlacement,
-        maximumScreenSpaceErrorPx: Number(sse.value),
-        wasm: assets.wasm,
-        ...(input.fetchTileset ? { fetchTileset: input.fetchTileset } : {}),
-        ...(input.fetchContent ? { fetchContent: input.fetchContent } : {}),
-      };
-      const member = createWebGpuTiles3dMember(
-        host.memberContext(),
-        config,
-        webGpuWorkers,
-        region
-          ? (options) => gaussian({ ...options, ambientLightFraction: 0.2 })
-          : gaussian,
+      const mounted = viewHost.add(
+        tileset3d({
+          url: input.endpoint,
+          revision: `${id}:${Date.now()}`,
+          tilesetToScene:
+            map && region
+              ? input.mapOrigin
+                ? multiply(localToScene, localPlacement)
+                : map.ecefToScene
+              : localPlacement,
+          maximumScreenSpaceErrorPx: Number(sse.value),
+          ...(input.fetchTileset ? { fetchTileset: input.fetchTileset } : {}),
+          ...(input.fetchContent ? { fetchContent: input.fetchContent } : {}),
+        }),
+        id,
       );
-      const registration = registerMapped(member, id, region);
+      const registration = {
+        setActive: mounted.setVisible,
+        release: mounted.release,
+      };
+      registration.setActive(!map || mappedMode === !!region);
+      const member = await mounted.ready;
       const sourceView =
         input.view ??
         (input.place
@@ -1073,7 +925,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
             fire(sse, "input");
           },
         },
-        stats: () => member.stats() as Tiles3dMemberStats,
+        stats: member.stats,
         release: () => registration.release(),
       };
       datasets.push(dataset);
@@ -1088,8 +940,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       );
       sse.addEventListener("input", () => {
         sseValue.textContent = `${Number(sse.value)} px`;
-        config = { ...config, maximumScreenSpaceErrorPx: Number(sse.value) };
-        registration.setConfig(config);
+        member.setScreenSpaceErrorPx(Number(sse.value));
       });
       query<HTMLButtonElement>("remove").addEventListener("click", () =>
         removeDataset(dataset),
@@ -1110,8 +961,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     clearInterval(diagnosticsTimer);
     frameRate.dispose();
     for (const dataset of datasets) dataset.release();
-    gaussian.dispose(renderer);
-    webGpuWorkers.dispose();
     viewHost.dispose();
   };
   window.addEventListener("pagehide", onPageHide);
@@ -1185,7 +1034,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       {
         coordinator,
         rows,
-        gaussian: gaussian.stats(renderer),
         basemap: map?.diagnostics(),
         frameMs: viewHost.lastFrameMs(),
         rendererName: viewHost.rendererName(),
@@ -1464,7 +1312,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         view: viewHost,
         benchmarkCamera: cameraParam != null,
         memoryStats: () => memory.stats(),
-        gaussianStats: () => gaussian.stats(renderer),
         viewer: element<HTMLElement>("#viewer"),
         datasets: () =>
           datasets.map((dataset) => ({

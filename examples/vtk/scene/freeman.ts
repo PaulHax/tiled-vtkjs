@@ -1,7 +1,7 @@
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 /** NYT Freeman Alley example: expand external indexes and unwrap unbatched GLBs. */
 import type { TilesetFetch } from "../../../src/tiles3d/tilesetSource";
-import type { ContentQueueFetch } from "../../../src/tiles3d/contentQueue";
+import type { TilesetContentFetch } from "../../../src/tiles3d/tilesetSource";
 
 export const FREEMAN_URL =
   "https://int.nyt.com/data/3dscenes/ONA360/TILESET/0731_FREEMAN_ALLEY_10M_A_36x8K__10K-PN_50P_DB/tileset_tileset.json";
@@ -120,7 +120,7 @@ export const createFreemanSource = () => {
       }),
     };
   };
-  const fetchContent: ContentQueueFetch = async (url, init) => {
+  const fetchContent: TilesetContentFetch = async (url, init) => {
     const source = contents.get(url);
     if (!source) throw new Error("Unknown Freeman content");
     const response = await fetch(source, init);

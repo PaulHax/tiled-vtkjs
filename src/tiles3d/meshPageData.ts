@@ -1,4 +1,5 @@
 import type { Vec3 } from "../core/geometry";
+import type { SubmittedMeshTile, SubmittedMeshPrimitive } from "./meshPicking";
 import type { DecodedMaterial, DecodedMeshPrimitive } from "./decode/types";
 
 export const MESH_VERTEX_STRIDE = 28;
@@ -7,6 +8,7 @@ export type MeshPagePrimitive = {
   readonly vertices: Uint8Array<ArrayBuffer>;
   readonly indices: Uint32Array<ArrayBuffer>;
   readonly material: DecodedMaterial;
+  readonly vertexColors: boolean;
 };
 
 export type MeshTilePages = {
@@ -14,6 +16,7 @@ export type MeshTilePages = {
   readonly depth: number;
   readonly origin: Vec3;
   readonly primitives: readonly MeshPagePrimitive[];
+  readonly pick: SubmittedMeshTile;
 };
 
 const clampedByte = (value: number) =>
@@ -73,14 +76,58 @@ const pack = (mesh: DecodedMeshPrimitive): MeshPagePrimitive => {
     for (let a = 0; a < 4; a += 1) {
       const color =
         a < colorComponents ? (mesh.colors?.[i * colorComponents + a] ?? 1) : 1;
-      packed.setUint8(offset + 24 + a, clampedByte(color));
+      const fixedAlpha = a === 3 && mesh.material.raw.alphaMode === "OPAQUE";
+      const factor =
+        mesh.colors && !fixedAlpha ? mesh.material.baseColorFactor[a]! : 1;
+      packed.setUint8(offset + 24 + a, clampedByte(color * factor));
     }
   }
-  return { vertices, indices, material: mesh.material };
+  return {
+    vertices,
+    indices,
+    material: mesh.material,
+    vertexColors: !!mesh.colors,
+  };
+};
+
+const pickData = ({
+  positions,
+  indices,
+  uvs,
+  material,
+  colors,
+}: DecodedMeshPrimitive): SubmittedMeshPrimitive => {
+  const geometry = { positions, indices, uvs };
+  if (material.raw.alphaMode !== "MASK") return geometry;
+  const source = material.baseColorTexture;
+  const mask = {
+    cutoff: material.raw.alphaCutoff,
+    factorAlpha: colors ? 1 : material.baseColorFactor[3],
+    vertexColors: colors?.map((value, index) =>
+      index % 4 === 3 ? value * material.baseColorFactor[3] : value,
+    ),
+  };
+  if (source?.kind === "compressed")
+    return { ...geometry, alphaMask: { ...mask, kind: "unknown" } };
+  const texture = source && {
+    width: source.width,
+    height: source.height,
+    sampler: source.sampler,
+    alpha: Uint8Array.from(
+      { length: source.width * source.height },
+      (_, i) => source.rgba[i * 4 + 3]!,
+    ),
+  };
+  return { ...geometry, alphaMask: { ...mask, kind: "known", texture } };
 };
 
 export const packMeshPages = (
   meshes: readonly DecodedMeshPrimitive[],
-  origin: Vec3,
+  origin: [number, number, number],
   tile: { readonly id: string; readonly depth: number },
-): MeshTilePages => ({ ...tile, origin, primitives: meshes.map(pack) });
+): MeshTilePages => ({
+  ...tile,
+  origin,
+  primitives: meshes.map(pack),
+  pick: { id: tile.id, origin, primitives: meshes.map(pickData) },
+});

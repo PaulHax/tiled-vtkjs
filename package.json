@@ -80,15 +80,8 @@
       "types": "./dist/tiles3d/index.d.ts",
       "import": "./dist/tiles3d.js"
     },
-    "./tiles3d/vtk": {
-      "types": "./dist/tiles3d/vtk.d.ts",
-      "import": "./dist/tiles3d-vtk.js"
-    },
     "./tiles3d/decode-worker": {
       "default": "./dist/tiles3dDecodeWorker.classic.js"
-    },
-    "./tiles3d/gaussian-sort-worker": {
-      "default": "./dist/gaussianSortWorker.js"
     },
     "./tiles3d/codecs/*": {
       "default": "./dist/tiles3d-codecs/*"
