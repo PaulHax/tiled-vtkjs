@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 import { build } from "vite";
+import { launchBenchmarkGpu } from "../test/reference-viewers/architecture/hardware.mjs";
 import {
   FIXTURE_CODEC_TILES,
   generateTiles3dFixture,
@@ -55,6 +56,11 @@ const serve = async (directory) => {
       const pathname = decodeURIComponent(
         new URL(request.url ?? "/", "http://localhost").pathname,
       );
+      if (pathname === "/favicon.ico") {
+        response.writeHead(204);
+        response.end();
+        return;
+      }
       const path = resolve(directory, `.${pathname}`);
       if (!path.startsWith(directory + sep)) throw new Error("invalid path");
       const content = await readFile(path);
@@ -210,19 +216,24 @@ const checkBrowser = async (
   );
   await generateTiles3dFixture(join(output, "codec-fixture"));
   const server = await serve(output);
-  let browser;
+  let closeBrowser;
   try {
-    browser = await chromium.launch({
-      headless: true,
-      args: [
-        "--enable-unsafe-webgpu",
-        "--enable-features=Vulkan",
-        "--use-vulkan=swiftshader",
-        "--use-webgpu-adapter=swiftshader",
-        "--enable-unsafe-swiftshader",
-        "--use-angle=swiftshader",
-      ],
-    });
+    const hardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
+    const gpu = hardware ? await launchBenchmarkGpu(chromium) : undefined;
+    const browser =
+      gpu?.browser ??
+      (await chromium.launch({
+        headless: true,
+        args: [
+          "--enable-unsafe-webgpu",
+          "--enable-features=Vulkan",
+          "--use-vulkan=swiftshader",
+          "--use-webgpu-adapter=swiftshader",
+          "--enable-unsafe-swiftshader",
+          "--use-angle=swiftshader",
+        ],
+      }));
+    closeBrowser = gpu?.close ?? (() => browser.close());
     const page = await browser.newPage({
       viewport: { width: 128, height: 128 },
     });
@@ -233,7 +244,23 @@ const checkBrowser = async (
       if (message.type() === "error") errors.push(message.text());
     });
     page.on("request", (request) => requests.push(request.url()));
+    page.on("response", (response) => {
+      if (response.status() >= 400)
+        errors.push(`${response.status()} ${response.url()}`);
+    });
     await page.goto(`${server.origin}/index.html`);
+    if (hardware) {
+      const adapter = await page.evaluate(async () => {
+        const adapter = await navigator.gpu.requestAdapter();
+        return (
+          adapter && {
+            vendor: adapter.info.vendor,
+            fallback: adapter.info.isFallbackAdapter,
+          }
+        );
+      });
+      assert.deepEqual(adapter, { vendor: "nvidia", fallback: false });
+    }
     await page
       .locator("html[data-ready='true']")
       .waitFor({ timeout: 30_000 })
@@ -393,7 +420,7 @@ const checkBrowser = async (
       requests,
     };
   } finally {
-    await browser?.close();
+    await closeBrowser?.();
     await server.close();
   }
 };
