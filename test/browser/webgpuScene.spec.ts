@@ -127,6 +127,13 @@ const settled = async (page: Page, previous?: string) => {
   return (await page.evaluate(() => document.body.dataset.frame))!;
 };
 
+const waitForSurface = (page: Page) =>
+  page
+    .locator(
+      'body[data-frame][data-animating="false"][data-surface-transitioning="false"]',
+    )
+    .waitFor();
+
 const pixels = async (page: Page): Promise<Pixels> => {
   const png = await page.locator("#viewer canvas").screenshot();
   const { data, info } = await sharp(png)
@@ -859,18 +866,12 @@ describe("WebGPU streamed splats", () => {
         throw new Error(
           (await error.textContent()) ?? "Splat streaming failed",
         );
-      await expect
-        .poll(async () => {
-          const image = await pixels(page);
-          const [red, green, blue] = rgb(image, 330, 190);
-          return (
-            red > 155 &&
-            green < 70 &&
-            blue > 75 &&
-            rgb(image, 230, 190)[0] < 135
-          );
-        })
-        .toBe(true);
+      const image = await pixels(page);
+      const [red, green, blue] = rgb(image, 330, 190);
+      expect(red).toBeGreaterThan(155);
+      expect(green).toBeLessThan(70);
+      expect(blue).toBeGreaterThan(75);
+      expect(rgb(image, 230, 190)[0]).toBeLessThan(135);
       await page
         .locator("#viewer canvas")
         .click({ position: { x: 330, y: 190 } });
@@ -1602,10 +1603,11 @@ describe("WebGPU decoded terrain", () => {
       );
       await page.getByText(/^Presidio imagery z\d+(?: loading)?$/).waitFor();
       await page.mouse.move(460, 300);
+      const beforeZoom = await page.locator("body").getAttribute("data-frame");
       await page.mouse.wheel(0, 1200);
-      await expect
-        .poll(async () => rgb(await pixels(page), 460, 300))
-        .toEqual([203, 76, 46]);
+      await settled(page, beforeZoom ?? undefined);
+      await waitForSurface(page);
+      expect(rgb(await pixels(page), 460, 300)).toEqual([203, 76, 46]);
       const far = await pixels(page);
       const red: Rgb = [203, 76, 46];
       const isRegional = (x: number, y: number) =>
@@ -2141,10 +2143,9 @@ describe("WebGPU XYZ imagery", () => {
         const imageryReady = page.getByText(/^Imagery z[0-9]+$/);
         const foreground = async () => rgb(await pixels(page), 360, 280);
         await imageryReady.waitFor();
-        await expect
-          .poll(async () => (await foreground())[0])
-          .toBeGreaterThanOrEqual(160);
+        await waitForSurface(page);
         const fine = await foreground();
+        expect(fine[0]).toBeGreaterThanOrEqual(160);
 
         const zoom = async (delta: number, altitude: RegExp) => {
           await page.mouse.wheel(0, delta);
@@ -2162,9 +2163,8 @@ describe("WebGPU XYZ imagery", () => {
           expect(color.slice(1)).toEqual(fine.slice(1));
         }
         await zoom(-300, /^Altitude 1800\./);
-        await expect
-          .poll(async () => (await foreground())[0])
-          .toBeGreaterThanOrEqual(fine[0] - 10);
+        await waitForSurface(page);
+        expect((await foreground())[0]).toBeGreaterThanOrEqual(fine[0] - 10);
       } finally {
         await page.close();
       }
@@ -2301,9 +2301,8 @@ describe("WebGPU XYZ imagery", () => {
       releaseAlternate();
       releaseSurvey();
       await page.getByText("Imagery z0", { exact: true }).waitFor();
-      await expect
-        .poll(async () => rgb(await pixels(page), 350, 270))
-        .toEqual([41, 210, 124]);
+      await waitForSurface(page);
+      expect(rgb(await pixels(page), 350, 270)).toEqual([41, 210, 124]);
     } finally {
       releaseAlternate();
       releaseSurvey();
@@ -2415,9 +2414,7 @@ describe("WebGPU XYZ imagery", () => {
       expect(ancestor[2]).toBeLessThan(60);
       releaseHeld();
       await page.getByText("Imagery z1", { exact: true }).waitFor();
-      await expect
-        .poll(async () => rgb(await pixels(page), 420, 340))
-        .toEqual([20, 199, 233]);
+      await waitForSurface(page);
       const detailed = await pixels(page);
       expect(attempts).toBe(2);
       expect(rgb(detailed, 420, 340)).toEqual([20, 199, 233]);

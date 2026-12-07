@@ -36,7 +36,7 @@ const openFixtureScene = async (): Promise<
 > => {
   const session = await openScene({ path: FIXTURE_SCENE, headless: true });
   await session.resizeViewer(VIEWER);
-  await session.settle(120_000);
+  await session.settle();
   expect((await session.stats()).coordinator.workPending).toBe(false);
   return session;
 };
@@ -64,7 +64,7 @@ const captureGesture = async (
     await nextFrame();
   }
   await session.page.mouse.up({ button: "right" });
-  await session.settle(120_000);
+  await session.settle();
   await session.page.evaluate(() =>
     (
       window as never as { pointCloudRecorder: { mark(label: string): void } }
@@ -74,7 +74,7 @@ const captureGesture = async (
     await session.page.mouse.wheel(0, -120);
     await nextFrame();
   }
-  await session.settle(120_000);
+  await session.settle();
 
   await session.stopInputRecorder();
   return (await session.inputRecording()) as InputRecording;
@@ -130,13 +130,13 @@ describe("recorded-gesture replay harness", () => {
     });
     try {
       await replay.resizeViewer(VIEWER);
-      await replay.settle(120_000);
+      await replay.settle();
       await replay.placeCamera({
         position: recording.startPose.position,
         focalPoint: recording.startPose.focalPoint,
         viewUp: recording.startPose.viewUp,
       });
-      await replay.settle(120_000);
+      await replay.settle();
 
       const marks: string[] = [];
       let orbitEnd: InputRecording["startPose"] | undefined;
@@ -151,7 +151,7 @@ describe("recorded-gesture replay harness", () => {
           if (label === "drag-ended") orbitEnd = await replay.readCamera();
         },
       });
-      await replay.settle(120_000);
+      await replay.settle();
       await replay.stopInputRecorder();
       await replay.stopTelemetry();
 
@@ -223,7 +223,7 @@ describe("recorded-gesture replay harness", () => {
     });
     try {
       await session.resizeViewer(VIEWER);
-      await session.settle(120_000);
+      await session.settle();
       const seen = await session.page.evaluate(() => {
         const deltas: number[] = [];
         (window as never as { __wheelDeltas: number[] }).__wheelDeltas = deltas;

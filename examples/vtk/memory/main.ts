@@ -54,8 +54,9 @@ const createView = (container: HTMLElement) => {
       timings.cpu.push(report.cpuSubmitMs);
       if (container === viewer) {
         const state = snapshot();
-        document.querySelector("#status")!.textContent =
-          `Drawn tiles: ${state.drawn}; budget: ${budget / 1048576} MiB; ${state.settled ? "settled" : "working"}`;
+        const status = document.querySelector<HTMLElement>("#status")!;
+        status.dataset.frame = String(report.frame);
+        status.textContent = `Drawn tiles: ${state.drawn}; budget: ${budget / 1048576} MiB; ${state.settled ? "settled" : "working"}`;
       }
     },
     onError(error) {

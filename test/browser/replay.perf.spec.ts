@@ -395,7 +395,7 @@ describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
               session: SceneSession & { readonly cache: HttpCache | null },
             ) => {
               try {
-                return await session.settle(settleMs);
+                return await session.settle();
               } catch (error) {
                 // A replayed network that cannot answer a request aborts it, and
                 // an aborted tile is one the scene waits on forever. Reported as
