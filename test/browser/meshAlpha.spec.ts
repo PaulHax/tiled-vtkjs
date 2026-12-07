@@ -31,13 +31,17 @@ beforeAll(async () => {
   });
   await writeFile(
     resolve(fixtureDirectory, "index.html"),
-    `<!doctype html>
+    `<!doctype html><link rel="icon" href="data:,">
 <style>html,body,#view{margin:0;width:96px;height:48px;overflow:hidden}</style>
 <div id="view"></div><script type="module" src="meshAlphaPage.js"></script>`,
     "utf8",
   );
   server = await startStaticServer({ "/fixture": fixtureDirectory });
-  browser = await browserFor("software");
+  browser = await browserFor(
+    process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
+      ? "headless-gpu"
+      : "software",
+  );
 }, 60_000);
 
 afterAll(async () => {
