@@ -145,3 +145,23 @@ it("cross-fades a replaced imagery tile without uncovering the surface", async (
     await page.close();
   }
 });
+
+it("draws the retained surface on its first paint after looking at the sky", async () => {
+  const page = await browser.newPage({ viewport: { width: 128, height: 128 } });
+  try {
+    await page.goto(server.origin + "/fixture/index.html?sky");
+    await page
+      .locator("body:is([data-result],[data-error])")
+      .waitFor({ state: "attached" });
+    const result = await page.evaluate(() => {
+      if (document.body.dataset.error)
+        throw new Error(document.body.dataset.error);
+      return JSON.parse(document.body.dataset.result!);
+    });
+    expect(result.before).toEqual([240, 0, 0]);
+    expect(result.sky).not.toEqual(result.before);
+    expect(result.resumed).toEqual(result.before);
+  } finally {
+    await page.close();
+  }
+});

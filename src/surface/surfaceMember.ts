@@ -351,6 +351,8 @@ export const createSurfaceMember = (
     const source = rasterSources[index]!;
     const overlay = overlays[index]!;
     const wants = new Map<string, TileDemand>();
+    const detailWants = new Map<string, TileDemand>();
+    const coverage = new Set<string>();
     const contributing = new Map<string, RasterImage>();
     for (const patch of patches) {
       if (!rasterCovers(source, patch)) continue;
@@ -363,6 +365,7 @@ export const createSurfaceMember = (
         level = tileParent(level)
       ) {
         const key = tileKey(level);
+        coverage.add(key);
         const image = overlay.current.get(key);
         if (image) {
           contributing.set(key, image);
@@ -375,12 +378,22 @@ export const createSurfaceMember = (
           nearest = level;
         }
       }
+      if (nearest && nearest.z !== tile.z) {
+        const key = tileKey(tile);
+        const state = overlay.current.state(key);
+        if (state !== "ready" && state !== "failed")
+          detailWants.set(key, { depth: tile.z, priority: 1 / (2 + tile.z) });
+      }
       if (nearest)
         wants.set(tileKey(nearest), {
           depth: nearest.z,
           priority: 1 / (2 + nearest.z),
         });
     }
+    // Keep enough raster slots for covering ancestors before racing a finer
+    // response against a slower overview.
+    if (coverage.size <= source.maximumTiles)
+      for (const [key, demand] of detailWants) wants.set(key, demand);
     overlay.current.update(wants);
     for (const image of overlay.current.values()) {
       if (image.tile.z > 2) continue;
