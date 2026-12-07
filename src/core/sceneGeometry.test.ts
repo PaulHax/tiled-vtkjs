@@ -349,7 +349,10 @@ describe("surface selection", () => {
     const cameraEcef = geodeticToEcef(
       geodeticFromDegrees(-122.4194, 37.7749, 1_000_000),
     );
+    const radii = [WGS84_A, WGS84_A, WGS84_B];
+    const a = [0, 1, 2].map((c) => cameraEcef[c]! / radii[c]!);
     let culled = 0;
+    let closestToHorizon = 0;
     for (let x = 0; x < 16; x += 1) {
       for (let y = 0; y < 16; y += 1) {
         const p = patch({ z: 4, x, y });
@@ -366,8 +369,6 @@ describe("surface selection", () => {
           // Hidden means the sight line enters the ellipsoid before reaching
           // the vertex. Scaling by the radii maps the ellipsoid to the unit
           // sphere and keeps segments straight.
-          const radii = [WGS84_A, WGS84_A, WGS84_B];
-          const a = [0, 1, 2].map((c) => cameraEcef[c]! / radii[c]!);
           const b = [0, 1, 2].map((c) => v[c]! / radii[c]!);
           const d = [0, 1, 2].map((c) => b[c]! - a[c]!);
           const along =
@@ -377,11 +378,12 @@ describe("surface selection", () => {
           const closest = Math.hypot(
             ...[0, 1, 2].map((c) => a[c]! + t * d[c]!),
           );
-          expect(closest).toBeLessThan(1);
+          closestToHorizon = Math.max(closestToHorizon, closest);
         }
       }
     }
     expect(culled).toBeGreaterThan(100);
+    expect(closestToHorizon).toBeLessThan(1);
   });
 
   it("splits below a typical DEM's deepest level when the eye is a centimeter up", () => {

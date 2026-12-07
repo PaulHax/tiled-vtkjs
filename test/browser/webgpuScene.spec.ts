@@ -3257,7 +3257,7 @@ describe("WebGPU globe navigation", () => {
       ]) {
         const before = await status.textContent();
         await page.mouse.move(x!, y!);
-        await expect.poll(() => status.textContent()).not.toBe(before);
+        await status.filter({ hasNotText: before ?? "" }).waitFor();
         expect(await status.textContent()).toMatch(/Roll 0\.000 deg/);
       }
       await page.mouse.up({ button: "right" });

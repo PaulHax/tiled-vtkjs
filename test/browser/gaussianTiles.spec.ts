@@ -182,9 +182,9 @@ describe("Gaussian tiles in the main dataset explorer", () => {
         1,
       );
       await page.locator('#dataset-list [data-role="remove"]').click();
-      await expect
-        .poll(async () => page.locator("#dataset-list > .dataset-card").count())
-        .toBe(0);
+      await page
+        .locator("#dataset-list > .dataset-card")
+        .waitFor({ state: "detached" });
       await noColor("red");
       // The hosted Gaussian preset uses the same Add dataset dialog. Its
       // placement is supplied as ECEF; these synthetic payloads stay local.
