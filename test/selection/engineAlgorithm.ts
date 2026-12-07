@@ -6,6 +6,7 @@ import {
   createSelectionEngine,
   type SelectionBudget,
   type SelectionEngine,
+  type SelectedNode,
 } from "../../src/core/stream/selectionEngine";
 import { createTileCache } from "../../src/core/stream/tileCache";
 import { createTilesetTreeBuilder } from "../../src/tiles3d/selection/tilesetTree";
@@ -23,6 +24,7 @@ export type EngineAlgorithmOptions = {
    * nearest missing level below the displayed cut.
    */
   readonly requests?: "leaves" | "all" | "skip";
+  readonly rank?: (a: SelectedNode, b: SelectedNode) => number;
   /** Frames to publish a changed displayed set; the screen shows the last. */
   readonly publishFrames?: number;
 };
@@ -125,9 +127,10 @@ export const createEngineAlgorithm = (
       }
       return list
         .sort(
-          options.requests && options.requests !== "leaves"
-            ? compareWantedCoarseFirst
-            : compareWanted,
+          options.rank ??
+            (options.requests && options.requests !== "leaves"
+              ? compareWantedCoarseFirst
+              : compareWanted),
         )
         .map((s) => s.key);
     },

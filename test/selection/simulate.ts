@@ -240,6 +240,7 @@ export type SimulationInput = {
   readonly seed: number;
   readonly network?: NetworkModel;
   readonly quality?: readonly number[];
+  readonly unwantedGraceFrames?: number;
   /** Per-frame hook, for tests that inspect the drawn set. */
   readonly onFrame?: (frame: number, drawn: ReadonlySet<string>) => void;
 };
@@ -255,6 +256,7 @@ export const simulate = (input: SimulationInput): RunMetrics => {
 
   const inFlight = new Map<string, number>();
   const attempts = new Map<string, number>();
+  const unwantedSince = new Map<string, number>();
   const everLoaded = new Set<string>();
   let started = 0,
     aborted = 0,
@@ -333,6 +335,7 @@ export const simulate = (input: SimulationInput): RunMetrics => {
       );
     for (const [id] of due) {
       inFlight.delete(id);
+      unwantedSince.delete(id);
       everLoaded.add(id);
       bytesFetched += tileset.bytes.get(id) ?? 0;
       algorithm.delivered(id, frame);
@@ -409,11 +412,20 @@ export const simulate = (input: SimulationInput): RunMetrics => {
     // Requests.
     const wanted = algorithm.requests();
     const wantedSet = new Set(wanted);
-    for (const id of inFlight.keys())
-      if (!wantedSet.has(id)) {
-        inFlight.delete(id);
-        aborted += 1;
+    for (const id of inFlight.keys()) {
+      if (wantedSet.has(id)) {
+        unwantedSince.delete(id);
+        continue;
       }
+      const since = unwantedSince.get(id) ?? frame;
+      if (frame - since < (input.unwantedGraceFrames ?? 0)) {
+        unwantedSince.set(id, since);
+        continue;
+      }
+      inFlight.delete(id);
+      unwantedSince.delete(id);
+      aborted += 1;
+    }
     for (const id of wanted) {
       if (inFlight.size >= network.concurrency) break;
       if (inFlight.has(id)) continue;
