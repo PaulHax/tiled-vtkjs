@@ -239,6 +239,12 @@ export const createExplorerBasemap = async (
   scene.onFrame((_camera, report) => {
     paintCount = report.frame;
     lastFrame = report.cpuPrepareMs + report.cpuSubmitMs;
+    container.dataset.sceneFrame = String(report.frame);
+    container.dataset.scenePending = String(
+      navigation.animating() ||
+        layer.transitioning() ||
+        host.diagnostics().workPending,
+    );
     rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
       .filter(Boolean)
       .join(" · ");
@@ -314,6 +320,7 @@ export const createExplorerBasemap = async (
     add: scene.add,
     ecefToScene,
     camera: navigation.camera,
+    animating: navigation.animating,
     setCamera(eye: Vec3, target: Vec3, up: Vec3) {
       navigation.setCamera(
         lookAt(eye, target, up, {

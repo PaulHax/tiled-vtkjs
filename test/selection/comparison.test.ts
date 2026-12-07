@@ -40,11 +40,7 @@ const variants: readonly Variant[] = [
   { name: "B", make: (s) => createEngineAlgorithm(s, { name: "B" }) },
   {
     name: "B-all",
-    make: (s) => createEngineAlgorithm(s, { name: "B-all", requests: "all" }),
-  },
-  {
-    name: "B-skip",
-    make: (s) => createEngineAlgorithm(s, { name: "B-skip", requests: "skip" }),
+    make: (s) => createEngineAlgorithm(s, { name: "B-all", progressive: true }),
   },
 ];
 
@@ -176,7 +172,7 @@ describe.runIf(out)("selection comparison", () => {
               createEngineAlgorithm(setup, {
                 name: "B-all-splat",
                 publishFrames,
-                requests: "all",
+                progressive: true,
               }),
             ]) {
               const metrics = simulate({

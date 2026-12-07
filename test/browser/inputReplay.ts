@@ -31,6 +31,7 @@ import type {
   InputRecording,
   RecordedInputEvent,
   RecordedPointerEvent,
+  RecordedPose,
   RecordedPoseSample,
   RecordedWheelEvent,
 } from "../../examples/vtk/harness/inputRecorder";
@@ -114,8 +115,10 @@ const buttonName = (
   }
 };
 
-/** CDP wants the held buttons as its own bitmask, which matches the DOM's. */
-const heldButtons = (buttons: number): number => buttons;
+// DOM pointermove reports button = -1; CDP also needs the active button
+// on mouseMoved to keep the mouse's drag and pointer capture active.
+const moveButton = (buttons: number) =>
+  buttonName([1, 4, 2, 8, 16].findIndex((mask) => (buttons & mask) !== 0));
 
 const modifiers = (event: {
   readonly altKey: boolean;
@@ -201,6 +204,15 @@ const subtract = (
 ];
 
 const length = (value: readonly number[]): number => Math.hypot(...value);
+
+export const MAX_REPLAY_SEPARATION = 0.25;
+
+export const relativeCameraSeparation = (
+  expected: RecordedPose,
+  actual: RecordedPose,
+): number =>
+  length(subtract(actual.position, expected.position)) /
+  length(subtract(expected.position, expected.focalPoint));
 
 const unit = (value: readonly number[]): [number, number, number] => {
   const size = length(value);
@@ -355,9 +367,8 @@ export type ReplayOptions = {
  * a gesture performed 300 ms more slowly — and would be rewarded for stalling
  * with extra time to catch up, which is the opposite of what the benchmark is
  * asking. A real mouse keeps moving while a page is busy, and the browser
- * queues and coalesces what it could not deliver. Issuing on schedule
- * reproduces that; the events still arrive in order, because CDP messages are
- * processed in the order they are written.
+ * queues and coalesces what it could not deliver. Motion stays on that
+ * schedule between pointer-button transitions.
  *
  * The schedule is never rewound: each event aims at its own recorded instant,
  * so lateness measures this driver's own jitter rather than accumulating into
@@ -392,20 +403,18 @@ export const replayInput = async (
   let dispatched = 0;
   const sends: Promise<unknown>[] = [];
   const sendFailures: string[] = [];
-  const issue = (
-    method: "Input.dispatchMouseEvent",
-    parameters: Record<string, unknown>,
-  ): void => {
-    sends.push(
-      session
-        .send(method, parameters as never)
-        .catch((error: unknown) =>
-          sendFailures.push(
-            error instanceof Error ? error.message : String(error),
-          ),
+  const issue = (parameters: Record<string, unknown>): Promise<unknown> => {
+    const sent = session
+      .send("Input.dispatchMouseEvent", parameters as never)
+      .catch((error: unknown) =>
+        sendFailures.push(
+          error instanceof Error ? error.message : String(error),
         ),
-    );
+      );
+    sends.push(sent);
+    return sent;
   };
+  let lastMove: Promise<unknown> | undefined;
 
   const startedAt = performance.now();
   for (const event of recording.events) {
@@ -423,34 +432,46 @@ export const replayInput = async (
       nextMarker += 1;
     }
 
+    // A queued move with the old button state can cancel pointer capture if
+    // it is processed after a press. Finish the preceding motion at the boundary.
+    if (isPointer(event) && event.type !== "pointermove" && lastMove) {
+      await lastMove;
+      lastMove = undefined;
+    }
+
     const lateness = Math.max(0, performance.now() - due);
     latenessSum += lateness;
     latenessMax = Math.max(latenessMax, lateness);
     if (lateness > 16) lateEvents += 1;
 
     if (isPointer(event)) {
-      issue("Input.dispatchMouseEvent", {
+      const sent = issue({
         type: CDP_TYPE[event.type],
         x: pointX(event.x),
         y: pointY(event.y),
-        button: buttonName(event.button),
-        buttons: heldButtons(event.buttons),
+        button:
+          event.type === "pointermove"
+            ? moveButton(event.buttons)
+            : buttonName(event.button),
+        buttons: event.buttons,
         modifiers: modifiers(event),
-        clickCount: event.type === "pointerdown" ? 1 : 0,
+        clickCount: event.type === "pointermove" ? 0 : 1,
+        force: event.buttons ? 0.5 : 0,
         pointerType: "mouse",
       });
+      if (event.type === "pointermove") lastMove = sent;
     } else if (isWheel(event)) {
       // One message per notch, each carrying its share of the recorded delta,
       // so both the count the interactor reads and the distance anything else
       // reads come out at what was recorded.
       const turns = notches.get(event) ?? 1;
       for (let turn = 0; turn < turns; turn += 1) {
-        issue("Input.dispatchMouseEvent", {
+        issue({
           type: "mouseWheel",
           x: pointX(event.x),
           y: pointY(event.y),
           button: "none",
-          buttons: heldButtons(event.buttons),
+          buttons: event.buttons,
           modifiers: modifiers(event),
           deltaX: (event.deltaX / turns) * wheelScale,
           deltaY: (event.deltaY / turns) * wheelScale,

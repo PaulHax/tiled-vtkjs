@@ -13,7 +13,6 @@
 
 import type { Browser, BrowserContext, Page } from "playwright";
 import type { StreamedSceneCoordinatorStats } from "../../src/core/streamedSceneCoordinator";
-import { sceneConverged } from "../../scripts/sceneConvergence.mjs";
 
 import {
   browserFor,
@@ -101,7 +100,7 @@ export type SceneSession = {
   /** Resize until the viewer element is exactly this many CSS pixels. */
   resizeViewer(size: { width: number; height: number }): Promise<void>;
   /** Wait for dataset work and stationary quality adaptation to finish. */
-  settle(timeoutMs?: number): Promise<SceneActivity>;
+  settle(): Promise<SceneActivity>;
   close(): Promise<void>;
 };
 
@@ -110,6 +109,7 @@ type SceneWindow = {
     datasets(): { id: string; kind: string; label: string }[];
     stats(): SceneStats;
     activity(): SceneActivity;
+    whenSettled(): Promise<SceneActivity>;
     viewport(): { width: number; height: number };
     camera: {
       read(): RecordedPose;
@@ -140,8 +140,6 @@ type SceneWindow = {
     recording(): unknown;
   };
 };
-
-const POLL_INTERVAL_MS = 100;
 
 /**
  * The browser a scene session runs in. A benchmark takes its default: headed,
@@ -230,11 +228,7 @@ export const openScene = async (options: {
   }
   target.searchParams.set("harness", "1");
   await page.goto(target.toString(), { waitUntil: "load" });
-  await page.waitForFunction(
-    () => (window as never as SceneWindow).pointCloudScene !== undefined,
-    null,
-    { timeout: 60_000 },
-  );
+  await page.locator("#viewer[data-harness-ready]").waitFor();
 
   const evaluate = <T>(body: () => T): Promise<T> => page.evaluate(body);
 
@@ -392,36 +386,7 @@ export const openScene = async (options: {
       await session.render();
       await session.frame();
     },
-    settle: async (timeoutMs = 300_000) => {
-      await session.frame();
-      const deadline = Date.now() + timeoutMs;
-      let last: SceneActivity | null = null;
-      let coordinator: StreamedSceneCoordinatorStats | null = null;
-      while (Date.now() < deadline) {
-        const snapshot = await evaluate(() => {
-          const scene = (window as never as SceneWindow).pointCloudScene;
-          return {
-            activity: scene.activity(),
-            coordinator: scene.stats().coordinator,
-          };
-        });
-        last = snapshot.activity;
-        coordinator = snapshot.coordinator;
-        // A dataset that reported an error has stopped working on the view:
-        // waiting for it to reach "settled" is waiting for content that is
-        // not coming. It is a finished state, and the caller is handed the
-        // activity so it can say what failed.
-        if (sceneConverged(last, snapshot.coordinator)) return last;
-        await page.waitForTimeout(POLL_INTERVAL_MS);
-      }
-      throw new Error(
-        `timed out waiting for the scene to settle\nlast activity: ${JSON.stringify(
-          { activity: last, coordinator },
-          null,
-          2,
-        )}`,
-      );
-    },
+    settle: () => waitForExplorerScene(page),
     close: async () => {
       await context.close();
       await server.close();
@@ -429,4 +394,13 @@ export const openScene = async (options: {
   };
 
   return session;
+};
+
+export const waitForExplorerScene = async (
+  page: Page,
+): Promise<SceneActivity> => {
+  await page.locator("#viewer[data-harness-ready]").waitFor();
+  return page.evaluate(() =>
+    (window as never as SceneWindow).pointCloudScene.whenSettled(),
+  );
 };

@@ -61,4 +61,5 @@ export const attachHarness = (handle: SceneHandle): void => {
     pointCloudRecorder: recorder,
     pointCloudScene: createControlSurface(handle, telemetry),
   });
+  handle.viewer.dataset.harnessReady = "";
 };

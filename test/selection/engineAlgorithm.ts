@@ -1,17 +1,16 @@
+import type { SceneCamera } from "../../src/core/sceneCamera";
 /** The selection engine with a byte-capped LRU, as a simulator algorithm. */
 
 import {
   compareWanted,
   compareWantedCoarseFirst,
   createSelectionEngine,
+  type BudgetGroup,
   type SelectionBudget,
   type SelectionEngine,
   type SelectedNode,
 } from "../../src/core/stream/selectionEngine";
-import {
-  requestPriorityClass,
-  type RequestSchedule,
-} from "../../src/core/stream/requestPriority";
+import { mayRequestUnderCacheLimit } from "../../src/core/stream/requestPriority";
 import { createTileCache } from "../../src/core/stream/tileCache";
 import { createTilesetTreeBuilder } from "../../src/tiles3d/selection/tilesetTree";
 import type { AlgorithmSetup, SimAlgorithm } from "./algorithm";
@@ -22,12 +21,8 @@ export type EngineAlgorithmOptions = {
   readonly budget?: SelectionBudget;
   readonly mergeRatio?: number;
   readonly bestFirst?: boolean;
-  /**
-   * `leaves`: the used set's leaves and their siblings (3DTilesRendererJS).
-   * `all`: every used level, coarse first. `skip`: the leaves plus only the
-   * nearest missing level below the displayed cut.
-   */
-  readonly requests?: "leaves" | RequestSchedule;
+  readonly budgetGroup?: BudgetGroup;
+  readonly progressive?: boolean;
   readonly rank?: (a: SelectedNode, b: SelectedNode) => number;
   /** Frames to publish a changed displayed set; the screen shows the last. */
   readonly publishFrames?: number;
@@ -37,17 +32,41 @@ export type EngineAlgorithm = SimAlgorithm & {
   readonly engine: SelectionEngine;
 };
 
-export const createEngineAlgorithm = (
-  setup: AlgorithmSetup,
-  options: EngineAlgorithmOptions = {},
-): EngineAlgorithm => {
-  const { tileset, errorTargetPx, uploadFrames } = setup;
-  const tree = createTilesetTreeBuilder()({
+const makeTree = (tileset: AlgorithmSetup["tileset"]) =>
+  createTilesetTreeBuilder()({
     root: tileset.root,
     modelMatrix: tileset.modelMatrix,
     bytes: (tile) => tileset.bytes.get(tile.id) ?? 0,
     count: (tile) => tileset.splats.get(tile.id) ?? 0,
   });
+
+export const createDrawableCut = (
+  setup: AlgorithmSetup,
+  budgetGroup: BudgetGroup,
+) => {
+  const engine = createSelectionEngine({
+    trees: [{ root: makeTree(setup.tileset).root, budgetGroup }],
+    errorTargetPx: setup.errorTargetPx,
+    progressive: true,
+    contentState: () => "ready",
+  });
+  return (camera: SceneCamera, frame: number): string[] => {
+    engine.update(camera, frame);
+    const visible: string[] = [];
+    for (let i = 0; i < engine.displayed.size; i += 1) {
+      const node = engine.displayed.get(i);
+      if (node.inFrustum) visible.push(node.key);
+    }
+    return visible;
+  };
+};
+
+export const createEngineAlgorithm = (
+  setup: AlgorithmSetup,
+  options: EngineAlgorithmOptions = {},
+): EngineAlgorithm => {
+  const { tileset, errorTargetPx, uploadFrames } = setup;
+  const tree = makeTree(tileset);
   let frame = 0;
   const readyAt = new Map<string, number>();
   const uploading = new Map<string, number>();
@@ -59,14 +78,12 @@ export const createEngineAlgorithm = (
     },
   });
   const engine = createSelectionEngine({
-    trees: [{ root: tree.root }],
+    trees: [{ root: tree.root, budgetGroup: options.budgetGroup }],
     errorTargetPx,
     ...(options.budget ? { budget: options.budget } : {}),
     ...(options.mergeRatio ? { mergeRatio: options.mergeRatio } : {}),
     ...(options.bestFirst ? { bestFirst: true } : {}),
-    ...(options.requests && options.requests !== "leaves"
-      ? { progressive: true }
-      : {}),
+    progressive: options.progressive,
     contentState: (node) => {
       const at = readyAt.get(node.key);
       return at === undefined ? "unloaded" : at <= frame ? "ready" : "loading";
@@ -100,7 +117,8 @@ export const createEngineAlgorithm = (
       cache.trim(at);
       const next = new Set<string>();
       for (let i = 0; i < engine.displayed.size; i += 1)
-        next.add(engine.displayed.get(i).key);
+        if (engine.displayed.get(i).inFrustum)
+          next.add(engine.displayed.get(i).key);
       drawn = next;
       const lag = options.publishFrames;
       if (lag === undefined) {
@@ -118,24 +136,19 @@ export const createEngineAlgorithm = (
     drawn: () => screen,
     requests() {
       const list = [];
-      const schedule = options.requests;
+      const saturated = cache.isFull();
       for (let i = 0; i < engine.wanted.size; i += 1) {
         const selected = engine.wanted.get(i);
-        if (cache.has(selected.key)) continue;
-        const priority =
-          schedule && schedule !== "leaves"
-            ? requestPriorityClass(selected, schedule, cache.has)
-            : 1;
-        if (priority >= 0) list.push({ selected, priority });
+        if (
+          !cache.has(selected.key) &&
+          mayRequestUnderCacheLimit(selected, saturated)
+        )
+          list.push(selected);
       }
       const rank =
         options.rank ??
-        (schedule && schedule !== "leaves"
-          ? compareWantedCoarseFirst
-          : compareWanted);
-      return list
-        .sort((a, b) => b.priority - a.priority || rank(a.selected, b.selected))
-        .map(({ selected }) => selected.key);
+        (options.progressive ? compareWantedCoarseFirst : compareWanted);
+      return list.sort(rank).map(({ key }) => key);
     },
     counters: () => ({
       passes: engine.stats.passes,

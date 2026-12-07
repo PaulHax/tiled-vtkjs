@@ -2,12 +2,21 @@ import { expect, it, vi } from "vitest";
 
 import { createRequestQueue } from "./requestQueue";
 
+const admission = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((started) => {
+    resolve = started;
+  });
+  return { promise, resolve };
+};
+
 it("re-polls priorities at admission and completes a fetch during the unwanted grace period", async () => {
   const queue = createRequestQueue({ networkSlots: 1, decodeSlots: 1 });
   let blockedPriority = 5;
   let queuedPriority = 1;
   const order: string[] = [];
   let finish!: () => void;
+  const { promise: started, resolve: signalStarted } = admission();
   const blocker = queue.enqueue({
     lane: "network",
     priority: () => blockedPriority,
@@ -15,6 +24,7 @@ it("re-polls priorities at admission and completes a fetch during the unwanted g
       order.push("first");
       await new Promise<void>((resolve) => {
         finish = resolve;
+        signalStarted();
       });
       return "fetched";
     },
@@ -32,8 +42,7 @@ it("re-polls priorities at admission and completes a fetch during the unwanted g
     priority: () => 1,
     run: async () => order.push("wanted"),
   });
-  await Promise.resolve();
-  await Promise.resolve();
+  await started;
   blockedPriority = -1;
   queuedPriority = -1;
   queue.pump();
@@ -49,13 +58,20 @@ it("re-polls priorities at admission and completes a fetch during the unwanted g
 it("keeps decode slots independent and caps known HTTP/1.1 origins", async () => {
   const queue = createRequestQueue({ decodeSlots: 1 });
   const held: (() => void)[] = [];
+  const { promise: firstSix, resolve: sixStarted } = admission();
+  const { promise: last, resolve: lastStarted } = admission();
   const reads = Array.from({ length: 7 }, () =>
     queue.enqueue({
       lane: "network",
       origin: "https://source.test",
       protocol: "http/1.1",
       priority: () => 1,
-      run: () => new Promise<void>((resolve) => held.push(resolve)),
+      run: () =>
+        new Promise<void>((resolve) => {
+          held.push(resolve);
+          if (held.length === 6) sixStarted();
+          if (held.length === 7) lastStarted();
+        }),
     }),
   );
   const decode = queue.enqueue({
@@ -64,12 +80,11 @@ it("keeps decode slots independent and caps known HTTP/1.1 origins", async () =>
     run: async () => "decoded",
   });
   await expect(decode.result).resolves.toBe("decoded");
+  await firstSix;
   expect(held).toHaveLength(6);
   held[0]!();
   await reads[0]!.result;
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(held).toHaveLength(7);
+  await last;
   held.forEach((resolve) => resolve());
   await Promise.all(reads.map((ticket) => ticket.result));
   queue.dispose();

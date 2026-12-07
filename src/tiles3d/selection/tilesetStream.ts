@@ -511,13 +511,10 @@ export const createTilesetStream = (
         const data = contents.get(entry.key);
         if (data) wanted.push(data);
         else if (mayRequestUnderCacheLimit(entry, resources.saturated())) {
-          const rank = selectionRequestRank(
-            entry,
-            order,
-            (key) => contents.state(key) === "ready",
-          );
-          if (rank >= 0)
-            tileDemand.set(entry.key, { depth: entry.depth, priority: rank });
+          tileDemand.set(entry.key, {
+            depth: entry.depth,
+            priority: selectionRequestRank(order),
+          });
         }
       }
       contents.update(tileDemand);

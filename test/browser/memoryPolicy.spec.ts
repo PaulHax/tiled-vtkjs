@@ -142,11 +142,6 @@ afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-// The page exposes diagnostics and controls; assertions also verify pixels and picking.
-const eventually = (read: () => unknown | Promise<unknown>) =>
-  expect.poll(read);
-const state = (page: Page): Promise<any> =>
-  page.evaluate(() => (window as any).memoryMeasurement.snapshot());
 const call = (page: Page, method: string, ...args: any[]) =>
   page.evaluate(
     ({ method, args }) => (window as any).memoryMeasurement[method](...args),
@@ -181,32 +176,38 @@ const colors = async (page: Page, viewer = "#viewer") => {
   }
   return counts;
 };
-const waitDrawn = async (page: Page, count: number) => {
-  await eventually(async () => {
-    const s = await state(page);
-    return s.settled && s.drawn;
-  }).toBe(count);
+const waitDrawn = async (
+  page: Page,
+  count: number,
+  previous?: string | null,
+) => {
+  const fresh = previous ? ':not([data-frame="' + previous + '"])' : "";
+  await page
+    .locator("#status[data-frame]" + fresh)
+    .filter({
+      hasText: new RegExp(
+        "^Drawn tiles: " + count + ";.*" + (count ? "settled" : "") + "$",
+      ),
+    })
+    .waitFor();
 };
 
 it("keeps the displayed coverage after the cache budget drops below the two live meshes", async () => {
   const { page, failures } = await open("asset=large&asset=tiny");
   try {
     await waitDrawn(page, 2);
+    const before = await page.locator("#status").getAttribute("data-frame");
     await page.locator("#budget").fill("1024");
     await page.getByRole("button", { name: "Apply budget" }).click();
-    await expect
-      .poll(async () => {
-        const painted = await colors(page);
-        return painted.red > 50 && painted.green > 50;
-      })
-      .toBe(true);
+    await waitDrawn(page, 2, before);
+    const kept = await colors(page);
+    expect(kept.red).toBeGreaterThan(50);
+    expect(kept.green).toBeGreaterThan(50);
     await page.getByRole("button", { name: "Remove last" }).click();
-    await expect
-      .poll(async () => {
-        const painted = await colors(page);
-        return painted.red > 50 && painted.green === 0;
-      })
-      .toBe(true);
+    await waitDrawn(page, 1);
+    const remaining = await colors(page);
+    expect(remaining.red).toBeGreaterThan(50);
+    expect(remaining.green).toBe(0);
     expect(failures).toEqual([]);
   } finally {
     await page.close();
@@ -217,16 +218,13 @@ it("redraws retained content after WebGPU recreation and clears it on removal", 
   const { page, failures } = await open("asset=large");
   try {
     await waitDrawn(page, 1);
-    const before = (await state(page)).paints;
+    const before = await page.locator("#status").getAttribute("data-frame");
     await call(page, "resetDevice");
-    await expect
-      .poll(
-        async () =>
-          (await state(page)).paints > before && (await colors(page)).red > 50,
-      )
-      .toBe(true);
+    await waitDrawn(page, 1, before);
+    expect((await colors(page)).red).toBeGreaterThan(50);
     await call(page, "remove", "asset-0");
-    await expect.poll(async () => (await colors(page)).red).toBe(0);
+    await waitDrawn(page, 0);
+    expect((await colors(page)).red).toBe(0);
     expect(failures).toEqual([]);
   } finally {
     await page.close();
