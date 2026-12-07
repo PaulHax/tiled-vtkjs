@@ -596,24 +596,7 @@ for (const viewer of viewers)
       v = await openViewer(viewer, L, args.mode === "startup");
       Object.assign(record, { url: v.url, rect: v.rect });
       record.gpu = await v.page.evaluate(() => window.bench.gpuInfo());
-      record.adapter = await v.page.evaluate(async () => {
-        const a = await navigator.gpu?.requestAdapter();
-        const c = document.createElement("canvas").getContext("webgl2");
-        const x = c?.getExtension("WEBGL_debug_renderer_info");
-        const r = {
-          webgpu: a
-            ? {
-                vendor: a.info.vendor,
-                architecture: a.info.architecture,
-                description: a.info.description,
-                isFallbackAdapter: a.info.isFallbackAdapter,
-              }
-            : null,
-          webgl: x ? c.getParameter(x.UNMASKED_RENDERER_WEBGL) : null,
-        };
-        c?.getExtension("WEBGL_lose_context")?.loseContext();
-        return r;
-      });
+      record.adapter = { webgpu: record.gpu, renderer: gpu.renderer };
       record.settings = await v.page.evaluate(() => window.bench.settings);
       record.userAgent = await v.page.evaluate(() => navigator.userAgent);
       if (args.mode === "route") {
