@@ -702,30 +702,38 @@ for (const viewer of viewers)
           window.bench.enableInput(true);
           return window.bench.sceneCamera();
         });
-        const orbit = [];
-        const cx = 640;
-        const cy = 360;
-        await v.page.mouse.move(cx, cy);
-        await v.page.mouse.down({ button: "right" });
-        try {
-          for (let i = 0; i < 10; i++) {
-            const angle = ((i + 0.5) / 10) * Math.PI * 2;
-            await v.page.mouse.move(
-              cx + 140 * Math.sin(angle),
-              cy + 20 * Math.sin(angle * 0.5),
-              { steps: 1 },
-            );
-            orbit.push(await v.page.evaluate(() => window.bench.sceneCamera()));
+        const recorded = join(out, "point-orbit-poses.json");
+        let orbit;
+        if (existsSync(recorded)) {
+          orbit = JSON.parse(readFileSync(recorded, "utf8"));
+        } else {
+          orbit = [];
+          const cx = 640;
+          const cy = 360;
+          await v.page.mouse.move(cx, cy);
+          await v.page.mouse.down({ button: "right" });
+          try {
+            for (let i = 0; i < 10; i++) {
+              const angle = (0.025 + i * 0.091) * Math.PI * 2;
+              await v.page.mouse.move(
+                cx + 140 * Math.sin(angle),
+                cy + 20 * Math.sin(angle * 0.5),
+                { steps: 1 },
+              );
+              orbit.push(
+                await v.page.evaluate(() => window.bench.sceneCamera()),
+              );
+            }
+          } finally {
+            await v.page.mouse.up({ button: "right" });
           }
-        } finally {
-          await v.page.mouse.up({ button: "right" });
+          record.orbit = orbit;
+          if (new Set(orbit.map((pose) => JSON.stringify(pose))).size !== 10)
+            throw new Error(
+              "The point orbit did not produce ten distinct poses",
+            );
+          writeFileSync(recorded, JSON.stringify(orbit));
         }
-        record.orbit = orbit;
-        if (
-          new Set(orbit.map((pose) => JSON.stringify(pose))).size !==
-          orbit.length
-        )
-          throw new Error("The point orbit did not produce ten distinct poses");
         record.pointHistory = [];
         for (const [history, order] of [
           ["forward", [...orbit.keys()]],
