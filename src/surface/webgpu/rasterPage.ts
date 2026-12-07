@@ -26,7 +26,11 @@ type ImageBinding = {
 type TilePage = {
   readonly texture: GPUTexture;
   readonly free: number[];
+  readonly key: string;
+  readonly bytes: number;
 };
+
+let nextRasterCache = 0;
 
 export const createRasterPages = (
   device: GPUDevice,
@@ -41,8 +45,9 @@ export const createRasterPages = (
   });
   let encoder: GPUCommandEncoder | undefined;
   let bytes = 4;
+  const cachePrefix = "surface-raster:" + nextRasterCache++ + ":";
   const layers = options.map(
-    ({ tileSize, capacity = 256, slotsPerPage = 64 }) => {
+    ({ tileSize, capacity = 256, slotsPerPage = 64 }, layer) => {
       const slots = Math.max(
         1,
         Math.min(
@@ -52,7 +57,9 @@ export const createRasterPages = (
         ),
       );
       const limit = Math.min(MAX_RASTER_PAGES * slots, capacity);
-      const pages: TilePage[] = [];
+      const pages: (TilePage | undefined)[] = Array.from({
+        length: Math.ceil(limit / slots),
+      });
       const images = new Map<RasterImage, ImageBinding>();
       const pending = new Map<RasterImage, () => void>();
       let demand: readonly RasterImage[] = [];
@@ -60,9 +67,10 @@ export const createRasterPages = (
       let dirty = false;
       let pinned = new Set<RasterImage>();
 
-      const allocate = () => {
-        const depth = Math.min(slots, limit - pages.length * slots);
-        if (depth <= 0) return;
+      const allocate = (frame: number) => {
+        const index = pages.indexOf(undefined);
+        if (index < 0) return -1;
+        const depth = Math.min(slots, limit - index * slots);
         const texture = device.createTexture({
           size: [tileSize, tileSize, depth],
           mipLevelCount: rasterMipCount(tileSize),
@@ -73,18 +81,32 @@ export const createRasterPages = (
             GPUTextureUsage.RENDER_ATTACHMENT,
           label: "surface raster page",
         });
-        bytes += depth * rasterTileBytes(tileSize);
-        const page = {
+        const page: TilePage = {
           texture,
           free: Array.from({ length: depth }, (_, i) => depth - 1 - i),
+          key: cachePrefix + layer + ":" + index,
+          bytes: depth * rasterTileBytes(tileSize),
         };
-        pages.push(page);
-        return page;
+        bytes += page.bytes;
+        pages[index] = page;
+        resources.cache.add(page.key, page.bytes, 0, frame, () => {
+          if (pages[index] !== page) return;
+          pages[index] = undefined;
+          for (const [image, binding] of images)
+            if (binding.page === index) images.delete(image);
+          bytes -= page.bytes;
+          dirty = true;
+          // The active frame's bind group may still include this unused page.
+          const destroy = () => page.texture.destroy();
+          void device.queue.onSubmittedWorkDone().then(destroy, destroy);
+          resources.invalidate();
+        });
+        return index;
       };
 
       const insert = (image: RasterImage, frame: number) => {
-        let page = pages.findIndex((page) => page.free.length > 0);
-        if (page < 0 && allocate()) page = pages.length - 1;
+        let page = pages.findIndex((item) => Boolean(item?.free.length));
+        if (page < 0) page = allocate(frame);
         if (page < 0) {
           let oldest: ImageBinding | undefined;
           for (const binding of images.values()) {
@@ -122,8 +144,11 @@ export const createRasterPages = (
       };
 
       return {
-        prepare(next: readonly RasterImage[], frame: number) {
-          if (demand !== next) {
+        prepare(next: readonly RasterImage[]) {
+          if (
+            demand.length !== next.length ||
+            next.some((image, index) => image !== demand[index])
+          ) {
             pinned = new Set(next.filter(({ tile }) => tile.z <= 2));
             dirty = true;
           }
@@ -145,7 +170,7 @@ export const createRasterPages = (
               priority: () => 1 / (2 + image.tile.z),
               run() {
                 pending.delete(image);
-                insert(image, frame);
+                insert(image, resources.frame);
               },
             });
             pending.set(image, cancel);
@@ -169,6 +194,8 @@ export const createRasterPages = (
         retain(binding: ImageBinding | undefined, frame: number) {
           if (!binding || images.get(binding.image) !== binding) return false;
           binding.used = frame;
+          const page = pages[binding.page];
+          if (page) resources.cache.markUsed(page.key, frame);
           return true;
         },
         textures: () =>
@@ -178,7 +205,13 @@ export const createRasterPages = (
           ),
         dispose() {
           for (const cancel of pending.values()) cancel();
-          for (const { texture } of pages) texture.destroy();
+          for (const page of pages) {
+            if (!page) continue;
+            resources.cache.remove(page.key);
+            bytes -= page.bytes;
+            page.texture.destroy();
+          }
+          pages.fill(undefined);
         },
       };
     },
