@@ -29,7 +29,12 @@ import type {
   RecordedPoseSample,
 } from "../../examples/vtk/harness/inputRecorder";
 import type { CacheMode, HttpCache } from "./httpCache";
-import { compareCameraTracks, replayInput } from "./inputReplay";
+import {
+  compareCameraTracks,
+  MAX_REPLAY_SEPARATION,
+  relativeCameraSeparation,
+  replayInput,
+} from "./inputReplay";
 import { describeFreeze, watchResponsiveness } from "./watchdog";
 import {
   closeBenchmarkBrowser,
@@ -507,6 +512,12 @@ describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
                 recording.poses,
                 replayed.poses as readonly RecordedPoseSample[],
               );
+              const target = recording.poses.at(-1);
+              if (!target) throw new Error("Recording has no camera path");
+              const separation = relativeCameraSeparation(
+                target,
+                await session.readCamera(),
+              );
               const trace = await session.telemetryTrace();
               const cacheStats = session.cache?.stats() ?? null;
 
@@ -559,7 +570,7 @@ describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
                   cache: cacheStats,
                   transferredBytes: session.transferredBytes(),
                 },
-                fidelity: { dispatch: replay.dispatch, drift },
+                fidelity: { dispatch: replay.dispatch, drift, separation },
                 machine: { loadBefore, loadAfter: machineLoad() },
                 activity: settledAfter,
                 datasets: await session.datasets(),
@@ -588,6 +599,10 @@ describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
                     )
                     .join(""),
               );
+              expect(
+                separation,
+                "Replay final camera separation in scene radii",
+              ).toBeLessThan(MAX_REPLAY_SEPARATION);
             } catch (error) {
               const freeze = watchdog.freeze();
               throw freeze === null ? error : new Error(describeFreeze(freeze));

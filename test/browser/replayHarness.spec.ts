@@ -14,7 +14,13 @@
 import { afterAll, describe, expect, it } from "vitest";
 
 import type { InputRecording } from "../../examples/vtk/harness/inputRecorder";
-import { compareCameraTracks, replayInput, wheelNotches } from "./inputReplay";
+import {
+  compareCameraTracks,
+  MAX_REPLAY_SEPARATION,
+  relativeCameraSeparation,
+  replayInput,
+  wheelNotches,
+} from "./inputReplay";
 import {
   closeBenchmarkBrowser,
   openScene,
@@ -59,6 +65,11 @@ const captureGesture = async (
   }
   await session.page.mouse.up({ button: "right" });
   await session.settle(120_000);
+  await session.page.evaluate(() =>
+    (
+      window as never as { pointCloudRecorder: { mark(label: string): void } }
+    ).pointCloudRecorder.mark("drag-ended"),
+  );
   for (let turn = 0; turn < 3; turn += 1) {
     await session.page.mouse.wheel(0, -120);
     await nextFrame();
@@ -128,6 +139,7 @@ describe("recorded-gesture replay harness", () => {
       await replay.settle(120_000);
 
       const marks: string[] = [];
+      let orbitEnd: InputRecording["startPose"] | undefined;
       await replay.startTelemetry();
       await replay.startInputRecorder();
       const result = await replayInput({
@@ -136,6 +148,7 @@ describe("recorded-gesture replay harness", () => {
         viewer: await replay.viewerBox(),
         onMarker: async (label) => {
           marks.push(label);
+          if (label === "drag-ended") orbitEnd = await replay.readCamera();
         },
       });
       await replay.settle(120_000);
@@ -147,22 +160,16 @@ describe("recorded-gesture replay harness", () => {
       );
       expect(marks).toEqual(recording.markers.map((marker) => marker.label));
 
-      const replayedPose = await replay.readCamera();
-      // The same input from the same camera has to reach the same place. It is
-      // not bit-identical: the interactor applies moves on its own animation
-      // frame, so the two runs coalesce a differently sized tail of the
-      // gesture. A whole-radius error would mean the gesture missed entirely.
-      const radius = Math.hypot(
-        ...capturedFinalPose.position.map(
-          (value, axis) => value - capturedFinalPose.focalPoint[axis]!,
-        ),
+      expect(orbitEnd).toBeDefined();
+      expect(
+        relativeCameraSeparation(recording.startPose, orbitEnd!),
+        "the orbit must move the eye before the wheel",
+      ).toBeGreaterThan(0.3);
+      const separation = relativeCameraSeparation(
+        capturedFinalPose,
+        await replay.readCamera(),
       );
-      const separation = Math.hypot(
-        ...replayedPose.position.map(
-          (value, axis) => value - capturedFinalPose.position[axis]!,
-        ),
-      );
-      expect(separation / radius).toBeLessThan(0.25);
+      expect(separation).toBeLessThan(MAX_REPLAY_SEPARATION);
 
       const replayedRecording =
         (await replay.inputRecording()) as InputRecording;
@@ -170,16 +177,14 @@ describe("recorded-gesture replay harness", () => {
       expect(drift).not.toBeNull();
       expect(drift!.samples).toBeGreaterThan(0);
       expect(Number.isFinite(drift!.maxRelativeError)).toBe(true);
-      expect(drift!.meanRelativeError).toBeLessThan(
-        drift!.maxRelativeError + 1,
-      );
+      expect(drift!.meanRelativePathError).toBeLessThan(MAX_REPLAY_SEPARATION);
 
       const trace = await replay.telemetryTrace();
       process.stdout.write(
         `replay harness: ${recording.events.length} events, ` +
           `${capturedPoses.length} captured poses, ` +
           `${replayedRecording.poses.length} replayed poses, ` +
-          `separation ${(separation / radius).toFixed(3)} radii, ` +
+          `separation ${separation.toFixed(3)} radii, ` +
           `timed drift ${(drift!.meanRelativeError * 100).toFixed(2)}%/` +
           `${(drift!.maxRelativeError * 100).toFixed(2)}%, ` +
           `path drift ${(drift!.meanRelativePathError * 100).toFixed(2)}%/` +
