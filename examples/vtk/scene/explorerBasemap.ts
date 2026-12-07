@@ -234,7 +234,7 @@ export const createExplorerBasemap = async (
     },
     onError,
   });
-  const capacity = 128;
+  const capacity = 384;
   const segments = 32;
   const terrainSource = createTerrainSurfaceSource(frame, {
     template:
@@ -250,13 +250,11 @@ export const createExplorerBasemap = async (
     sampleOverlay: sampleLuxembourgTerrain,
   });
   const layer = createSurfaceLayer({
-    memory,
     renderer: host.renderer,
-    submissions: host.submissions,
+    resources: host.resources,
     device: host.device,
     capacity,
     segments,
-    stitchLodEdges: true,
     referenceHeight: terrainSource.referenceHeight,
     capMode: "stretch",
     rasterLayers: rasterLayers.map(({ tileSize, maximumTiles }) => ({
@@ -272,17 +270,13 @@ export const createExplorerBasemap = async (
     geometry: { segments },
     maximumDataZoom: 12,
     source: terrainSource,
-    rendererBytes: layer.minimumBytes(),
     rasterLayers,
     maximumErrorCssPx: 1,
-    refineForImagery: true,
-    presentedPatches: () =>
-      layer.presentedFrame()?.entries.map(({ patch }) => patch) ?? [],
   });
   const registration = host.addMember(
     member,
     layer,
-    ({ drawn, rasterLayers, rasterTargets }) => {
+    ({ drawn, rasterLayers }) => {
       layer.setEntries(
         drawn.map((patch) => ({
           id: tileKey(patch.tile),
@@ -293,7 +287,6 @@ export const createExplorerBasemap = async (
           checks: 0,
         })),
         rasterLayers,
-        rasterTargets,
       );
     },
     { id: "basemap", active: basemapEnabled && georeferenced },
@@ -311,13 +304,11 @@ export const createExplorerBasemap = async (
     schedulePaint: scheduleRender,
     beginInteraction() {
       interacting = true;
-      member.setDetailScale(2);
       host.beginInteraction();
       scheduleRender();
     },
     endInteraction() {
       interacting = false;
-      member.setDetailScale(1);
       host.endInteraction();
       scheduleRender();
     },

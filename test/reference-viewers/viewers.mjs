@@ -572,13 +572,11 @@ export async function webGpuRasterViewer(config) {
       })
     : undefined;
   const layer = createSurfaceLayer({
-    memory: host.memory,
     renderer: host.renderer,
     device: host.device,
-    submissions: host.submissions,
+    resources: host.resources,
     segments,
     capacity,
-    stitchLodEdges: Boolean(terrain),
     rasterLayers: [{ tileSize, capacity: rasterCapacity }],
   });
   const maxZoom = config.maxZoom ?? 4;
@@ -589,20 +587,18 @@ export async function webGpuRasterViewer(config) {
     maximumZoom: Math.max(maxZoom + 2, terrain?.maxZoom ?? 0),
     maximumDataZoom: terrain?.maxZoom,
     source,
-    rendererBytes: layer.capacityBytes(),
     rasterLayers: [
       {
         template: decodeURI(config.url),
         tileSize,
         maxZoom,
         maximumTiles: rasterCapacity,
-        levelRule: "nearest",
         texelUnits: "css",
       },
     ],
   });
   const color = [...config.background.map((channel) => channel / 255), 1];
-  host.addMember(surface, layer, ({ drawn, rasterLayers, rasterTargets }) => {
+  host.addMember(surface, layer, ({ drawn, rasterLayers }) => {
     layer.setEntries(
       drawn.map((patch) => ({
         id: `${patch.tile.z}/${patch.tile.x}/${patch.tile.y}`,
@@ -613,7 +609,6 @@ export async function webGpuRasterViewer(config) {
         checks: 0,
       })),
       rasterLayers,
-      rasterTargets,
     );
   });
   const canvas = () => element.querySelector("canvas");

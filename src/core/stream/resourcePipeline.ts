@@ -19,6 +19,7 @@ export const createResourcePipeline = (
     requests,
     uploads,
     cache,
+    invalidate,
     get frame() {
       return frame;
     },
