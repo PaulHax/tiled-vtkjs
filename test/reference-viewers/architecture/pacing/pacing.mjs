@@ -1,7 +1,7 @@
-// Frame pacing and sharpness routes for the pacing-spike flags on the real GPU.
-// usage: node pacing.mjs <port> <outDir> <route: polish|lux|ams> <reps> <variantsJson>
+// Frame pacing and sharpness routes on the real GPU.
+// usage: node pacing.mjs <port-or-origin> <outDir> <route: polish|lux|ams> <reps> <variantsJson>
 //   variantsJson: [{"name":"base","query":""},{"name":"free","query":"&loop=free"}, ...]
-// One headless Windows Chrome (NVIDIA) per invocation, default browser context
+// One headless Windows Chrome (NVIDIA) per invocation, shared browser context
 // so the HTTP cache is shared: one untimed warm-up run of the first variant,
 // then <reps> rounds over all variants, alternating forward/reverse order.
 import { writeFileSync, mkdirSync, existsSync } from "node:fs";
@@ -58,6 +58,9 @@ const installSampler = () => {
       pointCount: sets
         .filter(({ kind }) => kind === "points")
         .reduce((sum, { s }) => sum + (s.renderer?.drawnPoints ?? 0), 0),
+      pointDiameters: sets
+        .filter(({ kind }) => kind === "points")
+        .map(({ s }) => s.renderer?.diameterCssPx),
       actorCount: p.renderer.getActors().length,
       ops: Number(c.workPending) + host.resources.requests.stats().pending,
       uploadJobsPending: host.resources.uploads.pending,
@@ -79,6 +82,7 @@ const installSampler = () => {
         raf: performance.timeOrigin + tick.timestamp,
         t: performance.timeOrigin + t,
         cpu: r.cpuPrepareMs + r.cpuSubmitMs,
+        cpuSubmitMs: r.cpuSubmitMs,
         surfaceLayerMs: r.surfaceLayerMs,
         uploadMs: r.uploadMs,
         wait: g.lastCompletionMs,
@@ -155,19 +159,16 @@ const installSampler = () => {
   };
   globalThis.__settled = () => {
     const s = globalThis.__snapshot();
-    return (
-      s.ops === 0 &&
-      s.subJobs === 0 &&
-      !s.pendingSort &&
-      !s.pendingPrep &&
-      !s.moving &&
-      !s.inputActive
-    );
+    return s.ops === 0 && !s.uploadJobsPending && !s.moving && !s.inputActive;
   };
 };
 
-const runOnce = async (browser, variant, outPrefix) => {
-  const url = `http://127.0.0.1:${port}${R.path}${variant.query}`;
+const runOnce = async (context, variant, outPrefix) => {
+  const origin =
+    port.startsWith("https://") || port.startsWith("http://")
+      ? port
+      : "http://127.0.0.1:" + port;
+  const url = new URL(R.path + variant.query, origin).href;
   const result = {
     url,
     route,
@@ -178,7 +179,6 @@ const runOnce = async (browser, variant, outPrefix) => {
     shots: [],
     requests: [],
   };
-  const context = browser.contexts()[0];
   const page = await context.newPage();
   await page.setViewportSize({ width: 1280, height: 720 });
   const onReq = (rq) =>
@@ -403,9 +403,12 @@ const runOnce = async (browser, variant, outPrefix) => {
 
 const gpu = await launchBenchmarkGpu(chromium);
 try {
+  const context = await gpu.browser.newContext({
+    ignoreHTTPSErrors: /^https:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(port),
+  });
   await withMachineLock(() =>
     runOnce(
-      gpu.browser,
+      context,
       variants[0],
       `${outDir}/warm-${variants[0].name}-${Date.now()}`,
     ),
@@ -415,7 +418,7 @@ try {
     for (const v of order) {
       const prefix = `${outDir}/${v.name}-r${rep}`;
       if (existsSync(`${prefix}.json`)) continue;
-      await withMachineLock(() => runOnce(gpu.browser, v, prefix));
+      await withMachineLock(() => runOnce(context, v, prefix));
     }
   }
 } finally {

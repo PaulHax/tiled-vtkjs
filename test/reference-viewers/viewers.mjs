@@ -515,23 +515,14 @@ export async function webGpuRasterViewer(config) {
   let rendering;
   let error;
   let report;
-  let cumulativeManagedUploadBytes = 0;
   let targetCamera;
   const scheduleRender = () => {
     dirty = true;
   };
-  const memory =
-    config.memoryMiB === undefined &&
-    config.maxConcurrentOperations === undefined
-      ? undefined
-      : (await import("tiled-vtkjs/core")).createMemoryPool({
-          totalBytes:
-            config.memoryMiB === undefined ? undefined : config.memoryMiB * mib,
-          maxConcurrentOperations: config.maxConcurrentOperations,
-        });
   const host = createSceneHost({
     container: element,
-    memory,
+    cacheBytes:
+      config.memoryMiB === undefined ? undefined : config.memoryMiB * mib,
     background: config.background.map((channel) => channel / 255),
     scheduleRender,
   });
@@ -634,7 +625,6 @@ export async function webGpuRasterViewer(config) {
         }
         if (copy) copy.putImageData(await host.readColorPixels(), 0, 0);
         report = result;
-        cumulativeManagedUploadBytes += result.managedUploadBytes;
       })
       .catch((reason) => {
         error = reason;
@@ -710,13 +700,13 @@ export async function webGpuRasterViewer(config) {
           !rendering &&
           presented?.camera === targetCamera &&
           !report?.uploadsPending &&
-          surface.governorInputs().work.operations === 0 &&
+          surface.workInputs().work.operations === 0 &&
           zooms.length > 0,
         drawnTiles: drawn.length,
         residentBytes: report?.residentBytes,
         paints: report?.frame,
-        managedUploadBytes: report?.managedUploadBytes,
-        cumulativeManagedUploadBytes,
+        uploadJobs: report?.uploadJobs,
+        uploadMs: report?.uploadMs,
         cpuPrepareMs: report?.cpuPrepareMs,
         cpuSubmitMs: report?.cpuSubmitMs,
         queueWaitMs: report?.queueWaitMs,
