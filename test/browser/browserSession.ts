@@ -64,6 +64,10 @@ export const browserFor = async (mode: RenderMode): Promise<Browser> => {
           args: [
             // SwiftShader rasterises WebGL in software. Recent builds require
             // the opt-in to create a WebGL context with it.
+            "--enable-unsafe-webgpu",
+            "--enable-features=Vulkan",
+            "--use-vulkan=swiftshader",
+            "--use-webgpu-adapter=swiftshader",
             "--use-gl=angle",
             "--use-angle=swiftshader",
             "--enable-unsafe-swiftshader",

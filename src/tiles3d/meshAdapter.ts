@@ -41,28 +41,14 @@ import {
   type SubmittedMeshTile,
 } from "./meshPicking";
 
-type OpenGLRenderWindow = {
-  getContext(): WebGL2RenderingContext | null;
-  getGraphicsResourceGeneration(): number;
-  preparePolygonalGeometry(
-    renderer: unknown,
-    actor: unknown,
-  ): { bytes: number; release(): void };
-};
-
 export type MeshAdapterOptions = {
   readonly renderer: {
     addActor(actor: unknown): void;
     removeActor(actor: unknown): void;
   };
   readonly scheduleRender: () => void;
-  readonly backend?: "webgpu";
   /** Fraction of diffuse illumination supplied by uniform ambient light on lit meshes. */
   readonly ambientLightFraction?: number;
-  /** Optional owning view for pre-uploading new triangle vertex/index chunks.
-   * Material textures and recovery of resident mesh buffers use VTK's render path.
-   */
-  readonly getOpenGLRenderWindow?: () => OpenGLRenderWindow | null | undefined;
   /** Physical renderer behind any per-layer wrappers. */
   readonly realizationRenderer?: MeshAdapterOptions["renderer"];
   readonly submissions: SubmissionScheduler;
@@ -90,7 +76,6 @@ export type MeshAdapterStats = {
    */
   readonly logicalGeometryUploadBytes: number;
   /** Buffer bytes realized on the owning view during submission. */
-  readonly gpuGeometryUploadBytes: number;
   /**
    * Cumulative compressed mip/RGBA bytes successfully accepted by vtkTexture
    * payload setters. This is the logical upload payload, not driver telemetry.
@@ -179,7 +164,6 @@ export type MeshAdapter = {
 
 type PrimitiveResources = {
   attached: boolean;
-  releaseViewResources?: () => void;
   readonly actor: VtkActor;
   readonly mapper: VtkMapper;
   readonly polyData: VtkPolyData;
@@ -217,46 +201,6 @@ type PendingTile = {
   groupError?: (error: unknown) => void;
   /** The replacement group this entry was admitted with, itself included. */
   group?: readonly PendingTile[];
-};
-
-type VtkShaderReplacement = {
-  readonly shaderType: "Fragment";
-  readonly originalValue: string;
-  readonly replacementValue: string;
-  readonly replaceAll: false;
-  readonly replaceFirst: true;
-};
-
-const VTK_LIGHT_IMPLEMENTATION = "//VTK::Light::Impl";
-
-const glslFloat = (value: number): string => {
-  if (!Number.isFinite(value)) {
-    throw new TypeError("glTF alphaCutoff must be finite");
-  }
-  const literal = String(value);
-  return /[.eE]/u.test(literal) ? literal : `${literal}.0`;
-};
-
-const alphaShaderReplacement = (
-  material: DecodedMeshPrimitive["material"]["raw"],
-): VtkShaderReplacement | undefined => {
-  let statement: string;
-  if (material.alphaMode === "MASK") {
-    // MASK survivors must be opaque, even when the authored alpha is fractional.
-    statement = `if (opacity < ${glslFloat(material.alphaCutoff)}) { discard; }\n  opacity = 1.0;`;
-  } else if (material.alphaMode === "OPAQUE") {
-    // glTF OPAQUE ignores both base-color factor and texture alpha.
-    statement = "opacity = 1.0;";
-  } else {
-    return undefined;
-  }
-  return {
-    shaderType: "Fragment",
-    originalValue: VTK_LIGHT_IMPLEMENTATION,
-    replacementValue: `${statement}\n  ${VTK_LIGHT_IMPLEMENTATION}`,
-    replaceAll: false,
-    replaceFirst: true,
-  };
 };
 
 const rgbaAlphaIsUniform = (
@@ -542,7 +486,6 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
   const replacementClaims = new Map<string, string>();
   let drawn = new Set<string>();
   let logicalGeometryUploadBytes = 0;
-  let gpuGeometryUploadBytes = 0;
   let logicalTextureUploadBytes = 0;
 
   const pendingJobs = (): number => {
@@ -565,7 +508,6 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
 
   const release = (tile: TileResources): void => {
     for (const entry of tile.primitives) {
-      entry.releaseViewResources?.();
       if (entry.attached) options.renderer.removeActor(entry.actor);
       entry.actor.delete?.();
       entry.mapper.delete?.();
@@ -682,24 +624,15 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
         );
       actor.setForceOpaque(authored.alphaMode !== "BLEND");
       actor.setForceTranslucent(authored.alphaMode === "BLEND");
-      if (options.backend === "webgpu") {
-        const property = actor.getProperty();
-        property.setAlphaMode(
-          authored.alphaMode === "MASK"
-            ? 1
-            : authored.alphaMode === "BLEND"
-              ? 2
-              : 0,
-        );
-        property.setAlphaCutoff(authored.alphaCutoff);
-      } else {
-        const replacement = alphaShaderReplacement(authored);
-        if (replacement) {
-          mapper.setViewSpecificProperties({
-            OpenGL: { ShaderReplacements: [replacement] },
-          });
-        }
-      }
+      const property = actor.getProperty();
+      property.setAlphaMode(
+        authored.alphaMode === "MASK"
+          ? 1
+          : authored.alphaMode === "BLEND"
+            ? 2
+            : 0,
+      );
+      property.setAlphaCutoff(authored.alphaCutoff);
       const decodedTexture = primitive.material.baseColorTexture;
       if (decodedTexture) {
         const texture = textures.get(decodedTexture);
@@ -756,23 +689,8 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
       }
       includeBounds(tile, primitive.positions);
       setActorState(tile, resources);
-      const window = options.getOpenGLRenderWindow?.();
-      const gl = window?.getContext();
-      if (window && gl && !gl.isContextLost()) {
-        actor.setVisibility(false);
-        options.renderer.addActor(actor);
-        resources.attached = true;
-        const prepared = window.preparePolygonalGeometry(
-          options.realizationRenderer ?? options.renderer,
-          actor,
-        );
-        resources.releaseViewResources = prepared.release;
-        gpuGeometryUploadBytes += prepared.bytes;
-      }
       tile.primitives.push(resources);
     } catch (error) {
-      if (actor && options.getOpenGLRenderWindow)
-        options.renderer.removeActor(actor);
       actor?.delete?.();
       mapper?.delete?.();
       polyData?.delete?.();
@@ -1503,7 +1421,6 @@ export const createMeshAdapter = (options: MeshAdapterOptions): MeshAdapter => {
         ),
         pooledTiles: pooled.size,
         logicalGeometryUploadBytes,
-        gpuGeometryUploadBytes,
         logicalTextureUploadBytes,
         logicalUploadBytes:
           logicalGeometryUploadBytes + logicalTextureUploadBytes,

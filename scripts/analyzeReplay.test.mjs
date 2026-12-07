@@ -38,7 +38,7 @@ it("reports verified settlement and leaves unobserved churn blank in the CLI", (
           },
           trace: {
             environment: {
-              webgl: { renderer: "test", softwareRenderer: false },
+              webgpu: { renderer: "test", softwareRenderer: false },
             },
             events: [
               marker(0, "replay-start"),

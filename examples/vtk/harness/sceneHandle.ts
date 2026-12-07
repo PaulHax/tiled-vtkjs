@@ -16,7 +16,8 @@
 
 import type { PointCloudMemberStats } from "../../../src/points/pointCloudMember";
 import type { Tiles3dMemberStats } from "../../../src/tiles3d/memberTypes";
-import type { SceneHost } from "../scene/host";
+import type { SceneCamera, Vec3 } from "../../../src/webgpu";
+import type { createExplorerBasemap } from "../scene/explorerBasemap";
 
 /** How a dataset reports what it is busy with, in the panel's own words. */
 export type HarnessActivity = {
@@ -53,7 +54,7 @@ export type HarnessDataset = {
 export type SceneHandle = {
   /** Names the page shape a trace came from, so two are never averaged. */
   readonly preset: string;
-  readonly host: SceneHost;
+  readonly view: Awaited<ReturnType<typeof createExplorerBasemap>>;
   readonly benchmarkCamera?: boolean;
   memoryStats?: () => ReturnType<
     import("../../../src/core").MemoryPool["stats"]
@@ -77,4 +78,21 @@ export type SceneHandle = {
   }): void;
   /** Frame the whole scene, as the page's own reset control does. */
   resetCamera(): void;
+};
+
+export const cameraPose = (camera: SceneCamera) => {
+  const [x, y, z] = camera.eye;
+  const [dx, dy, dz] = camera.forward;
+  return {
+    position: camera.eye,
+    focalPoint: [x + dx, y + dy, z + dz] as Vec3,
+    viewUp: camera.up,
+    viewAngle:
+      (2 *
+        Math.atan(camera.projection.viewport[3] / (2 * camera.projection.fy)) *
+        180) /
+      Math.PI,
+    parallelScale: 1,
+    parallelProjection: false,
+  };
 };

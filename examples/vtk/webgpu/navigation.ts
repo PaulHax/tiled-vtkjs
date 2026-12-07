@@ -140,6 +140,10 @@ export const installGlobeNavigation = (options: Options) => {
   );
   return {
     camera: () => camera,
+    setCamera(next: SceneCamera) {
+      cancelGestures();
+      update(next);
+    },
     resizePerspective(
       viewportCssPx: SceneCamera["viewportCssPx"],
       devicePixelRatio: number,

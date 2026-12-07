@@ -17,19 +17,13 @@ import {
   captureTelemetryEnvironment,
   createTelemetryRecorder,
   type TelemetryEnvironment,
-  type TelemetryFrameEvent,
   type TelemetryRecorder,
   type TelemetrySummary,
   type TelemetryTrace,
 } from "./telemetryRecorder";
 import type { PointCloudMemberStats } from "../../../src/points/pointCloudMember";
 import type { Tiles3dMemberStats } from "../../../src/tiles3d/memberTypes";
-import type {
-  FrameProbe,
-  FrameReport,
-  GpuFrameResolution,
-  SceneHost,
-} from "../scene/host";
+import { cameraPose, type SceneHandle } from "./sceneHandle";
 
 export type SceneMemberSnapshot = {
   readonly id: string;
@@ -161,86 +155,66 @@ const memberSnapshot = (
 };
 
 export const createSceneTelemetry = (options: {
-  readonly host: SceneHost;
+  readonly view: SceneHandle["view"];
   /** Every member currently in the scene, in panel order. */
   readonly members: () => readonly SceneMemberSnapshot[];
   /** Page-level settings worth carrying into the trace. */
   readonly settings?: () => Record<string, unknown>;
 }): SceneTelemetry => {
+  const { view } = options;
   const environment = (): TelemetryEnvironment =>
-    captureTelemetryEnvironment(options.host.glContext());
-
+    captureTelemetryEnvironment(view.host.device()?.adapterInfo);
   const recorder: TelemetryRecorder = createTelemetryRecorder({ environment });
-  const pendingGpuFrames = new Map<number, TelemetryFrameEvent>();
-
+  let stopObserving: (() => void) | undefined;
+  let presentedAt: number | undefined;
   const state = (): unknown => {
-    const members = options.members();
+    const camera = view.camera();
     return {
-      coordinator: options.host.coordinator.stats(),
-      camera: options.host.cameraView(),
-      devicePixelRatio: options.host.devicePixelRatio(),
-      rendererName: options.host.rendererName,
+      coordinator: view.host.diagnostics(),
+      camera: cameraPose(camera),
+      devicePixelRatio: camera.devicePixelRatio,
+      rendererName: view.rendererName(),
       settings: options.settings?.() ?? {},
-      members: members.map(memberSnapshot),
+      members: options.members().map(memberSnapshot),
     };
-  };
-
-  const probe: FrameProbe = {
-    onFrame: (report: FrameReport): void => {
-      const members = options.members();
-      const frame = recorder.recordFrame({
-        presentedAtMs: report.presentedAtMs,
-        // A rejected interval is reported as the frame's own cost, which is
-        // the only duration that frame is known to have taken.
-        rafIntervalMs: report.hostFrameMs ?? report.vtkFrameMs,
-        vtkCpuMs: report.vtkFrameMs,
-        governorFrameMs: report.hostFrameMs ?? report.vtkFrameMs,
-        gpuPending: report.gpuPending,
-        reportedToGovernor: report.reportedToGovernor,
-        capacitySampleEligible: report.capacitySampleEligible,
-        // The coordinator, not this recorder, decides what the governor keeps,
-        // so a sample is never left pending on a GPU result nothing consumes.
-        capacitySamplePending: false,
-        contamination: [
-          ...contaminationOf(members),
-          ...(report.reportedToGovernor ? [] : ["interval-rejected"]),
-        ],
-        state: state(),
-      });
-      if (frame !== null && report.gpuPending) {
-        pendingGpuFrames.set(report.id, frame);
-      }
-    },
-    onGpuResolved: (resolution: GpuFrameResolution): void => {
-      const frame = pendingGpuFrames.get(resolution.id);
-      if (frame === undefined) return;
-      pendingGpuFrames.delete(resolution.id);
-      recorder.resolveGpuFrame(frame, {
-        status: resolution.status,
-        gpuMs: resolution.gpuMs,
-      });
-    },
   };
 
   return {
     start() {
       if (recorder.isActive()) return;
       recorder.start();
-      pendingGpuFrames.clear();
-      options.host.setFrameProbe(probe);
+      presentedAt = undefined;
+      stopObserving = view.onFrame((_camera, report) => {
+        const now = performance.now();
+        const vtkCpuMs = report.cpuPrepareMs + report.cpuSubmitMs;
+        const interval = presentedAt === undefined ? null : now - presentedAt;
+        presentedAt = now;
+        recorder.recordFrame({
+          presentedAtMs: now,
+          rafIntervalMs: interval ?? vtkCpuMs,
+          vtkCpuMs,
+          governorFrameMs: interval ?? vtkCpuMs,
+          gpuPending: false,
+          reportedToGovernor: false,
+          capacitySampleEligible: false,
+          capacitySamplePending: false,
+          contamination: contaminationOf(options.members()),
+          state: state(),
+        });
+      });
       recorder.recordState("recording-started", state());
-      options.host.scheduleRender();
+      view.scheduleRender();
     },
     stop() {
       if (!recorder.isActive()) return;
       recorder.recordState("recording-stopped", state());
-      options.host.setFrameProbe(null);
-      pendingGpuFrames.clear();
+      stopObserving?.();
+      stopObserving = undefined;
       recorder.stop();
     },
     clear() {
       recorder.clear();
-      pendingGpuFrames.clear();
+      presentedAt = undefined;
       if (recorder.isActive())
         recorder.recordState("recording-cleared", state());
     },

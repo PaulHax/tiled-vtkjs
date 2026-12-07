@@ -91,10 +91,8 @@ const analyzeArtifact = (artifact) => {
     name: artifact.recording.name,
     config: artifact.config.name,
     repeat: artifact.repeat,
-    renderer:
-      trace.environment.webgl.unmaskedRenderer ??
-      trace.environment.webgl.renderer,
-    softwareRenderer: trace.environment.webgl.softwareRenderer,
+    renderer: trace.environment.webgpu.renderer,
+    softwareRenderer: trace.environment.webgpu.softwareRenderer,
     network: {
       mode: artifact.network.mode,
       transferredMb: artifact.network.transferredBytes / 1e6,

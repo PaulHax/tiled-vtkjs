@@ -377,7 +377,7 @@ removed.
 
 ### vtk.js examples
 
-The runnable app in [`examples/vtk`](./examples/vtk/) includes WebGL and WebGPU examples.
+The runnable app in [`examples/vtk`](./examples/vtk/) requires WebGPU for streamed content.
 Two use `createLodController` directly, which is all a single point cloud
 needs:
 
@@ -414,8 +414,7 @@ more than one streamed dataset needs, and are the reference for it:
   describes its source and local proxy.
   [Gaussian integration](./docs/gaussian-splats.md) describes the content
   profile and resource accounting.
-  The recorded benchmarks still use the instrumented WebGL host.
-  The synthetic WebGPU validation scenarios are under `/webgpu/`.
+  The synthetic WebGPU fixtures are available through `/webgpu/?scenario=globe`.
 
 - **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
   LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.
@@ -523,11 +522,8 @@ settled status is the first row of that budget chain.
 
 The page holds an explicit motion reference for the interactor's gestures and
 reports rendered-camera changes to the governor, which owns the single trailing
-stability timer. It uses displayed cadence for immediate pressure and
-asynchronous WebGL timer queries for lasting capacity. Controller work and
-renderer resource revisions reject frames crossed by streaming, decode, batch,
-or first-upload work. Clean displayed cadence is the fallback when hardware GPU
-timing is unavailable. The page repaints while `needsFrame()` is true.
+stability timer. It uses displayed cadence and rejects capacity samples when
+streaming, decoding or renderer updates crossed the interval. The page repaints while `needsFrame()` is true.
 `window.pointCloudExample` exposes `stats()`, `setProjection()`,
 `setBudgetMode()` and `dispose()` for browser tests.
 
@@ -572,8 +568,7 @@ that source opens.
 
 The **Local telemetry** controls record only in the current browser tab. Start,
 stop, clear, and download produce a bounded JSON trace; nothing is uploaded.
-The trace identifies the WebGL vendor and renderer (including an explicit
-software-renderer flag), viewport and device-pixel ratio, camera and control
+The trace identifies the WebGPU adapter and records its software-renderer flag, viewport and device-pixel ratio, camera and control
 state, controller/adapter/governor statistics, rAF cadence, synchronous vtk
 time, long tasks, source/hierarchy/tile work, and renderer-batch handoff.
 

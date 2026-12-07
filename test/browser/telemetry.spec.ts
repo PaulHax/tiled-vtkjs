@@ -23,10 +23,8 @@ describe("local performance telemetry", () => {
       await settleAndAssert(session, 120_000);
 
       const environment = await session.telemetryEnvironment();
-      expect(
-        environment.webgl.unmaskedRenderer ?? environment.webgl.renderer,
-      ).not.toBeNull();
-      expect(environment.webgl.softwareRenderer).toBe(!usingRealGpu());
+      expect(environment.webgpu.renderer).not.toBeNull();
+      expect(environment.webgpu.softwareRenderer).toBe(!usingRealGpu());
 
       expect((await session.telemetrySummary()).active).toBe(true);
       await session.markTelemetry("reload-start");
@@ -83,7 +81,7 @@ describe("local performance telemetry", () => {
       );
       expect(
         await session.page.locator("#telemetry-status").textContent(),
-      ).toContain(environment.webgl.softwareRenderer ? "software" : "GPU");
+      ).toContain(environment.webgpu.softwareRenderer ? "software" : "GPU");
 
       await session.clearTelemetry();
       expect((await session.telemetrySummary()).events).toBe(0);

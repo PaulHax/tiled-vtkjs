@@ -53,14 +53,6 @@ import {
   type SubmissionScheduler,
 } from "../core/submissionScheduler";
 
-type PointActorView = {
-  getContext(): WebGL2RenderingContext | null;
-  preparePolygonalGeometry(
-    renderer: unknown,
-    actor: unknown,
-  ): { bytes: number; release(): void };
-};
-
 export type RendererAdapterOptions = {
   /** vtk.js renderer the tile actors are added to. */
   renderer: {
@@ -78,8 +70,6 @@ export type RendererAdapterOptions = {
   memory?: MemoryOwner;
   /** When supplied, construction is bounded and new coverage publishes before paint. */
   submissions?: SubmissionScheduler;
-  /** Use this live view for preparing new point buffers while actors are hidden. */
-  getOpenGLRenderWindow?: () => PointActorView | null | undefined;
   onWorkChange?: () => void;
   onError?: (error: unknown) => void;
   onTileError?: (addition: TileAddition, error: unknown) => void;
@@ -172,7 +162,6 @@ export type RendererAdapterStats = {
   /** Outstanding tile preparations and a possible prepaint publication. */
   readonly pendingJobs: number;
   /** Vertex and color buffer bytes allocated during owning-view preparation. */
-  readonly gpuGeometryUploadBytes: number;
   /**
    * Pool hits bucketed by how many tiles were pooled after the one that hit:
    * `[0], [1], [2,3], [4,7], ...` with the last bucket open.
@@ -190,7 +179,6 @@ export type RendererAdapterStats = {
   readonly gpuResidentPoints: number;
   /**
    * Managed point realization reservations, including a per-actor estimate.
-   * Cumulative uploads are measured separately in `gpuGeometryUploadBytes`.
    */
   readonly gpuResidentBytes: number;
   /**
@@ -214,7 +202,6 @@ type PointSpan = {
   readonly firstPoint: number;
   readonly count: number;
   attached: boolean;
-  releaseViewResources?: () => void;
 };
 
 type TileActors = {
@@ -301,7 +288,6 @@ export const createRendererAdapter = (
   let builtTiles = 0;
   let workRevision = 0;
   let preparedBytes = 0;
-  let gpuGeometryUploadBytes = 0;
   let pooledSerial = 0;
   /**
    * Pool hits by how many tiles were pooled after the one that hit, in
@@ -420,7 +406,6 @@ export const createRendererAdapter = (
   };
 
   const releaseSpan = (entry: PointSpan): void => {
-    safeCall(entry.releaseViewResources);
     if (entry.attached) safeCall(() => renderer.removeActor(entry.actor));
     safeCall(() => entry.actor.delete?.());
     safeCall(() => entry.mapper.delete?.());
@@ -469,14 +454,6 @@ export const createRendererAdapter = (
       actor.setForceOpaque(true);
       actor.setVisibility(false);
       span = { actor, mapper, polyData, firstPoint, count, attached: false };
-      const window = submissions ? options.getOpenGLRenderWindow?.() : null;
-      const gl = window?.getContext();
-      if (window && gl && !gl.isContextLost() && count > 0) {
-        attach(span);
-        const prepared = window.preparePolygonalGeometry(renderer, actor);
-        span.releaseViewResources = prepared.release;
-        gpuGeometryUploadBytes += prepared.bytes;
-      }
       spans.push(span);
     } catch (error) {
       if (span) releaseSpan(span);
@@ -960,7 +937,6 @@ export const createRendererAdapter = (
         reusedTiles,
         builtTiles,
         pendingJobs: pending.size + (publication ? 1 : 0),
-        gpuGeometryUploadBytes,
         reuseDepths: [...reuseDepths],
         gpuResidentTiles: tiles.size + pendingRelease.size + preparedTiles,
         gpuResidentPoints: submittedPoints + pooledPoints + preparedPoints,

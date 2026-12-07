@@ -15,9 +15,7 @@
  * are exactly the frames the moving regime has to measure.
  */
 
-import "@kitware/vtk.js/Rendering/Profiles/Geometry";
-import vtkFullScreenRenderWindow from "@kitware/vtk.js/Rendering/Misc/FullScreenRenderWindow";
-import type vtkOpenGLRenderWindow from "@kitware/vtk.js/Rendering/OpenGL/RenderWindow";
+import { createInteractiveView } from "../webgpu/interactiveView";
 import type vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 
 import {
@@ -43,12 +41,10 @@ import {
   type RendererAdapter,
 } from "../../../src/points/vtk";
 import { WORLD_UP, installCameraControls } from "../cameraControls";
-import { createGpuFrameTimer, type GpuTimerResult } from "../gpuTimer";
 import {
   captureTelemetryEnvironment,
   createTelemetryRecorder,
   type TelemetryEnvironment,
-  type TelemetryFrameEvent,
   type TelemetryRecorder,
   type TelemetryTrace,
 } from "../harness/telemetryRecorder";
@@ -106,17 +102,11 @@ const telemetryToggle = element<HTMLButtonElement>("#telemetry-toggle");
 const telemetryDownload = element<HTMLButtonElement>("#telemetry-download");
 const telemetryClear = element<HTMLButtonElement>("#telemetry-clear");
 
-const fullScreen = vtkFullScreenRenderWindow.newInstance({
-  rootContainer: viewer,
-  background: [0.035, 0.055, 0.075],
-});
-const renderer = fullScreen.getRenderer();
-const interactor = fullScreen.getInteractor();
-const openGLRenderWindow =
-  fullScreen.getApiSpecificRenderWindow() as ReturnType<
-    typeof fullScreen.getApiSpecificRenderWindow
-  > &
-    Pick<vtkOpenGLRenderWindow, "getCanvas" | "get3DContext">;
+const {
+  renderer,
+  interactor,
+  view: gpuView,
+} = await createInteractiveView(viewer, message);
 const camera = renderer.getActiveCamera();
 
 /** Where loading the current cloud framed it, so the view can go back. */
@@ -130,7 +120,7 @@ const interactorStyle = installCameraControls({
   interactor,
   renderer,
   viewer,
-  canvas: () => openGLRenderWindow.getCanvas(),
+  canvas: () => gpuView.getCanvas(),
   sceneRadius: () => framing?.radius ?? null,
 });
 
@@ -176,31 +166,9 @@ let fixedDensityFraction = 1;
 let stationaryQualityFraction = 1;
 
 const telemetryEnvironment = (): TelemetryEnvironment =>
-  captureTelemetryEnvironment(
-    openGLRenderWindow.get3DContext() as
-      | WebGLRenderingContext
-      | WebGL2RenderingContext
-      | null,
-  );
-
+  captureTelemetryEnvironment(gpuView.getDevice()?.getHandle()?.adapterInfo);
 const telemetry: TelemetryRecorder = createTelemetryRecorder({
   environment: telemetryEnvironment,
-});
-
-const webGlContext = openGLRenderWindow.get3DContext() as
-  | WebGLRenderingContext
-  | WebGL2RenderingContext
-  | null;
-const webGl2Context =
-  webGlContext !== null && "createQuery" in webGlContext
-    ? (webGlContext as WebGL2RenderingContext)
-    : null;
-const timerContext = telemetryEnvironment().webgl.softwareRenderer
-  ? null
-  : webGl2Context;
-let handleGpuTimerResult: (result: GpuTimerResult) => void = () => {};
-const gpuTimer = createGpuFrameTimer(timerContext, {
-  onResult: (result) => handleGpuTimerResult(result),
 });
 
 const setMessage = (text: string, error = false): void => {
@@ -617,24 +585,6 @@ const sampleFrameRate = (presentedAt: number): number | null => {
 
 /** Coalesce the synchronous costs of paints landing in one presentation. */
 let pendingVtkFrameMs: number | null = null;
-let pendingGpuQueryIds: number[] = [];
-
-type GpuPresentation = {
-  readonly remaining: Set<number>;
-  readonly frameEvent: TelemetryFrameEvent | null;
-  readonly measuredGovernor: ViewGovernor | null;
-  readonly regime: "interaction" | "stationary";
-  readonly eligible: boolean;
-  readonly presentedAt: number;
-  readonly fallbackFrameMs: number;
-  status: "valid" | "disjoint" | "error";
-  gpuMs: number;
-};
-
-const gpuPresentations = new Map<number, GpuPresentation>();
-const earlyGpuResults = new Map<number, GpuTimerResult>();
-const ignoredGpuQueryIds = new Set<number>();
-
 const adjustmentChanged = (
   before: ViewGovernorStats["lastAdjustment"],
   after: ViewGovernorStats["lastAdjustment"],
@@ -645,63 +595,11 @@ const adjustmentChanged = (
     after.reason !== before.reason ||
     after.toFraction !== before.toFraction);
 
-const finishGpuPresentation = (presentation: GpuPresentation): void => {
-  const valid = presentation.status === "valid";
-  if (presentation.frameEvent !== null) {
-    telemetry.resolveGpuFrame(presentation.frameEvent, {
-      status: presentation.status,
-      gpuMs: valid ? presentation.gpuMs : null,
-    });
-  }
-  const measuredGovernor = presentation.measuredGovernor;
-  if (measuredGovernor !== null) {
-    const before = measuredGovernor.stats().lastAdjustment;
-    measuredGovernor.recordCapacitySample({
-      frameMs: valid ? presentation.gpuMs : presentation.fallbackFrameMs,
-      regime: presentation.regime,
-      eligible: presentation.eligible && valid,
-      now: presentation.presentedAt,
-    });
-    const after = measuredGovernor.stats().lastAdjustment;
-    if (adjustmentChanged(before, after)) {
-      telemetry.recordState("governor-adjustment", telemetryState());
-    }
-    if (measuredGovernor.needsFrame()) scheduleRender();
-  }
-};
-
-const applyGpuResult = (
-  presentation: GpuPresentation,
-  result: GpuTimerResult,
-): void => {
-  gpuPresentations.delete(result.id);
-  presentation.remaining.delete(result.id);
-  if (result.status !== "valid") presentation.status = result.status;
-  else if (result.gpuMs !== null) {
-    presentation.gpuMs += result.gpuMs;
-  }
-  if (presentation.remaining.size === 0) finishGpuPresentation(presentation);
-};
-
-handleGpuTimerResult = (result) => {
-  if (ignoredGpuQueryIds.delete(result.id)) return;
-  const presentation = gpuPresentations.get(result.id);
-  if (presentation === undefined) {
-    earlyGpuResults.set(result.id, result);
-    return;
-  }
-  applyGpuResult(presentation, result);
-};
-
-const recordFrameRate = (
-  vtkFrameMs: number,
-  gpuQueryId: number | null,
-): void => {
+const recordFrameRate = (vtkFrameMs: number): void => {
   pendingVtkFrameMs =
     pendingVtkFrameMs === null
       ? vtkFrameMs
       : Math.max(pendingVtkFrameMs, vtkFrameMs);
-  if (gpuQueryId !== null) pendingGpuQueryIds.push(gpuQueryId);
   if (frameRateTickQueued) return;
   frameRateTickQueued = true;
   const generation = frameRateGeneration;
@@ -712,16 +610,8 @@ const recordFrameRate = (
     frameRateTickQueued = false;
     const hostFrameMs = sampleFrameRate(presentedAt);
     const measuredVtkFrameMs = pendingVtkFrameMs;
-    const queryIds = pendingGpuQueryIds;
     pendingVtkFrameMs = null;
-    pendingGpuQueryIds = [];
-    if (hostFrameMs === null || measuredVtkFrameMs === null) {
-      for (const id of queryIds) {
-        earlyGpuResults.delete(id);
-        ignoredGpuQueryIds.add(id);
-      }
-      return;
-    }
+    if (hostFrameMs === null || measuredVtkFrameMs === null) return;
     const governorFrameMs = syntheticFrameMs ?? hostFrameMs;
     const recording = telemetry.isActive();
     const contamination = frameContamination();
@@ -730,62 +620,31 @@ const recordFrameRate = (
     const capacityEligible =
       contamination.length === 0 &&
       governorStats?.activity.measurementEligible === true;
-    const useGpuCapacity =
-      gpuTimer.supported && queryIds.length > 0 && syntheticFrameMs === null;
     const beforeAdjustment = measuredGovernor?.stats().lastAdjustment ?? null;
-    if (useGpuCapacity) {
-      measuredGovernor?.recordTransientFrame({
-        hostFrameMs: governorFrameMs,
-        vtkFrameMs: measuredVtkFrameMs,
-        now: presentedAt,
-      });
-    } else {
-      measuredGovernor?.recordHostFrame({
-        hostFrameMs: governorFrameMs,
-        vtkFrameMs: measuredVtkFrameMs,
+    measuredGovernor?.recordHostFrame({
+      hostFrameMs: governorFrameMs,
+      vtkFrameMs: measuredVtkFrameMs,
+      capacitySampleEligible: capacityEligible,
+      now: presentedAt,
+    });
+    if (recording) {
+      telemetry.recordFrame({
+        presentedAtMs: presentedAt,
+        rafIntervalMs: hostFrameMs,
+        vtkCpuMs: measuredVtkFrameMs,
+        governorFrameMs,
+        reportedToGovernor: measuredGovernor !== null,
         capacitySampleEligible: capacityEligible,
-        now: presentedAt,
+        capacitySamplePending: false,
+        contamination,
+        state: telemetryState(),
       });
     }
-    const frameEvent = recording
-      ? telemetry.recordFrame({
-          presentedAtMs: presentedAt,
-          rafIntervalMs: hostFrameMs,
-          vtkCpuMs: measuredVtkFrameMs,
-          governorFrameMs,
-          gpuPending: gpuTimer.supported && queryIds.length > 0,
-          reportedToGovernor: measuredGovernor !== null,
-          capacitySampleEligible: capacityEligible,
-          capacitySamplePending: useGpuCapacity,
-          contamination,
-          state: telemetryState(),
-        })
-      : null;
     const afterAdjustment = measuredGovernor?.stats().lastAdjustment ?? null;
     if (adjustmentChanged(beforeAdjustment, afterAdjustment)) {
       telemetry.recordState("governor-adjustment", telemetryState());
     }
 
-    if (gpuTimer.supported && queryIds.length > 0) {
-      const presentation: GpuPresentation = {
-        remaining: new Set(queryIds),
-        frameEvent,
-        measuredGovernor: useGpuCapacity ? measuredGovernor : null,
-        regime: governorStats?.regime ?? "stationary",
-        eligible: capacityEligible,
-        presentedAt,
-        fallbackFrameMs: Math.max(governorFrameMs, measuredVtkFrameMs),
-        status: "valid",
-        gpuMs: 0,
-      };
-      for (const id of queryIds) gpuPresentations.set(id, presentation);
-      for (const id of queryIds) {
-        const early = earlyGpuResults.get(id);
-        if (early === undefined) continue;
-        earlyGpuResults.delete(id);
-        applyGpuResult(presentation, early);
-      }
-    }
     if (measuredGovernor?.needsFrame()) scheduleRender();
   });
 };
@@ -794,8 +653,6 @@ const resetFrameRate = (): void => {
   frameRateGeneration += 1;
   frameRateTickQueued = false;
   pendingVtkFrameMs = null;
-  for (const id of pendingGpuQueryIds) ignoredGpuQueryIds.add(id);
-  pendingGpuQueryIds = [];
   lastPresentedCoreWork = null;
   frameRateSamples.length = 0;
   lastFramePresentedAt = null;
@@ -996,10 +853,9 @@ const renderStats = (sections: StatSection[]): void => {
 
 const updateTelemetryStatus = (): void => {
   const summary = telemetry.summary();
-  const webgl = summary.environment.webgl;
-  const renderer =
-    webgl.unmaskedRenderer ?? webgl.renderer ?? "renderer unavailable";
-  const rendererKind = webgl.softwareRenderer ? "software" : "GPU";
+  const webgpu = summary.environment.webgpu;
+  const renderer = webgpu.renderer ?? "renderer unavailable";
+  const rendererKind = webgpu.softwareRenderer ? "software" : "GPU";
   const state = summary.active
     ? `Recording ${summary.events.toLocaleString()} events`
     : summary.events > 0
@@ -1046,19 +902,6 @@ const updateDiagnostics = (): void => {
  * actually changed rather than on every frame.
  */
 let clippingDirty = true;
-let activeGpuQueryId: number | null = null;
-
-const beginGpuFrame = (): void => {
-  activeGpuQueryId = gpuTimer.begin();
-};
-
-const endGpuFrame = (): number | null => {
-  const id = activeGpuQueryId;
-  activeGpuQueryId = null;
-  gpuTimer.end();
-  return id;
-};
-
 const scheduleRender = (): void => {
   if (frameQueued) return;
   frameQueued = true;
@@ -1070,14 +913,7 @@ const scheduleRender = (): void => {
       renderer.resetCameraClippingRange();
     }
     frameStartedAt = performance.now();
-    beginGpuFrame();
     interactor.render();
-    // Nothing painted (a render was already in progress): drop the stamp so it
-    // cannot be charged to the next frame.
-    if (frameStartedAt !== null) {
-      const unusedQuery = endGpuFrame();
-      if (unusedQuery !== null) ignoredGpuQueryIds.add(unusedQuery);
-    }
     frameStartedAt = null;
   });
 };
@@ -1120,12 +956,11 @@ const reportWorkPending = (): void => {
 // Every paint the interactor drives ends here — ours and the ones its own
 // animation loop runs during a gesture — so one place measures synchronous vtk
 // work and feeds the rendered camera to LOD. The following presentation tick
-// reports full displayed cadence to the governor because WebGL submission time
+// reports full displayed cadence to the governor because CPU submission time
 // alone cannot say whether the frame made presentation.
 interactor.onRenderEvent(() => {
   const startedAt = frameStartedAt;
   const completedAt = performance.now();
-  const gpuQueryId = endGpuFrame();
   frameStartedAt = null;
   if (startedAt !== null) {
     lastFrameMs = syntheticFrameMs ?? completedAt - startedAt;
@@ -1137,7 +972,7 @@ interactor.onRenderEvent(() => {
   governor?.noteRenderedCameras(renderedCameras, scheduleRender);
   if (budgetMode() === "adaptive") applyAdaptiveQuality();
   if (startedAt !== null) {
-    if (controller) recordFrameRate(lastFrameMs, gpuQueryId);
+    if (controller) recordFrameRate(lastFrameMs);
   }
   if (governor?.needsFrame()) scheduleRender();
 });
@@ -1150,7 +985,6 @@ interactor.onStartAnimation(() => {
 
 interactor.onAnimation(() => {
   frameStartedAt = performance.now();
-  beginGpuFrame();
 });
 
 interactor.onEndAnimation(() => {
@@ -1166,7 +1000,6 @@ interactor.onEndAnimation(() => {
   // The interactor paints once more immediately after this event; that paint
   // is a real frame and gets timed like any other.
   frameStartedAt = performance.now();
-  beginGpuFrame();
 });
 
 // ---------------------------------------------------------------------------

@@ -22,14 +22,10 @@ export type TelemetryEnvironment = {
     readonly heightCssPx: number;
     readonly devicePixelRatio: number;
   };
-  readonly webgl: {
-    readonly version: string | null;
+  readonly webgpu: {
     readonly vendor: string | null;
     readonly renderer: string | null;
-    readonly unmaskedVendor: string | null;
-    readonly unmaskedRenderer: string | null;
     readonly softwareRenderer: boolean;
-    readonly timerQuerySupported: boolean;
   };
 };
 
@@ -176,42 +172,15 @@ export type TelemetryRecorder = {
   download(filename?: string): void;
 };
 
-type WebGlDebugRendererInfo = {
-  readonly UNMASKED_VENDOR_WEBGL: number;
-  readonly UNMASKED_RENDERER_WEBGL: number;
-};
-
-const textParameter = (
-  gl: WebGLRenderingContext | WebGL2RenderingContext,
-  parameter: number,
-): string | null => {
-  try {
-    const value: unknown = gl.getParameter(parameter);
-    return typeof value === "string" && value.length > 0 ? value : null;
-  } catch {
-    return null;
-  }
-};
-
 export const captureTelemetryEnvironment = (
-  gl: WebGLRenderingContext | WebGL2RenderingContext | null,
+  adapter: GPUAdapterInfo | undefined,
 ): TelemetryEnvironment => {
   const nav = navigator as Navigator & { readonly deviceMemory?: number };
-  const debug = gl?.getExtension(
-    "WEBGL_debug_renderer_info",
-  ) as WebGlDebugRendererInfo | null;
-  const vendor = gl === null ? null : textParameter(gl, gl.VENDOR);
-  const renderer = gl === null ? null : textParameter(gl, gl.RENDERER);
-  const version = gl === null ? null : textParameter(gl, gl.VERSION);
-  const unmaskedVendor =
-    gl === null || debug === null
-      ? null
-      : textParameter(gl, debug.UNMASKED_VENDOR_WEBGL);
-  const unmaskedRenderer =
-    gl === null || debug === null
-      ? null
-      : textParameter(gl, debug.UNMASKED_RENDERER_WEBGL);
-
+  const vendor = adapter?.vendor || null;
+  const renderer =
+    adapter?.description ||
+    [vendor, adapter?.architecture].filter(Boolean).join(" ") ||
+    null;
   return {
     capturedAt: new Date().toISOString(),
     userAgent: nav.userAgent,
@@ -229,21 +198,11 @@ export const captureTelemetryEnvironment = (
       heightCssPx: window.innerHeight,
       devicePixelRatio: window.devicePixelRatio,
     },
-    webgl: {
-      version,
+    webgpu: {
       vendor,
       renderer,
-      unmaskedVendor,
-      unmaskedRenderer,
-      softwareRenderer: isSoftwareRenderer(
-        vendor,
-        renderer,
-        unmaskedVendor,
-        unmaskedRenderer,
-      ),
-      timerQuerySupported:
-        gl !== null &&
-        gl.getExtension("EXT_disjoint_timer_query_webgl2") !== null,
+      softwareRenderer:
+        adapter?.isFallbackAdapter === true || isSoftwareRenderer(renderer),
     },
   };
 };

@@ -249,7 +249,17 @@ const checkBrowser = async (
   const server = await serve(output);
   let browser;
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({
+      headless: true,
+      args: [
+        "--enable-unsafe-webgpu",
+        "--enable-features=Vulkan",
+        "--use-vulkan=swiftshader",
+        "--use-webgpu-adapter=swiftshader",
+        "--enable-unsafe-swiftshader",
+        "--use-angle=swiftshader",
+      ],
+    });
     const page = await browser.newPage({
       viewport: { width: 128, height: 128 },
     });

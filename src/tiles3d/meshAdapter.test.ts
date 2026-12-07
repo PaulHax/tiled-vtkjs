@@ -610,25 +610,6 @@ describe("vtk mesh adapter", () => {
       forceTranslucent: false,
       opacity: 0.8,
     });
-    const replacement =
-      mapperInstances[0]?.viewSpecificProperties?.OpenGL
-        ?.ShaderReplacements?.[0];
-    expect(replacement).toMatchObject({
-      shaderType: "Fragment",
-      originalValue: "//VTK::Light::Impl",
-      replaceAll: false,
-      replaceFirst: true,
-    });
-    expect(replacement?.replacementValue).toContain("opacity < 0.37");
-    expect(replacement?.replacementValue).toContain("discard");
-
-    const fragment = replacement?.replacementValue.replace(
-      "//VTK::Light::Impl",
-      "gl_FragData[0] = vec4(diffuseColor, opacity);",
-    );
-    const opaqueAt = fragment?.indexOf("opacity = 1.0") ?? -1;
-    expect(opaqueAt).toBeGreaterThan(fragment?.indexOf("discard") ?? -1);
-    expect(opaqueAt).toBeLessThan(fragment?.indexOf("gl_FragData") ?? -1);
     adapter.dispose();
   });
 
@@ -656,16 +637,11 @@ describe("vtk mesh adapter", () => {
       forceTranslucent: false,
       opacity: 1,
     });
-    expect(
-      mapperInstances[0]?.viewSpecificProperties?.OpenGL
-        ?.ShaderReplacements?.[0]?.replacementValue,
-    ).toContain("opacity = 1.0");
     expect(actorInstances[1]).toMatchObject({
       forceOpaque: false,
       forceTranslucent: true,
       opacity: 0.25,
     });
-    expect(mapperInstances[1]?.viewSpecificProperties).toEqual({});
     adapter.dispose();
   });
 
