@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 
 const [worktree, outDirArg, mode] = process.argv.slice(2);
 const diagnoseUploads = mode === "--diagnose-uploads";
+const diagnosePointCache = mode === "--diagnose-point-cache";
 if (!worktree || !outDirArg)
   throw new Error("usage: build-native.mjs <worktree> <outDir>");
 const root = resolve(worktree);
@@ -62,6 +63,93 @@ const plugin = {
       );
       next = replace(next, '"https://', '"/p/https/', "proxy-sources");
     }
+    if (diagnosePointCache) {
+      if (id.endsWith("/src/core/stream/tileCache.ts")) {
+        next = replace(
+          next,
+          "  return cache;",
+          "  globalThis.__pointCacheBytes = () => {\n" +
+            "    const breakdown = {};\n" +
+            "    for (const entry of entries.values()) {\n" +
+            '      const kind = entry.id.split(":")[0];\n' +
+            "      breakdown[kind] = (breakdown[kind] ?? 0) + entry.bytes;\n" +
+            "    }\n" +
+            "    return { bytes, maxBytes, breakdown };\n" +
+            "  };\n" +
+            "  return cache;",
+          "point-cache-bytes",
+        );
+      }
+      if (id.endsWith("/src/core/stream/tileData.ts")) {
+        next = replace(
+          next,
+          'const prefix = (nextOwner++).toString(36) + ":";',
+          'const prefix = (options.cacheKind ?? "other") + ":" + (nextOwner++).toString(36) + ":";',
+          "cache-content-prefix",
+        );
+      }
+      for (const [file, labels] of [
+        [
+          "/src/points/webgpu/pointScene.ts",
+          [
+            [
+              ">({\n    resources,\n    byteLength: hierarchyBytes",
+              "point-hierarchy",
+            ],
+            [
+              ">({\n    resources,\n    byteLength: ({ data })",
+              "point-decoded",
+            ],
+          ],
+        ],
+        [
+          "/src/tiles3d/selection/tilesetStream.ts",
+          [
+            [
+              "const contents = createTileData<TilesetPageTile>({\n",
+              "tiles-decoded",
+            ],
+            ["}>({\n    resources,\n    change: rebuild", "tiles-subtrees"],
+          ],
+        ],
+        [
+          "/src/surface/surfaceMember.ts",
+          [
+            ["const geometry = createTileData({\n", "terrain-decoded"],
+            ["const fallback = createTileData({\n", "terrain-fallback"],
+            ["    createTileData({\n", "imagery-decoded"],
+          ],
+        ],
+      ]) {
+        if (!id.endsWith(file)) continue;
+        for (const [from, label] of labels) {
+          const open = from.indexOf("{\n") + 2;
+          next = replace(
+            next,
+            from,
+            from.slice(0, open) +
+              '      cacheKind: "' +
+              label +
+              '",\n' +
+              from.slice(open),
+            label,
+          );
+        }
+      }
+      if (id.endsWith("/src/points/webgpu/pointScene.ts")) {
+        next = replace(
+          next,
+          "      payloads.update(requests);",
+          "      globalThis.__pointAdmission = () => ({\n" +
+            "        saturated: resources.saturated(),\n" +
+            "        wantedNonresident: Array.from({ length: engine.wanted.size }, (_, i) => engine.wanted.get(i)).filter(({ key }) => !payloads.get(key)).map(({ key, depth, leaf, belowDisplayed }) =>\n" +
+            "          ({ key, depth, leaf, belowDisplayed, state: payloads.state(key), requested: requests.has(key) })),\n" +
+            "      });\n" +
+            "      payloads.update(requests);",
+          "point-admission",
+        );
+      }
+    }
     if (diagnoseUploads) {
       if (id.endsWith("/src/core/stream/uploadQueue.ts")) {
         next = replace(
@@ -93,7 +181,7 @@ const plugin = {
 
 await build({
   configFile: join(root, "examples/vtk/vite.config.ts"),
-  ...(diagnoseUploads
+  ...(diagnoseUploads || diagnosePointCache
     ? {
         resolve: {
           alias: {

@@ -183,6 +183,10 @@ export const createTerrainSurfaceSource = (
   const metadata = createLruCache<string, SurfaceNode>({
     maxBytes: 512 * 1024,
   });
+  const flatMetadata = createLruCache<
+    string,
+    ReturnType<typeof describeFlatPatch>
+  >({ maxBytes: 512 * 1024 });
   const dataError = (tile: TileId) =>
     finestError *
     2 ** Math.max(0, maxZoom - tile.z) *
@@ -260,7 +264,11 @@ export const createTerrainSurfaceSource = (
       const key = tileKey(tile);
       const saved = envelope ? undefined : metadata.get(key);
       if (saved) return saved;
-      const patch = describeFlatPatch(frame, tile, segments, dataError(tile));
+      let patch = flatMetadata.get(key);
+      if (!patch) {
+        patch = describeFlatPatch(frame, tile, segments, dataError(tile));
+        flatMetadata.set(key, patch, 224);
+      }
       // Elevation displaces a point along its geodetic normal. Near a tile's
       // center almost all that displacement lies on the box's vertical axis.
       const rect = tileRectangle(tile);

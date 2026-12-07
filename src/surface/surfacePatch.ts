@@ -411,10 +411,9 @@ export const describeFlatPatch = (
     ecefDirectionToScene(frame, up),
   ] as const;
   const skirtDepth = patchSkirtDepth(dataError, sag);
-  const columns = latitudes.map((_, i) => {
-    const longitude = longitudeAt(i);
-    return [Math.cos(longitude), Math.sin(longitude)] as const;
-  });
+  const west = longitudeAt(0);
+  const step = (longitudeAt(segments) - west) / segments;
+  const fullTurn = 2 * Math.PI;
   const atLatitude = (latitude: number, height: number): Vec3 =>
     geodeticToEcef({ longitude: 0, latitude, height });
   const rows = latitudes.map((latitude) => atLatitude(latitude, 0));
@@ -423,16 +422,24 @@ export const describeFlatPatch = (
   const project = (axis: Vec3, ring: boolean) => {
     // Each row scales the longitude factors by its nonnegative radius from
     // the polar axis. The same two columns therefore bound every full row.
-    const longitude = emptyRange();
-    const factor = ([cos, sin]: (typeof columns)[number]) =>
-      axis[0] * cos + axis[1] * sin;
-    for (const column of columns) {
-      const value = factor(column);
-      include(longitude, value, value);
-    }
-    const first = factor(columns[0]!);
-    const last = factor(columns[segments]!);
+    const factor = (column: number) => {
+      const longitude = longitudeAt(column);
+      return axis[0] * Math.cos(longitude) + axis[1] * Math.sin(longitude);
+    };
+    const first = factor(0);
+    const last = factor(segments);
     const edges = { min: Math.min(first, last), max: Math.max(first, last) };
+    const longitude = { ...edges };
+    // On each monotone arc the extreme sample is at an endpoint or the
+    // column nearest a stationary angle of the projected longitude.
+    const nearest = (angle: number) => {
+      const delta = (((angle - west) % fullTurn) + fullTurn) % fullTurn;
+      return Math.min(segments, Math.round(delta / step));
+    };
+    const maximum = Math.atan2(axis[1], axis[0]);
+    const high = factor(nearest(maximum));
+    const low = factor(nearest(maximum + Math.PI));
+    include(longitude, low, high);
     const offset =
       originEcef[0] * axis[0] +
       originEcef[1] * axis[1] +

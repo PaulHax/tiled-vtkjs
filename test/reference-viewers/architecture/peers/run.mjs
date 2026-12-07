@@ -44,12 +44,16 @@ const { values: args } = parseArgs({
     "native-url": { type: "string" },
     "native-query": { type: "string", default: "" },
     capture: { type: "string", default: "1" },
+    "gpu-channel": { type: "string", default: "warm" },
     label: { type: "string", default: "" },
     width: { type: "string", default: "1280" },
     height: { type: "string", default: "720" },
     dpr: { type: "string", default: "1" },
   },
 });
+const gpuChannel = args["gpu-channel"];
+if (gpuChannel !== "warm" && gpuChannel !== "cold")
+  throw new Error("Use --gpu-channel warm or cold");
 const recordedPath = join(EVIDENCE, "tracks", args.scene + ".json");
 const track = ["startup", "point-history"].includes(args.mode)
   ? null
@@ -142,6 +146,7 @@ const installNative = (options) => {
   const frames = [];
   const paintPoseTimes = [];
   let appliedPoseTime = null;
+  let onPointPaint = null;
   const inner = m.host.render;
   m.host.render = (tick) => {
     const t = epoch();
@@ -158,6 +163,22 @@ const installNative = (options) => {
       report.uploadJobs,
       report.uploadsPending ? 1 : 0,
     ]);
+    if (
+      onPointPaint &&
+      report.uploadJobs === 0 &&
+      !m.host.resources.uploads.pending &&
+      !m.host.diagnostics().workPending
+    ) {
+      const points = window.bench.points();
+      if (
+        points.count > 0 &&
+        points.members.every(({ loadPending }) => loadPending === 0)
+      ) {
+        const settled = onPointPaint;
+        onPointPaint = null;
+        settled(points);
+      }
+    }
     return report;
   };
   const toScene = (ecef) => {
@@ -192,31 +213,48 @@ const installNative = (options) => {
     paintPoseTimes,
     errors: [],
     sceneCamera: () => b.navigation.camera(),
-    setSceneCamera(camera) {
-      b.navigation.setCamera(camera);
-    },
-    pointsSettled() {
-      const points = window.bench.points();
-      return (
-        points.count > 0 &&
-        points.members.every(({ loadPending }) => loadPending === 0) &&
-        !m.host.resources.uploads.pending
-      );
+    settlePointView(camera) {
+      return new Promise((resolve) => {
+        onPointPaint = resolve;
+        b.navigation.setCamera(camera);
+        m.scheduleRender();
+      });
     },
     points() {
       const members = P.datasets()
         .filter(({ kind }) => kind === "points")
         .map((member) => member.stats());
       return {
+        camera: window.bench.sceneCamera(),
+        replacement: {
+          pending: m.host.diagnostics().workPending,
+          surface:
+            b.layer.presentedFrame()?.entries.map(({ patch }) => {
+              const { z, x, y } = patch.tile;
+              return z + "/" + x + "/" + y;
+            }) ?? [],
+          tiles: P.datasets()
+            .filter(({ kind }) => kind === "tiles")
+            .map((member) => {
+              const { pending, renderer } = member.stats();
+              return { id: member.id, pending, nodeIds: renderer.drawnTileIds };
+            }),
+        },
+        cache: globalThis.__pointCacheBytes?.(),
+        admission: globalThis.__pointAdmission?.(),
         count: members.reduce(
           (total, member) => total + (member.renderer.drawnPoints ?? 0),
           0,
         ),
-        members: members.map(({ pointBudget, loadPending, renderer }) => ({
-          pointBudget,
-          loadPending,
-          nodeIds: renderer.drawnTileIds,
-        })),
+        members: members.map(
+          ({ pointBudget, memoryLimited, loadPending, renderer }) => ({
+            pointBudget,
+            memoryLimited,
+            count: renderer.drawnPoints,
+            loadPending,
+            nodeIds: renderer.drawnTileIds,
+          }),
+        ),
       };
     },
     setPose(p, poseTime = null) {
@@ -453,6 +491,23 @@ async function openViewer(gpu, viewer, layout, traceStartup = false) {
     `globalThis.__track = (() => { ${trackSource}; return { SCENES, makeTrack, interpolate, poseAt, geodeticToEcef, ecefToGeodetic, enuBasis, poseToEcef }; })();`,
   );
   const url = viewerUrl(viewer, layout);
+  let gpuWarmup;
+  if (traceStartup && gpuChannel === "warm") {
+    const blank = new URL("/__gpu_channel_ready__", url).href;
+    await page.route(blank, (route) =>
+      route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+    );
+    await page.goto(blank, { waitUntil: "domcontentloaded" });
+    gpuWarmup = await page.evaluate(async () => {
+      const start = performance.now();
+      const request = navigator.gpu.requestAdapter();
+      const synchronousMs = performance.now() - start;
+      if (!(await request))
+        throw new Error("GPU channel warmup found no WebGPU adapter");
+      return { synchronousMs, elapsedMs: performance.now() - start };
+    });
+    await page.unroute(blank);
+  }
   const stopTrace = traceStartup
     ? await startChromeTrace(context, page, true)
     : undefined;
@@ -488,7 +543,17 @@ async function openViewer(gpu, viewer, layout, traceStartup = false) {
       height: Math.round(r.height),
     };
   });
-  return { context, page, cdp, url, consoleLog, rect, loadStart, stopTrace };
+  return {
+    context,
+    page,
+    cdp,
+    url,
+    consoleLog,
+    rect,
+    loadStart,
+    stopTrace,
+    gpuWarmup,
+  };
 }
 
 async function waitIdle(
@@ -746,41 +811,55 @@ for (const viewer of viewers)
           ["reverse", [...orbit.keys()].reverse()],
         ]) {
           await v.page.evaluate(
-            (camera) => window.bench.setSceneCamera(camera),
+            (camera) => window.bench.settlePointView(camera),
             anchor,
           );
-          await v.page.waitForFunction(() => window.bench.pointsSettled());
           for (const index of order) {
             const start = Date.now();
-            await v.page.evaluate(async (camera) => {
-              window.bench.setSceneCamera(camera);
-              await new Promise((resolve) => requestAnimationFrame(resolve));
-            }, orbit[index]);
-            await v.page.waitForFunction(() => window.bench.pointsSettled());
-            const settledMs = Date.now() - start;
-            const observed = await v.page.evaluate(async () => {
-              const baseline = window.bench.points();
-              const stationary = [];
-              for (let i = 0; i < 4; i++) {
-                globalThis.__probe.map.scheduleRender();
-                await new Promise((resolve) => requestAnimationFrame(resolve));
-                stationary.push(window.bench.points().count);
-              }
-              return {
-                camera: window.bench.sceneCamera(),
-                stationary,
-                ...baseline,
-              };
-            });
+            const settled = await v.page.evaluate(
+              (camera) => window.bench.settlePointView(camera),
+              orbit[index],
+            );
             record.pointHistory.push({
               history,
               index,
-              settledMs,
-              ...observed,
+              settledMs: Date.now() - start,
+              ...settled,
             });
           }
         }
+        const forward = record.pointHistory.filter(
+          ({ history }) => history === "forward",
+        );
+        const reverse = record.pointHistory.filter(
+          ({ history }) => history === "reverse",
+        );
+        const cut = ({ members }) =>
+          members.map(({ count, nodeIds }) => [count, [...nodeIds].sort()]);
+        const mismatches = forward
+          .filter(
+            (pose) =>
+              JSON.stringify(cut(pose)) !==
+              JSON.stringify(
+                cut(reverse.find(({ index }) => index === pose.index)),
+              ),
+          )
+          .map(({ index }) => index);
+        const overBudget = record.pointHistory
+          .filter(
+            ({ members }) =>
+              members.reduce((total, { count }) => total + count, 0) >
+              members[0].pointBudget,
+          )
+          .map(({ history, index }) => [history, index]);
+        record.pointCutCheck = { mismatches, overBudget };
+        if (mismatches.length || overBudget.length)
+          throw new Error(
+            "Point history cut failed: " + JSON.stringify(record.pointCutCheck),
+          );
       } else if (args.mode === "startup") {
+        record.gpuChannel = gpuChannel;
+        record.gpuWarmup = v.gpuWarmup;
         record.initialSettleMs = await waitIdle(v.page, {
           minMs: 1500,
           idleMs: 1000,

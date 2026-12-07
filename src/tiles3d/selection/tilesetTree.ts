@@ -63,19 +63,19 @@ const placeTile = (
   };
 };
 
-const PLACED_TILE_FLOATS = 2 + TILE_VOLUME_FLOATS;
+const PLACED_TILE_FLOATS = 3 + TILE_VOLUME_FLOATS;
+const NEXT_SUBTREE = 2;
 
 export type PlacedTileset = Float64Array<ArrayBuffer>;
 
 export const placeTileset = (
-  tiles: ReadonlyMap<string, TilesetTile>,
+  root: TilesetTile,
+  tileCount: number,
   model: readonly number[],
   scaleMode: GeometricErrorScale,
 ): PlacedTileset => {
-  // The manifest parser stores tiles in the same pre-order as the stream tree.
-  const packed = new Float64Array(tiles.size * PLACED_TILE_FLOATS);
-  let offset = 0;
-  for (const tile of tiles.values()) {
+  const packed = new Float64Array(tileCount * PLACED_TILE_FLOATS);
+  const pack = (tile: TilesetTile, offset: number): number => {
     const placed = placeTile(
       tile,
       model,
@@ -84,25 +84,59 @@ export const placeTileset = (
     );
     packed[offset] = placed.geometricError;
     packed[offset + 1] = Number(placed.volume.sphere);
-    packed.set(placed.volume.data, offset + 2);
-    offset += PLACED_TILE_FLOATS;
-  }
+    packed.set(placed.volume.data, offset + 3);
+    let next = offset + PLACED_TILE_FLOATS;
+    for (const child of tile.children) next = pack(child, next);
+    packed[offset + NEXT_SUBTREE] = next;
+    return next;
+  };
+  pack(root, 0);
   return packed;
 };
 
-const unpackPlacedTile = (
+const packedTree = (
+  options: TilesetTreeOptions,
   packed: PlacedTileset,
-  offset: number,
-): PlacedTile => {
-  const data = packed.subarray(offset + 2, offset + PLACED_TILE_FLOATS);
-  return {
-    geometricError: packed[offset]!,
-    volume: {
-      data,
-      sphere: packed[offset + 1] === 1,
-      center: [data[0]!, data[1]!, data[2]!],
-    },
+): TilesetTree => {
+  const prefix = options.keyPrefix ?? "";
+  const tiles = new Map<string, TilesetTile>();
+  const build = (tile: TilesetTile, offset: number): StreamNode => {
+    const key = prefix + tile.id;
+    tiles.set(key, tile);
+    const data = packed.subarray(offset + 3, offset + PLACED_TILE_FLOATS);
+    let children: readonly StreamNode[] | undefined;
+    return {
+      key,
+      geometricError: packed[offset]!,
+      volume: {
+        data,
+        sphere: packed[offset + 1] === 1,
+        center: [data[0]!, data[1]!, data[2]!],
+      },
+      refine: "replace",
+      hasContent: tile.contentUrl !== undefined,
+      get count() {
+        return options.count?.(tile) ?? 0;
+      },
+      get triangles() {
+        return options.triangles?.(tile) ?? 0;
+      },
+      get costKnown() {
+        return options.costKnown?.(tile) ?? true;
+      },
+      bytes: options.bytes?.(tile) ?? 0,
+      get children() {
+        // The sibling offset skips the previous child's unopened subtree.
+        let childOffset = offset + PLACED_TILE_FLOATS;
+        return (children ??= tile.children.map((child) => {
+          const node = build(child, childOffset);
+          childOffset = packed[childOffset + NEXT_SUBTREE]!;
+          return node;
+        }));
+      },
+    };
   };
+  return { root: build(options.root, 0), tileOf: (key) => tiles.get(key) };
 };
 
 /**
@@ -113,6 +147,7 @@ export const createTilesetTreeBuilder = () => {
   let cache = new WeakMap<TilesetTile, StreamNode>();
   let placedBy: readonly number[] = IDENTITY;
   return (options: TilesetTreeOptions): TilesetTree => {
+    if (options.placed) return packedTree(options, options.placed);
     const model = options.modelMatrix ?? IDENTITY;
     if (model.some((value, i) => value !== placedBy[i])) {
       cache = new WeakMap();
@@ -121,20 +156,13 @@ export const createTilesetTreeBuilder = () => {
     const scaleMode = options.geometricErrorScale ?? "maximum";
     const prefix = options.keyPrefix ?? "";
     const tiles = new Map<string, TilesetTile>();
-    let offset = 0;
     const build = (
       tile: TilesetTile,
       parentTransform: readonly number[],
     ): StreamNode => {
       const key = prefix + tile.id;
       tiles.set(key, tile);
-      const prepared = options.placed
-        ? unpackPlacedTile(options.placed, offset)
-        : undefined;
-      offset += PLACED_TILE_FLOATS;
-      const transform = prepared
-        ? parentTransform
-        : multiply(parentTransform, tile.transform);
+      const transform = multiply(parentTransform, tile.transform);
       const cached = cache.get(tile);
       const count = options.count?.(tile) ?? 0;
       const bytes = options.bytes?.(tile) ?? 0;
@@ -155,7 +183,7 @@ export const createTilesetTreeBuilder = () => {
         return cached;
       const node: StreamNode = {
         key,
-        ...(prepared ?? placeTile(tile, model, transform, scaleMode)),
+        ...placeTile(tile, model, transform, scaleMode),
         refine: "replace",
         hasContent: tile.contentUrl !== undefined,
         get count() {

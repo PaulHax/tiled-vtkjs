@@ -275,11 +275,91 @@ const measureResidency = async (hidden: number) => {
   output.dataset.ready = "true";
 };
 
-const residency = new URLSearchParams(location.search).get("residency");
-void (residency === null ? run() : measureResidency(Number(residency))).catch(
-  (error) => {
-    const output = document.querySelector("output")!;
-    output.value = String(error);
-    output.dataset.ready = "true";
-  },
-);
+const measureMemoryCut = async () => {
+  const errors: string[] = [];
+  const cacheLimit = 150 * 1024;
+  const near = view(4);
+  const far = view(20);
+  const scene = await createStreamingScene({
+    container: document.querySelector<HTMLElement>("#view")!,
+    frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
+    initialCamera: far,
+    background: [0, 0, 0],
+    memory: { cacheBytes: cacheLimit },
+    budgets: { points: 50_000 },
+    onError: (error) => errors.push(String(error)),
+  });
+  const positions = [rootPoint, [0, 0, 0], detailPoint] as const;
+  const colors = [
+    [255, 0, 0],
+    [0, 255, 0],
+    [0, 0, 255],
+  ] as const;
+  const keys = [root, child, { level: 2, x: 3, y: 0, z: 0 }];
+  const cloud = await scene.add(
+    copcPointCloud({
+      errorTarget: 5,
+      presentation,
+      source: {
+        metadata: () => ({ pointCount: keys.length, bounds: rootBounds }),
+        nodes: async () =>
+          keys.map((key, level) => ({
+            key,
+            bounds: rootBounds,
+            pointCount: 1,
+            spacing: 0.25,
+            children: keys.slice(level + 1, level + 2),
+          })),
+        loadTile: async ({ level }) => ({
+          origin: [0, 0, 0],
+          positions: new Float32Array(positions[level]!),
+          rgb: new Uint8Array(colors[level]!),
+          pointCount: 1,
+        }),
+      },
+    }),
+  ).ready;
+  const sample = async (camera: SceneCamera) => {
+    const painted = await afterPaint(scene, errors, () =>
+      scene.navigation.setCamera(camera),
+    );
+    const { data, height, width } = await scene.host.readColorPixels();
+    const stats = cloud.stats();
+    return {
+      pixels: positions.map((position) => {
+        const [x, y] = projectToCssPx(painted, position)!;
+        const i =
+          4 *
+          (Math.floor((y * height) / viewport[1]) * width +
+            Math.floor((x * width) / viewport[0]));
+        return Array.from(data.subarray(i, i + 3));
+      }),
+      cacheBytes: scene.stats().cacheBytes,
+      pointBudget: stats.pointBudget,
+      memoryLimited: stats.memoryLimited,
+      tiles: stats.renderer.drawnTileIds,
+      count: stats.renderer.drawnPoints,
+    };
+  };
+  const farCut = await sample(far);
+  const fromFar = await sample(near);
+  await sample(view(8));
+  const fromMiddle = await sample(near);
+  const output = document.querySelector("output")!;
+  output.value = JSON.stringify({ farCut, fromFar, fromMiddle });
+  output.dataset.ready = "true";
+  scene.dispose();
+};
+
+const params = new URLSearchParams(location.search);
+const residency = params.get("residency");
+const fixture = params.has("memory-cut")
+  ? measureMemoryCut()
+  : residency === null
+    ? run()
+    : measureResidency(Number(residency));
+void fixture.catch((error) => {
+  const output = document.querySelector("output")!;
+  output.value = String(error);
+  output.dataset.ready = "true";
+});
