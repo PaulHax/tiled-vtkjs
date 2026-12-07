@@ -28,7 +28,8 @@ Before rendering through a different frame scheduler, await `host.ready()`
 once and track the in-flight count with `host.gpuTelemetry()`. Install
 `createSurfaceMember` from `/surface` and `createSurfaceLayer` from
 `/surface/webgpu` with `host.addMember`. The layer owns GPU resources and
-exposes picking and clearance against its presented frame.
+exposes picking and clearance against its presented frame. Clearance has no
+elevation to use where terrain has never loaded.
 
 Give orthometric terrain sources a geoid offset function. Surface geometry
 and imagery keep their CPU data for picking and device recreation. The
@@ -57,7 +58,11 @@ Each view owns its resource pipeline and cache. The cache accounts for
 managed CPU payloads and GPU residency entries, and keeps the currently used
 entries through a frame. The renderer also allocates backing storage in
 pages and slabs. Read the managed charge from `scene.stats().cacheBytes`
-and the streamed renderer's allocated backing from
+and the configured budget from `scene.stats().cacheLimitBytes`. If keeping
+the current frame and its pending replacements resident exceeds the budget,
+`scene.stats().cacheOverageBytes` reports the excess and
+`scene.stats().cacheBytesByMember` reports the managed charge by scene member
+ID. Read the streamed renderer's allocated backing from
 `scene.stats().gpuBackingBytes`. The backing estimate includes unused slots
 in live pages and slabs. An empty mesh slab is released as soon as its last
 range is evicted. Content count budgets constrain LOD selection. The frame

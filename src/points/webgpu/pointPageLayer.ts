@@ -27,6 +27,7 @@ export const pointGpuTupleBytes = TUPLE_BYTES;
 export type PointPageTile = {
   readonly key: string;
   readonly depth: number;
+  readonly member: string;
   readonly data: TileData;
 };
 
@@ -194,6 +195,7 @@ export const createPointPageLayer = (options: Options) => {
               tile.depth,
               resources.frame,
               () => release(tile, entry),
+              tile.member,
             );
           }
           const index = entry.counts.length;

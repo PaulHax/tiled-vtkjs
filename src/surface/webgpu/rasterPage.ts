@@ -36,6 +36,7 @@ export const createRasterPages = (
   device: GPUDevice,
   resources: ResourcePipeline,
   options: readonly RasterPageOptions[],
+  member?: string,
 ) => {
   const empty = device.createTexture({
     size: [1, 1, 1],
@@ -103,18 +104,25 @@ export const createRasterPages = (
         };
         bytes += page.bytes;
         pages[index] = page;
-        resources.cache.add(page.key, page.bytes, 0, frame, () => {
-          if (pages[index] !== page) return;
-          pages[index] = undefined;
-          for (const [image, binding] of images)
-            if (binding.page === index) images.delete(image);
-          bytes -= page.bytes;
-          dirty = true;
-          // The active frame's bind group may still include this unused page.
-          const destroy = () => page.texture.destroy();
-          void device.queue.onSubmittedWorkDone().then(destroy, destroy);
-          resources.invalidate();
-        });
+        resources.cache.add(
+          page.key,
+          page.bytes,
+          0,
+          frame,
+          () => {
+            if (pages[index] !== page) return;
+            pages[index] = undefined;
+            for (const [image, binding] of images)
+              if (binding.page === index) images.delete(image);
+            bytes -= page.bytes;
+            dirty = true;
+            // The active frame's bind group may still include this unused page.
+            const destroy = () => page.texture.destroy();
+            void device.queue.onSubmittedWorkDone().then(destroy, destroy);
+            resources.invalidate();
+          },
+          member,
+        );
         return index;
       };
 
