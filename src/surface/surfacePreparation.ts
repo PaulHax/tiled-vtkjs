@@ -1,8 +1,8 @@
 import type { RasterImage, RasterSource } from "./rasterImagery";
-import type { SceneFrame } from "./sceneFrame";
+import type { SceneFrame } from "../core/sceneFrame";
 import type { PatchOptions, SurfacePatch } from "./surfacePatch";
 import type { ElevationTile, TerrainSource } from "./terrainHeight";
-import type { TileId } from "./webMercator";
+import type { TileId } from "../core/webMercator";
 
 type PatchPreparation = {
   readonly kind: "patch";

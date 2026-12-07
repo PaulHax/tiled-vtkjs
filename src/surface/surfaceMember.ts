@@ -1,33 +1,37 @@
-import { boxOccludee } from "./horizon";
+import { boxOccludee } from "../core/horizon";
 import {
   rasterTileUrl,
   type RasterImage,
   type RasterSource,
 } from "./rasterImagery";
-import type { SceneCamera } from "./sceneCamera";
-import type { SceneFrame } from "./sceneFrame";
-import type { LoadStage } from "./stream/loadStages";
-import { selectionRequestRank } from "./stream/requestPriority";
-import type { ResourcePipeline } from "./stream/resourcePipeline";
+import type { SceneCamera } from "../core/sceneCamera";
+import type { SceneFrame } from "../core/sceneFrame";
+import type { LoadStage } from "../core/stream/loadStages";
+import { leavesViewportBeforeLoad } from "../core/stream/requestVisibility";
+import { selectionRequestRank } from "../core/stream/requestPriority";
+import type { ResourcePipeline } from "../core/stream/resourcePipeline";
 import {
   compareWantedCoarseFirst,
   type SelectedNode,
-} from "./stream/selectionEngine";
-import { createTileData, type TileDemand } from "./stream/tileData";
+  type SelectionEngine,
+} from "../core/stream/selectionEngine";
+import { createTileData, type TileDemand } from "../core/stream/tileData";
 import type {
   SceneStreamedMember,
   SceneStreamedMemberContext,
-} from "./streamedMember";
+} from "../core/streamedMember";
 import {
   createSurfaceCut,
   rasterCovers,
   surfaceDescription,
   type SurfaceNode,
+  type HeightEnvelope,
 } from "./surfaceCut";
 import {
   DEFAULT_SEGMENTS,
   describeFlatPatch,
   samplePatchHeights,
+  exaggerateHeight,
   type PatchOptions,
   type SurfacePatch,
 } from "./surfacePatch";
@@ -35,12 +39,12 @@ import {
   createSurfacePreparation,
   type SurfacePreparation,
 } from "./surfacePreparation";
-import { TileResponseError } from "./tileResponse";
-import { tileKey, tileParent, type TileId } from "./webMercator";
+import { TileResponseError } from "../core/tileResponse";
+import { tileKey, tileParent, type TileId } from "../core/webMercator";
 
 export type SurfaceGeometrySource = {
   readonly maxZoom?: number;
-  describe(tile: TileId): SurfaceNode;
+  describe(tile: TileId, envelope?: HeightEnvelope): SurfaceNode;
   upsample?(
     tile: TileId,
     ancestor: SurfacePatch,
@@ -72,6 +76,7 @@ export type SurfaceDrawSet = {
 };
 
 export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
+  readonly engine: SelectionEngine;
   setRasterSource(layer: number, source: RasterSource): void;
 };
 
@@ -124,6 +129,9 @@ export const createSurfaceMember = (
   let changed = true;
   let progress = 0;
   let preparedFrame = 0;
+  let previousView: SceneCamera | undefined;
+  let previousTime = 0;
+  let deferred = false;
   let selection = empty;
 
   const invalidate = () => {
@@ -174,6 +182,47 @@ export const createSurfaceMember = (
       };
     },
   });
+  const fallbackInputs = new Map<
+    string,
+    { tile: TileId; base: SurfacePatch }
+  >();
+  const wantedFallback = new Map<string, string>();
+  const previousFallback = new Map<string, string>();
+  const fallback = createTileData({
+    resources,
+    change: invalidate,
+    byteLength: patchBytes,
+    stage(key): LoadStage<SurfacePatch> {
+      const { tile, base } = fallbackInputs.get(key)!;
+      return {
+        lane: "decode",
+        async run(signal) {
+          return {
+            value: await source!.upsample!(tile, base, preparation, signal),
+          };
+        },
+      };
+    },
+  });
+  const readyPatch = (key: string) => {
+    const exact = geometry.get(key);
+    if (exact) return exact;
+    const next = wantedFallback.get(key);
+    const derived = next && fallback.get(next);
+    if (derived) {
+      previousFallback.set(key, next);
+      return derived;
+    }
+    const previous = previousFallback.get(key);
+    if (previous) return fallback.get(previous);
+  };
+  const markUsed = (key: string) => {
+    geometry.use(key);
+    const current = wantedFallback.get(key);
+    const previous = previousFallback.get(key);
+    if (current) fallback.use(current);
+    if (previous) fallback.use(previous);
+  };
   const createOverlay = (source: RasterSource) =>
     createTileData({
       resources,
@@ -203,7 +252,9 @@ export const createSurfaceMember = (
                     },
                     signal,
                   );
-                  return { value };
+                  return {
+                    value: { ...value, attribution: source.attribution },
+                  };
                 },
               },
             };
@@ -215,6 +266,37 @@ export const createSurfaceMember = (
     current: createOverlay(source),
     previous: [] as RasterImage[],
   }));
+
+  const envelopes = new WeakMap<SurfacePatch, HeightEnvelope | null>();
+  const elevationEnvelope = (key: string) => {
+    const patch = geometry.get(key);
+    if (!patch || patch.elevationAncestor) return;
+    if (!envelopes.has(patch)) {
+      let min = Infinity;
+      let max = -Infinity;
+      for (let i = 0; i < patch.heights.length; i += 1) {
+        if (patch.validHeights?.[i] === 0) continue;
+        const value = exaggerateHeight(patch.heights[i]!, patch.exaggeration);
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+      envelopes.set(
+        patch,
+        min <= max ? [min - patch.errors.data, max + patch.errors.data] : null,
+      );
+    }
+    return envelopes.get(patch) ?? undefined;
+  };
+  const finerCoverage = new Set<string>();
+  let replacementPending = false;
+  const rasterReplacementReady = (tile: TileId) =>
+    rasterSources.every((source, index) => {
+      const raster = keyAtZoom(tile, source.maxZoom);
+      if (!rasterCovers(source, tile) || raster.z < (source.minZoom ?? 0))
+        return true;
+      const state = overlays[index]!.current.state(tileKey(raster));
+      return state === "ready" || state === "failed";
+    });
 
   const cut = createSurfaceCut({
     frame: options.frame,
@@ -242,7 +324,13 @@ export const createSurfaceMember = (
           ),
         };
       }),
-    contentState: ({ tile }) => geometry.state(tileKey(tile)),
+    contentState: ({ tile }) => {
+      const key = tileKey(tile);
+      if (!readyPatch(key)) return geometry.state(key);
+      // A coarser patch can replace detail once its overlays are available.
+      return replacementPending && finerCoverage.has(key) ? "loading" : "ready";
+    },
+    heights: source ? elevationEnvelope : undefined,
   });
 
   const updateOverlay = (index: number, patches: readonly TileId[]) => {
@@ -276,6 +364,12 @@ export const createSurfaceMember = (
         });
     }
     overlay.current.update(wants);
+    for (const image of overlay.current.values()) {
+      if (image.tile.z > 2) continue;
+      const key = tileKey(image.tile);
+      overlay.current.use(key);
+      contributing.set(key, image);
+    }
     const available = [...contributing.values()];
     if (available.length) overlay.previous = [];
     return available.length ? available : overlay.previous;
@@ -283,10 +377,12 @@ export const createSurfaceMember = (
 
   const clearDemand = () => {
     geometry.update(new Map());
+    fallback.update(new Map());
     for (const { current } of overlays) current.update(new Map());
   };
 
   return {
+    engine: cut.engine,
     setSceneCamera(next) {
       camera = next;
     },
@@ -319,21 +415,49 @@ export const createSurfaceMember = (
       if (!active || disposed || !camera || preparedFrame === resources.frame)
         return;
       preparedFrame = resources.frame;
+      const lastView = previousView;
+      const elapsed = resources.timestamp - previousTime;
+      previousView = camera;
+      previousTime = resources.timestamp;
+      finerCoverage.clear();
+      if (overlays.length) {
+        replacementPending ||= lastView !== camera;
+        for (const patch of selection.drawn) {
+          for (
+            let parent = tileParent(patch.tile);
+            parent;
+            parent = tileParent(parent)
+          )
+            finerCoverage.add(tileKey(parent));
+        }
+      }
       const updated = cut.update(camera, resources.frame);
       const engine = cut.engine;
       const wanted = new Map<string, TileDemand>();
-      const ordered: SelectedNode[] = [];
+      const needed = new Map<string, SelectedNode>();
+      const temporary = new Map<string, TileDemand>();
       const regions = new Map<string, TileId>();
       const drawn: SurfacePatch[] = [];
+      let waitingForImagery = false;
       for (let i = 0; i < engine.used.size; i += 1) {
         const state = engine.used.get(i);
         const { tile } = surfaceDescription(state.node);
-        geometry.use(state.key);
-        if (state.leaf && state.inFrustum) regions.set(state.key, tile);
+        markUsed(state.key);
+        if (state.leaf) {
+          if (state.inFrustum) {
+            regions.set(state.key, tile);
+            waitingForImagery ||= !rasterReplacementReady(tile);
+          }
+          if (!geometry.get(state.key)) needed.set(state.key, state);
+          else {
+            wantedFallback.delete(state.key);
+            previousFallback.delete(state.key);
+          }
+        }
       }
       for (let i = 0; i < engine.displayed.size; i += 1) {
         const entry = engine.displayed.get(i);
-        const patch = geometry.get(entry.key);
+        const patch = readyPatch(entry.key);
         if (patch && entry.inFrustum) {
           drawn.push(patch);
           regions.set(entry.key, patch.tile);
@@ -345,19 +469,52 @@ export const createSurfaceMember = (
         for (const { tile } of selection.rasterLayers[i] ?? [])
           layer.current.use(tileKey(tile));
       }
-      if (!changed && !updated) return;
+      if (!changed && !updated && !deferred) return;
       changed = false;
-      for (let i = 0; i < engine.wanted.size; i += 1)
-        ordered.push(engine.wanted.get(i));
-      ordered.sort(compareWantedCoarseFirst);
+      deferred = false;
+      for (let i = 0; i < engine.wanted.size; i += 1) {
+        const entry = engine.wanted.get(i);
+        needed.set(entry.key, entry);
+      }
+      fallbackInputs.clear();
+      const ordered = [...needed.values()].sort(compareWantedCoarseFirst);
       for (const [index, entry] of ordered.entries()) {
-        const { tile } = surfaceDescription(entry.node);
+        const { tile, surfaceBounds } = surfaceDescription(entry.node);
+        if (
+          entry.leaf &&
+          entry.belowDisplayed > 1 &&
+          lastView &&
+          lastView !== camera &&
+          leavesViewportBeforeLoad(
+            lastView,
+            camera,
+            surfaceBounds.center,
+            Math.hypot(...surfaceBounds.halfExtents),
+            elapsed,
+            resources.requests.networkMs(),
+          )
+        ) {
+          deferred = true;
+          continue;
+        }
         const rank = selectionRequestRank(
           entry,
           index,
           (key) => geometry.state(key) === "ready",
         );
         if (rank < 0) continue;
+        if (source?.upsample && overlays.length && entry.leaf) {
+          for (let parent = entry.parent; parent; parent = parent.parent) {
+            const base = geometry.get(parent.key);
+            if (!base) continue;
+            const key = entry.key + "@" + parent.depth;
+            wantedFallback.set(entry.key, key);
+            fallbackInputs.set(key, { tile, base });
+            temporary.set(key, { depth: tile.z, priority: rank * 0.5 });
+            geometry.use(parent.key);
+            break;
+          }
+        }
         if (source?.upsample && tile.z > maxData) {
           const base = tileKey(keyAtZoom(tile, maxData));
           if (!geometry.get(base)) {
@@ -371,10 +528,23 @@ export const createSurfaceMember = (
       }
       if (!geometry.get(tileKey(root)) && regions.size)
         wanted.set(tileKey(root), { depth: 0, priority: 2 });
+      // Retain a prepared ancestor surface while exact elevation is unavailable.
+      fallback.update(temporary);
+      for (const key of wantedFallback.keys()) {
+        if (engine.isUsed(key)) continue;
+        wantedFallback.delete(key);
+        previousFallback.delete(key);
+      }
       geometry.update(wanted);
+      if (deferred) resources.invalidate();
       const layers = overlays.map((_, index) =>
         updateOverlay(index, [...regions.values()]),
       );
+      if (replacementPending && !waitingForImagery) {
+        replacementPending = false;
+        cut.engine.invalidate();
+        resources.invalidate();
+      }
       selection = {
         drawn,
         visited: engine.stats.lastNodesVisited,
@@ -386,6 +556,7 @@ export const createSurfaceMember = (
     workInputs() {
       const operations =
         geometry.pending +
+        fallback.pending +
         overlays.reduce((sum, { current }) => sum + current.pending, 0);
       return {
         residentBytes: 0,
@@ -400,6 +571,7 @@ export const createSurfaceMember = (
     dispose() {
       disposed = true;
       geometry.dispose();
+      fallback.dispose();
       preparation.dispose();
       for (const { current } of overlays) current.dispose();
       selection = empty;

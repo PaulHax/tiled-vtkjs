@@ -1,16 +1,16 @@
-import type { RasterImage } from "../../src/core/rasterImagery";
-import { tessellatePatch } from "../../src/core/surfacePatch";
+import type { RasterImage } from "../../src/surface/rasterImagery";
+import { tessellatePatch } from "../../src/surface/surfacePatch";
 import { lookAt } from "../../src/core/sceneCamera";
 import { createSceneFrame, sceneToGeodetic } from "../../src/core/sceneFrame";
-import { createSurfaceMember } from "../../src/core/surfaceMember";
-import { createTerrainSurfaceSource } from "../../src/core/terrainHeight";
+import { createSurfaceMember } from "../../src/surface/surfaceMember";
+import { createTerrainSurfaceSource } from "../../src/surface/terrainHeight";
 import {
   mercatorYToLatitude,
   tileKey,
   tileRectangle,
 } from "../../src/core/webMercator";
 import { createSceneHost } from "../../src/webgpu/sceneHost";
-import { createSurfaceLayer } from "../../src/webgpu/surfaceLayer";
+import { createSurfaceLayer } from "../../src/surface/webgpu/surfaceLayer";
 
 const viewport = [128, 128] as const;
 const globeTile = { z: 14, x: 2885, y: 7120 };
@@ -42,7 +42,7 @@ const run = async () => {
     device: host.device,
     resources: host.resources,
     segments,
-    capacity: 64,
+    capacity: 128,
     rasterLayers: [
       { tileSize: imagery.tileSize, capacity: imagery.maximumTiles },
     ],
@@ -60,7 +60,7 @@ const run = async () => {
       finestError: 4,
       segments,
     }),
-    maximumPatches: 64,
+    maximumPatches: 128,
     maximumZoom: globeTile.z,
     rasterLayers: [
       { ...imagery, template: "/seed/{z}/{x}/{y}.png", maxZoom: 0 },
@@ -130,6 +130,7 @@ const run = async () => {
       ...imagery,
       template: "/imagery/{z}/{x}/{y}.png",
       maxZoom: globeTile.z,
+      targetTexelSize: 0.75,
     });
     await settle();
     const { data, width, height } = await host.readColorPixels();

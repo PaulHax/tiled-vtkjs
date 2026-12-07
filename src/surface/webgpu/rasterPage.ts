@@ -1,6 +1,6 @@
-import type { RasterImage } from "../core/rasterImagery";
-import type { ResourcePipeline } from "../core/stream/resourcePipeline";
-import { tileContains, type TileId } from "../core/webMercator";
+import type { RasterImage } from "../rasterImagery";
+import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
+import { tileKey, tileParent, type TileId } from "../../core/webMercator";
 import {
   encodeRasterMipmaps,
   rasterMipCount,
@@ -56,7 +56,9 @@ export const createRasterPages = (
       const images = new Map<RasterImage, ImageBinding>();
       const pending = new Map<RasterImage, () => void>();
       let demand: readonly RasterImage[] = [];
-      let available: RasterImage[] = [];
+      const available = new Map<string, ImageBinding>();
+      let dirty = false;
+      let pinned = new Set<RasterImage>();
 
       const allocate = () => {
         const depth = Math.min(slots, limit - pages.length * slots);
@@ -86,7 +88,8 @@ export const createRasterPages = (
         if (page < 0) {
           let oldest: ImageBinding | undefined;
           for (const binding of images.values()) {
-            if (binding.used >= frame - 1) continue;
+            if (binding.used >= frame - 1 || pinned.has(binding.image))
+              continue;
             if (
               !oldest ||
               binding.used < oldest.used ||
@@ -115,10 +118,15 @@ export const createRasterPages = (
           encodeRasterMipmaps(device, target.texture, slot, encoder);
         }
         images.set(image, { image, page, slot, used: frame });
+        dirty = true;
       };
 
       return {
         prepare(next: readonly RasterImage[], frame: number) {
+          if (demand !== next) {
+            pinned = new Set(next.filter(({ tile }) => tile.z <= 2));
+            dirty = true;
+          }
           demand = next;
           const wanted = new Set(next);
           for (const [image, cancel] of pending) {
@@ -144,18 +152,19 @@ export const createRasterPages = (
           }
         },
         commit() {
-          available = demand.filter((image) => images.has(image));
+          if (!dirty) return;
+          dirty = false;
+          available.clear();
+          for (const image of demand) {
+            const binding = images.get(image);
+            if (binding) available.set(tileKey(image.tile), binding);
+          }
         },
         bind(tile: TileId) {
-          let best: ImageBinding | undefined;
-          for (const image of available) {
-            if (
-              (!best || image.tile.z >= best.image.tile.z) &&
-              tileContains(image.tile, tile)
-            )
-              best = images.get(image);
+          for (let it: TileId | undefined = tile; it; it = tileParent(it)) {
+            const binding = available.get(tileKey(it));
+            if (binding) return binding;
           }
-          return best;
         },
         retain(binding: ImageBinding | undefined, frame: number) {
           if (!binding || images.get(binding.image) !== binding) return false;

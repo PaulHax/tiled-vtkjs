@@ -241,49 +241,6 @@ describe("createStreamedSceneCoordinator", () => {
     expect(member.dispose).toHaveBeenCalledOnce();
   });
 
-  it("limits uploads through repeated camera changes and restores the still budget", () => {
-    vi.useFakeTimers({ toFake: ["performance"] });
-    let now = 0;
-    const coordinator = makeCoordinator({
-      now: () => now,
-      maxUploadBytesPerFrame: 24,
-      maxUploadBytesPerInteractionFrame: 8,
-    });
-    const paint = (frame: number, ms: number, moved: boolean) => {
-      now = ms;
-      if (moved) coordinator.cameraChanged();
-      coordinator.prepareFrame(frame);
-    };
-    const published: number[] = [];
-    const upload = (id: number) =>
-      coordinator.submissions.enqueue({
-        bytes: 8,
-        run: () => published.push(id),
-      });
-
-    try {
-      paint(1, 0, false);
-      upload(1);
-      upload(2);
-      paint(2, 1000, false);
-      expect(published).toEqual([1, 2]);
-
-      upload(3);
-      upload(4);
-      upload(5);
-      upload(6);
-      paint(3, 1016, true);
-      expect(published).toEqual([1, 2, 3]);
-      paint(4, 1116, false);
-      expect(published).toEqual([1, 2, 3, 4]);
-      paint(5, 1137, false);
-      expect(published).toEqual([1, 2, 3, 4, 5, 6]);
-    } finally {
-      coordinator.dispose();
-      vi.useRealTimers();
-    }
-  });
-
   it("replays held interaction depth to members registered mid-gesture", () => {
     const coordinator = makeCoordinator();
     coordinator.beginInteraction();

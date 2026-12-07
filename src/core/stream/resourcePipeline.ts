@@ -15,6 +15,7 @@ export const createResourcePipeline = (
   const uploads = createUploadQueue(invalidate);
   const cache = createTileCache({ maxBytes: cacheBytes });
   let frame = 0;
+  let timestamp = 0;
   return {
     requests,
     uploads,
@@ -23,8 +24,12 @@ export const createResourcePipeline = (
     get frame() {
       return frame;
     },
-    beginFrame(next: number) {
+    get timestamp() {
+      return timestamp;
+    },
+    beginFrame(next: number, time: number) {
       frame = next;
+      timestamp = time;
     },
     submit(moving: boolean) {
       requests.pump();

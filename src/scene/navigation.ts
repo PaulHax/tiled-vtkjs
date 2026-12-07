@@ -7,21 +7,21 @@ import {
   type EasedValue,
   type Inertia,
   type PointerSample,
-} from "../../../src/core/cameraAnimation";
+} from "../core/cameraAnimation";
 import {
   createSceneNavigation,
   createLocalSceneNavigation,
-  type SceneCamera,
   type SceneExtent,
-  type SceneFrame,
-  type SurfaceLayer,
-  type Vec3,
-} from "tiled-vtkjs/webgpu";
+} from "../core/sceneNavigation";
+import type { Vec3 } from "../core/geometry";
+import type { SceneCamera } from "../core/sceneCamera";
+import type { SceneFrame } from "../core/sceneFrame";
+import type { SurfaceLayer } from "../surface/webgpu/surfaceLayer";
 
 type Options = {
   readonly container: HTMLElement;
   readonly frame: SceneFrame;
-  readonly layer: SurfaceLayer;
+  readonly surface: () => SurfaceLayer | undefined;
   readonly camera: SceneCamera;
   readonly terrainClearance?: boolean;
   readonly pickAsset?: (
@@ -35,19 +35,30 @@ type Options = {
 };
 
 export const installGlobeNavigation = (options: Options) => {
-  const { container, frame, layer } = options;
+  const { container, frame, surface } = options;
+  const controls = new AbortController();
+  const listenerOptions = { signal: controls.signal };
   let camera = options.camera;
   let enabled = true;
   const controller = createSceneNavigation({
     frame,
     groundHeight: options.terrainClearance
-      ? (point) => layer.referenceHeightAt(frame, point)
+      ? (point) => surface()?.referenceHeightAt(frame, point)
       : undefined,
     pick(view, x, y) {
-      if (layer.presentedFrame()?.camera !== view) return undefined;
+      const layer = surface();
+      const shown = layer?.presentedFrame()?.camera;
+      if (
+        shown &&
+        (shown.eye !== view.eye ||
+          shown.forward !== view.forward ||
+          shown.up !== view.up ||
+          shown.projection !== view.projection)
+      )
+        return;
       const asset = options.pickAsset?.(view, x, y);
       if (asset) return asset;
-      const hit = layer.pick(x, y);
+      const hit = layer?.pick(x, y);
       const focal = Math.max(view.projection.fx, view.projection.fy);
       // A coarse fallback can lie far below its curved surface.
       if (hit && hit.patch.errors.chordSag * focal <= hit.rayDepth)
@@ -119,41 +130,55 @@ export const installGlobeNavigation = (options: Options) => {
     }
   };
 
+  const touchAction = container.style.touchAction;
   container.style.touchAction = "none";
-  container.addEventListener("contextmenu", (event) => event.preventDefault());
-  container.addEventListener("pointerdown", (event) => {
-    if (!enabled || drag || (event.button !== 0 && event.button !== 2)) return;
-    const [x, y] = pointer(event);
-    const begin =
-      event.button === 0 ? navigation().beginPan : navigation().beginOrbit;
-    flight = glide = undefined;
-    wheel = undefined;
-    drag = {
-      id: event.pointerId,
-      move: begin(camera, x, y),
-      samples: [{ t: event.timeStamp, x, y }],
-      distance: 0,
-    };
-    container.setPointerCapture(event.pointerId);
-    options.beginInteraction();
-  });
-  container.addEventListener("pointermove", (event) => {
-    if (drag?.id === event.pointerId) {
+  container.addEventListener(
+    "contextmenu",
+    (event) => event.preventDefault(),
+    listenerOptions,
+  );
+  container.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!enabled || drag || (event.button !== 0 && event.button !== 2))
+        return;
       const [x, y] = pointer(event);
-      const last = drag.samples.at(-1)!;
-      drag.distance += Math.hypot(x - last.x, y - last.y);
-      drag.samples.push({ t: event.timeStamp, x, y });
-      while (
-        drag.samples.length > 1 &&
-        event.timeStamp - drag.samples[0]!.t > 160
-      )
-        drag.samples.shift();
-      update(drag.move(x, y));
-    } else if (wheel && !wheel.ease) {
-      const [x, y] = pointer(event);
-      if (x !== wheel.x || y !== wheel.y) wheel = undefined;
-    }
-  });
+      const begin =
+        event.button === 0 ? navigation().beginPan : navigation().beginOrbit;
+      flight = glide = undefined;
+      wheel = undefined;
+      drag = {
+        id: event.pointerId,
+        move: begin(camera, x, y),
+        samples: [{ t: event.timeStamp, x, y }],
+        distance: 0,
+      };
+      container.setPointerCapture(event.pointerId);
+      options.beginInteraction();
+    },
+    listenerOptions,
+  );
+  container.addEventListener(
+    "pointermove",
+    (event) => {
+      if (drag?.id === event.pointerId) {
+        const [x, y] = pointer(event);
+        const last = drag.samples.at(-1)!;
+        drag.distance += Math.hypot(x - last.x, y - last.y);
+        drag.samples.push({ t: event.timeStamp, x, y });
+        while (
+          drag.samples.length > 1 &&
+          event.timeStamp - drag.samples[0]!.t > 160
+        )
+          drag.samples.shift();
+        update(drag.move(x, y));
+      } else if (wheel && !wheel.ease) {
+        const [x, y] = pointer(event);
+        if (x !== wheel.x || y !== wheel.y) wheel = undefined;
+      }
+    },
+    listenerOptions,
+  );
   const end = (event: PointerEvent) => {
     if (drag?.id !== event.pointerId) return;
     if (event.type === "pointerup") {
@@ -168,9 +193,9 @@ export const installGlobeNavigation = (options: Options) => {
     drag = undefined;
     options.endInteraction();
   };
-  container.addEventListener("pointerup", end);
-  container.addEventListener("pointercancel", end);
-  container.addEventListener("lostpointercapture", end);
+  container.addEventListener("pointerup", end, listenerOptions);
+  container.addEventListener("pointercancel", end, listenerOptions);
+  container.addEventListener("lostpointercapture", end, listenerOptions);
   container.addEventListener(
     "wheel",
     (event) => {
@@ -210,9 +235,14 @@ export const installGlobeNavigation = (options: Options) => {
         options.schedulePaint();
       }
     },
-    { passive: false },
+    { ...listenerOptions, passive: false },
   );
   return {
+    dispose() {
+      cancelGestures();
+      controls.abort();
+      container.style.touchAction = touchAction;
+    },
     camera: () => camera,
     advance,
     animating: () => Boolean(flight || glide || wheel?.ease),

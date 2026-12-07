@@ -15,8 +15,13 @@ import {
   lookAt,
   type SceneCamera,
 } from "../../../src/webgpu";
-import { createDecodeWorkers, decodeWasmUrls } from "../scene/decodeAssets";
+import { decodeAssets } from "tiled-vtkjs/assets";
+import { DecodeWorkerPool } from "../../../src/tiles3d/decode";
 
+const assets = decodeAssets({
+  base: window.location.origin + "/",
+  tilesetWorker: "tiles3d-decode-worker.js",
+});
 const parameters = new URLSearchParams(location.search);
 const budget =
   Number(parameters.get("budget") ?? defaultMemoryBudgetBytes() / 1048576) *
@@ -53,7 +58,10 @@ if (parameters.get("views") === "2")
 const viewer = document.querySelector<HTMLElement>("#viewer")!;
 const errors: string[] = [];
 const timings: { cpu: number[] } = { cpu: [] };
-const workers = createDecodeWorkers(memory.admission);
+const workers = new DecodeWorkerPool({
+  admission: memory.admission,
+  workerUrl: assets.tilesetWorker,
+});
 const createView = (container: HTMLElement) => {
   let distance = 15;
   let camera: SceneCamera;
@@ -190,7 +198,7 @@ const add = (asset: string, view = 0): string => {
             ).href,
             revision: asset,
             tilesetToScene: IDENTITY,
-            wasm: decodeWasmUrls(),
+            wasm: assets.wasm,
             ...(parameters.has("cache")
               ? { cacheBytes: Number(parameters.get("cache")) }
               : {}),

@@ -12,34 +12,39 @@ import {
   createSceneFrame,
   createFrameLoop,
   createSceneHost,
-  createSurfaceLayer,
-  createSurfaceMember,
-  createTerrainSurfaceSource,
-  decodeGeoidGrid,
   geodeticFromDegrees,
   geodeticToScene,
   lookAt,
-  mercatorYToLatitude,
   rayThroughCssPixel,
   sceneToGeodetic,
   sceneUp,
+  type SceneCamera,
+  type Vec3,
+} from "tiled-vtkjs/webgpu";
+import {
+  createSurfaceMember,
+  createTerrainSurfaceSource,
+  decodeGeoidGrid,
+  mercatorYToLatitude,
   tessellatePatch,
   tileChildren,
   tileContaining,
   tileRectangle,
   type RasterSource,
-  type SceneCamera,
-  type SurfaceEntry,
   type SurfaceFootprint,
   type SurfaceGeometrySource,
   type SurfacePatch,
   type TileId,
-  type Vec3,
-} from "tiled-vtkjs/webgpu";
+} from "tiled-vtkjs/surface";
+import {
+  createSurfaceLayer,
+  type SurfaceEntry,
+} from "tiled-vtkjs/surface/webgpu";
 
-import { createDecodeWorkers, decodeWasmUrls } from "../scene/decodeAssets";
+import { decodeAssets } from "tiled-vtkjs/assets";
+import { DecodeWorkerPool } from "../../../src/tiles3d/decode";
 import { renderDiagnostics } from "../scene/diagnostics";
-import { installGlobeNavigation } from "./navigation";
+import { installGlobeNavigation } from "../../../src/scene/navigation";
 import {
   depthScene,
   globeCamera,
@@ -58,6 +63,10 @@ const BLUE = [0.1, 0.2, 0.9, 1] as const;
 
 const params = new URLSearchParams(window.location.search);
 const fixtureDataError = Number(params.get("dataError") ?? 0);
+const assets = decodeAssets({
+  base: window.location.origin + "/",
+  tilesetWorker: "tiles3d-decode-worker.js",
+});
 const scenario = params.get("scenario") ?? "globe";
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const sharedMemory = scenario === "shared-memory";
@@ -512,7 +521,10 @@ const { mesh, splats } =
           import("tiled-vtkjs/tiles3d/vtk"),
           import("tiled-vtkjs/tiles3d"),
         ]);
-        const workers = createDecodeWorkers(host.memory.admission);
+        const workers = new DecodeWorkerPool({
+          admission: host.memory.admission,
+          workerUrl: assets.tilesetWorker,
+        });
         const tilesetToScene = createEcefToEnuTransform(
           (frame.origin.longitude * 180) / Math.PI,
           (frame.origin.latitude * 180) / Math.PI,
@@ -531,7 +543,7 @@ const { mesh, splats } =
               revision: "scene",
               maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
               tilesetToScene,
-              wasm: decodeWasmUrls(),
+              wasm: assets.wasm,
               onError: reportError,
             },
             workers,
@@ -900,7 +912,7 @@ const navigation =
     ? installGlobeNavigation({
         container,
         frame,
-        layer,
+        surface: () => layer,
         camera: showSite
           ? nadirCamera(frame, frame.origin, showGlobeAssets ? 450 : 2e7)
           : (terrainCamera ?? rasterCamera ?? globe()),
@@ -1303,6 +1315,8 @@ loop = createFrameLoop({
         document.querySelector<HTMLOutputElement>("#surface-status")!;
       const drawn = layer.presentedFrame()?.entries ?? [];
       const ready =
+        !result.uploadsPending &&
+        (surface?.workInputs().work.operations ?? 0) === 0 &&
         drawn.some(({ rasterTile }) => rasterTile) &&
         (mesh?.stats().renderer.drawnTiles ?? 0) > 0 &&
         (pointCloud?.stats().renderer.drawnPoints ?? 0) > 0 &&

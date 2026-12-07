@@ -1,59 +1,38 @@
 # Module and worker contracts
 
-One npm package contains `src/core`, `src/points`, `src/tiles3d`, and
-`src/webgpu`. Each format and the WebGPU host use core. Core has no format or renderer imports,
-including type-only imports; the formats do not import each other. Source and
-packed-bundle checks enforce these boundaries.
+One package includes the renderer-free `core`, `surface`, `points` and
+`tiles3d` modules, the `webgpu` host and the public `scene` composition.
+The `assets` subpath resolves hosted decoder workers and codec files.
 
-Core owns `Vec3` and `Bounds`, camera/matrix math, neutral `StreamedMember`
-contracts, the member factory registry, coordinator, view quality governor,
-page memory pool, request admission and submission scheduler. The package
-root and `/core` expose the neutral API. The formats retain different
-selection algorithms:
-points use additive parent-closed draw prefixes, while meshes use replacement
-frontiers and sibling admission barriers. They share resource accounting,
-quality allocation and scheduling rather than traversal policy.
-
-`/points` exposes PCT1/COPC sources, the point controller, progressive ordering
-and picking contracts. `/points/vtk` exposes `createPointCloudMember` and
-`createRendererAdapter`. `/tiles3d` exposes profile errors/configuration,
-`Tiles3dMemberServices`, decoder pools/capabilities and coordinate helpers;
-`/tiles3d/vtk` exposes `createTiles3dMember` and `createMeshAdapter`.
-
-These are internal modules with explicit public subpaths, not three workspace
-packages. This keeps one coordinated API/version while reducing bundle imports.
-Install dependencies remain combined: a points-only installation still installs
-the glTF/Draco dependencies, though a points bundle excludes them. Independently
-published workspaces would be justified by an actual install-size or reuse
-requirement; any such split should initially synchronize versions and keep
-examples/fixtures/tooling unpublished.
+| Subpath                       | Responsibility                                                       |
+| ----------------------------- | -------------------------------------------------------------------- |
+| `/scene`                      | Scene lifetime, input, sources, attribution and the selection engine |
+| `/core`                       | Geometry, cameras, memory and streamed-member contracts              |
+| `/surface`                    | Terrain, imagery and renderer-free surface selection                 |
+| `/surface/webgpu`             | Instanced surface rendering and picking                              |
+| `/webgpu`                     | vtk.js WebGPU host and frame loop                                    |
+| `/points` and `/points/vtk`   | Point sources, controller and renderer                               |
+| `/tiles3d` and `/tiles3d/vtk` | Tileset sources, decoder services and renderers                      |
+| `/assets`                     | Decoder and codec URLs                                               |
 
 ## WebGPU scene
 
-Import the host and surface APIs from `tiled-vtkjs/webgpu`. A scene uses a
-WGS84-derived `SceneFrame` and a camera from `lookAt`. Pass image intrinsics
-and an active image rectangle to use a calibrated camera. The host owns the
-vtk.js WebGPU view, scene camera, shared memory pool, and submission scheduler.
+Use `createStreamingScene` with a canvas and a WGS84-derived `SceneFrame`.
+The scene owns the frame loop and accepts content from `globe`, `tileset3d`
+and `copcPointCloud`. A member handle provides `ready`, `setVisible` and
+`release`. Use `scene.stats()` and `scene.setBudgets()` for resource policy.
 
-Create a surface member with `createSurfaceMember`. Register it with
-`host.addMember` and publish its finished patches and imagery to
-`createSurfaceLayer`. The layer provides `pick(x, y)` for the presented canvas
-and `heightAt(frame, point)` for clearance against the drawn surface. Use
-`createTerrainSurfaceSource` for Terrarium or Terrain-RGB and give
-orthometric sources an explicit geoid offset function.
+For lower-level integrations, `createSceneHost` can use an application
+renderer and render window. Drive `host.render(tick)` from `createFrameLoop`.
+Before rendering through a different frame scheduler, await `host.ready()`
+once and track the in-flight count with `host.gpuTelemetry()`. Install
+`createSurfaceMember` from `/surface` and `createSurfaceLayer` from
+`/surface/webgpu` with `host.addMember`. The layer owns GPU resources and
+exposes picking and clearance against its presented frame.
 
-For streamed assets, register `createPointCloudMember` from `points/vtk`
-and `createWebGpuTiles3dMember` from `tiles3d/vtk` with
-`host.addActorMember`. Pass the host's member context to both factories so
-they share admission, renderer residency, and submission. Configure
-`translucency: "source-over"` on the host for ordered Gaussian blending.
-The WebGPU example uses the packaged subpaths and shows the surface, mesh,
-point, and Gaussian registrations.
-
-A host's `scheduleRender` callback can coalesce requests into one animation
-frame. Set the camera and await `renderFrame` before starting another frame.
-Resize the canvas container through the app layout. Call `dispose` when the
-scene closes and dispose separately owned decoder and COPC workers.
+Give orthometric terrain sources a geoid offset function. Surface geometry
+and imagery keep their CPU data for picking and device recreation. The
+surface cache tracks retained data and GPU allocation together.
 
 ## Format services and lifetime
 

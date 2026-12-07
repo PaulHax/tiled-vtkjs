@@ -4,7 +4,16 @@ import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const modules = ["core", "points", "tiles3d", "webgpu"];
+const dependencies = {
+  core: [],
+  points: ["core"],
+  tiles3d: ["core"],
+  webgpu: ["core"],
+  surface: ["core"],
+  assets: ["tiles3d"],
+  scene: ["assets", "core", "points", "surface", "tiles3d", "webgpu"],
+};
+const modules = Object.keys(dependencies);
 const sourceFiles = async (directory) =>
   (
     await Promise.all(
@@ -38,7 +47,7 @@ for (const module of modules) {
         );
         const owner = target.split("/")[0];
         assert(
-          owner === module || (module !== "core" && owner === "core"),
+          owner === module || dependencies[module].includes(owner),
           `${location} crosses its module boundary: ${specifier}`,
         );
       } else {
@@ -47,6 +56,7 @@ for (const module of modules) {
           // The WebGPU backend is VTK-specific throughout.
           assert(
             module === "webgpu" ||
+              path.includes("/src/surface/webgpu/") ||
               /\/(rendererAdapter|meshAdapter|gaussianAdapter|gaussianPresentation|webgpuGaussianPages)\.ts$/.test(
                 path,
               ),
@@ -63,4 +73,4 @@ for (const module of modules) {
     for (const match of imports) check(match[1] ?? match[2]);
   }
 }
-console.log("core, points, tiles3d and webgpu source boundaries verified");
+console.log("Package source boundaries verified");

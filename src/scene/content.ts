@@ -1,0 +1,354 @@
+import type { DecodeAssets } from "../assets/index";
+import { IDENTITY, multiply, type Mat16 } from "../core/mat4";
+import type { RasterSource } from "../surface/rasterImagery";
+import {
+  createSceneFrame,
+  ecefToScene,
+  type SceneFrame,
+} from "../core/sceneFrame";
+import { geodeticFromDegrees } from "../core/ellipsoid";
+import type { SelectionEngine } from "../core/stream/selectionEngine";
+import type { StreamedWorkRegistration } from "../core/streamedSceneCoordinator";
+import {
+  createSurfaceMember,
+  type SurfaceMemberOptions,
+} from "../surface/surfaceMember";
+import {
+  createTerrainSurfaceSource,
+  type TerrainSource,
+} from "../surface/terrainHeight";
+import { tileKey } from "../core/webMercator";
+import { createCopcWorkerTileSource } from "../points/copcWorkerTileSource";
+import { createPointCloudMember } from "../points/pointCloudMember";
+import type { PointPresentation } from "../points/pointPresentation";
+import type { DecodeWorkerPoolHandle } from "../tiles3d/decode";
+import type { Tiles3dMemberConfig } from "../tiles3d/memberTypes";
+import { createWebGpuTiles3dMember } from "../tiles3d/webgpuTiles3d";
+import type { SceneHost } from "../webgpu/sceneHost";
+import {
+  createSurfaceLayer,
+  type SurfaceLayer,
+} from "../surface/webgpu/surfaceLayer";
+import type { Attribution } from "../core/attribution";
+
+export type MountedContent<Value> = StreamedWorkRegistration & {
+  readonly value: Value;
+  readonly surface?: SurfaceLayer;
+  readonly engine?: SelectionEngine;
+  readonly attributions?: () => readonly Attribution[];
+  readonly setPointBudget?: (points: number) => void;
+};
+
+export type SceneContentContext = {
+  readonly id: string;
+  readonly frame: SceneFrame;
+  readonly host: SceneHost;
+  readonly assets: DecodeAssets;
+  readonly tilesetWorkers: () => DecodeWorkerPoolHandle;
+  readonly signal: AbortSignal;
+  readonly onError?: (error: unknown) => void;
+};
+
+export type SceneContent<Value = unknown> = {
+  mount(
+    context: SceneContentContext,
+  ): MountedContent<Value> | Promise<MountedContent<Value>>;
+};
+
+type ImageryOptions = Omit<
+  RasterSource,
+  "template" | "maximumTiles" | "tileSize"
+> & {
+  readonly url: string;
+  readonly tileSize?: number;
+  readonly maximumTiles?: number;
+  readonly attribution?: Attribution;
+};
+
+export const xyzImagery = ({
+  url,
+  tileSize = 256,
+  maximumTiles = 256,
+  ...options
+}: ImageryOptions): RasterSource => ({
+  ...options,
+  template: url,
+  tileSize,
+  maximumTiles,
+});
+
+type TerrainRgbOptions = Partial<
+  Omit<TerrainSource, "template" | "maxZoom">
+> & {
+  readonly url: string;
+  readonly maxZoom: number;
+};
+
+export const terrainRgb = ({
+  url,
+  encoding = "terrain-rgb",
+  tileSize = 256,
+  reference = { kind: "ellipsoidal" },
+  minimumHeight = -12_000,
+  maximumHeight = 9_000,
+  finestError = 2,
+  ...options
+}: TerrainRgbOptions): TerrainSource => ({
+  ...options,
+  template: url,
+  encoding,
+  tileSize,
+  reference,
+  minimumHeight,
+  maximumHeight,
+  finestError,
+});
+
+export type GlobeOptions = Omit<
+  SurfaceMemberOptions,
+  "frame" | "source" | "rasterLayers"
+> & {
+  readonly terrain?: TerrainSource;
+  readonly imagery?: readonly RasterSource[];
+};
+
+export const globe = ({
+  terrain,
+  imagery = [],
+  maximumPatches = 384,
+  geometry,
+  ...options
+}: GlobeOptions) => ({
+  mount({ frame, host, id }: SceneContentContext) {
+    const segments = geometry?.segments ?? terrain?.segments ?? 32;
+    const source =
+      terrain && createTerrainSurfaceSource(frame, { ...terrain, segments });
+    const layer = createSurfaceLayer({
+      renderer: host.renderer,
+      device: host.device,
+      resources: host.resources,
+      segments,
+      capacity: maximumPatches,
+      capMode: "stretch",
+      referenceHeight: source?.referenceHeight,
+      rasterLayers: imagery.map(({ tileSize, maximumTiles }) => ({
+        tileSize,
+        capacity: maximumTiles,
+      })),
+    });
+    const member = createSurfaceMember(host.memberContext(), {
+      ...options,
+      frame,
+      geometry: { ...geometry, segments },
+      source,
+      rasterLayers: imagery,
+      maximumPatches,
+    });
+    const color = [0.14, 0.22, 0.27, 1] as const;
+    const registration = host.addMember(
+      member,
+      layer,
+      ({ drawn, rasterLayers }) =>
+        layer.setEntries(
+          drawn.map((patch) => ({
+            id: tileKey(patch.tile),
+            patch,
+            colorA: color,
+            colorB: color,
+            split: 1,
+            checks: 0,
+          })),
+          rasterLayers,
+        ),
+      { id },
+    );
+    return {
+      ...registration,
+      surface: layer,
+      engine: member.engine,
+      value: {
+        member,
+        layer,
+        setImagery(index: number, source: RasterSource) {
+          member.setRasterSource(index, source);
+        },
+      },
+      attributions: () => {
+        const credits = layer.attributions();
+        const attribution = terrain?.attribution;
+        return attribution && layer.presentedFrame()?.entries.length
+          ? [...credits, attribution]
+          : credits;
+      },
+    };
+  },
+});
+
+const column = (frame: SceneFrame, axis: number) => [
+  frame.east[axis]!,
+  frame.north[axis]!,
+  frame.up[axis]!,
+  0,
+];
+
+const ecefMatrix = (frame: SceneFrame) => [
+  ...column(frame, 0),
+  ...column(frame, 1),
+  ...column(frame, 2),
+  ...ecefToScene(frame, [0, 0, 0]),
+  1,
+];
+
+const rdAnchors = [
+  [92_600, 436_500, 4.4802686, 51.9134896, 43.603, -0.715364, 0.999936159],
+  [84_100, 447_000, 4.3545773, 52.0068349, 43.509, -0.814977, 0.999940362],
+  [121_000, 486_300, 4.8880409, 52.3635352, 42.998, -0.395081, 0.999918305],
+] as const;
+
+const rdMatrix = (frame: SceneFrame): Mat16 => {
+  const radians = Math.PI / 180;
+  const distance = (anchor: (typeof rdAnchors)[number]) =>
+    Math.hypot(
+      frame.origin.longitude - anchor[2] * radians,
+      frame.origin.latitude - anchor[3] * radians,
+    );
+  const [x, y, lon, lat, height, convergence, gridScale] = rdAnchors.reduce(
+    (nearest, anchor) =>
+      distance(anchor) < distance(nearest) ? anchor : nearest,
+  );
+  const local = createSceneFrame(geodeticFromDegrees(lon, lat, height));
+  const angle = convergence * radians;
+  const scale = 1 / gridScale;
+  const cos = Math.cos(angle) * scale;
+  const sin = Math.sin(angle) * scale;
+  const [ex, ey, ez] = local.east;
+  const [nx, ny, nz] = local.north;
+  const [ux, uy, uz] = local.up;
+  const [ox, oy, oz] = local.originEcef;
+  return multiply(
+    ecefMatrix(frame),
+    multiply(
+      [ex, ey, ez, 0, nx, ny, nz, 0, ux, uy, uz, 0, ox, oy, oz, 1],
+      [
+        cos,
+        -sin,
+        0,
+        0,
+        sin,
+        cos,
+        0,
+        0,
+        0,
+        0,
+        scale,
+        0,
+        -(cos * x + sin * y),
+        sin * x - cos * y,
+        0,
+        1,
+      ],
+    ),
+  );
+};
+
+export type TilesetOptions = Partial<
+  Omit<Tiles3dMemberConfig, "endpoint" | "wasm">
+> & {
+  readonly url: string;
+  readonly attribution?: Attribution;
+};
+
+export const tileset3d = ({
+  url,
+  attribution,
+  ...options
+}: TilesetOptions) => ({
+  mount({
+    id,
+    host,
+    frame,
+    assets,
+    tilesetWorkers,
+    onError,
+  }: SceneContentContext) {
+    const member = createWebGpuTiles3dMember(
+      host.memberContext(),
+      {
+        ...options,
+        endpoint: url,
+        revision: options.revision ?? url,
+        tilesetToScene: options.tilesetToScene ?? ecefMatrix(frame),
+        wasm: assets.wasm,
+        onError: options.onError ?? onError,
+      },
+      tilesetWorkers(),
+    );
+    return {
+      ...host.addActorMember(member, { id }),
+      value: member,
+      attributions: () =>
+        attribution && member.stats().renderer.drawnTiles ? [attribution] : [],
+    };
+  },
+});
+
+export type CopcPointCloudOptions = {
+  readonly url: string | Blob;
+  readonly placement?: { readonly crs: "EPSG:28992" | "EPSG:4978" } | Mat16;
+  readonly presentation?: PointPresentation;
+  readonly attribution?: Attribution;
+};
+
+export const copcPointCloud = ({
+  url,
+  placement,
+  presentation = { mode: "fixed", diameterCssPx: 2 },
+  attribution,
+}: CopcPointCloudOptions) => ({
+  async mount({
+    id,
+    host,
+    frame,
+    signal,
+    assets,
+    onError,
+  }: SceneContentContext) {
+    const source = await createCopcWorkerTileSource({
+      signal,
+      admission: host.memory.admission,
+      source: url,
+      createWorker: () => new Worker(assets.copcWorker, { type: "module" }),
+      lazPerfWasmUrl: assets.lazPerfWasm,
+    });
+    try {
+      signal.throwIfAborted();
+      const config = {
+        source,
+        presentation,
+        onError,
+        pointBudget: host.budgets()?.budgets.points,
+      };
+      const member = createPointCloudMember(host.memberContext(), config);
+      const matrix =
+        placement && "crs" in placement
+          ? placement.crs === "EPSG:28992"
+            ? rdMatrix(frame)
+            : ecefMatrix(frame)
+          : (placement ?? IDENTITY);
+      member.setModelMatrix(matrix);
+      return {
+        ...host.addActorMember(member, { id }),
+        value: member,
+        setPointBudget: (pointBudget: number) =>
+          member.setConfig({ ...config, pointBudget }),
+        attributions: () =>
+          attribution && member.stats().renderer.drawnPoints
+            ? [attribution]
+            : [],
+      };
+    } catch (error) {
+      source.dispose?.();
+      throw error;
+    }
+  },
+});

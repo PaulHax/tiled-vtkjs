@@ -29,24 +29,25 @@ npm install tiled-vtkjs
 
 ### Modules and renderer requirements
 
-This is one package with three internal modules. `core` owns neutral scene
-contracts, coordination, quality, memory, submission scheduling and geometry.
-`points` owns point traversal, progressive prefixes, picking and PCT1/COPC.
-`tiles3d` owns replacement traversal, subtree/content queues and glTF decoding.
-Each format keeps its own VTK adapter and workers. Core imports neither format
-nor vtk.js. Points and tiles3d depend on core and never import each other.
+Scenes stream terrain, imagery, 3D Tiles and point clouds into a vtk.js
+WebGPU view. Renderer-free code owns source data and selection. The surface
+renderer uses camera-relative geometry and texture-array pages.
 
-| Import                                     | Public API                                                                                                     |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| `tiled-vtkjs` or `tiled-vtkjs/core`        | Geometry/camera contracts, member registry/coordinator, quality governor, memory pool and submission scheduler |
-| `tiled-vtkjs/points`                       | Point sources, controller, progressive ordering and picking contracts                                          |
-| `tiled-vtkjs/points/vtk`                   | Point member and renderer adapter                                                                              |
-| `tiled-vtkjs/points/copc-worker`           | COPC module-worker endpoint                                                                                    |
-| `tiled-vtkjs/tiles3d`                      | Supported tileset profile/configuration, decoder pool/types and coordinate helpers                             |
-| `tiled-vtkjs/tiles3d/vtk`                  | Tiles member, mesh and shared Gaussian adapters                                                                |
-| `tiled-vtkjs/tiles3d/gaussian-sort-worker` | Executable Gaussian module sort worker artifact                                                                |
-| `tiled-vtkjs/tiles3d/decode-worker`        | Executable classic decoder worker artifact                                                                     |
-| `tiled-vtkjs/tiles3d/codecs/*`             | Draco and Basis JavaScript/WASM assets                                                                         |
+| Import                                     | Public API                                                                         |
+| ------------------------------------------ | ---------------------------------------------------------------------------------- |
+| `tiled-vtkjs/scene`                        | Streaming scene, navigation, sources and attribution                               |
+| `tiled-vtkjs/surface`                      | Renderer-free terrain and imagery                                                  |
+| `tiled-vtkjs/surface/webgpu`               | Surface render layer                                                               |
+| `tiled-vtkjs/assets`                       | Local decode-worker and codec URLs                                                 |
+| `tiled-vtkjs` or `tiled-vtkjs/core`        | Geometry and low-level scene contracts                                             |
+| `tiled-vtkjs/points`                       | Point sources, controller, progressive ordering and picking contracts              |
+| `tiled-vtkjs/points/vtk`                   | Point member and renderer adapter                                                  |
+| `tiled-vtkjs/points/copc-worker`           | COPC module-worker endpoint                                                        |
+| `tiled-vtkjs/tiles3d`                      | Supported tileset profile/configuration, decoder pool/types and coordinate helpers |
+| `tiled-vtkjs/tiles3d/vtk`                  | Tiles member, mesh and shared Gaussian adapters                                    |
+| `tiled-vtkjs/tiles3d/gaussian-sort-worker` | Executable Gaussian module sort worker artifact                                    |
+| `tiled-vtkjs/tiles3d/decode-worker`        | Executable classic decoder worker artifact                                         |
+| `tiled-vtkjs/tiles3d/codecs/*`             | Draco and Basis JavaScript/WASM assets                                             |
 
 These subpaths isolate browser bundles. A core bundle has no format, codec or
 VTK imports; each format's neutral entry excludes VTK and the other format.
@@ -88,6 +89,55 @@ mesh configuration and decoder symbols now come from `/tiles3d`. See
 ownership.
 
 ## Usage
+
+### Streaming scene
+
+```ts
+import { decodeAssets } from "tiled-vtkjs/assets";
+import {
+  copcPointCloud,
+  createStreamingScene,
+  globe,
+  sceneFrameAt,
+  terrainRgb,
+  tileset3d,
+  xyzImagery,
+} from "tiled-vtkjs/scene";
+
+const scene = await createStreamingScene({
+  canvas: document.querySelector("canvas")!,
+  frame: sceneFrameAt({ lon: 4.888, lat: 52.364, height: 43 }),
+  assets: decodeAssets(),
+});
+
+scene.add(
+  globe({
+    terrain: terrainRgb({ url: "/terrain/{z}/{x}/{y}.png", maxZoom: 12 }),
+    imagery: [xyzImagery({ url: "/imagery/{z}/{x}/{y}.jpg", maxZoom: 19 })],
+  }),
+);
+scene.add(tileset3d({ url: "/buildings/tileset.json" }));
+scene.add(
+  copcPointCloud({
+    url: "/survey.copc.laz",
+    placement: { crs: "EPSG:28992" },
+  }),
+);
+scene.navigation.flyTo({ lon: 4.888, lat: 52.364, height: 800 });
+```
+
+Source descriptors accept attribution text and a URL. Read the currently
+drawn credits with `scene.attributions()` and update the credit element from
+`scene.onAttributionsChanged()`. The globe retains CPU copies of elevation
+geometry and decoded imagery for picking and resource recreation. These
+copies and active GPU storage count against `memory.cacheBytes`. Imagery uses
+Web Mercator, whose source grid ends at about 85 degrees of latitude.
+
+When bundling the decoder assets to a separate directory, pass the served
+directory as `decodeAssets({ base })`. Tilesets use ECEF by default and accept
+an explicit `tilesetToScene` matrix. RD New placement uses the closest of the
+Rotterdam, Delft and Amsterdam survey anchors. Supply a model matrix for
+another projected site.
 
 ```js
 import "@kitware/vtk.js/Rendering/Profiles/Geometry";
@@ -196,13 +246,8 @@ bounded.
 
 ### Application flows and primary controls
 
-There are two loops in a typical integration:
-
-- the required camera → selection → streaming → render loop;
-- an optional frame-time loop that automatically changes the point budget.
-
-Point presentation is a separate choice: it can follow the streamed density
-automatically or stay at a fixed size.
+The camera drives selection, streaming and frame submission. Point
+presentation can follow selected density or use a fixed CSS diameter.
 
 #### Camera, selection, streaming, and render
 
@@ -257,27 +302,7 @@ must not paint synchronously from either callback. That lets a newly resident
 tile, the frontier-derived diameter, and the renderer batch land before the
 same frame.
 
-#### View-quality flow: adaptive or fixed
-
-With a `ViewGovernor`, the host closes a frame-time feedback loop:
-
-```text
-paint frame
-  → recordTransientFrame({ hostFrameMs, vtkFrameMs })
-  → recordCapacitySample(clean asynchronous GPU result)
-  → governor adjusts one normalized view-quality fraction
-  → the next prepareFrame demand-caps and water-fills it across members
-  → each point member maps its allocation to selection + draw density
-  → moving changes thin existing VBO prefixes; settled changes may reselect
-  → needsFrame() says whether another measurement is useful
-```
-
-The governor is optional. It controls a format-neutral fraction in `[0.05, 1]`
-and never reads the renderer or schedules a frame on its own. The streamed
-scene coordinator reports completed frames, camera motion, and aggregate work,
-then water-fills quality by projected importance and member demand. Memory is
-a separate byte allocation from the page-wide pool. See
-[Adaptive quality](#adaptive-quality) for the complete wiring.
+#### Point budget
 
 For one cloud, a fixed budget can still be set directly:
 
@@ -326,29 +351,22 @@ changes through `adapter.setDevicePixelRatio(window.devicePixelRatio)`.
 
 These methods are useful when application policy lives outside the library:
 
-| Control                                               | Effect                                                                                                                                                                     |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `controller.setPointBudget(points)`                   | Set the visible-point target directly. Use this instead of a governor for a fixed or externally managed budget.                                                            |
-| `controller.setDensityFraction(fraction)`             | Redistribute that fraction of selected points into parent-closed, importance-ranked tile prefixes without changing selection, I/O, actors, or VBO contents.                |
-| `controller.setPresentation(...)`                     | Switch live between Auto and Fixed point presentation.                                                                                                                     |
-| `controller.setRefinementCutoffPx(pixels)`            | Stop descending when a node's projected spacing is below this threshold. Lower values allow finer traversal; the point and memory budgets still apply.                     |
-| `controller.refresh()`                                | Force immediate reselection against the current camera, useful after external state changes that do not produce a new camera value.                                        |
-| `controller.beginInteraction()` / `endInteraction()`  | Mark explicit camera interaction for controller diagnostics and immediate selection. Calls may be nested.                                                                  |
-| `governor.beginMotion(kind)`                          | Hold the adaptive budget in its moving-camera regime. Use `"explicit"` for announced gestures and `"inferred"` for playback or programmatic motion detected by the host.   |
-| `governor.recordCameraChange()`                       | Report a rendered-camera change directly. The governor owns the trailing camera-stability timer. Prefer `noteRenderedCameras()`, which infers this.                        |
-| `governor.noteRenderedCameras(views, scheduleRender)` | Hand the governor the camera each view actually rendered, keyed by anything stable, and let it classify the motion. Covers playback, scrubbing and programmatic motion.    |
-| `governor.resetMotionBaselines()`                     | Forget those baselines when a view stops feeding cameras, so its next one is a baseline again rather than every metre travelled since.                                     |
-| `governor.setOptions(options)`                        | Re-target a running governor. Memberships, motion references and camera stability survive; only the adaptive tracks restart. An unusable value throws and changes nothing. |
-| `adapter.setPointDiameterCssPx(pixels)`               | Set point size outside the controller. Omit `onPointDiameterCssPx` when the application owns this value so two policies do not compete.                                    |
-| `adapter.setDevicePixelRatio(ratio)`                  | Update CSS-to-framebuffer scaling without changing selection or the CSS point diameter.                                                                                    |
-| `adapter.applyDrawPlan(plan)`                         | Apply per-tile prefix counts when draw policy lives outside the controller. Use `controller.setDensityFraction()` when the controller owns draw policy.                    |
-| `adapter.setResourceCeilingBytes(bytes)`              | Bound GPU resources retained in the adapter's actor-reuse pool. A host can feed it the controller's current `memoryBudgetBytes`.                                           |
-| `adapter.setVisible(false)`                           | Hide drawing only. Actors, GPU resources, selection, and streaming remain live for an immediate show.                                                                      |
-| `controller.setActive(false)`                         | Stop selection and tile fetches, emit removals that move actors into the bounded adapter pool, and retain decoded payloads in the bounded CPU cache.                       |
-| `controller.setSource(source)`                        | Replace the dataset or revision, dropping old hierarchy, residency, cache, and pending results before bootstrapping the new source.                                        |
-| `controller.governorInputs()`                         | Point-specific demand, importance, memory ceiling, and physical-operation inputs used by the point member. Prefer it to `stats()` on a per-frame path.                     |
-| `controller.setModelMatrix(matrix)`                   | The transform the tiles draw under, so cameras and picks are given in world coordinates. Must be a similarity; an unchanged matrix is a no-op, so forward it every pass.   |
-| `adapter.setBaseMatrix(matrix)`                       | Apply or update the registration transform without rebuilding tile payloads. Pair it with `controller.setModelMatrix()` so selection and drawing agree.                    |
+| Control                                              | Effect                                                                                                                                                                   |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `controller.setPointBudget(points)`                  | Set the visible-point target directly.                                                                                                                                   |
+| `controller.setPresentation(...)`                    | Switch live between Auto and Fixed point presentation.                                                                                                                   |
+| `controller.setRefinementCutoffPx(pixels)`           | Stop descending when a node's projected spacing is below this threshold. Lower values allow finer traversal; the point and memory budgets still apply.                   |
+| `controller.refresh()`                               | Force immediate reselection against the current camera, useful after external state changes that do not produce a new camera value.                                      |
+| `controller.beginInteraction()` / `endInteraction()` | Mark explicit camera interaction for controller diagnostics and immediate selection. Calls may be nested.                                                                |
+| `adapter.setPointDiameterCssPx(pixels)`              | Set point size outside the controller. Omit `onPointDiameterCssPx` when the application owns this value so two policies do not compete.                                  |
+| `adapter.setDevicePixelRatio(ratio)`                 | Update CSS-to-framebuffer scaling without changing selection or the CSS point diameter.                                                                                  |
+| `adapter.setResourceCeilingBytes(bytes)`             | Bound GPU resources retained in the adapter's actor-reuse pool. A host can feed it the controller's current `memoryBudgetBytes`.                                         |
+| `adapter.setVisible(false)`                          | Hide drawing only. Actors, GPU resources, selection, and streaming remain live for an immediate show.                                                                    |
+| `controller.setActive(false)`                        | Stop selection and tile fetches, emit removals that move actors into the bounded adapter pool, and retain decoded payloads in the bounded CPU cache.                     |
+| `controller.setSource(source)`                       | Replace the dataset or revision, dropping old hierarchy, residency, cache, and pending results before bootstrapping the new source.                                      |
+| `controller.governorInputs()`                        | Point-specific demand, importance, memory ceiling, and physical-operation inputs used by the point member. Prefer it to `stats()` on a per-frame path.                   |
+| `controller.setModelMatrix(matrix)`                  | The transform the tiles draw under, so cameras and picks are given in world coordinates. Must be a similarity; an unchanged matrix is a no-op, so forward it every pass. |
+| `adapter.setBaseMatrix(matrix)`                      | Apply or update the registration transform without rebuilding tile payloads. Pair it with `controller.setModelMatrix()` so selection and drawing agree.                  |
 
 The main dials and their tradeoffs are:
 
@@ -386,8 +404,8 @@ needs:
   default vtk.js camera interaction. It intentionally has no governor,
   performance chart, telemetry recorder, diagnostic table, or browser-test
   API.
-- **Instrumented** (`/instrumented/`) demonstrates adaptive quality,
-  fixed/adaptive presentation, custom point-cloud camera interaction, local
+- **Instrumented** (`/instrumented/`) demonstrates a fixed point budget,
+  point presentation, custom point-cloud camera interaction, local
   telemetry, and the diagnostic hooks exercised by the browser suite.
 
 Three more use the member API; `createStreamedSceneCoordinator` with
@@ -419,7 +437,6 @@ more than one streamed dataset needs, and are the reference for it:
 - **Mesh** (`/mesh/`) streams 3D Tiles: every building in the Netherlands at
   LoD2.2, live from [3DBAG](https://docs.3dbag.nl/) with no key.
 - **Combined** (`/combined/`) puts AHN4 lidar and 3DBAG buildings in one scene
-  sharing one memory pool, one submission scheduler and one view governor. Its
   panel shows each member's claimed share of the view beside the quality the
   governor gave it back, which is the only place that negotiation is visible.
 
@@ -513,7 +530,7 @@ Its controls are all runtime, so one build loads any dataset:
 
 The panel answers "why is it drawing N points" without reading internal state:
 regime and what is holding it, explicit versus inferred motion, target frame
-time, median interval and late-frame share, sample count, adaptive track budget, configured
+time, median interval and late-frame share, sample count, configured
 maximum, memory ceiling, aggregate view budget, this cloud's share, the last
 adjustment and its reason, the binding constraint, and the physical tile and
 hierarchy work counts; next to the controller's selection, decoded-memory,
@@ -615,18 +632,8 @@ with `TILED_VTKJS_TELEMETRY_LATENCY_MS` and
 `TILED_VTKJS_TELEMETRY_REFRESH=1`, or select the original remote behavior
 with `TILED_VTKJS_TELEMETRY_NETWORK=live`.
 
-The same scenario can compare the optional governor with the conventional
-fixed-budget policy:
-
-```bash
-TILED_VTKJS_TELEMETRY_BUDGET_MODE=fixed \
-TILED_VTKJS_TELEMETRY_POINT_BUDGET=5000000 \
-TILED_VTKJS_TELEMETRY_INTERACTION_DENSITY=0.6 \
-npm run telemetry:capture
-```
-
-The defaults are `adaptive`, 2,000,000 points, and full interaction density.
-The point and interaction-density values affect only fixed mode.
+Set the point budget before a capture with `TILED_VTKJS_TELEMETRY_POINT_BUDGET`.
+The default is 2,000,000 points.
 
 It rejects software rendering and checks that the trace is structurally usable;
 it deliberately does not turn machine-specific frame times into pass/fail
@@ -641,146 +648,6 @@ PDAL's `writers.copc` or `untwine`; which is also what server-side preparation
 pipelines should run. No JavaScript/browser COPC writer is used or accepted
 here, not even as a development dependency: the one evaluated preserved the
 point count but silently rewrote RGB point format 7 as non-RGB format 6.
-
-### Fixed quality
-
-The controller is a complete fixed-budget viewer without a governor. Fixed
-quality does not disable demand rendering, screen-space prioritization,
-progressive point order, a worker-backed COPC source, decoded and GPU reuse,
-memory ceilings, or per-tile draw plans; only frame-time learning is absent.
-
-```js
-controller.setPointBudget(5_000_000);
-```
-
-An application that wants a simple fixed interaction policy can lower only the
-draw allowance while input is active. This keeps the fixed selection resident
-and uses the same importance-ranked tile prefixes as adaptive mode:
-
-```js
-controller.beginInteraction();
-controller.setDensityFraction(0.6);
-// ...camera input...
-controller.setDensityFraction(1);
-controller.endInteraction();
-```
-
-This two-state policy is optional. A constant fixed budget is the smallest and
-most predictable configuration.
-
-### Adaptive quality
-
-A controller on its own draws to whatever fixed point budget you set. Adaptive
-views use one streamed-scene coordinator, which owns one normalized governor
-and allocates its fraction across every format member in the view.
-
-Two regimes, two targets. A moving camera is being steered, so it gets the
-tighter **16 ms** target and trades drawn points for responsiveness; a settled
-camera is being read, so it gets the looser **33 ms** target and spends the
-extra frame time on detail. Both tracks start at quality **1** and never drop
-below **0.05**.
-
-Frame samples are presentation intervals, and those arrive in whole display
-refreshes. Each track grants its target a whole number of refreshes (at 60 Hz,
-one while moving and two at rest; at 120 Hz, two and four) and counts the frames
-in its last 30 that missed them:
-
-- More than a fifth late while moving, or more than half at rest, lowers
-  quality: by 15%, or, when most frames are late, by what the median refresh
-  count says the overload is. A still view tolerates more because a late frame
-  there only delays refinement, while a step back is a visible change with
-  nothing moving to hide it.
-- A full window without a late frame probes one step up once the level has held
-  for a while (1.5 s while moving, 0.4 s at rest). A probe that fails returns to
-  the level it left, and later probes close half the distance to the level found
-  too expensive for the next 15 s. With no such level remembered, probes step
-  twice as far and come twice as soon.
-- Anything between holds, so a steady view keeps its detail instead of searching.
-
-At rest, frames that present in fewer refreshes than their budget show real
-headroom, and a probe spends most of it in one step. A still view that fitted a
-moving frame's budget seeds the next gesture at that level.
-
-Pending streaming work withholds capacity samples, so an emergency path answers
-those frames instead. It cuts only when most of the last five moving frames took
-more than 3.5 times the budget (under about 17 fps at 60 Hz), takes back a cut
-that left frames no faster and then holds off cutting for 5 s, and gives back a
-cut that worked after a second of on-time frames. Frames within 500 ms of a
-pause of a second or more feed no decision: a GPU leaving its idle clocks draws
-them several times slower than the same scene a moment later.
-
-The governor learns the refresh period from the shortest intervals it has
-presented, never believing anything above 17 ms, so a page slower than its
-display cannot mistake its own best frame for the floor.
-`stats().configuredFrameTimeMs` keeps the number that was asked for beside
-`targetFrameTimeMs`, the whole refreshes granted to it. Point
-`minBudget`/`maxBudget` remain point-member clamps; they are not governor
-options. The point member keeps the denser proven stationary selection while
-moving and expresses the interaction allocation as parent-closed per-tile
-prefixes.
-
-```js
-import { createMemoryPool, createStreamedSceneCoordinator } from "tiled-vtkjs";
-import { createPointCloudMember } from "tiled-vtkjs/points/vtk";
-
-const coordinator = createStreamedSceneCoordinator({
-  scheduleRender,
-  memory: pageMemoryPool ?? createMemoryPool(),
-});
-const cloud = createPointCloudMember(
-  coordinator.context(renderer, dpr),
-  config,
-);
-coordinator.register(cloud, {
-  id: "cloud-1",
-  qualityManaged: config.adaptive,
-  qualityTargets: config.adaptive ? config.adaptiveOptions : undefined,
-});
-
-// Hold the moving regime while the camera moves. References compose across
-// sources and the regime ends only when the last one is released, so an
-// inferred playback motion overlapping a pointer gesture behaves correctly.
-coordinator.beginInteraction();
-// ...camera moves...
-coordinator.endInteraction();
-
-// Motion the host cannot announce; playback, scrubbing, programmatic
-// animation; is classified by the governor. Hand it the camera each view
-// actually rendered, once per rendered frame, keyed by anything stable:
-coordinator.noteRenderedCameras(new Map([[renderer, view]]));
-// It owns the jitter epsilon, ignores the clip-z row a host rewrites when
-// tiles arrive, holds one inferred motion reference for the whole burst, and
-// releases it after the debounce; asking for one frame back, because the
-// settled regime cannot refine quality it never measures. A scene change with
-// an unchanged camera is not motion.
-
-// Immediately before each paint: member preparation, one bounded submission
-// drain, and the frame's allocations.
-coordinator.prepareFrame(frameSerial);
-
-// When a view stops feeding cameras, drop its baseline. Otherwise the first
-// camera after it returns is compared against one from before it left, and all
-// the travel between reads as a gesture nobody made.
-coordinator.recordHostFrame({ hostFrameMs, vtkFrameMs, gpuMs });
-if (coordinator.needsFrame()) scheduleRender();
-coordinator.dispose();
-```
-
-Members receive allocations only in `prepareFrame`, at most once per frame.
-When a work report or a lifecycle change moves an allocation, the coordinator
-asks for a frame, and `needsFrame()` stays true while any allocation, including
-one a new governor fraction moved, waits for a frame to apply it.
-`recordHostFrame` returns whether the frame was sampled, whether the sample may
-train quality, and its regime, so a host never reads `stats()` per frame.
-
-The point member reports retry-aware `workPending` through the coordinator
-context's work callback. Fixed point members still register for byte and work
-accounting but bypass normalized quality allocation.
-
-`coordinator.stats()` reports the normalized view fraction, target-override
-member, governor motion/samples, byte allocations, and each member's neutral
-inputs. Point-specific diagnostics including configured point ceiling and
-effective full point ceiling live on `PointCloudMember.stats()`.
 
 ## Picking
 
@@ -865,17 +732,11 @@ TileSource  ──▶  LOD controller  ──▶  renderer adapter
   CSS diameter stays separate from framebuffer density: the adapter applies
   device pixel ratio through the mapper at the final rendering boundary.
   `applyDrawPlan` changes each mapper's draw count while its complete
-  point/color VBO remains resident. Use `controller.setDensityFraction`
-  when an external policy deliberately wants uniform thinning.
+  point/color VBO remains resident.
   The controller owns residency and the adapter owns actors: `setVisible` is
   a draw switch that keeps every actor alive (batches still apply while
   hidden, so showing again restores exactly the submitted set), while
   releasing a hidden cloud's tiles is the controller's `setActive(false)`.
-- **View governor** (`createViewGovernor`); one format-neutral normalized
-  fraction per adaptive view. It owns frame-time learning, motion, capacity
-  eligibility, and nothing point- or memory-specific. The streamed-scene
-  coordinator demand-caps and water-fills that fraction across members while
-  the page memory pool allocates bytes separately.
 
 Camera math is pure and renderer-agnostic: the controller takes a
 view-projection matrix and camera parameters as plain arrays, and requests
