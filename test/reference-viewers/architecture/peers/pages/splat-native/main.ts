@@ -173,9 +173,9 @@ layer.prepare = () => {
   prepare();
   prepMs = performance.now() - start;
 };
-layer.commit = () => {
+layer.commit = (context) => {
   const start = performance.now();
-  commit();
+  commit(context);
   const frame = host.resources.frame;
   const commitMs = performance.now() - start;
   const next = new Set<string>();

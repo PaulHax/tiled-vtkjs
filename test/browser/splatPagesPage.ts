@@ -8,7 +8,11 @@ import {
 } from "../../src/tiles3d/webgpu/splatPageLayer";
 import { createSceneHost } from "../../src/webgpu/sceneHost";
 
+const params = new URL(location.href).searchParams;
+const endpoint = params.get("tileset");
+const sort = params.get("sort");
 const host = createSceneHost({
+  translucency: sort ? "source-over" : undefined,
   container: document.querySelector<HTMLElement>("#view")!,
   scheduleRender() {},
 });
@@ -24,13 +28,15 @@ const splat = (
   id: string,
   x: number,
   color: readonly number[],
+  z = 0,
 ): SplatTilePages => ({
   id,
   depth: 1,
+  bounds: { min: [x, 0, z], max: [x, 0, z] },
   appearance: { eye: [0, 0, 2], sources: [] },
   pages: [
     {
-      origin: [x, 0, 0],
+      origin: [x, 0, z],
       tuples: new Float32Array([
         0,
         0,
@@ -52,7 +58,6 @@ const splat = (
 });
 const left = splat("left", -0.75, [210, 30, 20]);
 const right = splat("right", 0.75, [20, 205, 40]);
-const endpoint = new URL(location.href).searchParams.get("tileset");
 const output = document.querySelector("output")!;
 const colors = async () => {
   const { data, width } = await host.readColorPixels();
@@ -61,7 +66,7 @@ const colors = async () => {
     const index = (width * Math.floor(y) + Math.floor(x)) * 4;
     return Array.from(data.subarray(index, index + 3)).join(",");
   };
-  output.value = sample(-0.75) + " / " + sample(0.75);
+  output.value = sort ? sample(0) : sample(-0.75) + " / " + sample(0.75);
 };
 const layer = createSplatPageLayer({
   renderer: host.renderer,
@@ -69,6 +74,7 @@ const layer = createSplatPageLayer({
   resources: host.resources,
   initialPages: 1,
   maximumSplats: 6,
+  keyBits: sort?.startsWith("compact") ? 16 : undefined,
   onReady: () => member?.changed(),
   onError: (error) => {
     output.value = String(error);
@@ -147,4 +153,10 @@ buttons[3]!.onclick = () => {
   host.setCamera(camera);
 };
 if (member) void runTileset();
-else void render([left]);
+else if (sort) {
+  const overlap = [
+    splat("near", 0, [210, 30, 20]),
+    splat("far", 0, [20, 40, 210], -2),
+  ];
+  void render(sort.endsWith("reversed") ? overlap.reverse() : overlap);
+} else void render([left]);

@@ -13,7 +13,7 @@ import {
   type GaussianDepthSorter,
 } from "@kitware/vtk.js/Rendering/WebGPU/PointGaussianMapper/depthSorter";
 
-import type { RenderLayer } from "../../core/renderLayer";
+import type { FrameContext, RenderLayer } from "../../core/renderLayer";
 import type { SceneCamera } from "../../core/sceneCamera";
 import type { MemberPickResult } from "../../core/streamedMember";
 import { pickGaussian } from "../gaussianPicking";
@@ -51,6 +51,40 @@ type Options = {
   readonly keyBits?: 16 | 24;
 };
 
+const quantizedRange = (
+  tiles: readonly SplatTilePages[],
+  eye: SceneCamera["eye"],
+  previous?: [number, number],
+): [number, number] => {
+  let nearest = Infinity;
+  let farthest = 0;
+  for (const {
+    bounds: { min, max },
+  } of tiles) {
+    let nearSquared = 0;
+    let farSquared = 0;
+    for (let axis = 0; axis < 3; axis += 1) {
+      const fromLow = eye[axis]! - min[axis]!;
+      const fromHigh = max[axis]! - eye[axis]!;
+      nearSquared += Math.max(-fromLow, -fromHigh, 0) ** 2;
+      farSquared += Math.max(Math.abs(fromLow), Math.abs(fromHigh)) ** 2;
+    }
+    nearest = Math.min(nearest, Math.sqrt(nearSquared));
+    farthest = Math.max(farthest, Math.sqrt(farSquared));
+  }
+  const high = Math.max(farthest, 1e-12);
+  const low = Math.max(nearest, high * 1e-7, 1e-12);
+  // Leave room for camera motion so a small move can reuse the quantization.
+  if (
+    previous &&
+    low >= previous[0] &&
+    high <= previous[1] &&
+    previous[1] / previous[0] <= (16 * high) / low
+  )
+    return previous;
+  return [low / 2, high * 2];
+};
+
 let layerSerial = 0;
 
 export const createSplatPageLayer = (options: Options) => {
@@ -81,9 +115,9 @@ export const createSplatPageLayer = (options: Options) => {
   const failed = new WeakSet<SplatTilePages>();
   let availableRevision = 0;
   let storage:
-    | ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance>
-    | undefined;
+    ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance> | undefined;
   let sorter: GaussianDepthSorter | undefined;
+  let preparedPages: PreparedPointPages | undefined;
   let previousSorter: GaussianDepthSorter | undefined;
   let recovery:
     | {
@@ -112,6 +146,7 @@ export const createSplatPageLayer = (options: Options) => {
   const release = () => {
     actor.setVisibility(false);
     mapper.setPreparedPointPages(null);
+    preparedPages = undefined;
     for (const [tile, entry] of resident) remove(tile, entry);
     sorter?.release();
     previousSorter?.release();
@@ -327,15 +362,31 @@ export const createSplatPageLayer = (options: Options) => {
         else stage(tile, device);
       }
     },
-    commit() {
+    commit({ camera }: FrameContext) {
       if (!storage || !sorter || !requested.every(layer.ready)) return;
       if (
         !previousSorter &&
         !sorter.getFailure() &&
         requested.length === drawn.length &&
         requested.every((tile, i) => tile === drawn[i])
-      )
+      ) {
+        const gpuSort = preparedPages?.gpuSort;
+        if (preparedPages && gpuSort?.keyBits) {
+          const distanceRange = quantizedRange(
+            requested,
+            camera.eye,
+            gpuSort.distanceRange,
+          );
+          if (distanceRange !== gpuSort.distanceRange) {
+            preparedPages = {
+              ...preparedPages,
+              gpuSort: { ...gpuSort, distanceRange },
+            };
+            mapper.setPreparedPointPages(preparedPages);
+          }
+        }
         return;
+      }
       const ranges: number[] = [];
       let count = 0;
       for (const tile of requested) {
@@ -415,15 +466,24 @@ export const createSplatPageLayer = (options: Options) => {
           preparedSorter: sorter,
           maxScratchBytes: maximumBytes,
           keyBits,
+          distanceRange: keyBits
+            ? quantizedRange(
+                requested,
+                camera.eye,
+                preparedPages?.gpuSort?.distanceRange,
+              )
+            : undefined,
           onFallback: (reason) => fail(new Error(reason)),
         };
-        mapper.setPreparedPointPages({
+        preparedPages = {
           storage,
           ranges: Uint32Array.from(ranges),
           gpuSort,
-        });
+        };
+        mapper.setPreparedPointPages(preparedPages);
       } else {
         capacityFailure = undefined;
+        preparedPages = undefined;
         mapper.setPreparedPointPages(null);
       }
       previousSorter?.release();

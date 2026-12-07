@@ -186,6 +186,18 @@ it("keeps visible splats through page growth, removal and device recreation", as
         } finally {
           releaseRight();
         }
+
+        const readOverlap = async (sort: string) => {
+          await page.goto(server.origin + "/fixture/index.html?sort=" + sort);
+          const painted = output.filter({ hasText: /^\d+,\d+,\d+$/ });
+          await painted.waitFor();
+          return (await painted.textContent())!.split(",").map(Number);
+        };
+        const exact = await readOverlap("exact");
+        expect(exact[0]!).toBeGreaterThan(exact[2]!);
+        expect(await readOverlap("exact-reversed")).toEqual(exact);
+        expect(await readOverlap("compact")).toEqual(exact);
+        expect(await readOverlap("compact-reversed")).toEqual(exact);
       } finally {
         await page.close();
       }
