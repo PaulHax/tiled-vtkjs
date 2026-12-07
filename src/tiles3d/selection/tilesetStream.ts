@@ -33,7 +33,7 @@ import {
   type GeometricErrorScale,
   type TilesetContentFetch,
   type TilesetFetch,
-  type TilesetSource,
+  type TilesetTile,
 } from "../tilesetSource";
 import { implicitHierarchy, implicitTileId } from "./implicitTileset";
 import {
@@ -104,7 +104,7 @@ export const createTilesetStream = (
   const read = options.fetchContent ?? globalThis.fetch;
   const readSubtree = options.fetchSubtree ?? globalThis.fetch;
   const buildTree = createTilesetTreeBuilder();
-  let scene: TilesetSource | undefined;
+  let rootTile: TilesetTile | undefined;
   let placed: PreparedTileset["placed"];
   let tree: TilesetTree | undefined;
   let unknownSubtrees: ReadonlyMap<
@@ -128,8 +128,8 @@ export const createTilesetStream = (
     resources.invalidate();
   };
   const rebuild = () => {
-    if (!scene) return;
-    const { root } = scene;
+    if (!rootTile) return;
+    const root = rootTile;
     const hierarchy = root.implicitTiling
       ? implicitHierarchy(
           root,
@@ -293,7 +293,7 @@ export const createTilesetStream = (
     byteLength: (record) => record.bytes,
     stage(key) {
       const request = unknownSubtrees.get(key.slice(selection.prefix.length))!;
-      const descriptor = scene!.root.implicitTiling!;
+      const descriptor = rootTile!.implicitTiling!;
       return {
         lane: "network",
         url: request.url,
@@ -388,9 +388,9 @@ export const createTilesetStream = (
     () => 2,
   );
   void source.result.then(
-    ({ source, placed: placement }) => {
+    ({ tree: serialized, placed: placement }) => {
       if (disposed) return;
-      scene = source;
+      rootTile = JSON.parse(serialized) as TilesetTile;
       placed = placement;
       sourcePending = false;
       rebuild();
@@ -532,8 +532,8 @@ export const createTilesetStream = (
           const address = tile?.implicitAddress;
           if (
             !address ||
-            !scene?.root.implicitTiling ||
-            level % scene.root.implicitTiling.subtreeLevels !== 0
+            !rootTile?.implicitTiling ||
+            level % rootTile.implicitTiling.subtreeLevels !== 0
           )
             continue;
           const divisor = 2 ** (address.level - level);

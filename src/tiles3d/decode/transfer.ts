@@ -85,12 +85,7 @@ export const buildTransferList = (
       ) ?? []),
       ...(content.splatPages?.pages.map(({ tuples }) => tuples.buffer) ?? []),
       ...(content.splatColors?.map(({ colors }) => colors.buffer) ?? []),
-      ...Array.from(
-        content.tileset?.placed?.values() ?? [],
-        ({ volume }) => volume.data.buffer,
-      ).filter(
-        (buffer): buffer is ArrayBuffer => buffer instanceof ArrayBuffer,
-      ),
+      ...(content.tileset?.placed ? [content.tileset.placed.buffer] : []),
     ]),
   ];
 };
