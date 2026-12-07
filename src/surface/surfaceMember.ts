@@ -524,12 +524,7 @@ export const createSurfaceMember = (
           deferred = true;
           continue;
         }
-        const rank = selectionRequestRank(
-          entry,
-          index,
-          (key) => geometry.state(key) === "ready",
-        );
-        if (rank < 0) continue;
+        const rank = selectionRequestRank(index);
         if (source?.upsample && entry.leaf) {
           for (let parent = entry.parent; parent; parent = parent.parent) {
             const base = geometry.get(parent.key);

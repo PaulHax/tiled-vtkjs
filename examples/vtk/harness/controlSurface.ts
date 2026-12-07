@@ -8,6 +8,7 @@
  * broke.
  */
 
+import { datasetsSettled } from "../../../scripts/sceneConvergence.mjs";
 import type { SceneTelemetry } from "./telemetry";
 import {
   cameraPose,
@@ -39,6 +40,14 @@ export const createControlSurface = (
     return found;
   };
 
+  const activity = () => ({
+    loading: handle.loading(),
+    datasets: handle.datasets().map((dataset) => ({
+      id: dataset.id,
+      ...dataset.activity(),
+    })),
+  });
+
   return {
     preset: handle.preset,
     benchmarkCamera: handle.benchmarkCamera,
@@ -64,13 +73,19 @@ export const createControlSurface = (
      * with nothing loading — the same condition the page's own activity light
      * shows, rather than a second definition beside it.
      */
-    activity: () => ({
-      loading: handle.loading(),
-      datasets: handle.datasets().map((dataset) => ({
-        id: dataset.id,
-        ...dataset.activity(),
-      })),
-    }),
+    activity,
+    whenSettled: () =>
+      new Promise<ReturnType<typeof activity>>((resolve) => {
+        const stop = view.onFrame(() => {
+          const current = activity();
+          const { workPending } = view.host.diagnostics();
+          if (view.animating() || workPending || !datasetsSettled(current))
+            return;
+          stop();
+          resolve(current);
+        });
+        view.scheduleRender();
+      }),
     viewport: () => ({
       width: handle.viewer.clientWidth,
       height: handle.viewer.clientHeight,

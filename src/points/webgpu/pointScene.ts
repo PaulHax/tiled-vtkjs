@@ -303,13 +303,10 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const tile = payloads.get(item.key);
         if (tile) waiting.push(tile);
         else if (mayRequestUnderCacheLimit(item, resources.saturated())) {
-          const priority = selectionRequestRank(
-            item,
-            i,
-            (key) => payloads.state(key) === "ready",
-          );
-          if (priority >= 0)
-            requests.set(item.key, { depth: item.depth, priority });
+          requests.set(item.key, {
+            depth: item.depth,
+            priority: selectionRequestRank(i),
+          });
         }
       }
       payloads.update(requests);

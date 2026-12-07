@@ -282,6 +282,17 @@ const waitForBasemap = (page: Page) =>
     .locator('#basemap-status[aria-busy="false"]')
     .waitFor({ state: "attached" });
 
+const paintedFrame = (page: Page) =>
+  page.locator("#viewer").getAttribute("data-scene-frame");
+
+const waitForSceneFrame = (page: Page, previous?: string | null) =>
+  page
+    .locator(
+      '#viewer[data-scene-frame][data-scene-pending="false"]' +
+        (previous ? ':not([data-scene-frame="' + previous + '"])' : ""),
+    )
+    .waitFor();
+
 const waitForDrawnPoints = (page: Page) =>
   page
     .locator("#dataset-list dt")
@@ -404,10 +415,10 @@ describe("the WebGPU demo with a basemap", () => {
       await waitForDrawnPoints(page);
 
       await page.locator("#viewer canvas").hover();
+      const beforeZoom = await paintedFrame(page);
       await page.mouse.wheel(0, 850);
-      await expect
-        .poll(async () => imageryReliefPx(await captureCanvas(page)))
-        .toBeGreaterThan(8);
+      await waitForSceneFrame(page, beforeZoom);
+      expect(imageryReliefPx(await captureCanvas(page))).toBeGreaterThan(8);
 
       const visible = page.getByRole("checkbox", {
         name: "Visible",
@@ -422,9 +433,11 @@ describe("the WebGPU demo with a basemap", () => {
             count++;
         return count;
       };
-      await expect.poll(pointPixels).toBeGreaterThan(10);
+      expect(await pointPixels()).toBeGreaterThan(10);
+      const beforeHide = await paintedFrame(page);
       await visible.uncheck();
-      await expect.poll(pointPixels).toBe(0);
+      await waitForSceneFrame(page, beforeHide);
+      expect(await pointPixels()).toBe(0);
       expect(imageryReliefPx(await captureCanvas(page))).toBeGreaterThan(8);
     } finally {
       await page.close();
@@ -497,10 +510,10 @@ describe("the WebGPU demo with a basemap", () => {
       } finally {
         await page.mouse.up();
       }
+      const beforeRelease = await paintedFrame(page);
       release();
-      await expect
-        .poll(async () => (await coloredPixels(page)).orange)
-        .toBeGreaterThan(200);
+      await waitForSceneFrame(page, beforeRelease);
+      expect((await coloredPixels(page)).orange).toBeGreaterThan(200);
     } finally {
       release();
       await page.close();
@@ -812,27 +825,22 @@ describe("the WebGPU demo with a basemap", () => {
         const { green, cyan, blue } = await coloredPixels(page);
         return green > 20_000 && cyan > 200 && blue > 5_000;
       };
-      await expect.poll(rendered).toBe(true);
+      await waitForSceneFrame(page);
+      expect(await rendered()).toBe(true);
       await page.locator("#viewer canvas").hover();
+      const beforeZoom = await paintedFrame(page);
       await page.mouse.wheel(0, 5_500);
-      await expect
-        .poll(async () => {
-          const {
-            blue,
-            uncoveredGlobePixels,
-            southernPixels,
-            backgroundCorners,
-          } = await coloredPixels(page);
-          return (
-            blue > 50_000 &&
-            uncoveredGlobePixels === 0 &&
-            southernPixels === 0 &&
-            backgroundCorners === 4
-          );
-        })
-        .toBe(true);
+      await waitForSceneFrame(page, beforeZoom);
+      const { blue, uncoveredGlobePixels, southernPixels, backgroundCorners } =
+        await coloredPixels(page);
+      expect(blue).toBeGreaterThan(50_000);
+      expect(uncoveredGlobePixels).toBe(0);
+      expect(southernPixels).toBe(0);
+      expect(backgroundCorners).toBe(4);
+      const beforeReset = await paintedFrame(page);
       await page.getByRole("button", { name: "Reset view" }).click();
-      await expect.poll(rendered).toBe(true);
+      await waitForSceneFrame(page, beforeReset);
+      expect(await rendered()).toBe(true);
     } finally {
       await page.close();
     }

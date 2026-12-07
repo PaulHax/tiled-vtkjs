@@ -1334,6 +1334,7 @@ loop = createFrameLoop({
       resetDeviceButton.textContent = "Renderer recreated";
     }
     document.body.dataset.animating = String(navigation?.animating() ?? false);
+    document.body.dataset.surfaceTransitioning = String(layer.transitioning());
     document.body.dataset.frame = String(result.frame);
     document.body.dataset.hash = hash;
   },

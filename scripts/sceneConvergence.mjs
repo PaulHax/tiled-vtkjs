@@ -15,15 +15,17 @@ export const coordinatorConverged = (coordinator) => {
   );
 };
 
-/**
- * Wait for camera motion and scheduled scene work.
- * @param {{ loading: number, datasets: readonly { state: string }[] }} activity
- * @param {Coordinator} coordinator
- */
-export const sceneConverged = (activity, coordinator) =>
+/** @param {{ loading: number, datasets: readonly { state: string }[] }} activity */
+export const datasetsSettled = (activity) =>
   activity.loading === 0 &&
   activity.datasets.length > 0 &&
   activity.datasets.every(
     ({ state }) => state === "settled" || state === "error",
-  ) &&
-  coordinatorConverged(coordinator);
+  );
+
+/**
+ * @param {Parameters<typeof datasetsSettled>[0]} activity
+ * @param {Coordinator} coordinator
+ */
+export const sceneConverged = (activity, coordinator) =>
+  datasetsSettled(activity) && coordinatorConverged(coordinator);

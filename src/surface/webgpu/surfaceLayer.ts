@@ -87,6 +87,7 @@ export type SurfaceLayer = RenderLayer & {
   ): void;
   setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
   presentedFrame(): SurfacePresentation | null;
+  transitioning(): boolean;
   attributions(): readonly Attribution[];
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
   heightAt(frame: SceneFrame, point: Vec3): number | undefined;
@@ -154,6 +155,7 @@ export const createSurfaceLayer = (
   let clipLayout: SurfaceClipLayout | undefined;
   let clipOrder: SurfacePatch[] = [];
   let presented: SurfacePresentation | null = null;
+  let transitioning = false;
   let drawnPatches: SurfacePatch[] = [];
   let indexCount = 0;
   const visibleCredits = new Set<Attribution>();
@@ -351,7 +353,10 @@ export const createSurfaceLayer = (
         row,
       );
     }
-    if (fading) resources.invalidate();
+    if (fading) {
+      transitioning = true;
+      resources.invalidate();
+    }
     return rasterTile;
   };
 
@@ -365,6 +370,7 @@ export const createSurfaceLayer = (
       footprints = prepareFootprints(next);
     },
     presentedFrame: () => presented,
+    transitioning: () => transitioning,
     attributions: () => [...visibleCredits],
     pick(cssX, cssY) {
       return presented && drawnPatches.length
@@ -469,6 +475,7 @@ export const createSurfaceLayer = (
       }
     },
     commit(context) {
+      transitioning = false;
       if (!buffers || !raster) return;
       const { camera, frame, timestamp } = context;
       raster.submit();
