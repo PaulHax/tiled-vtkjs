@@ -1,3 +1,4 @@
+import type { ParsedSubtree } from "../subtree";
 import type { MeshTilePages } from "../meshPageData";
 import type { PlacedTileset } from "../selection/tilesetTree";
 import type { GeometricErrorScale } from "../tilesetSource";
@@ -203,6 +204,7 @@ export type PreparedTileset = {
 
 export type DecodedTileContent = {
   tileset?: PreparedTileset;
+  subtree?: ParsedSubtree;
   meshPages?: MeshTilePages;
   splatPages?: SplatTilePages;
   splatColors?: readonly SplatColorUpdate[];
@@ -238,6 +240,7 @@ export type BasisTargetTimingStats = {
 };
 
 export type DecodeTileRequest = {
+  prepareSubtree?: { readonly levels: number; readonly schema: unknown };
   prepareTileset?: {
     readonly endpoint: string;
     readonly document?: unknown;
