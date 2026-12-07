@@ -92,6 +92,7 @@ const decodedTiles: {
   responseEnd?: number;
   started: number;
   ended?: number;
+  decodedFrame?: number;
 }[] = [];
 const decode = workers.decode.bind(workers);
 workers.decode = (input, options) => {
@@ -113,6 +114,7 @@ workers.decode = (input, options) => {
     void ticket.promise.then(
       () => {
         row.ended = epoch();
+        row.decodedFrame = host.resources.frame;
       },
       () => {},
     );
@@ -122,6 +124,8 @@ workers.decode = (input, options) => {
 
 const pageReadyFrames = new Map<string, number>();
 const pagesReady: { id: string; frame: number; t: number }[] = [];
+const staged: typeof pagesReady = [];
+const desired: { frame: number; selected: string[] }[] = [];
 const phases: {
   readonly frame: number;
   readonly t: number;
@@ -129,6 +133,8 @@ const phases: {
   readonly commitMs: number;
   readonly count: number;
   readonly targetCount: number;
+  readonly published: readonly string[];
+  readonly visible: readonly string[];
   readonly publishing: readonly { id: string; delay: number | null }[];
 }[] = [];
 const gpu: unknown[] = [];
@@ -142,6 +148,8 @@ const layer = createSplatPageLayer({
   resources: host.resources,
   maximumSplats,
   quality: SPLAT_BENCH_QUALITY,
+  onStaged: (data) =>
+    staged.push({ id: data.id, frame: host.resources.frame, t: epoch() }),
   onReady: (data) => {
     const frame = host.resources.frame;
     pageReadyFrames.set(data.id, frame);
@@ -210,14 +218,23 @@ layer.commit = (context) => {
         0,
       ),
     publishing,
+    published: layer.drawnTiles().map(({ id }) => id),
+    visible: [...next],
   });
 };
-host.addMember(member, layer, ({ wanted, displayed }) =>
+host.addMember(member, layer, ({ wanted, displayed }) => {
+  const cut: string[] = [];
+  for (let i = 0; i < member.engine.used.size; i += 1) {
+    const entry = member.engine.used.get(i);
+    if (entry.inFrustum && entry.leaf && entry.node.hasContent)
+      cut.push(entry.key.slice(entry.key.indexOf("\x00") + 1));
+  }
+  desired.push({ frame: host.resources.frame, selected: cut });
   layer.setTiles(
     wanted.flatMap(({ splat }) => (splat ? [splat] : [])),
     displayed.flatMap(({ splat }) => (splat ? [splat] : [])),
-  ),
-);
+  );
+});
 
 const dataset = {
   kind: "tiles",
@@ -252,9 +269,24 @@ Object.assign(globalThis, {
       errors,
       requests,
       decodedTiles,
+      staged,
+      desired,
       pagesReady,
     }),
     renderer: host.renderer,
+    sampleGpu: () =>
+      new Promise<number[]>((resolve) => {
+        const times: number[] = [];
+        const off = host.onGpuFrameTimes(({ totalMs }) => {
+          times.push(totalMs);
+          if (times.length < 24) scene.invalidate();
+          else {
+            off();
+            resolve(times);
+          }
+        });
+        scene.invalidate();
+      }),
   },
 });
 scene.invalidate();

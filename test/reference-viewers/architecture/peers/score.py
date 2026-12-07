@@ -93,6 +93,32 @@ def concurrency(reqs):
     return peak
 
 
+def hold_pose_anchor(run, hold, rows):
+    """Use the first compositor capture of the final pose as the comparison anchor."""
+    absolute = run["t0"] + hold["t0"]
+    poses = run.get("poses") or []
+    paints = run.get("frames") or []
+    first_pose = next((record for record in poses if record[0] >= absolute), None)
+    if first_pose is None or not paints:
+        return hold["t0"]
+
+    tagged = run.get("paintPoseTimes")
+    if tagged:
+        submitted = next((end for start, end, pose in tagged if pose is not None and pose >= absolute), None)
+    else:
+        # The archived driver runs its pose callback after the renderer on a
+        # shared rAF tick. The next tick is the first eligible scene paint.
+        earliest_tick = next((ts for ts in run.get("raf", []) if ts > first_pose[0]), first_pose[0])
+        submitted = next((end for start, end, *_ in paints if start >= earliest_tick), None)
+    if submitted is None:
+        return hold["t1"]
+
+    # The capture timestamp is the compositor frame's start. The first
+    # compositor tick after submission can present the submitted camera.
+    presentation = next((ts for ts in run.get("raf", []) if ts > submitted), submitted)
+    return next((r["t"] for r in rows if r["t"] >= presentation - run["t0"]), hold["t1"])
+
+
 def score_run(run_dir, refs):
     run = json.load(open(os.path.join(run_dir, "run.json")))
     if run.get("error") or "t0" not in run:
@@ -195,7 +221,9 @@ def score_run(run_dir, refs):
             best = max(best, r["sharpRel"])
             best_mad = min(best_mad, r["mad"])
         # Transitions: change episodes made of consecutive frame steps.
-        steps = [r["step"] for r in hr if r["step"] is not None]
+        anchor = hold_pose_anchor(run, s, hr) if s["t0"] > 0 else s["t0"]
+        # The step into the anchor still compares against the preceding camera.
+        steps = [r["step"] for r in hr if r["t"] > anchor and r["step"] is not None]
         episodes, cur = [], []
         for st in steps:
             if st > 0.3:
@@ -210,6 +238,7 @@ def score_run(run_dir, refs):
             "regressionEvents": events,
             "finalSharpRel": hr[-1]["sharpRel"] if hr else None,
             "deficitIntegralS": float(sum(max(0.0, 1 - min(1.0, r["sharpRel"])) * dt for r, dt in zip(hr, np.diff([r["t"] for r in hr] + [s["t1"]])) ) / 1000),
+            "changeStartMs": anchor - s["t0"],
             "changeEpisodes": len(shares),
             "medianLargestStepShare": float(np.median(shares)) if shares else None,
             "popEpisodes": int(sum(1 for x in shares if x > 0.6)),

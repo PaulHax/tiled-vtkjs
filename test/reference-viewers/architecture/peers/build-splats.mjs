@@ -14,7 +14,7 @@ await build({
       ? JSON.stringify(JSON.parse(quality))
       : "undefined",
   },
-  build: { outDir, emptyOutDir: true, target: "esnext" },
+  build: { outDir, emptyOutDir: true, target: "esnext", sourcemap: "hidden" },
 });
 await cp(
   resolve("dist/tiles3dDecodeWorker.classic.js"),
