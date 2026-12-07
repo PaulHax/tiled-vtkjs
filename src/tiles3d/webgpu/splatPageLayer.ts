@@ -96,6 +96,7 @@ export const createSplatPageLayer = (options: Options) => {
   let requested: readonly SplatTilePages[] = [];
   let drawn: readonly SplatTilePages[] = [];
   let maxPages = 0;
+  let capacityFailure: string | undefined;
 
   const remove = (tile: SplatTilePages, entry: Resident) => {
     entry.cancel?.();
@@ -120,13 +121,15 @@ export const createSplatPageLayer = (options: Options) => {
     sorter = undefined;
     storage = undefined;
     waiting.clear();
+    capacityFailure = undefined;
     drawn = [];
   };
 
   const fail = (error: unknown) => options.onError?.(error);
 
   const stage = (tile: SplatTilePages, device: vtkWebGPUDevice) => {
-    if (failed.has(tile) || waiting.get(tile) === availableRevision) return;
+    const blockedAt = waiting.get(tile);
+    if (failed.has(tile) || blockedAt === availableRevision) return;
     waiting.delete(tile);
     let count = 0;
     for (const { tuples } of tile.pages) {
@@ -190,6 +193,16 @@ export const createSplatPageLayer = (options: Options) => {
             if (capacity > maxPages) {
               resident.delete(tile);
               waiting.set(tile, availableRevision);
+              if (blockedAt === undefined)
+                fail(
+                  new RangeError(
+                    "Splat page capacity " +
+                      maxPages +
+                      " cannot hold " +
+                      capacity +
+                      " pages",
+                  ),
+                );
               return;
             }
             if (capacity > storage.getPageCount())
@@ -342,7 +355,20 @@ export const createSplatPageLayer = (options: Options) => {
             : options.maximumSplats) ?? 2_000_000,
           maxPages * SPLAT_PAGE_TUPLES,
         );
-        if (count > sortCapacity) return;
+        if (count > sortCapacity) {
+          const message =
+            "Splat sort capacity " +
+            sortCapacity +
+            " cannot hold " +
+            count +
+            " splats";
+          if (capacityFailure !== message) {
+            capacityFailure = message;
+            fail(new RangeError(message));
+          }
+          return;
+        }
+        capacityFailure = undefined;
         const failure = sorter.getFailure();
         if (failure) {
           if (
@@ -396,7 +422,10 @@ export const createSplatPageLayer = (options: Options) => {
           ranges: Uint32Array.from(ranges),
           gpuSort,
         });
-      } else mapper.setPreparedPointPages(null);
+      } else {
+        capacityFailure = undefined;
+        mapper.setPreparedPointPages(null);
+      }
       previousSorter?.release();
       previousSorter = undefined;
       actor.setVisibility(count > 0);

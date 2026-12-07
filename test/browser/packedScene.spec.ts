@@ -49,3 +49,22 @@ it.each(["prepare", "commit"])(
   },
   120_000,
 );
+
+it("lights both sides of a double-sided mesh", async () => {
+  const result = await verifyPackedPackage({ meshFaces: "double" });
+  expect(result.browser?.faces?.front).toEqual([0, 255, 0, 255]);
+  expect(result.browser?.faces?.back).toEqual([0, 255, 0, 255]);
+}, 120_000);
+
+it("keeps the authored front face of a mirrored single-sided mesh", async () => {
+  const result = await verifyPackedPackage({ meshFaces: "mirrored" });
+  expect(result.browser?.faces?.front).toEqual([0, 255, 0, 255]);
+}, 120_000);
+
+it("reports point page capacity exhaustion while keeping existing points visible", async () => {
+  const result = await verifyPackedPackage({ pointCapacity: true });
+  expect(result.browser?.capacity?.errors.join("\n")).toMatch(
+    /point.*capacity/i,
+  );
+  expect(result.browser?.capacity?.pixels.point).toEqual([255, 0, 0, 255]);
+}, 120_000);

@@ -187,6 +187,8 @@ const checkBrowser = async (
   terminalChild,
   frustumEntry,
   layerFailure,
+  meshFaces,
+  pointCapacity,
 ) => {
   const output = join(consumer, "browser");
   const pageSource = (
@@ -258,6 +260,8 @@ const checkBrowser = async (
     if (triangleBudget) pageUrl.searchParams.set("triangleBudget", "1");
     if (terminalChild) pageUrl.searchParams.set("terminalChild", terminalChild);
     if (frustumEntry) pageUrl.searchParams.set("frustumEntry", "1");
+    if (meshFaces) pageUrl.searchParams.set("meshFaces", meshFaces);
+    if (pointCapacity) pageUrl.searchParams.set("pointCapacity", "1");
     await page.goto(pageUrl.href);
     if (hardware) {
       const adapter = await page.evaluate(async () => {
@@ -324,6 +328,14 @@ const checkBrowser = async (
         layerFailure === "prepare" ? "failPrepare" : "failCommit",
       );
       return { layerFailure: failure };
+    }
+    if (meshFaces) {
+      await call("root");
+      return { faces: await call("recordMeshFaces") };
+    }
+    if (pointCapacity) {
+      await call("root");
+      return { capacity: await call("recordPointCapacity") };
     }
     const rootState = await call("root");
     assert.deepEqual(rootState.pixels.point, [255, 0, 0, 255]);
@@ -471,6 +483,8 @@ export const verifyPackedPackage = async ({
   terminalChild = "",
   frustumEntry = false,
   layerFailure = "",
+  meshFaces = "",
+  pointCapacity = false,
 } = {}) => {
   const directory = await mkdtemp(join(tmpdir(), "streaming-package-"));
   try {
@@ -606,6 +620,8 @@ export const verifyPackedPackage = async ({
           terminalChild,
           frustumEntry,
           layerFailure,
+          meshFaces,
+          pointCapacity,
         )
       : null;
     const result = {

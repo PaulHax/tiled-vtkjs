@@ -13,6 +13,8 @@ const hiddenFailure = query.has("hiddenFailure");
 const triangleBudget = query.has("triangleBudget");
 const terminalChild = query.get("terminalChild");
 const frustumEntry = query.has("frustumEntry");
+const meshFaces = query.get("meshFaces");
+const pointCapacity = query.has("pointCapacity");
 let onSceneError;
 let failWhileHidden = false;
 const viewAt = (x, distance) =>
@@ -39,6 +41,20 @@ const scene = await createStreamingScene({
   },
 });
 
+if (pointCapacity) {
+  const device = scene.host.device();
+  const limits = device.limits;
+  Object.defineProperty(device, "limits", {
+    value: new Proxy(limits, {
+      get(target, property) {
+        return property === "maxStorageBufferBindingSize"
+          ? 4096 * 16
+          : Reflect.get(target, property, target);
+      },
+    }),
+  });
+}
+
 const source = {
   metadata: () => ({ pointCount: 1 }),
   nodes: async () => [
@@ -59,7 +75,13 @@ const source = {
 };
 
 // Author the glTF Y-up coordinates so its decoded surface lies in scene XY.
-const glb = (x0, x1, color, texture) => {
+const glb = (
+  x0,
+  x1,
+  color,
+  texture,
+  { unlit = true, doubleSided = true, mirror = false } = {},
+) => {
   const positions = new Float32Array([
     x0,
     0,
@@ -83,7 +105,7 @@ const glb = (x0, x1, color, texture) => {
   binary.set(new Uint8Array(texCoords.buffer), uvOffset);
   const document = {
     asset: { version: "2.0" },
-    extensionsUsed: ["KHR_materials_unlit"],
+    ...(unlit ? { extensionsUsed: ["KHR_materials_unlit"] } : {}),
     buffers: [{ byteLength: binary.byteLength }],
     bufferViews: [
       {
@@ -130,8 +152,8 @@ const glb = (x0, x1, color, texture) => {
           baseColorFactor: color,
           ...(texture ? { baseColorTexture: { index: 0 } } : {}),
         },
-        doubleSided: true,
-        extensions: { KHR_materials_unlit: {} },
+        doubleSided,
+        ...(unlit ? { extensions: { KHR_materials_unlit: {} } } : {}),
       },
     ],
     meshes: [
@@ -145,7 +167,7 @@ const glb = (x0, x1, color, texture) => {
         ],
       },
     ],
-    nodes: [{ mesh: 0 }],
+    nodes: [{ mesh: 0, ...(mirror ? { scale: [-1, 1, 1] } : {}) }],
     scenes: [{ nodes: [0] }],
     scene: 0,
     ...(texture
@@ -183,7 +205,16 @@ const png = new Uint8Array(await (await bitmap.convertToBlob()).arrayBuffer());
 const greenTexture =
   "data:image/png;base64," + btoa(String.fromCharCode(...png));
 const files = {
-  "root.glb": glb(0.1, 0.8, [1, 1, 1, 1], greenTexture),
+  "root.glb":
+    meshFaces === "mirrored"
+      ? glb(-0.8, -0.1, [0, 1, 0, 1], undefined, {
+          unlit: false,
+          doubleSided: false,
+          mirror: true,
+        })
+      : meshFaces === "double"
+        ? glb(0.1, 0.8, [0, 1, 0, 1], undefined, { unlit: false })
+        : glb(0.1, 0.8, [1, 1, 1, 1], greenTexture),
   "left.glb": glb(0.1, 0.45, [0, 0, 1, 1]),
   "right.glb": glb(0.45, 0.8, [0, 0, 1, 1]),
 };
@@ -411,10 +442,41 @@ const recordLayerFailure = async (phase) => {
   return { reported, rendered };
 };
 
+const recordMeshFaces = async () => {
+  const front = (await snapshot()).pixels.mesh;
+  if (meshFaces === "mirrored") return { front };
+  scene.navigation.setCamera(viewAt(0, -2));
+  await repaint();
+  const image = await scene.host.readColorPixels();
+  const offset = (64 * image.width + 36) * 4;
+  return { front, back: Array.from(image.data.subarray(offset, offset + 4)) };
+};
+
+const recordPointCapacity = async () => {
+  const payload = Promise.withResolvers();
+  const extra = scene.add(
+    copcPointCloud({
+      source: {
+        ...source,
+        async loadTile() {
+          payload.resolve();
+          return source.loadTile();
+        },
+      },
+    }),
+  );
+  await extra.ready;
+  await payload.promise;
+  await until((report) => !!report && report.uploadJobs > 0);
+  return snapshot();
+};
+
 Object.assign(globalThis, {
   packedScene: {
     snapshot,
     recordFrustumEntry,
+    recordMeshFaces,
+    recordPointCapacity,
     failPrepare: () => recordLayerFailure("prepare"),
     failCommit: () => recordLayerFailure("commit"),
     budgetOtherFirst: () => runBudgetHistory(true),
