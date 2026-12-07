@@ -44,12 +44,16 @@ const { values: args } = parseArgs({
     "native-url": { type: "string" },
     "native-query": { type: "string", default: "" },
     capture: { type: "string", default: "1" },
+    "gpu-channel": { type: "string", default: "warm" },
     label: { type: "string", default: "" },
     width: { type: "string", default: "1280" },
     height: { type: "string", default: "720" },
     dpr: { type: "string", default: "1" },
   },
 });
+const gpuChannel = args["gpu-channel"];
+if (gpuChannel !== "warm" && gpuChannel !== "cold")
+  throw new Error("Use --gpu-channel warm or cold");
 const recordedPath = join(EVIDENCE, "tracks", args.scene + ".json");
 const track = ["startup", "point-history"].includes(args.mode)
   ? null
@@ -487,6 +491,23 @@ async function openViewer(gpu, viewer, layout, traceStartup = false) {
     `globalThis.__track = (() => { ${trackSource}; return { SCENES, makeTrack, interpolate, poseAt, geodeticToEcef, ecefToGeodetic, enuBasis, poseToEcef }; })();`,
   );
   const url = viewerUrl(viewer, layout);
+  let gpuWarmup;
+  if (traceStartup && gpuChannel === "warm") {
+    const blank = new URL("/__gpu_channel_ready__", url).href;
+    await page.route(blank, (route) =>
+      route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+    );
+    await page.goto(blank, { waitUntil: "domcontentloaded" });
+    gpuWarmup = await page.evaluate(async () => {
+      const start = performance.now();
+      const request = navigator.gpu.requestAdapter();
+      const synchronousMs = performance.now() - start;
+      if (!(await request))
+        throw new Error("GPU channel warmup found no WebGPU adapter");
+      return { synchronousMs, elapsedMs: performance.now() - start };
+    });
+    await page.unroute(blank);
+  }
   const stopTrace = traceStartup
     ? await startChromeTrace(context, page, true)
     : undefined;
@@ -522,7 +543,17 @@ async function openViewer(gpu, viewer, layout, traceStartup = false) {
       height: Math.round(r.height),
     };
   });
-  return { context, page, cdp, url, consoleLog, rect, loadStart, stopTrace };
+  return {
+    context,
+    page,
+    cdp,
+    url,
+    consoleLog,
+    rect,
+    loadStart,
+    stopTrace,
+    gpuWarmup,
+  };
 }
 
 async function waitIdle(
@@ -827,6 +858,8 @@ for (const viewer of viewers)
             "Point history cut failed: " + JSON.stringify(record.pointCutCheck),
           );
       } else if (args.mode === "startup") {
+        record.gpuChannel = gpuChannel;
+        record.gpuWarmup = v.gpuWarmup;
         record.initialSettleMs = await waitIdle(v.page, {
           minMs: 1500,
           idleMs: 1000,

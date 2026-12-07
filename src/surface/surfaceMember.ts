@@ -484,6 +484,7 @@ export const createSurfaceMember = (
         }
       }
       const updated = cut.update(camera, resources.frame);
+      if (cut.descriptionPending()) resources.invalidate();
       const engine = cut.engine;
       const wanted = new Map<string, TileDemand>();
       const needed = new Map<string, SelectedNode>();
@@ -608,7 +609,10 @@ export const createSurfaceMember = (
         overlays.reduce((sum, { current }) => sum + current.pending, 0);
       return {
         residentBytes: 0,
-        work: { operations, progressSerial: progress },
+        work: {
+          operations: operations + Number(cut.descriptionPending()),
+          progressSerial: progress,
+        },
         physicalTileOperations: operations,
         physicalHierarchyOperations: 0,
       };

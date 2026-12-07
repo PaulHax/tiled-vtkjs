@@ -383,12 +383,18 @@ const pointPresentation = (
   mode === "auto" ? { mode, userScale: value } : { mode, diameterCssPx: value };
 
 export const startSceneExplorer = (preset: ExplorerPreset): void => {
-  void openSceneExplorer(preset).catch((error: unknown) => {
-    const message = element<HTMLOutputElement>("#message");
-    message.hidden = false;
-    message.textContent =
-      error instanceof Error ? error.message : String(error);
-  });
+  const startup = new MessageChannel();
+  startup.port1.onmessage = () => {
+    startup.port1.close();
+    startup.port2.close();
+    void openSceneExplorer(preset).catch((error: unknown) => {
+      const message = element<HTMLOutputElement>("#message");
+      message.hidden = false;
+      message.textContent =
+        error instanceof Error ? error.message : String(error);
+    });
+  };
+  startup.port2.postMessage(null);
 };
 
 const openSceneExplorer = async (preset: ExplorerPreset) => {

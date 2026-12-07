@@ -71,6 +71,9 @@ export const createSurfaceCut = (options: {
   const children = new WeakMap<StreamNode, readonly StreamNode[]>();
   let camera: SceneCamera;
   let heightFrame = 0;
+  let descriptionDeadline = 0;
+  let expandedThisPass = false;
+  let deferred = false;
   let eye: ReturnType<typeof sceneToEcef>;
   const nodeFor = (
     tile: TileId,
@@ -128,6 +131,11 @@ export const createSurfaceCut = (options: {
     expand(node: StreamNode) {
       let next = children.get(node);
       if (!next) {
+        if (expandedThisPass && performance.now() >= descriptionDeadline) {
+          deferred = true;
+          return null;
+        }
+        expandedThisPass = true;
         const parent = node as SurfaceStreamNode;
         next = tileChildren(parent.description.tile).map((tile) =>
           nodeFor(tile, parent),
@@ -191,12 +199,17 @@ export const createSurfaceCut = (options: {
   });
   return {
     engine,
+    descriptionPending: () => deferred,
     update(view: SceneCamera, frame: number) {
       if (!camera || camera !== view) {
         camera = view;
         eye = sceneToEcef(options.frame, view.eye);
       }
       heightFrame += 1;
+      if (deferred) engine.invalidate();
+      deferred = false;
+      expandedThisPass = false;
+      descriptionDeadline = performance.now() + 4;
       return engine.update(view, frame);
     },
   };
