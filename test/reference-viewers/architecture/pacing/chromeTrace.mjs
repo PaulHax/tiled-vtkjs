@@ -13,10 +13,6 @@ export const startChromeTrace = async (context, page) => {
         "viz",
         "gpu",
         "benchmark",
-        "disabled-by-default-cc.debug",
-        "disabled-by-default-gpu.service",
-        "disabled-by-default-viz.debug",
-        "disabled-by-default-dawn",
       ],
     },
   });
