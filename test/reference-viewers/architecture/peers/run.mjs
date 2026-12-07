@@ -51,14 +51,13 @@ const { values: args } = parseArgs({
   },
 });
 const recordedPath = join(EVIDENCE, "tracks", args.scene + ".json");
-const track =
-  args.mode === "startup"
-    ? null
-    : args.scene === "city"
-      ? args.mode === "record"
-        ? null
-        : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
-      : makeTrack(args.scene);
+const track = ["startup", "point-history"].includes(args.mode)
+  ? null
+  : args.scene === "city"
+    ? args.mode === "record"
+      ? null
+      : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
+    : makeTrack(args.scene);
 const out = resolve(args.out);
 mkdirSync(out, { recursive: true });
 const capture = args.capture === "1";
@@ -127,12 +126,18 @@ const installNative = (options) => {
   const epoch = () => performance.timeOrigin + performance.now();
   const paints = [];
   const frames = [];
+  const paintPoseTimes = [];
+  let appliedPoseTime = null;
+  const frameWaiters = new Set();
   const inner = m.host.render;
   m.host.render = (tick) => {
     const t = epoch();
     const report = inner(tick);
     if (!report) return report;
     paints.push(t);
+    paintPoseTimes.push([t, epoch(), appliedPoseTime]);
+    for (const resolve of frameWaiters) resolve();
+    frameWaiters.clear();
     frames.push([
       t,
       epoch(),
@@ -173,7 +178,23 @@ const installNative = (options) => {
     paints,
     frames,
     telemetry,
+    paintPoseTimes,
     errors: [],
+    sceneCamera: () => b.navigation.camera(),
+    setSceneCamera(camera) {
+      b.navigation.setCamera(camera);
+    },
+    nextFrame() {
+      return new Promise((resolve) => frameWaiters.add(resolve));
+    },
+    pointCount() {
+      return P.datasets()
+        .filter(({ kind }) => kind === "points")
+        .reduce(
+          (total, member) => total + (member.stats().renderer.drawnPoints ?? 0),
+          0,
+        );
+    },
     setPose(p) {
       const c = T.poseToEcef(p, 0);
       const eye = toScene(c.eye),
@@ -188,6 +209,7 @@ const installNative = (options) => {
           devicePixelRatio: cur.devicePixelRatio,
         }),
       );
+      appliedPoseTime = epoch();
     },
     cameraEcef() {
       const cam = b.navigation.camera();
@@ -507,7 +529,8 @@ async function settleShot(page, cdp, maxMs = 30_000) {
 
 const layoutPath = join(EVIDENCE, `layout-${args.scene}.json`);
 async function layout() {
-  if (args.mode === "startup") return { x: 0, y: 0, width: W, height: H };
+  if (["startup", "point-history"].includes(args.mode))
+    return { x: 0, y: 0, width: W, height: H };
   if (existsSync(layoutPath))
     return JSON.parse(readFileSync(layoutPath, "utf8"));
   const v = await openViewer(Object.keys(nativeQuery)[0], {
@@ -530,7 +553,7 @@ for (const viewer of viewers)
     const dir = join(
       out,
       viewer +
-        (args.mode === "route"
+        (["route", "visual", "startup", "point-history"].includes(args.mode)
           ? `-r${args.repeat}-${args.net}${capture ? "" : "-nocap"}`
           : ""),
     );
@@ -625,6 +648,9 @@ for (const viewer of viewers)
             (t0) => ({
               raf: globalThis.__raf.filter((t) => t >= t0 - 2000),
               paints: window.bench.paints.filter((t) => t >= t0 - 2000),
+              paintPoseTimes: window.bench.paintPoseTimes?.filter(
+                ([t]) => t >= t0 - 2000,
+              ),
               frames: window.bench.frames?.filter((f) => f[0] >= t0 - 2000),
               telemetry: window.bench.telemetry?.filter(
                 (f) => f[0] >= t0 - 2000,
@@ -642,6 +668,67 @@ for (const viewer of viewers)
           return { file, ts: f.ts };
         });
         record.track = track;
+      } else if (args.mode === "point-history") {
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 1500,
+          idleMs: 1000,
+          maxMs: 90_000,
+        });
+        if (record.initialSettleMs === null)
+          throw new Error("The point scene did not settle");
+        const anchor = await v.page.evaluate(() => window.bench.sceneCamera());
+        const orbit = [];
+        const cx = v.rect.x + v.rect.width / 2;
+        const cy = v.rect.y + v.rect.height / 2;
+        await v.page.mouse.move(cx, cy);
+        await v.page.mouse.down({ button: "right" });
+        try {
+          for (let i = 0; i < 10; i++) {
+            const angle = ((i + 0.5) / 10) * Math.PI * 2;
+            await v.page.mouse.move(
+              cx + 140 * Math.sin(angle),
+              cy + 20 * Math.sin(angle * 0.5),
+            );
+            orbit.push(
+              await v.page.evaluate(async () => {
+                await window.bench.nextFrame();
+                return window.bench.sceneCamera();
+              }),
+            );
+          }
+        } finally {
+          await v.page.mouse.up({ button: "right" });
+        }
+        record.pointHistory = [];
+        for (const [history, order] of [
+          ["forward", [...orbit.keys()]],
+          ["reverse", [...orbit.keys()].reverse()],
+        ]) {
+          await v.page.evaluate(
+            (camera) => window.bench.setSceneCamera(camera),
+            anchor,
+          );
+          await waitIdle(v.page);
+          for (const index of order) {
+            await v.page.evaluate(
+              (camera) => window.bench.setSceneCamera(camera),
+              orbit[index],
+            );
+            const settledMs = await waitIdle(v.page);
+            if (settledMs === null)
+              throw new Error("Point pose did not settle");
+            const observed = await v.page.evaluate(() => ({
+              camera: window.bench.sceneCamera(),
+              count: window.bench.pointCount(),
+            }));
+            record.pointHistory.push({
+              history,
+              index,
+              settledMs,
+              ...observed,
+            });
+          }
+        }
       } else if (args.mode === "startup") {
         record.initialSettleMs = await waitIdle(v.page, {
           minMs: 1500,
