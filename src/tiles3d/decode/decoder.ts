@@ -1,3 +1,8 @@
+import {
+  retryTileRequest,
+  TileAttemptsExhausted,
+} from "../../core/retryPolicy";
+import { TileResponseError } from "../../core/tileResponse";
 import { parse } from "@loaders.gl/core";
 import { GLTFLoader } from "@loaders.gl/gltf";
 import { BasisLoader } from "@loaders.gl/textures";
@@ -308,18 +313,16 @@ const COMPONENT_BYTES: Readonly<Record<number, number>> = {
   5126: 4,
 };
 
-/**
- * Fetch bytes, refusing to treat an HTTP error body as content: a retired
- * revision's 410 reports as a failed fetch, not as a corrupt container.
- */
-const fetchOkBytes = async (url: string): Promise<ArrayBuffer> => {
-  const response = await fetch(url);
+const fetchDependencyResponse = async (
+  url: string,
+  signal: AbortSignal,
+): Promise<Response> => {
+  const response = await fetch(url, { signal });
   if (!response.ok) {
-    throw new Error(
-      `dependency fetch failed: ${response.status} ${response.statusText} (${url})`,
-    );
+    void response.body?.cancel().catch(() => {});
+    throw new TileResponseError(url, response.status);
   }
-  return response.arrayBuffer();
+  return response;
 };
 
 const requireIndex = <T>(
@@ -1753,58 +1756,57 @@ const fetchManagedDependency = async (
   url: string,
   options: DecodeTileOptions,
 ): Promise<ArrayBuffer> => {
-  if (!options.reserveMemory)
-    return (options.fetchDependency ?? fetchOkBytes)(url);
-  if (options.fetchDependency) {
-    const bytes = await options.fetchDependency(url);
-    await options.reserveMemory(bytes.byteLength * 2);
-    return bytes;
-  }
-  const response = await fetch(url);
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`HTTP ${response.status} fetching ${url}`);
-  }
-  const stated = Number(response.headers.get("content-length"));
-  let reserved = Number.isFinite(stated) && stated > 0 ? stated * 2 : 0;
-  try {
-    await options.reserveMemory(reserved);
-  } catch (error) {
-    await response.body?.cancel().catch(() => {});
-    throw error;
-  }
-  if (!response.body) {
-    const bytes = await response.arrayBuffer();
-    await options.reserveMemory(Math.max(0, bytes.byteLength * 2 - reserved));
-    return bytes;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      length += next.value.byteLength;
-      if (length * 2 > reserved) {
-        await options.reserveMemory(length * 2 - reserved);
-        reserved = length * 2;
+  let reserved = 0;
+  const reserve = async (bytes: number) => {
+    if (bytes <= reserved) return;
+    await options.reserveMemory?.(bytes - reserved);
+    reserved = bytes;
+  };
+  return retryTileRequest(url, async (signal) => {
+    if (options.fetchDependency) {
+      const bytes = await options.fetchDependency(url);
+      await reserve(bytes.byteLength * 2);
+      return bytes;
+    }
+    const response = await fetchDependencyResponse(url, signal);
+    if (!options.reserveMemory) return response.arrayBuffer();
+    const stated = Number(response.headers.get("content-length"));
+    try {
+      if (Number.isFinite(stated) && stated > 0) await reserve(stated * 2);
+    } catch (error) {
+      await response.body?.cancel().catch(() => {});
+      throw error;
+    }
+    if (!response.body) {
+      const bytes = await response.arrayBuffer();
+      await reserve(bytes.byteLength * 2);
+      return bytes;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    try {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        length += next.value.byteLength;
+        await reserve(length * 2);
+        chunks.push(next.value);
       }
-      chunks.push(next.value);
+      const output = new Uint8Array(length);
+      let offset = 0;
+      for (const chunk of chunks) {
+        output.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return output.buffer;
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
     }
-    const output = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of chunks) {
-      output.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return output.buffer;
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
+  });
 };
 
 const decodeRasterTexture = async (
@@ -2301,6 +2303,7 @@ export const decodeTileContent = async (
   } catch (error) {
     if (
       error instanceof TileDecodeError ||
+      error instanceof TileAttemptsExhausted ||
       error instanceof ResourcePolicyError
     )
       throw error;

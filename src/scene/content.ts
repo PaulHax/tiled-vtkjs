@@ -123,7 +123,7 @@ export const globe = ({
   geometry,
   ...options
 }: GlobeOptions) => ({
-  mount({ frame, host, id }: SceneContentContext) {
+  mount({ frame, host, id, onError }: SceneContentContext) {
     const segments = geometry?.segments ?? terrain?.segments ?? 32;
     const source =
       terrain && createTerrainSurfaceSource(frame, { ...terrain, segments });
@@ -142,6 +142,7 @@ export const globe = ({
     });
     const member = createSurfaceMember(host.memberContext(), {
       ...options,
+      onError: options.onError ?? onError,
       frame,
       geometry: { ...geometry, segments },
       source,

@@ -8,6 +8,11 @@ import { lookAt } from "__PACKAGE__/webgpu";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const errors = [];
+const query = new URLSearchParams(location.search);
+const hiddenFailure = query.has("hiddenFailure");
+const triangleBudget = query.has("triangleBudget");
+const terminalChild = query.get("terminalChild");
+let failWhileHidden = false;
 const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], {
   viewportCssPx: [128, 128],
   verticalFov: 2 * Math.atan(0.5),
@@ -17,7 +22,13 @@ const scene = await createStreamingScene({
   frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
   initialCamera: camera,
   background: [0, 0, 0],
-  memory: { cacheBytes: 32 * 1024 * 1024 },
+  memory: {
+    cacheBytes:
+      hiddenFailure || triangleBudget || terminalChild
+        ? 32 * 1024 * 1024
+        : 72 * 1024,
+  },
+  ...(triangleBudget ? { budgets: { triangles: 4 } } : {}),
   onError: (error) => errors.push(String(error)),
 });
 
@@ -176,6 +187,8 @@ const tile = (uri, geometricError, children = []) => ({
   content: { uri },
   children,
 });
+const rightChild = tile("right.glb", 0);
+if (terminalChild === "empty") delete rightChild.content;
 const requests = [];
 const requestedChildren = new Set();
 const childGate = Promise.withResolvers();
@@ -191,7 +204,7 @@ const meshConfig = {
     json: async () => ({
       asset: { version: "1.1" },
       geometricError: 8,
-      root: tile("root.glb", 8, [tile("left.glb", 0), tile("right.glb", 0)]),
+      root: tile("root.glb", 8, [tile("left.glb", 0), rightChild]),
     }),
   }),
   fetchContent: async (url, { signal }) => {
@@ -201,7 +214,10 @@ const meshConfig = {
       requestedChildren.add(file);
       await childGate.promise;
       signal.throwIfAborted();
+      if (failWhileHidden) throw new TypeError("Connection interrupted");
     }
+    if (file === "right.glb" && terminalChild === "failed")
+      return { ok: false, status: 404, statusText: "Not Found" };
     return {
       ok: true,
       status: 200,
@@ -227,8 +243,9 @@ const until = (predicate) =>
       resolve();
       return;
     }
-    const stop = scene.onFrame(() => {
-      if (!predicate() && !errors.length) return;
+    const stop = scene.onFrame((_camera, report) => {
+      if (!predicate(report) && (terminalChild === "failed" || !errors.length))
+        return;
       stop();
       resolve();
     });
@@ -255,12 +272,77 @@ const snapshot = async () => {
       mesh: mesh.pick(camera, 92, 64),
     },
     mesh: mesh.stats(),
+    requestedChildren: [...requestedChildren].sort(),
     errors: [...errors],
   };
 };
+const runBudgetHistory = async (otherFirst) => {
+  const requested = Promise.withResolvers();
+  const admitted = Promise.withResolvers();
+  const otherGeometry = glb(-0.6, -0.3, [1, 0.5, 0, 1]);
+  scene.add(
+    tileset3d({
+      ...meshConfig,
+      url: location.origin + "/other",
+      fetchTileset: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          asset: { version: "1.1" },
+          geometricError: 0,
+          root: {
+            ...tile("other.glb", 0),
+            boundingVolume: {
+              box: [-0.45, 0, 0, 0.2, 0, 0, 0, 0.6, 0, 0, 0, 0.1],
+            },
+          },
+        }),
+      }),
+      fetchContent: async () => {
+        requested.resolve();
+        await admitted.promise;
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => otherGeometry.slice(0),
+        };
+      },
+    }),
+  );
+  await requested.promise;
+
+  const waitForCut = (held) =>
+    until((report) => {
+      const { selectedTiles, renderer } = mesh.stats();
+      return (
+        !!report &&
+        !report.uploadsPending &&
+        report.uploadJobs === 0 &&
+        scene.stats().requests.pending <= held &&
+        selectedTiles > 0 &&
+        selectedTiles === renderer.drawnTiles
+      );
+    });
+
+  if (otherFirst) {
+    admitted.resolve();
+    await waitForCut(0);
+  }
+  mesh.setScreenSpaceErrorPx(1);
+  childGate.resolve();
+  await waitForCut(otherFirst ? 0 : 1);
+  const during = await snapshot();
+  admitted.resolve();
+  await waitForCut(0);
+  const after = await snapshot();
+  return { during, after };
+};
+
 Object.assign(globalThis, {
   packedScene: {
     snapshot,
+    budgetOtherFirst: () => runBudgetHistory(true),
+    budgetOtherLast: () => runBudgetHistory(false),
     status: () => ({
       mesh: mesh.stats(),
       point: point.stats(),
@@ -280,16 +362,43 @@ Object.assign(globalThis, {
     },
     async requestRefinement() {
       mesh.setScreenSpaceErrorPx(1);
-      await until(() => requestedChildren.size === 2);
+      await repaint();
+      await until(
+        () =>
+          requestedChildren.size === (terminalChild === "empty" ? 1 : 2) ||
+          scene.stats().requests.pending === 0,
+      );
+      return snapshot();
+    },
+    async hideAndResume() {
+      tiles.setVisible(false);
+      await repaint();
+      failWhileHidden = true;
+      childGate.resolve();
+      await until(() => scene.stats().requests.pending === 0);
+      failWhileHidden = false;
+      tiles.setVisible(true);
+      await repaint();
       return snapshot();
     },
     async refined() {
       childGate.resolve();
-      await until(
-        () =>
-          mesh.stats().renderer.drawnTileIds.length === 2 &&
-          !mesh.stats().renderer.drawnTileIds.includes("root"),
-      );
+      await until((report) => {
+        const { renderer, selectedTiles } = mesh.stats();
+        if (
+          renderer.drawnTileIds.length === (terminalChild ? 1 : 2) &&
+          !renderer.drawnTileIds.includes("root")
+        )
+          return true;
+        return (
+          !!report &&
+          selectedTiles === 1 &&
+          renderer.drawnTileIds.length === 1 &&
+          !report.uploadsPending &&
+          report.uploadJobs === 0 &&
+          scene.stats().requests.pending === 0
+        );
+      });
       return snapshot();
     },
     async releasePoint() {

@@ -29,6 +29,7 @@ export type CopcWorkerRequest =
 export type CopcWorkerError = {
   readonly name: string;
   readonly message: string;
+  readonly exhausted?: { readonly attempts: number; readonly detail: string };
 };
 
 export type CopcWorkerResponse =

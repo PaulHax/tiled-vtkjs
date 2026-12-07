@@ -160,7 +160,7 @@ describe("createSelectionEngine", () => {
     }
   });
 
-  it("keeps the drawable parent when one replacement child fails permanently", () => {
+  it("publishes the healthy replacement siblings after a permanent failure", () => {
     const root = quadtree(2);
     const engine = engineWith(
       root,
@@ -168,7 +168,7 @@ describe("createSelectionEngine", () => {
       { progressive: true },
     );
     engine.update(views[1]!, 0);
-    expect(keys(engine.displayed)).toEqual(["root"]);
+    expect(keys(engine.displayed)).toEqual(["root/1", "root/2", "root/3"]);
     expect(keys(engine.wanted)).toEqual([]);
   });
 

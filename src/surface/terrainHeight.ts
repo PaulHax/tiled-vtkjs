@@ -17,7 +17,7 @@ import {
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
-import { TileResponseError } from "../core/tileResponse";
+import { readTileTransport, TileResponseError } from "../core/tileResponse";
 import type { SurfaceNode } from "./surfaceCut";
 import {
   latitudeToMercatorY,
@@ -318,13 +318,15 @@ export const createTerrainSurfaceSource = (
         lane: "network",
         url,
         async run(signal) {
-          const response = await fetch(url, { signal });
+          const response = await readTileTransport(url, () =>
+            fetch(url, { signal }),
+          );
           if (!response.ok)
             throw new TileResponseError(
               "Elevation " + tileKey(tile),
               response.status,
             );
-          const body = await response.blob();
+          const body = await readTileTransport(url, () => response.blob());
           return {
             next: {
               lane: "decode",
