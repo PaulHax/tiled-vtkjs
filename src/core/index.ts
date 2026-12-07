@@ -75,3 +75,10 @@ export {
 } from "./requestAdmission";
 
 export { createMotionSignal, type MotionState } from "./motionSignal";
+
+export {
+  deviceBudgets,
+  type DeviceBudgets,
+  type DeviceEnvironment,
+  type DeviceProfileInput,
+} from "./deviceBudgets";

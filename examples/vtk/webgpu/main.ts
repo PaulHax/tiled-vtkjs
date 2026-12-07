@@ -188,6 +188,11 @@ const memory = createMemoryPool(
     : {},
 );
 const host = createSceneHost({
+  deviceProfile: {
+    cacheBytes: 1.5e9,
+    budgets: { points: 8e6, splats: 3e6, triangles: 8e6 },
+    maxPixelRatio: 2,
+  },
   container,
   memory,
   translucency: showSourceOver || showSplats ? "source-over" : undefined,
