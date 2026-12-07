@@ -195,13 +195,21 @@ const installNative = (options) => {
     setSceneCamera(camera) {
       b.navigation.setCamera(camera);
     },
-    pointCount() {
-      return P.datasets()
+    points() {
+      const members = P.datasets()
         .filter(({ kind }) => kind === "points")
-        .reduce(
-          (total, member) => total + (member.stats().renderer.drawnPoints ?? 0),
+        .map((member) => member.stats());
+      return {
+        count: members.reduce(
+          (total, member) => total + (member.renderer.drawnPoints ?? 0),
           0,
-        );
+        ),
+        members: members.map(({ pointBudget, loadPending, renderer }) => ({
+          pointBudget,
+          loadPending,
+          nodeIds: renderer.drawnTileIds,
+        })),
+      };
     },
     setPose(p, poseTime = null) {
       const c = T.poseToEcef(p, 0);
@@ -752,10 +760,20 @@ for (const viewer of viewers)
             const settledMs = await waitIdle(v.page);
             if (settledMs === null)
               throw new Error("Point pose did not settle");
-            const observed = await v.page.evaluate(() => ({
-              camera: window.bench.sceneCamera(),
-              count: window.bench.pointCount(),
-            }));
+            const observed = await v.page.evaluate(async () => {
+              const baseline = window.bench.points();
+              const stationary = [];
+              for (let i = 0; i < 4; i++) {
+                globalThis.__probe.map.scheduleRender();
+                await new Promise((resolve) => requestAnimationFrame(resolve));
+                stationary.push(window.bench.points().count);
+              }
+              return {
+                camera: window.bench.sceneCamera(),
+                stationary,
+                ...baseline,
+              };
+            });
             record.pointHistory.push({
               history,
               index,
