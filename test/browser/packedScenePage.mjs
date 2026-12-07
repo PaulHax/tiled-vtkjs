@@ -7,7 +7,6 @@ import vtkForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
 import vtkSourceOver from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
 import {
   createMemoryPool,
-  createSubmissionScheduler,
   createStreamedSceneCoordinator,
 } from "__PACKAGE__/core";
 import { createPointCloudMember } from "__PACKAGE__/points/vtk";
@@ -121,7 +120,6 @@ const source = {
 };
 const point = createPointCloudMember(pointContext, {
   source,
-  adaptive: false,
   pointBudget: 1,
   selectionDelayMs: 0,
   presentation: { mode: "fixed", diameterCssPx: 9 },
@@ -436,7 +434,8 @@ window.packedScene = {
     const surface = await openView(document.querySelector("#view"), true);
     const { renderer, camera, window: renderWindow, gpuView } = surface;
     let preparationFrame = null;
-    const submissions = createSubmissionScheduler({
+    const coordinator = createStreamedSceneCoordinator({
+      memory: createMemoryPool(),
       scheduleRender() {
         if (preparationFrame !== null) return;
         preparationFrame = requestAnimationFrame(() => {
@@ -444,10 +443,9 @@ window.packedScene = {
           submissions.prepareFrame();
         });
       },
-      maxBytesPerFrame: 1_000_000,
-      maxTimeMsPerFrame: 100,
-      now: () => 0,
+      maxUploadBytesPerFrame: 1_000_000,
     });
+    const { submissions } = coordinator;
     const factory = createGaussianContentAdapterFactory({
       getWebGpuDevice: () => gpuView.getDevice(),
       maximumVisibleSplats: 16,
@@ -554,7 +552,7 @@ window.packedScene = {
     };
     far.dispose();
     near.dispose();
-    submissions.dispose();
+    coordinator.dispose();
     if (preparationFrame !== null) cancelAnimationFrame(preparationFrame);
     renderWindow.render();
     const disposed = {

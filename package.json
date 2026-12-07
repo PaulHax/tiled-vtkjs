@@ -13,7 +13,7 @@
     "tiling",
     "vtk",
     "vtk.js",
-    "webgl"
+    "webgpu"
   ],
   "homepage": "https://github.com/PaulHax/tiled-vtkjs#readme",
   "bugs": {
@@ -47,6 +47,22 @@
     "./webgpu": {
       "types": "./dist/webgpu/index.d.ts",
       "import": "./dist/webgpu.js"
+    },
+    "./scene": {
+      "types": "./dist/scene/index.d.ts",
+      "import": "./dist/scene.js"
+    },
+    "./surface": {
+      "types": "./dist/surface/index.d.ts",
+      "import": "./dist/surface.js"
+    },
+    "./surface/webgpu": {
+      "types": "./dist/surface/webgpu/index.d.ts",
+      "import": "./dist/surface-webgpu.js"
+    },
+    "./assets": {
+      "types": "./dist/assets/index.d.ts",
+      "import": "./dist/assets.js"
     },
     "./points": {
       "types": "./dist/points/index.d.ts",

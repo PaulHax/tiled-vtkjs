@@ -11,6 +11,7 @@ const report = (uploadsPending = false): FrameReport => ({
   cpuPrepareMs: 0,
   cpuSubmitMs: 0,
   surfaceLayerMs: 0,
+  uploadMs: 0,
   queueWaitMs: 0,
 });
 

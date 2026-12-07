@@ -15,7 +15,7 @@ import {
   tessellatePatch,
   type HeightSampler,
   type SurfacePatch,
-} from "../../../src/core/surfacePatch";
+} from "../../../src/surface/surfacePatch";
 import {
   mercatorYToLatitude,
   tileContaining,

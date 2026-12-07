@@ -1,4 +1,4 @@
-import { describeFlatPatch } from "../../../../src/core/surfacePatch.ts";
+import { describeFlatPatch } from "../../../../src/surface/surfacePatch.ts";
 import {
   boxIntersectsPlanes,
   distanceToBox,

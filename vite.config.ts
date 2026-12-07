@@ -5,12 +5,17 @@ const stub = (name: string): string =>
   fileURLToPath(new URL(`./test/stubs/${name}.ts`, import.meta.url));
 
 export default defineConfig({
+  base: "./",
   build: {
     lib: {
       entry: {
         index: "src/index.ts",
         core: "src/core/index.ts",
         webgpu: "src/webgpu/index.ts",
+        scene: "src/scene/index.ts",
+        surface: "src/surface/index.ts",
+        "surface-webgpu": "src/surface/webgpu/index.ts",
+        assets: "src/assets/index.ts",
         points: "src/points/index.ts",
         "points-vtk": "src/points/vtk.ts",
         copcWorker: "src/points/copcWorker.ts",

@@ -1,26 +1,14 @@
+import { createStreamingScene, globe, terrainRgb } from "tiled-vtkjs/scene";
+import { decodeGeoidGrid, type RasterSource } from "tiled-vtkjs/surface";
 import {
-  createFrameLoop,
   createSceneFrame,
-  createSceneHost,
-  createSurfaceLayer,
-  createSurfaceMember,
   geodeticFromDegrees,
   lookAt,
-  type FrameReport,
-  type RasterSource,
-  type SceneCamera,
   type Vec3,
-} from "../../../src/webgpu";
-import { decodeGeoidGrid } from "../../../src/core/geoidGrid";
-import { createTerrainSurfaceSource } from "../../../src/core/terrainHeight";
-import {
-  defaultMemoryBudgetBytes,
-  type MemoryPool,
-} from "../../../src/core/memoryPool";
-import { tileKey, type GeodeticRectangle } from "../../../src/core/webMercator";
+} from "tiled-vtkjs/webgpu";
+import type { MemoryPool } from "../../../src/core/memoryPool";
+import type { GeodeticRectangle } from "../../../src/core/webMercator";
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
-import { rasterTileBytes } from "../../../src/webgpu/rasterMipmaps";
-import { installGlobeNavigation } from "../webgpu/navigation";
 import { sampleLuxembourgTerrain } from "./luxembourgTerrain";
 import { AMSTERDAM } from "./places";
 import { AUTZEN, LUXEMBOURG_CITY } from "./pointPlaces";
@@ -38,6 +26,10 @@ const globalImagery: RasterSourceDefinition = {
     "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/{z}/{y}/{x}.jpg",
   tileSize: 256,
   maxZoom: 14,
+  attribution: {
+    text: "EOxCloudless by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2016)",
+    url: "https://maps.eox.at/",
+  },
 };
 
 const regionalRaster = (
@@ -162,168 +154,67 @@ export const createExplorerBasemap = async (
     geodeticFromDegrees(longitude, latitude, height),
   );
   const ecefToScene = createEcefToEnuTransform(longitude, latitude, height);
-  const rendererBudget = Math.min(
-    memory.stats().totalBytes,
-    defaultMemoryBudgetBytes(),
-  );
-  // Leave most of the scene pool for geometry and streamed datasets.
-  const rasterSource = (
-    source: RasterSourceDefinition,
-    byteBudget: number,
-  ): RasterSource => ({
+  const regionalSource = ({
+    source,
+    provider,
+    credit,
+  }: (typeof presets)[MapRegion]): RasterSource => ({
     ...source,
-    maximumTiles: Math.max(
-      1,
-      Math.floor(byteBudget / rasterTileBytes(source.tileSize)),
-    ),
+    maximumTiles: 256,
+    attribution: { text: provider, url: credit },
   });
-  const regionalSource = (source: RasterSourceDefinition) =>
-    rasterSource(source, rendererBudget / 12);
-  const rasterLayers = [
-    rasterSource(globalImagery, rendererBudget / 64),
-    regionalSource(preset.source),
-  ];
-  const presentation = new Set<
-    (timestamp: number, intervalMs: number | null) => void
-  >();
-  const frames = new Set<(camera: SceneCamera, report: FrameReport) => void>();
-  let paintCount = 0;
-  let interacting = false;
-  let lastFrame = 0;
-  let rendererName = "WebGPU";
-  const scheduleRender = () => loop.invalidate();
-  const host = createSceneHost({
-    container,
-    memory,
-    scheduleRender,
-    maxUploadBytesPerInteractionFrame: 256 * 1024,
-    onFrameCadence: (timestamp, intervalMs) => {
-      for (const listener of presentation) listener(timestamp, intervalMs);
-    },
-    translucency: "source-over",
-  });
-  let frameCamera: SceneCamera;
-  const loop = createFrameLoop({
-    host,
-    keepAlive: () => interacting || navigation.animating(),
-    beforeRender(now) {
-      navigation.advance(now);
-      frameCamera = navigation.camera();
-      host.setCamera(frameCamera);
-    },
-    afterRender(report) {
-      paintCount = report.frame;
-      for (const listener of frames) listener(frameCamera, report);
-      lastFrame = report.cpuPrepareMs + report.cpuSubmitMs;
-      rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
-        .filter(Boolean)
-        .join(" · ");
-      if (basemapEnabled && toggle.checked && georeferenced) {
-        const { rasterLayers: layers } = member.drawSet();
-        status.setAttribute(
-          "aria-busy",
-          String(
-            member.workInputs().work.operations > 0 || report.uploadsPending,
-          ),
-        );
-        const label = layers?.some((images) => images.length)
-          ? ""
-          : "Loading basemap";
-        if (status.value !== label) status.value = label;
-      }
-    },
-    onError,
-  });
-  const capacity = 384;
-  const segments = 32;
-  const terrainSource = createTerrainSurfaceSource(frame, {
-    template:
-      "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
-    encoding: "terrarium",
-    tileSize: 256,
-    maxZoom: 12,
-    segments,
-    minimumHeight: -11_000 + geoid.minimumOffset,
-    maximumHeight: 8_850 + geoid.maximumOffset,
-    finestError: 3,
-    reference: { kind: "orthometric", geoidOffset: geoid.offsetAt },
-    sampleOverlay: sampleLuxembourgTerrain,
-  });
-  const layer = createSurfaceLayer({
-    renderer: host.renderer,
-    resources: host.resources,
-    device: host.device,
-    capacity,
-    segments,
-    referenceHeight: terrainSource.referenceHeight,
-    capMode: "stretch",
-    rasterLayers: rasterLayers.map(({ tileSize, maximumTiles }) => ({
-      tileSize,
-      capacity: maximumTiles,
-      // A 256 px RGBA page with mipmaps reserves about 10.7 MiB.
-      slotsPerPage: 32,
-    })),
-  });
-  const member = createSurfaceMember(host.memberContext(), {
-    frame,
-    maximumPatches: capacity,
-    geometry: { segments },
-    maximumDataZoom: 12,
-    source: terrainSource,
-    rasterLayers,
-    maximumErrorCssPx: 1,
-  });
-  const registration = host.addMember(
-    member,
-    layer,
-    ({ drawn, rasterLayers }) => {
-      layer.setEntries(
-        drawn.map((patch) => ({
-          id: tileKey(patch.tile),
-          patch,
-          colorA: [0.14, 0.22, 0.27, 1],
-          colorB: [0.14, 0.22, 0.27, 1],
-          split: 1,
-          checks: 0,
-        })),
-        rasterLayers,
-      );
-    },
-    { id: "basemap", active: basemapEnabled && georeferenced },
-  );
   const viewport = () =>
     [
       Math.max(1, container.clientWidth),
       Math.max(1, container.clientHeight),
     ] as const;
   const verticalFov = Math.PI / 4;
-  const navigation = installGlobeNavigation({
+  const initialCamera = lookAt(
+    [0, -preset.distance * 0.25, preset.distance],
+    [0, 0, 0],
+    [0, 1, 0],
+    {
+      viewportCssPx: viewport(),
+      verticalFov,
+      devicePixelRatio: window.devicePixelRatio,
+    },
+  );
+  const scene = await createStreamingScene({
     container,
     frame,
-    layer,
-    schedulePaint: scheduleRender,
-    beginInteraction() {
-      interacting = true;
-      host.beginInteraction();
-      scheduleRender();
-    },
-    endInteraction() {
-      interacting = false;
-      host.endInteraction();
-      scheduleRender();
-    },
-    terrainClearance: basemapEnabled,
-    camera: lookAt(
-      [0, -preset.distance * 0.25, preset.distance],
-      [0, 0, 0],
-      [0, 1, 0],
-      {
-        viewportCssPx: viewport(),
-        verticalFov,
-        devicePixelRatio: window.devicePixelRatio,
-      },
-    ),
+    memoryPool: memory,
+    initialCamera,
+    onError,
   });
+  const { host, navigation, invalidate: scheduleRender } = scene;
+  const registration = scene.add(
+    globe({
+      terrain: terrainRgb({
+        url: "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+        encoding: "terrarium",
+        maxZoom: 12,
+        minimumHeight: -11_000 + geoid.minimumOffset,
+        maximumHeight: 8_850 + geoid.maximumOffset,
+        finestError: 3,
+        reference: { kind: "orthometric", geoidOffset: geoid.offsetAt },
+        sampleOverlay: sampleLuxembourgTerrain,
+        attribution: {
+          text: "Terrain Tiles",
+          url: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
+        },
+      }),
+      imagery: [
+        { ...globalImagery, maximumTiles: 128 },
+        regionalSource(preset),
+      ],
+    }),
+    "basemap",
+  );
+  registration.setVisible(basemapEnabled && georeferenced);
+  const { member, layer, setImagery } = await registration.ready;
+  let paintCount = 0;
+  let lastFrame = 0;
+  let rendererName = "WebGPU";
   const toggle = document.querySelector<HTMLInputElement>("#show-basemap")!;
   const status = document.querySelector<HTMLOutputElement>("#basemap-status")!;
   const controls = document.querySelector<HTMLElement>("#basemap-controls")!;
@@ -331,19 +222,33 @@ export const createExplorerBasemap = async (
   const credit = document.createElement("aside");
   credit.className = "basemap-credit";
   credit.setAttribute("aria-label", "Imagery attribution");
-  credit.innerHTML = `<a href="https://cloudless.eox.at">EOxCloudless</a> by <a href="https://maps.eox.at/">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2016) · <a data-role="regional-credit"></a> · <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md">Terrain Tiles</a>`;
-  const regionalCredit = credit.querySelector<HTMLAnchorElement>(
-    "[data-role=regional-credit]",
-  )!;
-  const updateCredit = () => {
-    const { credit: href, provider } = presets[region];
-    regionalCredit.href = href;
-    regionalCredit.textContent = provider;
-  };
-  updateCredit();
   container.append(credit);
+  scene.onAttributionsChanged((values) => {
+    const nodes = values.flatMap(({ text, url }, i) => {
+      const item = document.createElement(url ? "a" : "span");
+      item.textContent = text;
+      if (item instanceof HTMLAnchorElement && url) item.href = url;
+      return i ? [document.createTextNode(" · "), item] : [item];
+    });
+    credit.replaceChildren(...nodes);
+  });
+  scene.onFrame((_camera, report) => {
+    paintCount = report.frame;
+    lastFrame = report.cpuPrepareMs + report.cpuSubmitMs;
+    rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
+      .filter(Boolean)
+      .join(" · ");
+    if (!basemapEnabled || !toggle.checked || !georeferenced) return;
+    status.setAttribute(
+      "aria-busy",
+      String(member.workInputs().work.operations > 0 || report.uploadsPending),
+    );
+    status.value = member.drawSet().rasterLayers.some((images) => images.length)
+      ? ""
+      : "Loading basemap";
+  });
   const syncBasemap = () => {
-    registration.setActive(basemapEnabled && toggle.checked && georeferenced);
+    registration.setVisible(basemapEnabled && toggle.checked && georeferenced);
     toggle.disabled = !georeferenced;
     credit.hidden = !basemapEnabled || !toggle.checked || !georeferenced;
     status.value = !georeferenced
@@ -355,11 +260,6 @@ export const createExplorerBasemap = async (
     scheduleRender();
   };
   toggle.addEventListener("change", syncBasemap);
-  const resize = new ResizeObserver(() => {
-    navigation.resizePerspective(viewport(), window.devicePixelRatio);
-    scheduleRender();
-  });
-  resize.observe(container);
   syncBasemap();
 
   const setRegion = (next: MapRegion | null) => {
@@ -367,11 +267,7 @@ export const createExplorerBasemap = async (
     georeferenced = next !== null;
     if (next && next !== region) {
       region = next;
-      member.setRasterSource(1, regionalSource(presets[region].source));
-      // Regional presets can jump to a disjoint footprint. Start the draw
-      // cut there while the member keeps its decoded global imagery.
-      layer.releaseGraphicsResources();
-      updateCredit();
+      setImagery(1, regionalSource(presets[region]));
     }
     if (needsSync) {
       onCoordinateMode(georeferenced);
@@ -422,19 +318,12 @@ export const createExplorerBasemap = async (
         }),
       );
     },
-    onFrame(listener: (camera: SceneCamera, report: FrameReport) => void) {
-      frames.add(listener);
-      return () => {
-        frames.delete(listener);
-      };
-    },
+    onFrame: scene.onFrame,
     paintCount: () => paintCount,
-    frameLoopStats: loop.stats,
+    frameLoopStats: () => scene.stats().loop,
     scheduleRender,
-    onPresentation: (
-      listener: (timestamp: number, intervalMs: number | null) => void,
-    ) => presentation.add(listener),
-    renderPending: () => loop.stats().running,
+    onPresentation: scene.onPresentation,
+    renderPending: () => scene.stats().loop?.running ?? false,
     lastFrameMs: () => lastFrame,
     diagnostics: () => ({
       residentBytes: layer.residentBytes(),
@@ -445,10 +334,9 @@ export const createExplorerBasemap = async (
     frameVisible,
     setRegion,
     dispose() {
-      loop.dispose();
-      resize.disconnect();
-      navigation.setEnabled(false);
-      host.dispose();
+      toggle.removeEventListener("change", syncBasemap);
+      credit.remove();
+      scene.dispose();
     },
   };
 };

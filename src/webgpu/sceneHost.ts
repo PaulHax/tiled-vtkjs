@@ -32,12 +32,13 @@ import type { RenderTick } from "./frameLoop";
 
 export type SceneHostOptions = {
   readonly container: HTMLElement;
+  readonly canvas?: HTMLCanvasElement;
+  readonly renderer?: ReturnType<typeof vtkRenderer.newInstance>;
+  readonly renderWindow?: ReturnType<typeof vtkRenderWindow.newInstance>;
   readonly background?: readonly [number, number, number];
   /** Use traversal order across translucent actors and depth-test against opaque geometry. */
   readonly translucency?: "source-over";
   readonly maxUploadBytesPerFrame?: number;
-  /** Per-view upload slice during explicit interaction or sustained camera motion. */
-  readonly maxUploadBytesPerInteractionFrame?: number;
   readonly memory?: MemoryPool;
   /** Supply a fixed profile for an explicitly configured view. */
   readonly deviceProfile?: DeviceBudgets;
@@ -58,6 +59,7 @@ export type FrameReport = {
   readonly cpuPrepareMs: number;
   readonly cpuSubmitMs: number;
   readonly surfaceLayerMs: number;
+  readonly uploadMs: number;
   /** Time from submit to the most recently observed GPU completion. */
   readonly queueWaitMs: number | null;
 };
@@ -124,11 +126,16 @@ const emptyGpuTelemetry = () => ({
 });
 
 export const createSceneHost = (options: SceneHostOptions): SceneHost => {
-  const renderWindow = vtkRenderWindow.newInstance();
-  const renderer = vtkRenderer.newInstance({
-    background: [...(options.background ?? [0, 0, 0])],
-  });
-  renderWindow.addRenderer(renderer);
+  const renderWindow = options.renderWindow ?? vtkRenderWindow.newInstance();
+  const renderer =
+    options.renderer ??
+    vtkRenderer.newInstance({
+      background: [...(options.background ?? [0, 0, 0])],
+    });
+  const addedRenderer = !renderWindow.getRenderers().includes(renderer);
+  if (addedRenderer) renderWindow.addRenderer(renderer);
+  const canvasParent = options.canvas?.parentNode;
+  const canvasNeighbor = options.canvas?.nextSibling;
   const configuration = vtkWebGPUConfiguration.newInstance();
   let view: Api;
   let deviceLoss: { unsubscribe(): void };
@@ -146,6 +153,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let camera: SceneCamera | undefined;
   let frame = 0;
   let deviceSeen: GPUDevice | null = null;
+  let surfaceLayerMs = 0;
   let resetRequested = false;
 
   const memory =
@@ -161,8 +169,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     memory,
     scheduleRender,
     maxUploadBytesPerFrame: options.maxUploadBytesPerFrame,
-    maxUploadBytesPerInteractionFrame:
-      options.maxUploadBytesPerInteractionFrame,
   });
   const { submissions } = coordinator;
   const onFrameCadence = options.onFrameCadence;
@@ -316,7 +322,10 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const attachView = () => {
     appliedWidth = 0;
     appliedHeight = 0;
-    view = renderWindow.newAPISpecificView("WebGPU") as unknown as Api;
+    view = renderWindow.newAPISpecificView(
+      "WebGPU",
+      options.canvas ? { canvas: options.canvas } : undefined,
+    ) as unknown as Api;
     view.setWebGPUConfiguration(configuration);
     if (options.translucency === "source-over") {
       const translucentPass = vtkWebGPUSourceOverTranslucentPass.newInstance();
@@ -436,10 +445,18 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     ) {
       if (members.has(layer))
         throw new Error("render layer already has a member");
-      const registration = coordinator.registerWork(
-        member,
-        registrationOptions,
-      );
+      const work =
+        layer.pass === "ground"
+          ? {
+              ...member,
+              prepareFrame() {
+                const start = performance.now();
+                member.prepareFrame();
+                surfaceLayerMs += performance.now() - start;
+              },
+            }
+          : member;
+      const registration = coordinator.registerWork(work, registrationOptions);
       let previous: DrawSet | undefined;
       let published = false;
       members.set(layer, {
@@ -523,7 +540,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         deviceSeen = current;
       }
       frame += 1;
-      resources.beginFrame(frame);
+      resources.beginFrame(frame, timestamp);
       const dpr = pixelRatio();
       const context = {
         camera:
@@ -538,7 +555,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       for (const member of members.values()) member.setCamera(context.camera);
       for (const member of actorMembers.keys())
         member.setSceneCamera(context.camera);
-      let surfaceLayerMs = 0;
+      surfaceLayerMs = 0;
       coordinator.prepareFrame(frame, undefined, () => {
         for (const layer of layers) {
           const start = performance.now();
@@ -548,7 +565,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
             surfaceLayerMs += performance.now() - start;
         }
       });
-      resources.submit(coordinator.motion().moving);
+      const upload = resources.submit(coordinator.motion().moving);
       for (const layer of layers) {
         const start = performance.now();
         layer.commit(context);
@@ -570,6 +587,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         cpuPrepareMs: ready - start,
         cpuSubmitMs: sent - ready,
         surfaceLayerMs,
+        uploadMs: upload.elapsedMs,
         queueWaitMs: telemetry.lastCompletionMs,
         uploadsPending:
           submissions.hasPending() || resources.uploads.pending > 0,
@@ -615,7 +633,14 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       actorMembers.clear();
       coordinator.dispose();
       resources.dispose();
-      renderWindow.delete();
+      if (addedRenderer) renderWindow.removeRenderer(renderer);
+      if (!options.renderWindow) renderWindow.delete();
+      if (!options.renderer) renderer.delete();
+      if (options.canvas && canvasParent)
+        canvasParent.insertBefore(
+          options.canvas,
+          canvasNeighbor?.parentNode === canvasParent ? canvasNeighbor : null,
+        );
       configuration.finalize();
       configuration.delete();
     },

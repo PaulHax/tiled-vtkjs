@@ -1,11 +1,12 @@
-import { boxOccludee } from "./horizon";
+import type { Attribution } from "../core/attribution";
+import { boxOccludee } from "../core/horizon";
 import { readRgbaTile } from "./imagePixels";
-import { createLruCache } from "./lru";
-import { finiteAtLeast, integerAtLeast } from "./numeric";
-import type { OrientedBox } from "./orientedBox";
-import type { LoadStage } from "./stream/loadStages";
+import { createLruCache } from "../core/lru";
+import { finiteAtLeast, integerAtLeast } from "../core/numeric";
+import type { OrientedBox } from "../core/orientedBox";
+import type { LoadStage } from "../core/stream/loadStages";
 import { rasterTileUrl, type RasterSource } from "./rasterImagery";
-import type { SceneFrame } from "./sceneFrame";
+import type { SceneFrame } from "../core/sceneFrame";
 import type { SurfaceGeometrySource } from "./surfaceMember";
 import {
   DEFAULT_SEGMENTS,
@@ -16,14 +17,14 @@ import {
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
-import { TileResponseError } from "./tileResponse";
+import { TileResponseError } from "../core/tileResponse";
 import type { SurfaceNode } from "./surfaceCut";
 import {
   latitudeToMercatorY,
   tileKey,
   tileRectangle,
   type TileId,
-} from "./webMercator";
+} from "../core/webMercator";
 
 export type ElevationTile = {
   readonly tile: TileId;
@@ -36,6 +37,7 @@ export type TerrainSource = Pick<
   RasterSource,
   "template" | "tileSize" | "maxZoom" | "scheme" | "matrixPrefix"
 > & {
+  readonly attribution?: Attribution;
   readonly encoding: "terrarium" | "terrain-rgb";
   readonly noDataAlpha?: number;
   /** Regional ellipsoidal elevation in meters with blend weight in [0, 1]. */
@@ -254,31 +256,60 @@ export const createTerrainSurfaceSource = (
         : patchHeight;
     },
     maxZoom,
-    describe(tile) {
+    describe(tile, envelope) {
       const key = tileKey(tile);
-      const saved = metadata.get(key);
+      const saved = envelope ? undefined : metadata.get(key);
       if (saved) return saved;
       const patch = describeFlatPatch(frame, tile, segments, dataError(tile));
       // Elevation displaces a point along its geodetic normal. Near a tile's
       // center almost all that displacement lies on the box's vertical axis.
       const rect = tileRectangle(tile);
       const angle = (rect.east - rect.west) / 2 + rect.north - rect.south;
-      const tangent = boundsPadding * Math.sin(Math.min(Math.PI / 2, angle));
       const cap = tile.y === 0 || tile.y === 2 ** tile.z - 1;
-      const bounds = pad(
-        patch.bounds,
-        cap ? boundsPadding : tangent,
-        boundsPadding,
-      );
+      if (
+        envelope &&
+        (envelope[0] > boundsPadding || envelope[1] < -boundsPadding)
+      )
+        envelope = undefined;
+      const low =
+        cap || !envelope
+          ? -boundsPadding
+          : Math.max(-boundsPadding, envelope[0]);
+      const high =
+        cap || !envelope ? boundsPadding : Math.min(boundsPadding, envelope[1]);
+      const halfRange = (high - low) / 2;
+      const centerHeight = (high + low) / 2;
+      const lateral = Math.max(-low, high);
+      const tangent = lateral * Math.sin(Math.min(Math.PI / 2, angle));
+      const expand = (box: OrientedBox) => {
+        const {
+          center,
+          axes: [, , up],
+        } = box;
+        const shifted: OrientedBox = {
+          ...box,
+          center: [
+            center[0] + up[0] * centerHeight,
+            center[1] + up[1] * centerHeight,
+            center[2] + up[2] * centerHeight,
+          ],
+        };
+        return pad(shifted, cap ? lateral : tangent, halfRange);
+      };
+      const bounds = expand(patch.bounds);
       const description: SurfaceNode = {
         tile,
         bounds,
-        surfaceBounds: pad(patch.surfaceBounds, tangent, boundsPadding),
-        occludee: boxOccludee(frame, bounds, minimum - patch.errors.chordSag),
+        surfaceBounds: expand(patch.surfaceBounds),
+        occludee: boxOccludee(
+          frame,
+          bounds,
+          Math.min(0, low) - patch.errors.chordSag,
+        ),
         errors: patch.errors,
         geometricError: patch.geometricError,
       };
-      metadata.set(key, description, 256);
+      if (!envelope) metadata.set(key, description, 256);
       return description;
     },
     request(tile, preparation): LoadStage<SurfacePatch> {

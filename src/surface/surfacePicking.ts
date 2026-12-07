@@ -1,26 +1,26 @@
-import { WGS84_B } from "./ellipsoid";
-import { scenePoint, type ScenePoint } from "./frames";
-import { sceneToGeodetic, sceneUp, type SceneFrame } from "./sceneFrame";
-import type { Vec3 } from "./geometry";
+import { WGS84_B } from "../core/ellipsoid";
+import { scenePoint, type ScenePoint } from "../core/frames";
+import { sceneToGeodetic, sceneUp, type SceneFrame } from "../core/sceneFrame";
+import type { Vec3 } from "../core/geometry";
 import {
   boxIntersectsRay,
   orientedBoxOfPoints,
   type OrientedBox,
-} from "./orientedBox";
-import { triangleHit } from "./rayTriangle";
+} from "../core/orientedBox";
+import { triangleHit } from "../core/rayTriangle";
 import {
   containsScenePixel,
   rayNearDepth,
   rayThroughCssPixel,
   type SceneCamera,
   type Ray,
-} from "./sceneCamera";
+} from "../core/sceneCamera";
 import {
   isSurfaceClipped,
   type SurfaceClipLayout,
   type SurfaceClipRange,
 } from "./surfaceClipping";
-import { tileKey } from "./webMercator";
+import { tileKey } from "../core/webMercator";
 import type { SurfacePatch } from "./surfacePatch";
 
 export type SurfaceHit = {

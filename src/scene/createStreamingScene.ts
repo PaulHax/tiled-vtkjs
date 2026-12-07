@@ -1,0 +1,329 @@
+import { decodeAssets, type DecodeAssets } from "../assets/index";
+import type { Attribution } from "../core/attribution";
+import type { DeviceBudgets } from "../core/deviceBudgets";
+import { geodeticFromDegrees } from "../core/ellipsoid";
+import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
+import { lookAt, type SceneCamera } from "../core/sceneCamera";
+import {
+  createSceneFrame,
+  geodeticToScene,
+  type SceneFrame,
+} from "../core/sceneFrame";
+import type { SceneExtent } from "../core/sceneNavigation";
+import { DecodeWorkerPool } from "../tiles3d/decode";
+import { createFrameLoop, type FrameLoop } from "../webgpu/frameLoop";
+import {
+  createSceneHost,
+  type FrameReport,
+  type SceneHostOptions,
+} from "../webgpu/sceneHost";
+import type { MountedContent, SceneContent } from "./content";
+import { installGlobeNavigation } from "./navigation";
+
+export type GeographicPosition = {
+  readonly lon: number;
+  readonly lat: number;
+  readonly height: number;
+};
+
+export const sceneFrameAt = ({
+  lon,
+  lat,
+  height,
+}: GeographicPosition): SceneFrame =>
+  createSceneFrame(geodeticFromDegrees(lon, lat, height));
+
+export type StreamingSceneOptions = Pick<
+  SceneHostOptions,
+  "background" | "renderer" | "renderWindow" | "translucency"
+> & {
+  readonly canvas?: HTMLCanvasElement;
+  readonly container?: HTMLElement;
+  readonly frame: SceneFrame;
+  readonly initialCamera?: SceneCamera;
+  readonly memory?: { readonly cacheBytes: number };
+  readonly memoryPool?: MemoryPool;
+  readonly budgets?: Partial<DeviceBudgets["budgets"]>;
+  readonly assets?: DecodeAssets;
+  readonly onError?: (error: unknown) => void;
+};
+
+export type StreamingSceneMember<Value> = {
+  readonly ready: Promise<Value>;
+  setVisible(visible: boolean): void;
+  release(): void;
+};
+
+export const createStreamingScene = async (options: StreamingSceneOptions) => {
+  const container = options.container ?? options.canvas?.parentElement;
+  if (!container)
+    throw new Error(
+      "A streaming scene requires a container or an attached canvas",
+    );
+  const assets = options.assets ?? decodeAssets();
+  const members = new Set<{
+    readonly close: () => void;
+    readonly abort: AbortController;
+    visible: boolean;
+    mounted?: MountedContent<unknown>;
+  }>();
+  const frameListeners = new Set<
+    (camera: SceneCamera, report: FrameReport) => void
+  >();
+  const presentationListeners = new Set<
+    (timestamp: number, interval: number | null) => void
+  >();
+  const attributionListeners = new Set<
+    (credits: readonly Attribution[]) => void
+  >();
+  let attributions: readonly Attribution[] = [];
+  let attributionSignature = "";
+  let workers: DecodeWorkerPool | undefined;
+  let loop: FrameLoop | undefined;
+  let interaction = false;
+  let nextId = 0;
+  let disposed = false;
+  const invalidate = () => loop?.invalidate();
+  const host = createSceneHost({
+    container,
+    canvas: options.canvas,
+    renderer: options.renderer,
+    renderWindow: options.renderWindow,
+    background: options.background,
+    translucency: options.translucency ?? "source-over",
+    memory:
+      options.memoryPool ??
+      (options.memory
+        ? createMemoryPool({ totalBytes: options.memory.cacheBytes })
+        : undefined),
+    scheduleRender: invalidate,
+    onFrameCadence(timestamp, interval) {
+      for (const listener of presentationListeners)
+        listener(timestamp, interval);
+    },
+  });
+  try {
+    await host.ready();
+    const defaults = host.budgets();
+    if (defaults && (options.budgets || options.memory))
+      host.setBudgets({
+        ...defaults,
+        cacheBytes: options.memory?.cacheBytes ?? defaults.cacheBytes,
+        budgets: { ...defaults.budgets, ...options.budgets },
+      });
+  } catch (error) {
+    host.dispose();
+    throw error;
+  }
+
+  const viewport = () =>
+    [
+      Math.max(1, (options.canvas ?? container).clientWidth),
+      Math.max(1, (options.canvas ?? container).clientHeight),
+    ] as const;
+  const camera = installGlobeNavigation({
+    container: options.canvas ?? container,
+    frame: options.frame,
+    surface: () => {
+      for (const state of members)
+        if (state.visible && state.mounted?.surface)
+          return state.mounted.surface;
+    },
+    camera:
+      options.initialCamera ??
+      lookAt([0, 0, 800], [0, 0, 0], [0, 1, 0], {
+        viewportCssPx: viewport(),
+        devicePixelRatio: window.devicePixelRatio,
+      }),
+    terrainClearance: true,
+    schedulePaint: invalidate,
+    beginInteraction() {
+      interaction = true;
+      host.beginInteraction();
+      invalidate();
+    },
+    endInteraction() {
+      interaction = false;
+      host.endInteraction();
+      invalidate();
+    },
+  });
+  const resize = new ResizeObserver(() => {
+    camera.resizePerspective(viewport(), window.devicePixelRatio);
+    invalidate();
+  });
+  resize.observe(options.canvas ?? container);
+
+  const updateAttributions = () => {
+    const seen = new Map<string, Attribution>();
+    for (const state of members) {
+      if (!state.visible) continue;
+      for (const credit of state.mounted?.attributions?.() ?? [])
+        seen.set(JSON.stringify([credit.text, credit.url]), credit);
+    }
+    const signature = JSON.stringify([...seen.keys()]);
+    if (signature === attributionSignature) return;
+    attributionSignature = signature;
+    attributions = [...seen.values()];
+    for (const listener of attributionListeners) listener(attributions);
+  };
+
+  loop = createFrameLoop({
+    host,
+    keepAlive: () => interaction || camera.animating(),
+    beforeRender(timestamp) {
+      camera.advance(timestamp);
+      host.setCamera(camera.camera());
+    },
+    afterRender(report) {
+      updateAttributions();
+      for (const listener of frameListeners) listener(camera.camera(), report);
+    },
+    onError: options.onError,
+  });
+  invalidate();
+
+  return {
+    host,
+    add<Value>(
+      content: SceneContent<Value>,
+      id = "member-" + nextId++,
+    ): StreamingSceneMember<Value> {
+      if (disposed) throw new Error("The streaming scene is disposed");
+      const abort = new AbortController();
+      const state = {
+        abort,
+        visible: true,
+        mounted: undefined as MountedContent<Value> | undefined,
+        close() {
+          if (abort.signal.aborted) return;
+          abort.abort();
+          state.mounted?.release();
+          members.delete(state);
+          invalidate();
+        },
+      };
+      members.add(state);
+      const ready = Promise.resolve()
+        .then(() => {
+          abort.signal.throwIfAborted();
+          return content.mount({
+            id,
+            host,
+            frame: options.frame,
+            assets,
+            signal: abort.signal,
+            onError: options.onError,
+            tilesetWorkers: () =>
+              (workers ??= new DecodeWorkerPool({
+                admission: host.memory.admission,
+                workerUrl: assets.tilesetWorker,
+              })),
+          });
+        })
+        .then((mounted) => {
+          if (abort.signal.aborted) {
+            mounted.release();
+            abort.signal.throwIfAborted();
+          }
+          state.mounted = mounted;
+          mounted.setActive(state.visible);
+          invalidate();
+          return mounted.value;
+        });
+      void ready.catch((error: unknown) => {
+        if (!abort.signal.aborted) {
+          state.close();
+          options.onError?.(error);
+        }
+      });
+      return {
+        ready,
+        setVisible(visible) {
+          state.visible = visible;
+          state.mounted?.setActive(visible);
+          invalidate();
+        },
+        release: state.close,
+      };
+    },
+    navigation: {
+      ...camera,
+      flyTo(target: GeographicPosition | SceneExtent) {
+        if ("center" in target) return camera.flyTo(target);
+        const center = geodeticToScene(
+          options.frame,
+          geodeticFromDegrees(target.lon, target.lat, 0),
+        );
+        const { projection } = camera.camera();
+        const tangent = Math.min(
+          projection.cx / projection.fx,
+          (projection.viewport[2] - projection.cx) / projection.fx,
+          projection.cy / projection.fy,
+          (projection.viewport[3] - projection.cy) / projection.fy,
+        );
+        camera.flyTo({
+          center,
+          radius:
+            (Math.max(0, target.height) * Math.sin(Math.atan(tangent))) / 1.05,
+        });
+      },
+    },
+    engine() {
+      for (const state of members)
+        if (state.visible && state.mounted?.engine) return state.mounted.engine;
+    },
+    stats: () => ({
+      cacheBytes:
+        host.resources.cache.bytes +
+        host.memory.stats().cpuRetainedBytes +
+        host.memory.stats().rendererBytes,
+      cacheLimitBytes: host.resources.cache.maxBytes,
+      requests: host.resources.requests.stats(),
+      gpu: host.gpuTelemetry(),
+      loop: loop?.stats(),
+    }),
+    setBudgets(next: DeviceBudgets) {
+      host.setBudgets(next);
+      for (const state of members)
+        state.mounted?.setPointBudget?.(next.budgets.points);
+    },
+    attributions: () => attributions,
+    onAttributionsChanged(listener: (credits: readonly Attribution[]) => void) {
+      attributionListeners.add(listener);
+      return () => {
+        attributionListeners.delete(listener);
+      };
+    },
+    onFrame(listener: (camera: SceneCamera, report: FrameReport) => void) {
+      frameListeners.add(listener);
+      return () => {
+        frameListeners.delete(listener);
+      };
+    },
+    onPresentation(
+      listener: (timestamp: number, interval: number | null) => void,
+    ) {
+      presentationListeners.add(listener);
+      return () => {
+        presentationListeners.delete(listener);
+      };
+    },
+    invalidate,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      loop?.dispose();
+      resize.disconnect();
+      camera.dispose();
+      for (const state of members) state.close();
+      workers?.dispose();
+      frameListeners.clear();
+      presentationListeners.clear();
+      attributionListeners.clear();
+      host.dispose();
+    },
+  };
+};
+
+export type StreamingScene = Awaited<ReturnType<typeof createStreamingScene>>;

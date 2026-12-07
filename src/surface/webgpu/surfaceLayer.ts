@@ -1,28 +1,33 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
-import type { Vec3 } from "../core/geometry";
-import { boxIntersectsPlanes } from "../core/orientedBox";
-import type { RasterImage } from "../core/rasterImagery";
-import type { FrameContext, RenderLayer } from "../core/renderLayer";
-import { cullingPlanes, viewRotationMatrix } from "../core/sceneCamera";
-import { sceneToGeodetic, type SceneFrame } from "../core/sceneFrame";
-import type { ResourcePipeline } from "../core/stream/resourcePipeline";
+import type { Attribution } from "../../core/attribution";
+import type { Vec3 } from "../../core/geometry";
+import { boxIntersectsPlanes } from "../../core/orientedBox";
+import type { RasterImage } from "../rasterImagery";
+import type { FrameContext, RenderLayer } from "../../core/renderLayer";
+import { cullingPlanes, viewRotationMatrix } from "../../core/sceneCamera";
+import { sceneToGeodetic, type SceneFrame } from "../../core/sceneFrame";
+import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import {
   layoutSurfaceClips,
   prepareFootprints,
   type SurfaceClipLayout,
   type SurfaceFootprint,
-} from "../core/surfaceClipping";
+} from "../surfaceClipping";
 import {
   patchReferenceHeight,
   patchVertexCount,
   type SurfacePatch,
-} from "../core/surfacePatch";
+} from "../surfacePatch";
 import {
   pickSurface,
   surfaceHeightAt,
   type SurfaceHit,
-} from "../core/surfacePicking";
-import { latitudeToMercatorY, tileKey, type TileId } from "../core/webMercator";
+} from "../surfacePicking";
+import {
+  latitudeToMercatorY,
+  tileKey,
+  type TileId,
+} from "../../core/webMercator";
 import {
   createRasterPages,
   rasterTransform,
@@ -81,6 +86,7 @@ export type SurfaceLayer = RenderLayer & {
   ): void;
   setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
   presentedFrame(): SurfacePresentation | null;
+  attributions(): readonly Attribution[];
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
   heightAt(frame: SceneFrame, point: Vec3): number | undefined;
   referenceHeightAt(frame: SceneFrame, point: Vec3): number | undefined;
@@ -95,7 +101,8 @@ type Fade = {
 type Resident = {
   readonly slot: number;
   readonly patch: SurfacePatch;
-  readonly fades: Fade[];
+  readonly key: string;
+  fades: Fade[];
   entry?: SurfaceEntry;
   clip?: readonly [number, number];
   cancel?: () => void;
@@ -134,6 +141,7 @@ export const createSurfaceLayer = (
   const drawIndices = new Uint32Array(options.capacity);
   const free: number[] = [];
   const resident = new Map<SurfacePatch, Resident>();
+  const drawnByTile = new Map<string, Resident>();
   let buffers: Buffers | undefined;
   let raster: RasterTexturePages | undefined;
   let createBuffers: (() => void) | undefined;
@@ -147,6 +155,7 @@ export const createSurfaceLayer = (
   let presented: SurfacePresentation | null = null;
   let drawnPatches: SurfacePatch[] = [];
   let indexCount = 0;
+  const visibleCredits = new Set<Attribution>();
   let cameraForCull: FrameContext["camera"] | undefined;
   let previousEntries: readonly SurfaceEntry[] | undefined;
 
@@ -171,6 +180,7 @@ export const createSurfaceLayer = (
     createBuffers = undefined;
     for (const entry of resident.values()) entry.cancel?.();
     resident.clear();
+    drawnByTile.clear();
     mapper.setDrawState(null);
     if (buffers) {
       buffers.positions.destroy();
@@ -185,6 +195,7 @@ export const createSurfaceLayer = (
     resources.cache.remove(cacheKey);
     free.length = 0;
     indexCount = 0;
+    visibleCredits.clear();
     presented = null;
     drawnPatches = [];
     clipOrder = [];
@@ -201,7 +212,13 @@ export const createSurfaceLayer = (
       throw new RangeError(
         "Surface patches must use the layer's segment count",
       );
-    const item: Resident = { slot, patch, fades: [], ready: false };
+    const item: Resident = {
+      slot,
+      patch,
+      key: tileKey(patch.tile),
+      fades: [],
+      ready: false,
+    };
     item.cancel = resources.uploads.enqueue({
       priority: () => 3,
       run() {
@@ -296,6 +313,10 @@ export const createSurfaceLayer = (
       }
       fading ||= !!fade.previous;
       page.retain(fade.current, frame);
+      const currentCredit = fade.current?.image.attribution;
+      const previousCredit = fade.previous?.image.attribution;
+      if (currentCredit) visibleCredits.add(currentCredit);
+      if (previousCredit) visibleCredits.add(previousCredit);
       const tile = fade.current?.image.tile;
       if (tile && (rasterTile === undefined || tile.z > rasterTile.z))
         rasterTile = tile;
@@ -343,6 +364,7 @@ export const createSurfaceLayer = (
       footprints = prepareFootprints(next);
     },
     presentedFrame: () => presented,
+    attributions: () => [...visibleCredits],
     pick(cssX, cssY) {
       return presented && drawnPatches.length
         ? pickSurface(presented.camera, drawnPatches, cssX, cssY, clipLayout)
@@ -437,20 +459,31 @@ export const createSurfaceLayer = (
       uploadClips(nextDraw);
       const time = timestamp / 1000;
       let indicesChanged = nextDraw.length !== indexCount;
+      visibleCredits.clear();
       const visible = nextDraw.map((entry, i) => {
         const item = resident.get(entry.patch)!;
+        const prior = drawnByTile.get(item.key);
+        if (!item.fades.length && prior && prior !== item)
+          item.fades = prior.fades.map((fade) => ({ ...fade }));
         indicesChanged ||= drawIndices[i] !== item.slot;
         drawIndices[i] = item.slot;
         return { ...entry, rasterTile: writeRow(entry, item, frame, time) };
       });
-      if (indicesChanged && nextDraw.length)
-        buffers.device.queue.writeBuffer(
-          buffers.indices,
-          0,
-          drawIndices,
-          0,
-          nextDraw.length,
-        );
+      if (indicesChanged) {
+        drawnByTile.clear();
+        for (const { patch } of nextDraw) {
+          const item = resident.get(patch)!;
+          drawnByTile.set(item.key, item);
+        }
+        if (nextDraw.length)
+          buffers.device.queue.writeBuffer(
+            buffers.indices,
+            0,
+            drawIndices,
+            0,
+            nextDraw.length,
+          );
+      }
       indexCount = nextDraw.length;
       drawnPatches = visible.map(({ patch }) => patch);
       presented = { ...context, entries: visible };

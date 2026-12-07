@@ -73,6 +73,7 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
   let wake: ReturnType<typeof setTimeout> | undefined;
   let scheduled = false;
   let closed = false;
+  let networkMs = 0;
 
   const originOf = (entry: Entry) =>
     entry.job.lane === "network" ? entry.job.origin : undefined;
@@ -142,6 +143,12 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
       .then(
         (value) => {
           if (entry.controller !== controller) return;
+          if (entry.job.lane === "network") {
+            const elapsed = now() - entry.startedAt;
+            networkMs = networkMs
+              ? 0.875 * networkMs + 0.125 * elapsed
+              : elapsed;
+          }
           release(entry);
           entry.state = "settled";
           jobs.delete(entry);
@@ -195,9 +202,11 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
         if (slots[entry.job.lane] >= limits[entry.job.lane]) continue;
         const origin = originOf(entry);
         if (
-          origin && (originCounts.get(origin) ?? 0) >= 6 &&
+          origin &&
+          (originCounts.get(origin) ?? 0) >= 6 &&
           (http1Origins.has(origin) || http1.test(entry.job.protocol ?? ""))
-        ) continue;
+        )
+          continue;
         const priority = entry.job.priority();
         if (priority >= 0 && priority > rank) {
           best = entry;
@@ -245,9 +254,11 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
   return {
     enqueue,
     pump,
+    networkMs: () => networkMs,
     noteProtocol(url: string) {
       const timing = performance.getEntriesByName(url, "resource").at(-1) as
-        PerformanceResourceTiming | undefined;
+        | PerformanceResourceTiming
+        | undefined;
       if (timing && http1.test(timing.nextHopProtocol))
         http1Origins.add(new URL(url).origin);
     },

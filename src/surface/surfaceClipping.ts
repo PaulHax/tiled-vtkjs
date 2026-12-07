@@ -3,7 +3,7 @@ import {
   MAX_MERCATOR_LATITUDE,
   tileKey,
   type TileId,
-} from "./webMercator";
+} from "../core/webMercator";
 
 type Point = readonly [number, number];
 type Edge = readonly [number, number, number, number];

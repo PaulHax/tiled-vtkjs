@@ -1,8 +1,10 @@
-import { WGS84_A } from "./ellipsoid";
+import type { Attribution } from "../core/attribution";
+import { WGS84_A } from "../core/ellipsoid";
 import { readRgbaTile } from "./imagePixels";
-import type { GeodeticRectangle, TileId } from "./webMercator";
+import type { GeodeticRectangle, TileId } from "../core/webMercator";
 
 export type RasterSource = {
+  readonly attribution?: Attribution;
   readonly template: string;
   readonly tileSize: number;
   readonly minZoom?: number;
@@ -21,6 +23,7 @@ export type RasterSource = {
 };
 
 export type RasterImage = {
+  readonly attribution?: Attribution;
   readonly tile: TileId;
   readonly size: number;
   /** Row-major, top-left origin, premultiplied RGBA8. */

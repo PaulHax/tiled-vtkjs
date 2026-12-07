@@ -1,29 +1,36 @@
-import { isBelowHorizon } from "./horizon";
-import { IDENTITY } from "./mat4";
-import { distanceToBox } from "./orientedBox";
+import { isBelowHorizon } from "../core/horizon";
+import { IDENTITY } from "../core/mat4";
+import { boxIntersectsPlanes, distanceToBox } from "../core/orientedBox";
 import type { RasterSource } from "./rasterImagery";
-import type { SceneCamera } from "./sceneCamera";
-import { sceneToEcef, type SceneFrame } from "./sceneFrame";
+import type { SceneCamera } from "../core/sceneCamera";
+import { sceneToEcef, type SceneFrame } from "../core/sceneFrame";
 import {
   createSelectionEngine,
   type ContentState,
   type StreamNode,
-} from "./stream/selectionEngine";
-import { createTileVolume } from "./stream/tileVolume";
+} from "../core/stream/selectionEngine";
+import { createTileVolume } from "../core/stream/tileVolume";
 import type { SurfacePatch } from "./surfacePatch";
 import {
   tileChildren,
   tileKey,
   tileRectangle,
   type TileId,
-} from "./webMercator";
+} from "../core/webMercator";
 
 export type SurfaceNode = Pick<
   SurfacePatch,
   "tile" | "bounds" | "surfaceBounds" | "occludee" | "errors" | "geometricError"
 >;
 
+export type HeightEnvelope = readonly [minimum: number, maximum: number];
+
 type SurfaceStreamNode = StreamNode & {
+  readonly parent?: SurfaceStreamNode;
+  heightFrame: number;
+  envelope?: HeightEnvelope;
+  boundedBy?: HeightEnvelope;
+  tight?: SurfaceNode;
   readonly description: SurfaceNode;
 };
 
@@ -56,14 +63,19 @@ export const createSurfaceCut = (options: {
   readonly maximumZoom: number;
   readonly maximumDataZoom: number;
   readonly maximumErrorCssPx: number;
-  readonly describe: (tile: TileId) => SurfaceNode;
+  readonly describe: (tile: TileId, envelope?: HeightEnvelope) => SurfaceNode;
+  readonly heights?: (key: string) => HeightEnvelope | undefined;
   readonly imagery: () => readonly RasterSource[];
   readonly contentState: (node: SurfaceNode) => ContentState;
 }) => {
   const children = new WeakMap<StreamNode, readonly StreamNode[]>();
   let camera: SceneCamera;
+  let heightFrame = 0;
   let eye: ReturnType<typeof sceneToEcef>;
-  const nodeFor = (tile: TileId): SurfaceStreamNode => {
+  const nodeFor = (
+    tile: TileId,
+    parent?: SurfaceStreamNode,
+  ): SurfaceStreamNode => {
     const description = options.describe(tile);
     const { axes, center, halfExtents } = description.bounds;
     const halfAxes = axes.flatMap((axis, i) =>
@@ -71,6 +83,8 @@ export const createSurfaceCut = (options: {
     );
     return {
       description,
+      parent,
+      heightFrame: -1,
       key: tileKey(tile),
       volume: createTileVolume({ center, halfAxes }, IDENTITY),
       geometricError: description.geometricError,
@@ -80,6 +94,25 @@ export const createSurfaceCut = (options: {
       bytes: 0,
       children: tile.z < options.maximumZoom ? null : [],
     };
+  };
+  const inherit = (node: SurfaceStreamNode): HeightEnvelope | undefined => {
+    if (node.heightFrame !== heightFrame) {
+      node.heightFrame = heightFrame;
+      node.envelope =
+        options.heights?.(node.key) ??
+        (node.parent ? inherit(node.parent) : undefined);
+    }
+    return node.envelope;
+  };
+  const boundsFor = (node: SurfaceStreamNode) => {
+    if (!options.heights) return node.description;
+    const envelope = node.parent ? inherit(node.parent) : undefined;
+    if (!envelope) return node.description;
+    if (node.boundedBy !== envelope) {
+      node.boundedBy = envelope;
+      node.tight = options.describe(node.description.tile, envelope);
+    }
+    return node.tight!;
   };
   const tree = {
     root: nodeFor(root),
@@ -95,28 +128,39 @@ export const createSurfaceCut = (options: {
     expand(node: StreamNode) {
       let next = children.get(node);
       if (!next) {
-        next = tileChildren((node as SurfaceStreamNode).description.tile).map(
-          nodeFor,
+        const parent = node as SurfaceStreamNode;
+        next = tileChildren(parent.description.tile).map((tile) =>
+          nodeFor(tile, parent),
         );
         children.set(node, next);
       }
       return next;
     },
-    visible(node: StreamNode) {
-      const { occludee } = (node as SurfaceStreamNode).description;
-      return !occludee || !isBelowHorizon(eye, occludee);
+    visible(
+      node: StreamNode,
+      {
+        planes,
+      }: { readonly planes: Parameters<typeof boxIntersectsPlanes>[1] },
+    ) {
+      const surface = node as SurfaceStreamNode;
+      const { occludee, bounds } = boundsFor(surface);
+      return (
+        (!occludee || !isBelowHorizon(eye, occludee)) &&
+        (bounds === surface.description.bounds ||
+          boxIntersectsPlanes(bounds, planes))
+      );
     },
   };
   const engine = createSelectionEngine({
     trees: [tree],
     errorTargetPx: 1,
-    loadSiblings: false,
     progressive: true,
     contentState: (node) =>
       options.contentState((node as SurfaceStreamNode).description),
     errorMetric(node, _distance, view) {
-      const { tile, errors, surfaceBounds } = (node as SurfaceStreamNode)
-        .description;
+      const { tile, errors, surfaceBounds } = boundsFor(
+        node as SurfaceStreamNode,
+      );
       if (tile.z >= options.maximumZoom) return 0;
       const distance = distanceToBox(surfaceBounds, camera.eye);
       const geometric = Math.max(
@@ -152,6 +196,7 @@ export const createSurfaceCut = (options: {
         camera = view;
         eye = sceneToEcef(options.frame, view.eye);
       }
+      heightFrame += 1;
       return engine.update(view, frame);
     },
   };

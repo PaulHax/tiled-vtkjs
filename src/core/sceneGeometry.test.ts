@@ -34,8 +34,8 @@ import {
   describeFlatPatch,
   f32Step,
   tessellatePatch,
-} from "./surfacePatch";
-import { createSurfaceCut, surfaceDescription } from "./surfaceCut";
+} from "../surface/surfacePatch";
+import { createSurfaceCut, surfaceDescription } from "../surface/surfaceCut";
 import {
   MAX_MERCATOR_LATITUDE,
   tileContaining,
@@ -313,8 +313,11 @@ describe("surface selection", () => {
     });
     cut.update(camera, 1);
     const list = cut.engine.displayed;
-    return { drawn: Array.from({ length: list.size }, (_, i) =>
-      surfaceDescription(list.get(i).node)) };
+    return {
+      drawn: Array.from({ length: list.size }, (_, i) =>
+        surfaceDescription(list.get(i).node),
+      ),
+    };
   };
 
   const cameraAbove = (altitude: number) =>

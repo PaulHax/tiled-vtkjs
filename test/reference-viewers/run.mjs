@@ -392,6 +392,14 @@ try {
               replacement: resolve(repo, "dist/webgpu.js"),
             },
             {
+              find: "tiled-vtkjs/surface/webgpu",
+              replacement: resolve(repo, "dist/surface-webgpu.js"),
+            },
+            {
+              find: "tiled-vtkjs/surface",
+              replacement: resolve(repo, "dist/surface.js"),
+            },
+            {
               find: /^@kitware\/vtk\.js\/(.+)$/,
               replacement: `${vtkJs}/$1.js`,
             },
@@ -404,7 +412,14 @@ try {
       force: includeWebGPU,
       noDiscovery: true,
       include: [
-        ...(vtkJs ? ["tiled-vtkjs/core", "tiled-vtkjs/webgpu"] : []),
+        ...(vtkJs
+          ? [
+              "tiled-vtkjs/core",
+              "tiled-vtkjs/webgpu",
+              "tiled-vtkjs/surface",
+              "tiled-vtkjs/surface/webgpu",
+            ]
+          : []),
         "ol/Map.js",
         "ol/View.js",
         "ol/source/GeoTIFF.js",

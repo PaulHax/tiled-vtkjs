@@ -644,9 +644,9 @@ export const createSelectionEngine = (
     for (let i = 0; i < children.length; i += 1) {
       const child = children[i]!;
       reset(child);
-      if (!child.inFrustum && (!loadSiblings || additive(s))) continue;
-      count += ownCount(child);
-      nodes += ownNodes(child);
+      if (child.inFrustum) nodes += ownNodes(child);
+      if (child.inFrustum || (loadSiblings && !additive(s)))
+        count += ownCount(child);
     }
     const replaces = !additive(s);
     s.deltaCount = count - (replaces ? ownCount(s) : 0);

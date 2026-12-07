@@ -38,7 +38,8 @@ import {
   transformPoint,
 } from "../../../src/core/mat4";
 import { createBag3dTilesetFetch } from "./bag3d";
-import { createDecodeWorkers, decodeWasmUrls } from "./decodeAssets";
+import { decodeAssets } from "tiled-vtkjs/assets";
+import { DecodeWorkerPool } from "../../../src/tiles3d/decode";
 import { renderDiagnostics, type MemberRow } from "./diagnostics";
 import { renderExplorerShell, type ExplorerPreset } from "./explorerShell";
 import { createFrameRateMonitor } from "./frameRate";
@@ -569,7 +570,14 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   const map = benchmarkParams ? null : viewHost;
   const { host } = viewHost;
   const { renderer } = host;
-  const webGpuWorkers = createDecodeWorkers(memory.admission);
+  const assets = decodeAssets({
+    base: window.location.origin + "/",
+    tilesetWorker: "tiles3d-decode-worker.js",
+  });
+  const webGpuWorkers = new DecodeWorkerPool({
+    admission: memory.admission,
+    workerUrl: assets.tilesetWorker,
+  });
   const registerMapped = (
     member: SceneWorkMember & { setConfig(config: object): void },
     id: string,
@@ -742,7 +750,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
           new Worker(new URL("../copc.worker.ts", import.meta.url), {
             type: "module",
           }),
-        lazPerfWasmUrl: new URL("/laz-perf.wasm", window.location.href).href,
+        lazPerfWasmUrl: assets.lazPerfWasm,
       });
       try {
         operation.check();
@@ -1015,7 +1023,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
               : map.ecefToScene
             : localPlacement,
         maximumScreenSpaceErrorPx: Number(sse.value),
-        wasm: decodeWasmUrls(),
+        wasm: assets.wasm,
         ...(input.fetchTileset ? { fetchTileset: input.fetchTileset } : {}),
         ...(input.fetchContent ? { fetchContent: input.fetchContent } : {}),
       };
