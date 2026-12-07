@@ -96,6 +96,28 @@ it("preserves persisted pages and tears down on the subsequent real pagehide", a
   }
 });
 
+it("keeps point presentation controls usable across size modes and fit actions", async () => {
+  const { page, failures } = await open("points");
+  const card = page.locator("#dataset-list .dataset-card");
+  const mode = card.locator('[data-role="size-mode"]');
+  const size = card.locator('[data-role="size"]');
+  try {
+    await card.getByText("0.50×", { exact: true }).waitFor();
+    await mode.selectOption("fixed");
+    await card.getByText("2.00 px", { exact: true }).waitFor();
+    await size.press("ArrowRight");
+    await card.getByText("2.25 px", { exact: true }).waitFor();
+    await card.getByRole("button", { name: "Zoom to fit" }).click();
+    expect(await size.inputValue()).toBe("2.25");
+    await mode.selectOption("auto");
+    await card.getByText("0.50×", { exact: true }).waitFor();
+    expect(await size.inputValue()).toBe("0.5");
+    expect(failures).toEqual([]);
+  } finally {
+    await page.close();
+  }
+});
+
 const gate = () => {
   let release!: () => void, started!: () => void;
   return {

@@ -1974,6 +1974,41 @@ describe("WebGPU decoded terrain", () => {
     },
   );
 
+  it("picks the same streamed terrain height on both sides of a tile seam", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const dem = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 3,
+          background: { r: 128, g: 48, b: 0 },
+        },
+      })
+        .png()
+        .toBuffer();
+      await page.route("**/webgpu-fixtures/terrain/seam.png?**", (route) =>
+        route.fulfill({ body: dem, contentType: "image/png" }),
+      );
+      await page.goto(
+        server.origin + "/webgpu/fixtures.html?scenario=terrain&dem=seam",
+      );
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const image = await pixels(page);
+      for (const x of [312, 318, 322, 328]) {
+        expect(isBackground(rgb(image, x, 240))).toBe(false);
+        await page.locator("#viewer canvas").click({ position: { x, y: 240 } });
+        const label = await page.locator("#hit").textContent();
+        const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+        expect(Math.abs(height - 48)).toBeLessThan(0.05);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
   it("stops zoom above the known elevation while finer terrain is held", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
