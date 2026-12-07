@@ -165,3 +165,81 @@ it("draws the retained surface on its first paint after looking at the sky", asy
     await page.close();
   }
 });
+
+it("joins the shared edge of sloped DEMs when the adjacent tile arrives later", async () => {
+  let release!: () => void;
+  const east = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const page = await browser.newPage({ viewport: { width: 128, height: 128 } });
+  const terrain = async (heights: readonly number[]) => {
+    const pixels = Buffer.from(
+      Array.from({ length: 64 }, (_, i) => {
+        const height = 32768 + heights[i % 8]!;
+        return [height >> 8, height & 255, 0];
+      }).flat(),
+    );
+    return sharp(pixels, { raw: { width: 8, height: 8, channels: 3 } })
+      .png()
+      .toBuffer();
+  };
+  const [coarse, west, adjacent] = await Promise.all([
+    terrain(Array.from({ length: 8 }, () => 0)),
+    terrain([-70, -50, -30, -10, 10, 30, 50, 70]),
+    terrain([90, 110, 130, 150, 170, 190, 210, 230]),
+  ]);
+  try {
+    await page.exposeFunction("releaseEastTerrain", release);
+    await page.route("**/join-dem/**", async (route) => {
+      const key = new URL(route.request().url()).pathname;
+      if (key.endsWith("/14/2886/7120.png")) await east;
+      const body = key.endsWith("/14/2885/7120.png")
+        ? west
+        : key.endsWith("/14/2886/7120.png")
+          ? adjacent
+          : coarse;
+      await route.fulfill({ body, contentType: "image/png" });
+    });
+    await page.goto(server.origin + "/fixture/index.html?join");
+    const result = page.locator("body:is([data-result],[data-error])");
+    await result.waitFor({ state: "attached" });
+    expect(await result.getAttribute("data-error")).toBeNull();
+    const { westBefore, westAfter, eastAfter } = JSON.parse(
+      (await result.getAttribute("data-result"))!,
+    );
+    expect(westBefore).toBeCloseTo(70, 0);
+    expect(westAfter).toBeCloseTo(80, 0);
+    expect(eastAfter).toBeCloseTo(80, 0);
+  } finally {
+    release();
+    await page.close();
+  }
+});
+
+it("keeps navigation above resident terrain when the ground is outside the frustum", async () => {
+  const page = await browser.newPage({ viewport: { width: 128, height: 128 } });
+  const [coarse, hill] = await Promise.all([
+    tile(8, [128, 0, 0]),
+    tile(8, [128, 192, 0]),
+  ]);
+  try {
+    await page.route("**/clearance-dem/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      return route.fulfill({
+        body: path.includes("/14/") ? hill : coarse,
+        contentType: "image/png",
+      });
+    });
+    await page.goto(server.origin + "/fixture/index.html?clearance");
+    const result = page.locator("body:is([data-result],[data-error])");
+    await result.waitFor({ state: "attached" });
+    expect(await result.getAttribute("data-error")).toBeNull();
+    const { sky, height } = JSON.parse(
+      (await result.getAttribute("data-result"))!,
+    );
+    expect(sky).toBe(true);
+    expect(height).toBeGreaterThan(192);
+  } finally {
+    await page.close();
+  }
+});

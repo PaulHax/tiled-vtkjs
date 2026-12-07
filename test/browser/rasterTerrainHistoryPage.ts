@@ -1,3 +1,4 @@
+import { createStreamingScene, globe, terrainRgb } from "../../src/scene/index";
 import type { RasterImage } from "../../src/surface/rasterImagery";
 import { tessellatePatch } from "../../src/surface/surfacePatch";
 import { lookAt } from "../../src/core/sceneCamera";
@@ -212,10 +213,144 @@ const rasterFrames = async (lookAtSky: boolean) => {
   }
 };
 
+const lateTerrainNeighbor = async () => {
+  const join = createSceneFrame({
+    longitude: east,
+    latitude: mercatorYToLatitude((globeTile.y + 0.5) / 2 ** globeTile.z),
+    height: 0,
+  });
+  const localCamera = (x: number) =>
+    lookAt([x, 0, 280], [x, 0, 0], [0, 1, 0], {
+      viewportCssPx: viewport,
+      verticalFov: 2 * Math.atan(0.4),
+    });
+  const errors: string[] = [];
+  const scene = await createStreamingScene({
+    container: document.querySelector<HTMLElement>("#view")!,
+    frame: join,
+    initialCamera: localCamera(-180),
+    onError: (error) => errors.push(String(error)),
+  });
+  const { layer } = await scene.add(
+    globe({
+      terrain: terrainRgb({
+        url: "/join-dem/{z}/{x}/{y}.png",
+        encoding: "terrarium",
+        tileSize: 8,
+        maxZoom: globeTile.z,
+        minimumHeight: -100,
+        maximumHeight: 240,
+        finestError: 4,
+      }),
+      maximumZoom: globeTile.z,
+      maximumErrorCssPx: 0.25,
+    }),
+  ).ready;
+  const westId = tileKey(globeTile);
+  const eastId = tileKey({ ...globeTile, x: globeTile.x + 1 });
+  const painted = (ids: readonly string[], act = () => {}) =>
+    new Promise<void>((resolve, reject) => {
+      const off = scene.onFrame((_camera, report) => {
+        const patches = layer.presentedFrame()?.entries;
+        if (
+          !errors.length &&
+          (report.uploadsPending ||
+            report.uploadJobs > 0 ||
+            scene.stats().requests.pending ||
+            !ids.every((id) =>
+              patches?.some(({ patch }) => tileKey(patch.tile) === id),
+            ))
+        )
+          return;
+        off();
+        if (errors.length) reject(new Error(errors.join("\n")));
+        else resolve();
+      });
+      act();
+      scene.invalidate();
+    });
+  try {
+    await painted([westId]);
+    const westBefore = layer.referenceHeightAt(join, [-1, 0, 0]);
+    const releaseEast = (
+      window as Window & { releaseEastTerrain?: () => Promise<void> }
+    ).releaseEastTerrain!;
+    await releaseEast();
+    await painted([westId, eastId], () =>
+      scene.navigation.setCamera(localCamera(0)),
+    );
+    await painted([westId, eastId]);
+    const westAfter = layer.referenceHeightAt(join, [-1, 0, 0]);
+    const eastAfter = layer.referenceHeightAt(join, [1, 0, 0]);
+    return { westBefore, westAfter, eastAfter };
+  } finally {
+    scene.dispose();
+  }
+};
+
+const offscreenClearance = async () => {
+  const errors: string[] = [];
+  const scene = await createStreamingScene({
+    container: document.querySelector<HTMLElement>("#view")!,
+    frame,
+    initialCamera: camera(500),
+    onError: (error) => errors.push(String(error)),
+  });
+  const { layer } = await scene.add(
+    globe({
+      terrain: terrainRgb({
+        url: "/clearance-dem/{z}/{x}/{y}.png",
+        encoding: "terrarium",
+        tileSize: 8,
+        maxZoom: globeTile.z,
+        minimumHeight: 0,
+        maximumHeight: 200,
+        finestError: 4,
+      }),
+      maximumZoom: globeTile.z,
+      maximumErrorCssPx: 0.25,
+    }),
+  ).ready;
+  const painted = (ready: () => boolean, act = () => {}) =>
+    new Promise<void>((resolve, reject) => {
+      const off = scene.onFrame(() => {
+        if (!errors.length && !ready()) return;
+        off();
+        if (errors.length) reject(new Error(errors.join("\n")));
+        else resolve();
+      });
+      act();
+      scene.invalidate();
+    });
+  const overhead = () => layer.referenceHeightAt(frame, [0, 0, 0]) === 192;
+  try {
+    await painted(overhead);
+    await painted(
+      () => layer.pick(64, 64) === undefined,
+      () =>
+        scene.navigation.setCamera(
+          lookAt([0, 0, 500], [0, 0, 1000], [0, 1, 0], {
+            viewportCssPx: viewport,
+          }),
+        ),
+    );
+    const sky = layer.pick(64, 64) === undefined;
+    scene.navigation.fit({ center: [0, 0, 0], radius: 1 });
+    const height = sceneToGeodetic(frame, scene.navigation.camera().eye).height;
+    return { sky, height };
+  } finally {
+    scene.dispose();
+  }
+};
+
 const scenario = new URLSearchParams(location.search);
-(scenario.has("fade") || scenario.has("sky")
-  ? rasterFrames(scenario.has("sky"))
-  : run()
+(scenario.has("join")
+  ? lateTerrainNeighbor()
+  : scenario.has("clearance")
+    ? offscreenClearance()
+    : scenario.has("fade") || scenario.has("sky")
+      ? rasterFrames(scenario.has("sky"))
+      : run()
 ).then(
   (result) => {
     document.body.dataset.result = JSON.stringify(result);

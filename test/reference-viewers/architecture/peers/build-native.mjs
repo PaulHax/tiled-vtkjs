@@ -115,7 +115,10 @@ const plugin = {
         [
           "/src/surface/surfaceMember.ts",
           [
-            ["const geometry = createTileData({\n", "terrain-decoded"],
+            [
+              "const geometry = createTileData<SurfacePatch>({\n",
+              "terrain-decoded",
+            ],
             ["const fallback = createTileData({\n", "terrain-fallback"],
             ["    createTileData({\n", "imagery-decoded"],
           ],

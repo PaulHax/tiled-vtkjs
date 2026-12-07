@@ -33,6 +33,7 @@ import {
   DEFAULT_SEGMENTS,
   describeFlatPatch,
   samplePatchHeights,
+  patchReferenceHeight,
   exaggerateHeight,
   type PatchOptions,
   type SurfacePatch,
@@ -42,7 +43,14 @@ import {
   type SurfacePreparation,
 } from "./surfacePreparation";
 import { readTileTransport, TileResponseError } from "../core/tileResponse";
-import { tileKey, tileParent, type TileId } from "../core/webMercator";
+import {
+  latitudeToMercatorY,
+  tileKey,
+  tileParent,
+  type TileId,
+} from "../core/webMercator";
+
+type SurfacePatchLookup = (tile: TileId) => SurfacePatch | undefined;
 
 export type SurfaceGeometrySource = {
   readonly maxZoom?: number;
@@ -56,7 +64,14 @@ export type SurfaceGeometrySource = {
   request(
     tile: TileId,
     preparation: SurfacePreparation,
+    lookup?: SurfacePatchLookup,
   ): LoadStage<SurfacePatch>;
+  refresh?(
+    patch: SurfacePatch,
+    preparation: SurfacePreparation,
+    lookup: SurfacePatchLookup,
+  ): LoadStage<SurfacePatch> | undefined;
+  extraBytes?(patch: SurfacePatch): number;
 };
 
 export type SurfaceMemberOptions = {
@@ -80,6 +95,10 @@ export type SurfaceDrawSet = {
 
 export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
   readonly engine: SelectionEngine;
+  residentReferenceHeight(
+    longitude: number,
+    latitude: number,
+  ): { height: number; zoom: number } | undefined;
   setRasterSource(layer: number, source: RasterSource): void;
   resetCameraHistory(): void;
 };
@@ -146,14 +165,17 @@ export const createSurfaceMember = (
     context.scheduleRender();
   };
 
-  const geometry = createTileData({
+  const lookup: SurfacePatchLookup = (tile) => geometry.get(tileKey(tile));
+  const geometry = createTileData<SurfacePatch>({
     resources,
     onError: reportNetworkFailure,
     change: invalidate,
-    byteLength: patchBytes,
+    byteLength: (patch) =>
+      patchBytes(patch) + (source?.extraBytes?.(patch) ?? 0),
     stage(key): LoadStage<SurfacePatch> {
       const tile = parseTileKey(key);
-      if (source && tile.z <= maxData) return source.request(tile, preparation);
+      if (source && tile.z <= maxData)
+        return source.request(tile, preparation, lookup);
       return {
         lane: "decode",
         async run(signal) {
@@ -584,7 +606,20 @@ export const createSurfaceMember = (
         wantedFallback.delete(key);
         previousFallback.delete(key);
       }
-      geometry.update(wanted);
+      const refreshed = new Map<string, LoadStage<SurfacePatch>>();
+      if (source?.refresh) {
+        for (let i = 0; i < engine.used.size; i += 1) {
+          const entry = engine.used.get(i);
+          if (!entry.inFrustum) continue;
+          const patch = geometry.get(entry.key);
+          if (!patch) continue;
+          const stage = source.refresh(patch, preparation, lookup);
+          if (!stage) continue;
+          refreshed.set(entry.key, stage);
+          wanted.set(entry.key, { depth: entry.depth, priority: 1 });
+        }
+      }
+      geometry.update(wanted, refreshed);
       if (deferred) resources.invalidate();
       const layers = overlays.map((_, index) =>
         updateOverlay(index, [...regions.values()]),
@@ -600,6 +635,22 @@ export const createSurfaceMember = (
         rasterLayers: layers,
         rasterPending: overlays.some(({ current }) => current.pending > 0),
       };
+    },
+    residentReferenceHeight(longitude, latitude) {
+      const x = (longitude + Math.PI) / (2 * Math.PI);
+      const y = Math.max(0, Math.min(1, latitudeToMercatorY(latitude)));
+      const maximum = options.maximumZoom ?? 22;
+      for (let zoom = maximum; zoom >= 0; zoom -= 1) {
+        const count = 2 ** zoom;
+        const patch = lookup({
+          z: zoom,
+          x: Math.min(count - 1, Math.floor(x * count)),
+          y: Math.min(count - 1, Math.floor(y * count)),
+        });
+        if (!patch) continue;
+        const height = patchReferenceHeight(patch, x, y);
+        if (height !== undefined) return { height, zoom };
+      }
     },
     drawSet: () => selection,
     workInputs() {

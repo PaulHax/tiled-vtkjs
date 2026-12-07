@@ -31,14 +31,19 @@ export const createTileData = <T>(options: {
       if (failed.has(key)) return "failed" as const;
       return loading.has(key) ? ("loading" as const) : ("unloaded" as const);
     },
-    update(next: ReadonlyMap<string, TileDemand>) {
+    update(
+      next: ReadonlyMap<string, TileDemand>,
+      refresh?: ReadonlyMap<string, LoadStage<T>>,
+    ) {
       demand = next;
       for (const [key, { depth }] of demand) {
         use(key);
-        if (records.has(key) || loading.has(key) || failed.has(key)) continue;
+        if (loading.has(key) || failed.has(key)) continue;
+        const replacement = refresh?.get(key);
+        if (records.has(key) && !replacement) continue;
         const ticket = loadStages(
           requests,
-          options.stage(key),
+          replacement ?? options.stage(key),
           () => demand.get(key)?.priority ?? -1,
         );
         loading.set(key, ticket);

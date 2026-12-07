@@ -129,19 +129,6 @@ export const globe = ({
     const segments = geometry?.segments ?? terrain?.segments ?? 32;
     const source =
       terrain && createTerrainSurfaceSource(frame, { ...terrain, segments });
-    const layer = createSurfaceLayer({
-      renderer: host.renderer,
-      device: host.device,
-      resources: host.resources,
-      segments,
-      capacity: maximumPatches,
-      capMode: "stretch",
-      referenceHeight: source?.referenceHeight,
-      rasterLayers: imagery.map(({ tileSize, maximumTiles }) => ({
-        tileSize,
-        capacity: maximumTiles,
-      })),
-    });
     const member = createSurfaceMember(host.memberContext(), {
       ...options,
       onError: options.onError ?? onError,
@@ -150,6 +137,20 @@ export const globe = ({
       source,
       rasterLayers: imagery,
       maximumPatches,
+    });
+    const layer = createSurfaceLayer({
+      renderer: host.renderer,
+      device: host.device,
+      resources: host.resources,
+      segments,
+      capacity: maximumPatches,
+      capMode: "stretch",
+      referenceHeight: source?.referenceHeight,
+      residentReferenceHeight: member.residentReferenceHeight,
+      rasterLayers: imagery.map(({ tileSize, maximumTiles }) => ({
+        tileSize,
+        capacity: maximumTiles,
+      })),
     });
     const color = [0.14, 0.22, 0.27, 1] as const;
     const registration = host.addMember(
