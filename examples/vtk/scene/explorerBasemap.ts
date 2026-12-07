@@ -205,8 +205,9 @@ export const createExplorerBasemap = async (
   let frameCamera: SceneCamera;
   const loop = createFrameLoop({
     host,
-    keepAlive: () => interacting,
-    beforeRender() {
+    keepAlive: () => interacting || navigation.animating(),
+    beforeRender(now) {
+      navigation.advance(now);
       frameCamera = navigation.camera();
       host.setCamera(frameCamera);
     },
