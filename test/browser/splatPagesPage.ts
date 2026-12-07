@@ -77,7 +77,7 @@ const layer = createSplatPageLayer({
   resources: host.resources,
   initialPages: 1,
   maximumSplats: 6,
-  keyBits: sort?.startsWith("compact") ? 16 : undefined,
+  quality: { keyBits: sort?.startsWith("compact") ? 16 : "exact" },
   onReady: () => member?.changed(),
   onError: (error) => {
     output.value = String(error);

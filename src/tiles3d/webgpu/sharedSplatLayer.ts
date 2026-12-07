@@ -1,7 +1,7 @@
 import type { SceneCamera } from "../../core/sceneCamera";
 import type { SceneHost } from "../../webgpu/sceneHost";
 import type { SplatTilePages } from "../splatPageData";
-import { createSplatPageLayer } from "./splatPageLayer";
+import { createSplatPageLayer, type SplatQuality } from "./splatPageLayer";
 
 type Source = {
   load: readonly SplatTilePages[];
@@ -10,13 +10,14 @@ type Source = {
   readonly onError: (error: unknown) => void;
 };
 
-const createSharedSplatLayer = (host: SceneHost) => {
+const createSharedSplatLayer = (host: SceneHost, quality?: SplatQuality) => {
   const sources = new Set<Source>();
   const owners = new WeakMap<SplatTilePages, Source>();
   const layer = createSplatPageLayer({
     renderer: host.renderer,
     device: host.webGpuDevice,
     resources: host.resources,
+    quality,
     maximumSplats: () => host.budgets()?.budgets.splats ?? 2_000_000,
     onReady: (tile) => owners.get(tile)?.onReady(),
     sameSource: (a, b) => owners.get(a) === owners.get(b),
@@ -74,10 +75,11 @@ export const registerSplatSource = (
   host: SceneHost,
   onReady: Source["onReady"],
   onError: Source["onError"],
+  quality?: SplatQuality,
 ) => {
   let scene = shared.get(host);
   if (!scene) {
-    scene = createSharedSplatLayer(host);
+    scene = createSharedSplatLayer(host, quality);
     shared.set(host, scene);
   }
   return scene.register(onReady, onError);

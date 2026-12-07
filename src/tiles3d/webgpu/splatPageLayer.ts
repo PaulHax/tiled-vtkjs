@@ -36,6 +36,13 @@ type Resident = {
   cancel?: () => void;
 };
 
+export type SplatQuality = {
+  /** 16 by default. Use 24 for deep scenes or "exact" for full precision. */
+  readonly keyBits: 16 | 24 | "exact";
+  /** Defaults to 1/255 for quantized keys and 0 for exact keys. */
+  readonly alphaCutoff?: number;
+};
+
 type Options = {
   readonly renderer: {
     addActor(actor: unknown): void;
@@ -47,8 +54,7 @@ type Options = {
   readonly maximumSplats?: number | (() => number);
   readonly onReady?: (tile: SplatTilePages) => void;
   readonly onError?: (error: unknown) => void;
-  readonly alphaCutoff?: number;
-  readonly keyBits?: 16 | 24;
+  readonly quality?: SplatQuality;
   readonly sameSource?: (a: SplatTilePages, b: SplatTilePages) => boolean;
 };
 
@@ -124,6 +130,9 @@ let layerSerial = 0;
 
 export const createSplatPageLayer = (options: Options) => {
   const { resources } = options;
+  const precision = options.quality?.keyBits ?? 16;
+  const keyBits = precision === "exact" ? undefined : precision;
+  const alphaCutoff = options.quality?.alphaCutoff ?? (keyBits ? 1 / 255 : 0);
   const prefix = "splats:" + layerSerial++ + ":";
   let serial = 0;
   const pageBytes = SPLAT_PAGE_TUPLES * TUPLE_BYTES;
@@ -134,7 +143,7 @@ export const createSplatPageLayer = (options: Options) => {
     coordinateShiftAndScaleEnabled: false,
     boundScale: 6,
   });
-  mapper.setAlphaCutoff(options.alphaCutoff ?? 0);
+  mapper.setAlphaCutoff(alphaCutoff);
   const actor = vtkActor.newInstance({
     pickable: false,
     useBounds: false,
@@ -520,7 +529,6 @@ export const createSplatPageLayer = (options: Options) => {
       if (targetCount) {
         const buffer = storage.getBuffer()?.getHandle();
         if (!buffer) return;
-        const keyBits = options.keyBits;
         const count = visible.reduce(
           (total, tile) => total + resident.get(tile)!.count,
           0,
