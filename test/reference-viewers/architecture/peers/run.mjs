@@ -116,11 +116,12 @@ const installNative = (options) => {
   const epoch = () => performance.timeOrigin + performance.now();
   const paints = [];
   const frames = [];
-  const inner = m.host.renderFrame;
-  m.host.renderFrame = async (...a) => {
+  const inner = m.host.render;
+  m.host.render = (tick) => {
     const t = epoch();
+    const report = inner(tick);
+    if (!report) return report;
     paints.push(t);
-    const report = await inner.apply(m.host, a);
     frames.push([
       t,
       epoch(),
@@ -132,19 +133,6 @@ const installNative = (options) => {
     ]);
     return report;
   };
-  // A free-running frame loop calls its own renderFrame reference, so the
-  // wrapper above sees nothing; then submissions are read from the GPU
-  // telemetry counter once per animation frame.
-  let wrapped = 0,
-    submitted = m.host.gpuTelemetry?.().submittedFrames ?? 0;
-  const poll = () => {
-    const n = m.host.gpuTelemetry?.().submittedFrames ?? 0;
-    if (n > submitted && paints.length === wrapped) paints.push(epoch());
-    submitted = n;
-    wrapped = paints.length;
-    requestAnimationFrame(poll);
-  };
-  requestAnimationFrame(poll);
   const toScene = (ecef) => {
     const g = T.ecefToGeodetic(ecef);
     return b.geodeticToScene(b.frame, b.geodeticFromDegrees(g.lon, g.lat, g.h));

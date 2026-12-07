@@ -87,7 +87,12 @@ const run = async () => {
   const settle = async () => {
     for (;;) {
       const before = scheduled;
-      const { uploadsPending } = await host.renderFrame();
+      await host.ready();
+      const frame = host.render({
+        timestamp: performance.now(),
+        intervalMs: null,
+      });
+      const uploadsPending = frame?.uploadsPending ?? true;
       if (
         !uploadsPending &&
         !member.governorInputs().work.operations &&

@@ -629,8 +629,16 @@ export async function webGpuRasterViewer(config) {
     if (rendering || !dirty) return;
     dirty = false;
     rendering = host
-      .renderFrame()
-      .then(async (result) => {
+      .ready()
+      .then(async () => {
+        const result = host.render({
+          timestamp: performance.now(),
+          intervalMs: null,
+        });
+        if (!result) {
+          dirty = true;
+          return;
+        }
         if (copy) copy.putImageData(await host.readColorPixels(), 0, 0);
         report = result;
         cumulativeManagedUploadBytes += result.managedUploadBytes;

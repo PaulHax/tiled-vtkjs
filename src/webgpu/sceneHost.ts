@@ -29,6 +29,7 @@ import {
   type StreamedWorkRegistration,
 } from "../core/streamedSceneCoordinator";
 import type { SubmissionScheduler } from "../core/submissionScheduler";
+import type { RenderTick } from "./frameLoop";
 
 export type SceneHostOptions = {
   readonly container: HTMLElement;
@@ -40,13 +41,7 @@ export type SceneHostOptions = {
   readonly maxUploadBytesPerInteractionFrame?: number;
   readonly memory?: MemoryPool;
   readonly scheduleRender?: () => void;
-  /**
-   * Observe the first animation tick after GPU completion. Supplying this
-   * enables the governor to request paints through scheduleRender until the
-   * adaptive quality settles. The interval is null on the first tick after
-   * idle or a visibility change. The timestamp represents a browser paint
-   * opportunity.
-   */
+  /** Observe render ticks while this view is active. */
   readonly onFrameCadence?: (
     timestamp: number,
     intervalMs: number | null,
@@ -61,8 +56,8 @@ export type FrameReport = {
   readonly managedUploadBytes: number;
   readonly cpuPrepareMs: number;
   readonly cpuSubmitMs: number;
-  /** Queue wait including all work submitted before completion. */
-  readonly queueWaitMs: number;
+  /** Time from submit to the most recently observed GPU completion. */
+  readonly queueWaitMs: number | null;
 };
 
 export type SceneHost = {
@@ -94,17 +89,32 @@ export type SceneHost = {
   endInteraction(): void;
   /** Replace this view's device at the next frame without resetting its members. */
   requestDeviceReset(): void;
-  /** Prepares layers, drains one upload slice, renders, and waits for the GPU. */
-  renderFrame(): Promise<FrameReport>;
+  /** Initialize the current device, recreating it if a reset was requested. */
+  ready(): Promise<void>;
+  /** Prepares and submits synchronously. Returns null while a device is needed. */
+  render(tick: RenderTick): FrameReport | null;
+  gpuTelemetry(): GpuTelemetry;
   /** Read the resolved color attachment after rendering a frame. */
   readColorPixels(): Promise<ImageData>;
-  adapterInfo(): Promise<Record<string, unknown> | null>;
+  adapterInfo(): Record<string, unknown> | null;
   dispose(): void;
 };
 
 type Api = Record<string, any>;
 
-const MAX_FRAME_START_GAP_MS = 80;
+export type GpuTelemetry = {
+  readonly framesInFlight: number;
+  readonly submittedFrames: number;
+  readonly completedFrames: number;
+  readonly lastCompletionMs: number | null;
+};
+
+const emptyGpuTelemetry = () => ({
+  framesInFlight: 0,
+  submittedFrames: 0,
+  completedFrames: 0,
+  lastCompletionMs: null as number | null,
+});
 
 const movementView = (camera: SceneCamera): CameraView => {
   const {
@@ -157,43 +167,25 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   });
   const { submissions } = coordinator;
   const onFrameCadence = options.onFrameCadence;
-  let previousPaintAt: number | null = null;
-  let previousCadenceCamera: SceneCamera | undefined;
-  let cadenceCallback = 0;
-  let visibilityEpoch = 0;
-  const resetCadence = () => {
-    previousPaintAt = null;
-    visibilityEpoch += 1;
-  };
-  if (onFrameCadence)
-    document.addEventListener("visibilitychange", resetCadence);
+  let lastCamera: SceneCamera | undefined;
+  let telemetry = emptyGpuTelemetry();
+  let disposed = false;
+  let initialization: Promise<void> | undefined;
 
-  const reportCadence = (startedAt: number, workMs: number, epoch: number) => {
-    if (!onFrameCadence || document.hidden || epoch !== visibilityEpoch) return;
-    cancelAnimationFrame(cadenceCallback);
-    cadenceCallback = requestAnimationFrame((paintAt) => {
-      cadenceCallback = 0;
-      if (document.hidden || epoch !== visibilityEpoch) return;
-      // A gap before work starts is idle. Work already underway can occupy
-      // several refreshes and still belongs to the cadence measurement.
-      const intervalMs =
-        previousPaintAt !== null &&
-        startedAt - previousPaintAt <= MAX_FRAME_START_GAP_MS &&
-        paintAt > previousPaintAt
-          ? paintAt - previousPaintAt
-          : null;
-      previousPaintAt = paintAt;
-      if (intervalMs !== null) {
-        coordinator.recordHostFrame({
-          hostFrameMs: intervalMs,
-          frameStartedAt: startedAt,
-          vtkFrameMs: workMs,
-          now: paintAt,
-        });
-      }
-      onFrameCadence(paintAt, intervalMs);
-      if (coordinator.needsFrame()) scheduleRender();
-    });
+  const watchSubmission = (current: GPUDevice, submittedAt: number) => {
+    const generation = telemetry;
+    generation.framesInFlight += 1;
+    generation.submittedFrames += 1;
+    void current.queue.onSubmittedWorkDone().then(
+      () => {
+        generation.framesInFlight -= 1;
+        generation.completedFrames += 1;
+        generation.lastCompletionMs = performance.now() - submittedAt;
+      },
+      () => {
+        generation.framesInFlight -= 1;
+      },
+    );
   };
 
   const addLayer = (layer: RenderLayer) => {
@@ -212,19 +204,33 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     scheduleRender();
   };
 
+  let { width, height } = options.container.getBoundingClientRect();
+  let appliedWidth = 0;
+  let appliedHeight = 0;
   const resize = () => {
-    const { width, height } = options.container.getBoundingClientRect();
     const dpr = camera?.devicePixelRatio ?? window.devicePixelRatio ?? 1;
-    view.setSize(Math.round(width * dpr), Math.round(height * dpr));
+    const pixelWidth = Math.max(1, Math.round(width * dpr));
+    const pixelHeight = Math.max(1, Math.round(height * dpr));
+    if (pixelWidth === appliedWidth && pixelHeight === appliedHeight) return;
+    appliedWidth = pixelWidth;
+    appliedHeight = pixelHeight;
+    view.setSize(pixelWidth, pixelHeight);
   };
+  const observer = new ResizeObserver(([entry]) => {
+    if (!entry) return;
+    ({ width, height } = entry.contentRect);
+    scheduleRender();
+  });
+  observer.observe(options.container);
 
   const webGpuDevice = (): vtkWebGPUDevice | null =>
-    view.getInitialized() ? (view.getDevice() ?? null) : null;
+    !disposed && view.getInitialized() ? (view.getDevice() ?? null) : null;
   const device = (): GPUDevice | null => webGpuDevice()?.getHandle() ?? null;
 
   const initialize = async () => {
-    if (view.getInitialized()) return;
-    if (!(await configuration.initialize())) {
+    const initialized = await configuration.initialize();
+    if (disposed) return;
+    if (!initialized) {
       throw new Error("WebGPU is unavailable. A WebGPU device is required.");
     }
     if (view.getInitialized()) return;
@@ -241,8 +247,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const releaseLayers = () => {
     for (const layer of layers) layer.releaseGraphicsResources();
     deviceSeen = null;
+    telemetry = emptyGpuTelemetry();
   };
   const attachView = () => {
+    appliedWidth = 0;
+    appliedHeight = 0;
     view = renderWindow.newAPISpecificView("WebGPU") as unknown as Api;
     view.setWebGPUConfiguration(configuration);
     if (options.translucency === "source-over") {
@@ -384,8 +393,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       resetRequested = true;
       scheduleRender();
     },
-    async renderFrame() {
-      if (!camera) throw new Error("set a camera before rendering");
+    async ready() {
+      if (disposed) return;
+      // Keep one initialization per view. A reset requested during this
+      // initialization will be applied when the next tick calls ready.
+      if (initialization) return initialization;
       if (resetRequested) {
         resetRequested = false;
         releaseLayers();
@@ -393,11 +405,22 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         configuration.finalize();
         attachView();
       }
-      const epoch = visibilityEpoch;
-      await initialize();
+      if (view.getInitialized()) return;
+      initialization = initialize();
+      try {
+        await initialization;
+      } finally {
+        initialization = undefined;
+      }
+    },
+    gpuTelemetry: () => ({ ...telemetry }),
+    render({ timestamp, intervalMs }) {
+      if (disposed || resetRequested || !view.getInitialized()) return null;
+      if (!camera) throw new Error("set a camera before rendering");
+      const current = device();
+      if (!current) return null;
       const start = performance.now();
       resize();
-      const current = device();
       if (current !== deviceSeen) {
         if (deviceSeen)
           for (const layer of layers) layer.releaseGraphicsResources();
@@ -408,9 +431,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       if (
         !document.hidden &&
         (options.maxUploadBytesPerInteractionFrame !== undefined ||
-          (onFrameCadence && context.camera !== previousCadenceCamera))
+          (onFrameCadence && context.camera !== lastCamera))
       ) {
-        previousCadenceCamera = context.camera;
+        lastCamera = context.camera;
         coordinator.noteRenderedCameras(
           new Map([[renderer, movementView(context.camera)]]),
         );
@@ -430,19 +453,25 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       renderWindow.render();
       const sent = performance.now();
       const managedUploadBytes = submissions.stats().lastFrameAdmittedBytes;
-      await current?.queue.onSubmittedWorkDone();
-      const complete = performance.now();
-      reportCadence(start, complete - start, epoch);
-      // Queue the next draw after the observation callback so its quality
-      // decision applies to the next frame without a blank refresh tick.
-      if (onFrameCadence && !document.hidden && coordinator.needsFrame())
-        scheduleRender();
+      watchSubmission(current, sent);
+      if (onFrameCadence && !document.hidden) {
+        if (intervalMs !== null) {
+          coordinator.recordHostFrame({
+            hostFrameMs: intervalMs,
+            frameStartedAt: start,
+            vtkFrameMs: sent - start,
+            now: timestamp,
+          });
+        }
+        onFrameCadence(timestamp, intervalMs);
+        if (coordinator.needsFrame()) scheduleRender();
+      }
       return {
         frame: context.frame,
         managedUploadBytes,
         cpuPrepareMs: ready - start,
         cpuSubmitMs: sent - ready,
-        queueWaitMs: complete - sent,
+        queueWaitMs: telemetry.lastCompletionMs,
         uploadsPending: submissions.hasPending(),
         residentBytes: layers.reduce(
           (sum, layer) => sum + layer.residentBytes(),
@@ -456,7 +485,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       const { colorValues, width, height } = await view.getPixelsAsync();
       return new ImageData(colorValues, width, height);
     },
-    async adapterInfo() {
+    adapterInfo() {
       const current = device();
       if (!current) return null;
       const info = (current as GPUDevice & { adapterInfo?: GPUAdapterInfo })
@@ -475,11 +504,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       };
     },
     dispose() {
-      if (onFrameCadence) {
-        cancelAnimationFrame(cadenceCallback);
-        resetCadence();
-        document.removeEventListener("visibilitychange", resetCadence);
-      }
+      if (disposed) return;
+      disposed = true;
+      observer.disconnect();
       detachView();
       for (const layer of layers) layer.dispose();
       layers.length = 0;
