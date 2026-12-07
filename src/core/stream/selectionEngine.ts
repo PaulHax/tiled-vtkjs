@@ -6,7 +6,7 @@
  * per frame marks the nodes the camera uses, derives the displayed set from
  * which used nodes are drawable, and lists the nodes that still need content.
  * Wanted detail depends only on the camera, fixed policy and the hierarchy
- * (plus, when enabled, the previous pass through merge and budget hysteresis).
+ * in live providers. The simulator can compare refinement policies.
  * Displayed detail never drops below what was displayed while its replacement
  * is incomplete:
  *
@@ -23,8 +23,7 @@
  *
  * Refinement is decided depth-first against the error target, or best-first
  * from a priority queue when a budget caps the summed primitive count or the
- * number of displayed nodes. All trees of one engine share its budget, which
- * makes an engine a budget group. Contentless nodes always refine and never
+ * number of displayed nodes. Trees in the same budget group spend it together. Contentless nodes always refine and never
  * stand in. A pass allocates nothing per node once every visited node has been
  * seen: lists are reused and per-node state is stamped with the pass number.
  */
@@ -60,6 +59,15 @@ export type StreamTree = {
   readonly root: StreamNode;
   /** Overrides the engine's error target for this tree. */
   readonly errorTargetPx?: number;
+  /** Resolve a node with unknown children when the camera needs finer detail. */
+  readonly expand?: (node: StreamNode) => readonly StreamNode[] | null;
+  /** Additional provider culling, such as the globe horizon. */
+  readonly visible?: (
+    node: StreamNode,
+    view: PreparedSelectionCamera,
+  ) => boolean;
+  /** Trees share a budget by holding the same group. */
+  readonly budgetGroup?: BudgetGroup;
 };
 
 /** `ready` is drawable content; `failed` is final and never stands in. */
@@ -71,17 +79,19 @@ export type ErrorMetric = (
   view: PreparedSelectionCamera,
 ) => number;
 
-export type SelectionBudget = {
+export type BudgetGroup = {
   /** Upper bound on the summed `count` of displayed content. */
   readonly maxCount?: number;
   /** Upper bound on the number of displayed content nodes. */
   readonly maxNodes?: number;
   /**
    * Advantage, as a fraction, of nodes refined in the previous pass in the
-   * best-first order. Default 0.25.
+   * best-first order. Default zero.
    */
   readonly hysteresis?: number;
 };
+
+export type SelectionBudget = BudgetGroup;
 
 export type SelectionEngineOptions = {
   readonly trees: readonly StreamTree[];
@@ -171,6 +181,9 @@ type State = {
   children: State[];
   childrenOf: readonly StreamNode[] | null;
   target: number;
+  tree: StreamTree;
+  expansionPass: number;
+  slot: number;
   visitPass: number;
   usedPass: number;
   retainPass: number;
@@ -243,10 +256,16 @@ export const createSelectionEngine = (
   const loadSiblings = options.loadSiblings ?? true;
   const merge = options.mergeRatio ?? 1;
   const budget = options.budget;
-  const maxCount = budget?.maxCount ?? Number.POSITIVE_INFINITY;
-  const maxNodes = budget?.maxNodes ?? Number.POSITIVE_INFINITY;
-  const boost = 1 + (budget?.hysteresis ?? 0.25);
-  const bestFirst = !!budget || !!options.bestFirst;
+  let bestFirst = !!budget || !!options.bestFirst;
+  const totals = new Map<BudgetGroup, { count: number; nodes: number }>();
+  let distances = new Float64Array(256);
+  let errors = new Float64Array(256);
+  let centerOffsets = new Float64Array(256);
+  const grow = (values: Float64Array) => {
+    const result = new Float64Array(values.length * 2);
+    result.set(values);
+    return result;
+  };
   const progressive = !!options.progressive;
   const now = options.now ?? (() => performance.now());
   const contentState = options.contentState;
@@ -280,23 +299,48 @@ export const createSelectionEngine = (
     node: StreamNode,
     parent: State | null,
     target: number,
+    tree: StreamTree,
   ): State => {
     let state = states.get(node.key);
     if (!state) {
+      const slot = states.size;
+      if (slot === distances.length) {
+        distances = grow(distances);
+        errors = grow(errors);
+        centerOffsets = grow(centerOffsets);
+      }
       state = {
         node,
         key: node.key,
         depth: parent ? parent.depth + 1 : 0,
         parent,
         inFrustum: false,
-        error: 0,
-        distance: 0,
-        centerOffset: 0,
+        get error() {
+          return errors[this.slot]!;
+        },
+        set error(value) {
+          errors[this.slot] = value;
+        },
+        get distance() {
+          return distances[this.slot]!;
+        },
+        set distance(value) {
+          distances[this.slot] = value;
+        },
+        get centerOffset() {
+          return centerOffsets[this.slot]!;
+        },
+        set centerOffset(value) {
+          centerOffsets[this.slot] = value;
+        },
         belowDisplayed: 0,
         leaf: false,
         children: [],
         childrenOf: null,
         target,
+        tree,
+        slot,
+        expansionPass: 0,
         visitPass: 0,
         usedPass: 0,
         retainPass: 0,
@@ -312,25 +356,41 @@ export const createSelectionEngine = (
         deltaNodes: 0,
       };
       states.set(node.key, state);
-    } else if (state.node !== node || state.parent !== parent) {
+    } else {
+      if (state.node !== node || state.tree !== tree) {
+        state.childrenOf = null;
+        state.children.length = 0;
+        state.expansionPass = 0;
+      }
       state.node = node;
       state.parent = parent;
       state.target = target;
+      state.tree = tree;
     }
     return state;
   };
 
-  /** Children follow the node objects; a replaced node relinks its states. */
   const childrenOf = (state: State): State[] => {
-    const nodes = state.node.children;
-    if (nodes && state.childrenOf !== nodes) {
-      state.children = nodes.map((child) =>
-        stateFor(child, state, state.target),
-      );
+    if (state.expansionPass === pass) return state.children;
+    state.expansionPass = pass;
+    const nodes =
+      state.node.children ?? state.tree.expand?.(state.node) ?? null;
+    if (state.childrenOf !== nodes) {
       state.childrenOf = nodes;
-    } else if (!nodes && state.childrenOf !== null) {
-      state.children = [];
-      state.childrenOf = null;
+      state.children.length = nodes?.length ?? 0;
+      for (let i = 0; i < state.children.length; i += 1)
+        state.children[i] = stateFor(
+          nodes![i]!,
+          state,
+          state.target,
+          state.tree,
+        );
+    } else if (nodes) {
+      for (let i = 0; i < state.children.length; i += 1) {
+        const child = state.children[i]!;
+        child.target = state.target;
+        child.tree = state.tree;
+      }
     }
     return state.children;
   };
@@ -340,7 +400,9 @@ export const createSelectionEngine = (
     state.visitPass = pass;
     stats.nodesVisited += 1;
     const volume = state.node.volume;
-    state.inFrustum = volumeInFrustum(volume, view.planes);
+    state.inFrustum =
+      volumeInFrustum(volume, view.planes) &&
+      (state.tree.visible?.(state.node, view) ?? true);
     state.distance = volumeDistance(volume, position);
     state.error = metric(state.node, state.distance, view);
     state.centerOffset = view.centerRayOffset(volume.center);
@@ -351,24 +413,19 @@ export const createSelectionEngine = (
   const wasActive = (s: State) => s.activePass === pass - 1;
   const usedLastPass = (s: State) => s.usedPass === pass - 1;
   const unconditional = (s: State) => !s.node.hasContent;
-  const childrenKnown = (s: State) => s.node.children !== null;
+  const childrenKnown = (s: State) =>
+    s.node.children !== null || s.childrenOf !== null;
   const additive = (s: State) => s.node.refine === "add";
-  const finished = (s: State) => {
-    const content = contentState(s.node);
-    return content === "ready" || content === "failed";
-  };
-  const childReady = (s: State) =>
-    !unconditional(s) && (!s.node.hasContent || finished(s));
+  const finished = (s: State) => contentState(s.node) === "ready";
+  const childReady = (s: State) => !unconditional(s) && finished(s);
   /** Error-target refinement with merge hysteresis. */
   const wantsRefinement = (s: State) =>
     unconditional(s) ||
     s.error > (s.refinePass === pass - 1 ? s.target * merge : s.target);
 
   const canTraverse = (s: State): boolean => {
-    const children = childrenOf(s);
-    if (children.length === 0) return false;
     if (bestFirst) return s.refinePass === pass;
-    if (!wantsRefinement(s)) return false;
+    if (!wantsRefinement(s) || childrenOf(s).length === 0) return false;
     s.refinePass = pass;
     return true;
   };
@@ -419,7 +476,7 @@ export const createSelectionEngine = (
     if (!isUsed(s)) return;
     const children = s.children;
     let anyUsed = false;
-    if (s.childrenOf !== null && s.childrenOf === s.node.children)
+    if (s.childrenOf !== null)
       for (let i = 0; i < children.length; i += 1)
         anyUsed ||= isUsed(children[i]!);
     if (!anyUsed) {
@@ -506,7 +563,7 @@ export const createSelectionEngine = (
     s.leaf = s.leafPass === pass;
     s.belowDisplayed = s.depth - displayedDepth;
     if (nodeUsed) {
-      if (!childrenKnown(s)) pendingChildren.push(s);
+      if (!childrenKnown(s) && wantsRefinement(s)) pendingChildren.push(s);
       if (
         s.node.hasContent &&
         (isActive(s) || s.kickedPass === pass || progressive)
@@ -531,7 +588,7 @@ export const createSelectionEngine = (
         }
       }
     }
-    if (s.childrenOf === null || s.childrenOf !== s.node.children) return;
+    if (s.childrenOf === null) return;
     const children = s.children;
     for (let i = 0; i < children.length; i += 1)
       collect(children[i]!, displayedDepth);
@@ -579,47 +636,74 @@ export const createSelectionEngine = (
 
   /** Queue a node for refinement with its cost and score. */
   const offer = (s: State): void => {
+    if (!wantsRefinement(s)) return;
     const children = childrenOf(s);
-    if (children.length === 0 || !wantsRefinement(s)) return;
+    if (children.length === 0) return;
     let count = 0;
     let nodes = 0;
     for (let i = 0; i < children.length; i += 1) {
       const child = children[i]!;
       reset(child);
-      if (!child.inFrustum) continue;
+      if (!child.inFrustum && (!loadSiblings || additive(s))) continue;
       count += ownCount(child);
       nodes += ownNodes(child);
     }
     const replaces = !additive(s);
     s.deltaCount = count - (replaces ? ownCount(s) : 0);
     s.deltaNodes = nodes - (replaces ? ownNodes(s) : 0);
-    const kept = s.refinePass === pass - 1 ? boost : 1;
+    const group = s.tree.budgetGroup ?? budget;
+    const kept = s.refinePass === pass - 1 ? 1 + (group?.hysteresis ?? 0) : 1;
     s.score = unconditional(s)
       ? Number.POSITIVE_INFINITY
-      : (kept * s.error) / Math.max(1, budget?.maxCount ? s.deltaCount : 1);
+      : (kept * s.error) / Math.max(1, group?.maxCount ? s.deltaCount : 1);
     heapPush(s);
   };
 
   /** Best-first refinement across all trees under the shared budget. */
   const refineBestFirst = (roots: readonly State[]): void => {
     heap.clear();
+    for (const total of totals.values()) {
+      total.count = 0;
+      total.nodes = 0;
+    }
     let count = 0;
     let nodes = 0;
     for (let i = 0; i < roots.length; i += 1) {
       const root = roots[i]!;
       reset(root);
       if (!root.inFrustum) continue;
-      count += ownCount(root);
-      nodes += ownNodes(root);
+      const rootCount = ownCount(root);
+      const rootNodes = ownNodes(root);
+      count += rootCount;
+      nodes += rootNodes;
+      const group = root.tree.budgetGroup ?? budget;
+      if (group) {
+        let total = totals.get(group);
+        if (!total) {
+          total = { count: 0, nodes: 0 };
+          totals.set(group, total);
+        }
+        total.count += rootCount;
+        total.nodes += rootNodes;
+      }
       offer(root);
     }
     while (heap.size > 0) {
       const s = heapPop();
-      if (
-        !unconditional(s) &&
-        (count + s.deltaCount > maxCount || nodes + s.deltaNodes > maxNodes)
-      )
-        continue;
+      const group = s.tree.budgetGroup ?? budget;
+      if (group && !unconditional(s)) {
+        const total = totals.get(group)!;
+        if (
+          total.count + s.deltaCount > (group.maxCount ?? Infinity) ||
+          total.nodes + s.deltaNodes > (group.maxNodes ?? Infinity)
+        )
+          continue;
+      }
+      if (group) {
+        const total = totals.get(group)!;
+        total.count += s.deltaCount;
+        total.nodes += s.deltaNodes;
+      }
       count += s.deltaCount;
       nodes += s.deltaNodes;
       s.refinePass = pass;
@@ -658,8 +742,13 @@ export const createSelectionEngine = (
           tree.root,
           null,
           tree.errorTargetPx ?? defaultTarget,
+          tree,
         );
       }
+      bestFirst =
+        !!budget ||
+        !!options.bestFirst ||
+        trees.some((tree) => !!tree.budgetGroup);
       if (bestFirst) refineBestFirst(roots);
       for (let i = 0; i < roots.length; i += 1) markUsedTiles(roots[i]!);
       for (let i = 0; i < roots.length; i += 1) markLeaves(roots[i]!);
@@ -676,6 +765,7 @@ export const createSelectionEngine = (
     },
     setTrees(next) {
       trees = next;
+      totals.clear();
       dirty = true;
     },
     displayed,
