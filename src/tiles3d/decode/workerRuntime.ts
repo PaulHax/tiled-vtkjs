@@ -141,7 +141,7 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
             origin: [0, 0, 0],
             byteEstimate: { geometry: 0, textures: 0 },
             tileset: {
-              source,
+              tree: JSON.stringify(source.root),
               placed: source.root.implicitTiling
                 ? undefined
                 : placeTileset(

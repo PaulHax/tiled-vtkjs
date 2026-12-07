@@ -14,7 +14,7 @@ const AXES = 3;
 const EXTENT = 12;
 const FACE_COUNT = 15;
 const FACES = 16;
-const VOLUME_FLOATS = FACES + 3 * 4;
+export const TILE_VOLUME_FLOATS = FACES + 3 * 4;
 
 export type TileVolume = {
   readonly data: Float64Array;
@@ -40,7 +40,7 @@ export const createTileVolume = (
   sphere = false,
 ): TileVolume => {
   const m = matrix;
-  const data = new Float64Array(VOLUME_FLOATS);
+  const data = new Float64Array(TILE_VOLUME_FLOATS);
   const [cx, cy, cz] = box.center;
   data[0] = m[0]! * cx + m[4]! * cy + m[8]! * cz + m[12]!;
   data[1] = m[1]! * cx + m[5]! * cy + m[9]! * cz + m[13]!;
