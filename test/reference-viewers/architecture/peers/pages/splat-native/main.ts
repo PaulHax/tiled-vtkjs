@@ -1,3 +1,4 @@
+import type { RequestJob } from "../../../../../../src/core/stream/requestQueue";
 import { geodeticFromDegrees } from "../../../../../../src/core/ellipsoid";
 import {
   ecefToScene,
@@ -48,7 +49,66 @@ const workers = new DecodeWorkerPool({
   workerUrl: new URL("./tiles3dDecodeWorker.classic.js", location.href),
 });
 
+const epoch = () => performance.timeOrigin + performance.now();
+const requests: {
+  lane: RequestJob<unknown>["lane"];
+  queued: number;
+  attempts: { started: number; ended?: number; result?: string }[];
+}[] = [];
+const enqueue = host.resources.requests.enqueue;
+host.resources.requests.enqueue = <T>(job: RequestJob<T>) => {
+  const request: (typeof requests)[number] = {
+    lane: job.lane,
+    queued: epoch(),
+    attempts: [],
+  };
+  requests.push(request);
+  return enqueue({
+    ...job,
+    async run(signal) {
+      const attempt: (typeof request.attempts)[number] = { started: epoch() };
+      request.attempts.push(attempt);
+      try {
+        const result = await job.run(signal);
+        attempt.result = "complete";
+        return result;
+      } catch (error) {
+        attempt.result = signal.aborted ? "aborted" : "failed";
+        throw error;
+      } finally {
+        attempt.ended = epoch();
+      }
+    },
+  });
+};
+const decodedTiles: {
+  id: string;
+  path: string;
+  started: number;
+  ended?: number;
+}[] = [];
+const decode = workers.decode.bind(workers);
+workers.decode = (input, options) => {
+  const ticket = decode(input, options);
+  if (input.prepareSplatPages) {
+    const row: (typeof decodedTiles)[number] = {
+      id: input.prepareSplatPages.id,
+      path: new URL(input.contentUrl).pathname,
+      started: epoch(),
+    };
+    decodedTiles.push(row);
+    void ticket.promise.then(
+      () => {
+        row.ended = epoch();
+      },
+      () => {},
+    );
+  }
+  return ticket;
+};
+
 const pageReadyFrames = new Map<string, number>();
+const pagesReady: { id: string; frame: number; t: number }[] = [];
 const phases: {
   readonly frame: number;
   readonly t: number;
@@ -70,7 +130,9 @@ const layer = createSplatPageLayer({
   alphaCutoff: tuned ? 1 / 255 : 0,
   keyBits: tuned ? 16 : undefined,
   onReady: (data) => {
-    pageReadyFrames.set(data.id, host.resources.frame);
+    const frame = host.resources.frame;
+    pageReadyFrames.set(data.id, frame);
+    pagesReady.push({ id: data.id, frame, t: epoch() });
     member.changed();
   },
   onError: (error) => errors.push(String(error)),
@@ -163,7 +225,14 @@ Object.assign(globalThis, {
     datasets: () => [dataset],
     loading: () => member.workInputs().work.operations,
     gaussian: { stats: () => ({ displayedSplats: count }) },
-    splatMeasurement: () => ({ phases, gpu, errors }),
+    splatMeasurement: () => ({
+      phases,
+      gpu,
+      errors,
+      requests,
+      decodedTiles,
+      pagesReady,
+    }),
     renderer: host.renderer,
   },
 });
