@@ -8,7 +8,11 @@ import {
 } from "../../src/tiles3d/webgpu/splatPageLayer";
 import { createSceneHost } from "../../src/webgpu/sceneHost";
 
+const params = new URL(location.href).searchParams;
+const endpoint = params.get("tileset");
+const sort = params.get("sort");
 const host = createSceneHost({
+  translucency: sort ? "source-over" : undefined,
   container: document.querySelector<HTMLElement>("#view")!,
   scheduleRender() {},
 });
@@ -24,13 +28,15 @@ const splat = (
   id: string,
   x: number,
   color: readonly number[],
+  z = 0,
 ): SplatTilePages => ({
   id,
   depth: 1,
+  bounds: { min: [x, 0, z], max: [x, 0, z] },
   appearance: { eye: [0, 0, 2], sources: [] },
   pages: [
     {
-      origin: [x, 0, 0],
+      origin: [x, 0, z],
       tuples: new Float32Array([
         0,
         0,
@@ -52,16 +58,18 @@ const splat = (
 });
 const left = splat("left", -0.75, [210, 30, 20]);
 const right = splat("right", 0.75, [20, 205, 40]);
-const endpoint = new URL(location.href).searchParams.get("tileset");
 const output = document.querySelector("output")!;
-const colors = async () => {
+const samples = async () => {
   const { data, width } = await host.readColorPixels();
   const sample = (worldX: number) => {
     const [x, y] = projectToCssPx(camera, [worldX, 0, 0])!;
     const index = (width * Math.floor(y) + Math.floor(x)) * 4;
     return Array.from(data.subarray(index, index + 3)).join(",");
   };
-  output.value = sample(-0.75) + " / " + sample(0.75);
+  return sort ? sample(0) : sample(-0.75) + " / " + sample(0.75);
+};
+const colors = async () => {
+  output.value = await samples();
 };
 const layer = createSplatPageLayer({
   renderer: host.renderer,
@@ -69,6 +77,7 @@ const layer = createSplatPageLayer({
   resources: host.resources,
   initialPages: 1,
   maximumSplats: 6,
+  keyBits: sort?.startsWith("compact") ? 16 : undefined,
   onReady: () => member?.changed(),
   onError: (error) => {
     output.value = String(error);
@@ -107,16 +116,19 @@ if (member)
   );
 else host.addLayer(layer);
 
-const render = async (tiles: readonly SplatTilePages[]) => {
+const render = async (tiles: readonly SplatTilePages[], timestamp?: number) => {
   const output = document.querySelector("output")!;
   output.value = "Painting";
   await host.ready();
   layer.setTiles(tiles, tiles);
   do {
     await new Promise(requestAnimationFrame);
-    host.render({ timestamp: performance.now(), intervalMs: null });
+    host.render({
+      timestamp: timestamp ?? performance.now(),
+      intervalMs: null,
+    });
   } while (layer.drawnTiles() !== tiles);
-  await colors();
+  if (timestamp === undefined) await colors();
 };
 
 const runTileset = async () => {
@@ -146,5 +158,24 @@ buttons[3]!.onclick = () => {
   camera = cameraAt(-1.5);
   host.setCamera(camera);
 };
+const sampleReplacement = async () => {
+  const parent = splat("root", 0, [210, 30, 20]);
+  const child = splat("root/0", 0, [20, 205, 40]);
+  await render([parent], 1000);
+  const before = await samples();
+  await render([child], 2000);
+  host.render({ timestamp: 2125, intervalMs: null });
+  const during = await samples();
+  host.render({ timestamp: 2300, intervalMs: null });
+  output.value = [before, during, await samples()].join(" / ");
+};
+
 if (member) void runTileset();
-else void render([left]);
+else if (sort === "fade") void sampleReplacement();
+else if (sort) {
+  const overlap = [
+    splat("near", 0, [210, 30, 20]),
+    splat("far", 0, [20, 40, 210], -2),
+  ];
+  void render(sort.endsWith("reversed") ? overlap.reverse() : overlap);
+} else void render([left]);

@@ -173,15 +173,15 @@ layer.prepare = () => {
   prepare();
   prepMs = performance.now() - start;
 };
-layer.commit = () => {
+layer.commit = (context) => {
   const start = performance.now();
-  commit();
+  commit(context);
   const frame = host.resources.frame;
   const commitMs = performance.now() - start;
   const next = new Set<string>();
   count = 0;
   const publishing: { id: string; delay: number | null }[] = [];
-  for (const tile of layer.drawnTiles()) {
+  for (const tile of layer.visibleTiles()) {
     next.add(tile.id);
     count += tile.pages.reduce((sum, page) => sum + page.tuples.length / 16, 0);
     if (drawn.has(tile.id)) continue;
