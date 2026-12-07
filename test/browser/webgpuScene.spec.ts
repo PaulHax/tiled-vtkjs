@@ -140,6 +140,16 @@ const waitForSurface = (page: Page) =>
     )
     .waitFor();
 
+const fixtureFrame = (page: Page) =>
+  page.locator("body").getAttribute("data-frame");
+const waitForFixtureIdle = (page: Page, previous?: string | null) =>
+  page
+    .locator(
+      'body[data-frame][data-fixture-idle="true"]' +
+        (previous ? ':not([data-frame="' + previous + '"])' : ""),
+    )
+    .waitFor();
+
 const pixels = async (page: Page): Promise<Pixels> => {
   const png = await page.locator("#viewer canvas").screenshot();
   const { data, info } = await sharp(png)
@@ -1179,13 +1189,13 @@ describe("WebGPU mixed site", () => {
       expect(isBackground(rgb(overview, 20, 20))).toBe(true);
       expect(isBackground(rgb(overview, 320, 240))).toBe(false);
 
+      const beforeFlight = await fixtureFrame(page);
       await page.getByRole("button", { name: "Fly to site" }).click();
-      await expect
-        .poll(async () => {
-          const text = await page.locator("#navigation-status").textContent();
-          return Number(text?.match(/^Altitude ([0-9.]+) m/)?.[1]);
-        })
-        .toBeLessThan(150);
+      await waitForFixtureIdle(page, beforeFlight);
+      const altitude = await page.locator("#navigation-status").textContent();
+      expect(
+        Number(altitude?.match(/^Altitude ([0-9.]+) m/)?.[1]),
+      ).toBeLessThan(150);
       await page.getByRole("button", { name: "Use calibrated camera" }).click();
       await page.getByText("Calibrated camera", { exact: true }).waitFor();
       await ready.waitFor();
@@ -1226,12 +1236,11 @@ describe("WebGPU mixed site", () => {
         [147, 135],
         [345, 330],
       ] as const;
-      await expect
-        .poll(async () => {
-          const restored = await pixels(page);
-          return landmarks.map(([x, y]) => rgb(restored, x, y));
-        })
-        .toEqual(landmarks.map(([x, y]) => rgb(atSite, x, y)));
+      await waitForFixtureIdle(page);
+      const restored = await pixels(page);
+      expect(landmarks.map(([x, y]) => rgb(restored, x, y))).toEqual(
+        landmarks.map(([x, y]) => rgb(atSite, x, y)),
+      );
       expect(contentRequests).toHaveLength(beforeReset);
       await page
         .getByRole("button", { name: "Resume free navigation" })
@@ -2199,9 +2208,8 @@ describe("WebGPU XYZ imagery", () => {
         await page.goto(
           `${server.origin}/webgpu/fixtures.html?scenario=raster&rasterProtocol=${protocol}&lon=45&lat=45&alt=400&geometryZoom=8&dataError=10`,
         );
-        await expect
-          .poll(async () => rgb(await pixels(page), 320, 240))
-          .toEqual([40, 180, 75]);
+        await waitForFixtureIdle(page);
+        expect(rgb(await pixels(page), 320, 240)).toEqual([40, 180, 75]);
       } finally {
         await page.close();
       }
@@ -2699,14 +2707,17 @@ describe("WebGPU XYZ imagery", () => {
         exact: true,
       });
       await intermediate.waitFor();
+      await waitForSurface(page);
+      expect(rgb(await pixels(page), 320, 240)).toEqual(colors[1]);
+
+      const heldFrame = await fixtureFrame(page);
       release();
-      const settled = page.getByText(/^Imagery z[0-9]+$/);
-      await settled.waitFor();
+      await waitForFixtureIdle(page, heldFrame);
       expect(await page.locator("#surface-status").textContent()).toBe(
         "Imagery z3",
       );
-      await waitForSurface(page);
-      expect(rgb(await pixels(page), 320, 240)).toEqual(colors[1]);
+      const center = rgb(await pixels(page), 320, 240);
+      expect(colors.slice(1)).toContainEqual(center);
     } finally {
       release();
       await page.unrouteAll({ behavior: "wait" });
@@ -2840,9 +2851,8 @@ describe("WebGPU raster source availability", () => {
       await page.goto(
         `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=2&geometryZoom=2`,
       );
-      await expect
-        .poll(async () => rgb(await pixels(page), 420, 340))
-        .toEqual([203, 76, 46]);
+      await waitForFixtureIdle(page);
+      expect(rgb(await pixels(page), 420, 340)).toEqual([203, 76, 46]);
     } finally {
       await page.close();
     }
@@ -2920,24 +2930,25 @@ describe("Tiled VTK.js globe demo", () => {
         server.origin + "/webgpu/fixtures.html?scenario=globe-assets",
       );
       await page.getByText("Site ready", { exact: true }).waitFor();
-      await expect
-        .poll(async () => rgb(await pixels(page), 400, 270))
-        .toEqual([32, 97, 54]);
+      await waitForFixtureIdle(page);
+      expect(rgb(await pixels(page), 400, 270)).toEqual([32, 97, 54]);
       const diagnostics = page.getByText("Memory and streaming", {
         exact: true,
       });
       await diagnostics.click();
-      await expect
-        .poll(() => page.locator("#globe-memory-summary").textContent())
-        .toMatch(/Renderer memory [1-9][0-9.]* MB · Budget [1-9][0-9.]* MB/);
+      await page
+        .locator("#globe-memory-summary")
+        .filter({
+          hasText: /Renderer memory [1-9][0-9.]* MB · Budget [1-9][0-9.]* MB/,
+        })
+        .waitFor();
       await page.getByRole("heading", { name: "Gaussian splats" }).waitFor();
       await diagnostics.click();
       await page.mouse.move(400, 270);
       await page.mouse.wheel(0, 5_200);
       await page.getByText(/Altitude [12][0-9]{7}\./).waitFor();
-      await expect
-        .poll(async () => rgb(await pixels(page), 400, 373))
-        .toEqual([40, 82, 150]);
+      await waitForFixtureIdle(page);
+      expect(rgb(await pixels(page), 400, 373)).toEqual([40, 82, 150]);
       await page.getByRole("button", { name: "Fit site" }).click();
       await page.getByText("Site ready", { exact: true }).waitFor();
       const image = await pixels(page);

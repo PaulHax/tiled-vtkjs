@@ -54,22 +54,17 @@ describe("explorer controls", () => {
         },
       );
       const waitForPoints = async () => {
-        await expect
-          .poll(
-            async () => {
-              const stats = await session.stats();
-              const renderer = stats.members[0]?.stats.renderer as
-                | { drawnPoints: number }
-                | undefined;
-              return (
-                stats.loading === 0 &&
-                stats.members.length === 1 &&
-                (renderer?.drawnPoints ?? 0) > 0
-              );
-            },
-            { timeout: 15_000 },
-          )
-          .toBe(true);
+        const card = session.page.locator("#dataset-list > .dataset-card");
+        await card.waitFor();
+        await card
+          .locator("dt")
+          .filter({ hasText: /^drawn points$/ })
+          .locator("+ dd")
+          .filter({ hasText: /^[1-9]/ })
+          .waitFor({ state: "attached" });
+        await session.page
+          .locator('#scene-activity[data-state="settled"]')
+          .waitFor();
       };
       await session.page.goto(
         `${session.origin}/?harness=1&url=/large.copc.laz`,

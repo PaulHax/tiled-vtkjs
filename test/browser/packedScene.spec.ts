@@ -18,8 +18,12 @@ it("keeps a budgeted cut while another visible root cost is unknown", async () =
   const result = await verifyPackedPackage({ triangleBudget: true });
   const last = result.browser?.budgetHistory?.otherLast;
   const first = result.browser?.budgetHistory?.otherFirst;
-  expect(last?.during.picks.mesh.status).toBe("hit");
-  expect(last?.after.pixels.mesh).toEqual(first?.after.pixels.mesh);
+  for (const history of [first, last]) {
+    expect(history?.during.picks.mesh.status).toBe("hit");
+    expect(history?.during.pixels.mesh).toEqual([0, 255, 0, 255]);
+    expect(history?.after.pixels.mesh).toEqual([0, 255, 0, 255]);
+    expect(history?.after.mesh.renderer.drawnTriangles).toBe(2);
+  }
 }, 120_000);
 
 it.each(["empty", "failed"])(
@@ -61,10 +65,12 @@ it("keeps the authored front face of a mirrored single-sided mesh", async () => 
   expect(result.browser?.faces?.front).toEqual([0, 255, 0, 255]);
 }, 120_000);
 
-it("reports point page capacity exhaustion while keeping existing points visible", async () => {
-  const result = await verifyPackedPackage({ pointCapacity: true });
-  expect(result.browser?.capacity?.errors.join("\n")).toMatch(
-    /point.*capacity/i,
+it("reports the effective point cut at physical page capacity and keeps its existing pixels", async () => {
+  const { browser } = await verifyPackedPackage({ pointCapacity: true });
+  expect(browser?.capacity?.pixels.point).toEqual([255, 0, 0, 255]);
+  expect(browser?.capacity?.point.memoryLimited).toBe(true);
+  expect(browser?.capacity?.point.pointBudget).toBeLessThan(
+    browser?.capacity?.point.requestedPointBudget,
   );
-  expect(result.browser?.capacity?.pixels.point).toEqual([255, 0, 0, 255]);
+  expect(browser?.capacity?.extra.renderer.drawnPoints).toBe(0);
 }, 120_000);

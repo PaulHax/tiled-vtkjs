@@ -243,10 +243,16 @@ export const createExplorerBasemap = async (
     paintCount = report.frame;
     lastFrame = report.cpuPrepareMs + report.cpuSubmitMs;
     container.dataset.sceneFrame = String(report.frame);
-    container.dataset.scenePending = String(
-      navigation.animating() ||
-        layer.transitioning() ||
-        host.diagnostics().workPending,
+    container.dataset.scenePending = "true";
+    queueMicrotask(() =>
+      requestAnimationFrame(() => {
+        if (
+          paintCount === report.frame &&
+          !scene.stats().loop?.running &&
+          !host.diagnostics().workPending
+        )
+          container.dataset.scenePending = "false";
+      }),
     );
     rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
       .filter(Boolean)

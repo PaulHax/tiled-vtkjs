@@ -1374,6 +1374,17 @@ loop = createFrameLoop({
     document.body.dataset.surfaceTransitioning = String(layer.transitioning());
     document.body.dataset.frame = String(result.frame);
     document.body.dataset.hash = hash;
+    document.body.dataset.fixtureIdle = "false";
+    queueMicrotask(() =>
+      requestAnimationFrame(() => {
+        if (
+          document.body.dataset.frame === String(result.frame) &&
+          !loop?.stats().running &&
+          host.resources.requests.stats().pending === 0
+        )
+          document.body.dataset.fixtureIdle = "true";
+      }),
+    );
   },
   onError: reportError,
 });

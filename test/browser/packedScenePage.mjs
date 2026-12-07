@@ -453,22 +453,27 @@ const recordMeshFaces = async () => {
 };
 
 const recordPointCapacity = async () => {
-  const payload = Promise.withResolvers();
-  const extra = scene.add(
+  const hierarchy = Promise.withResolvers();
+  const extra = await scene.add(
     copcPointCloud({
       source: {
         ...source,
-        async loadTile() {
-          payload.resolve();
-          return source.loadTile();
+        async nodes() {
+          const nodes = await source.nodes();
+          hierarchy.resolve();
+          return nodes;
         },
       },
     }),
+  ).ready;
+  await hierarchy.promise;
+  await until(
+    (report) =>
+      !!report &&
+      report.uploadJobs === 0 &&
+      scene.stats().requests.pending === 0,
   );
-  await extra.ready;
-  await payload.promise;
-  await until((report) => !!report && report.uploadJobs > 0);
-  return snapshot();
+  return { ...(await snapshot()), point: point.stats(), extra: extra.stats() };
 };
 
 Object.assign(globalThis, {

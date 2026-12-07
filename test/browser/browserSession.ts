@@ -48,6 +48,8 @@ let closeHeadlessGpu: (() => Promise<void>) | undefined;
  * state.
  */
 export const browserFor = async (mode: RenderMode): Promise<Browser> => {
+  if (mode === "software" && process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1")
+    mode = "headless-gpu";
   const running = browsers.get(mode);
   if (running !== undefined) return running;
   if (mode === "headless-gpu") {
@@ -77,6 +79,22 @@ export const browserFor = async (mode: RenderMode): Promise<Browser> => {
   browsers.set(mode, launched);
   return launched;
 };
+
+export const paintedFrame = (page: Page) =>
+  page.locator("#viewer").getAttribute("data-scene-frame");
+
+export const waitForSceneFrame = (
+  page: Page,
+  previous?: string | null,
+  settled = true,
+) =>
+  page
+    .locator(
+      "#viewer[data-scene-frame]" +
+        (settled ? '[data-scene-pending="false"]' : "") +
+        (previous ? ':not([data-scene-frame="' + previous + '"])' : ""),
+    )
+    .waitFor();
 
 export const closeBrowsers = async (): Promise<void> => {
   browsers.delete("headless-gpu");

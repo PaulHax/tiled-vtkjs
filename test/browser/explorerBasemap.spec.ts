@@ -1,6 +1,12 @@
+import {
+  browserFor,
+  closeBrowsers,
+  paintedFrame,
+  waitForSceneFrame,
+} from "./browserSession";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { chromium, type Browser, type Page } from "playwright";
+import type { Browser, Page } from "playwright";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { HOSTED_POINT_CLOUDS } from "../../examples/vtk/scene/sceneCatalog";
@@ -20,21 +26,11 @@ beforeAll(async () => {
     "/fixtures": resolve("test/fixtures"),
     "/": resolve(process.env.TILED_VTKJS_EXPLORER_DIST ?? "examples/vtk/dist"),
   });
-  browser = await chromium.launch({
-    headless: true,
-    args: [
-      "--enable-unsafe-webgpu",
-      "--enable-features=Vulkan",
-      "--use-vulkan=swiftshader",
-      "--use-webgpu-adapter=swiftshader",
-      "--use-angle=swiftshader",
-      "--enable-unsafe-swiftshader",
-    ],
-  });
+  browser = await browserFor("software");
 });
 
 afterAll(async () => {
-  await browser?.close();
+  await closeBrowsers();
   await server?.close();
 });
 
@@ -281,17 +277,6 @@ const waitForBasemap = (page: Page) =>
   page
     .locator('#basemap-status[aria-busy="false"]')
     .waitFor({ state: "attached" });
-
-const paintedFrame = (page: Page) =>
-  page.locator("#viewer").getAttribute("data-scene-frame");
-
-const waitForSceneFrame = (page: Page, previous?: string | null) =>
-  page
-    .locator(
-      '#viewer[data-scene-frame][data-scene-pending="false"]' +
-        (previous ? ':not([data-scene-frame="' + previous + '"])' : ""),
-    )
-    .waitFor();
 
 const waitForDrawnPoints = (page: Page) =>
   page
@@ -543,9 +528,10 @@ describe("the WebGPU demo with a basemap", () => {
         "https://maps.eox.at/",
       );
       const select = page.locator(".dataset-source-select");
-      await expect
-        .poll(() => select.locator("option:checked").textContent())
-        .toContain("Luxembourg city");
+      await select
+        .locator("option:checked")
+        .filter({ hasText: "Luxembourg city" })
+        .waitFor({ state: "attached" });
       expect(
         await page.getByRole("link", { name: "WebGPU globe" }).count(),
       ).toBe(0);
@@ -555,38 +541,36 @@ describe("the WebGPU demo with a basemap", () => {
         .getByText(/^WebGPU/)
         .waitFor();
       await waitForDrawnPoints(page);
-      await expect
-        .poll(async () => (await coloredPixels(page)).green)
-        .toBeGreaterThan(20_000);
+      await waitForSceneFrame(page);
+      expect((await coloredPixels(page)).green).toBeGreaterThan(20_000);
       await page.locator("#viewer canvas").hover();
+      const beforeWheel = await paintedFrame(page);
       await page.mouse.wheel(0, 10_000);
-      await expect
-        .poll(async () => {
-          const { backgroundCorners, blue } = await coloredPixels(page);
-          return backgroundCorners === 4 && blue > 50_000;
-        })
-        .toBe(true);
+      await waitForSceneFrame(page, beforeWheel);
+      const { backgroundCorners, blue } = await coloredPixels(page);
+      expect(backgroundCorners).toBe(4);
+      expect(blue).toBeGreaterThan(50_000);
+      const beforeReset = await paintedFrame(page);
       await page.getByRole("button", { name: "Reset view" }).click();
-      await expect
-        .poll(async () => (await coloredPixels(page)).green)
-        .toBeGreaterThan(20_000);
+      await waitForSceneFrame(page, beforeReset);
+      expect((await coloredPixels(page)).green).toBeGreaterThan(20_000);
       await select.selectOption("points-url:" + HOSTED_POINT_CLOUDS[1]!.url);
-      await expect
-        .poll(() => select.locator("option:checked").textContent())
-        .toContain("Autzen Stadium");
+      await select
+        .locator("option:checked")
+        .filter({ hasText: "Autzen Stadium" })
+        .waitFor({ state: "attached" });
       await imageryAttribution
         .getByRole("link", { name: "USGS aerial imagery", exact: true })
         .waitFor();
       await waitForBasemap(page);
       await waitForDrawnPoints(page);
-      await expect
-        .poll(async () => (await coloredPixels(page)).cyan)
-        .toBeGreaterThan(20_000);
+      await waitForSceneFrame(page);
+      expect((await coloredPixels(page)).cyan).toBeGreaterThan(20_000);
       await page.locator("#viewer canvas").hover();
+      const beforeReliefZoom = await paintedFrame(page);
       await page.mouse.wheel(0, 1050);
-      await expect
-        .poll(async () => imageryReliefPx(await captureCanvas(page)))
-        .toBeGreaterThan(8);
+      await waitForSceneFrame(page, beforeReliefZoom);
+      expect(imageryReliefPx(await captureCanvas(page))).toBeGreaterThan(8);
     } finally {
       await page.close();
     }
@@ -711,17 +695,13 @@ describe("the WebGPU demo with a basemap", () => {
         .locator("#basemap-status")
         .getByText("Local coordinates")
         .waitFor();
-      await expect
-        .poll(async () => {
-          const { data } = await captureCanvas(page);
-          let roofPixels = 0;
-          for (let i = 0; i < data.length; i += 3) {
-            if (data[i]! > 75 && data[i + 1]! > 40 && data[i + 2]! < 40)
-              roofPixels++;
-          }
-          return roofPixels;
-        })
-        .toBeGreaterThan(200);
+      await waitForSceneFrame(page);
+      const { data } = await captureCanvas(page);
+      let roofPixels = 0;
+      for (let i = 0; i < data.length; i += 3)
+        if (data[i]! > 75 && data[i + 1]! > 40 && data[i + 2]! < 40)
+          roofPixels++;
+      expect(roofPixels).toBeGreaterThan(200);
     } finally {
       await page.close();
     }
@@ -769,21 +749,18 @@ describe("the WebGPU demo with a basemap", () => {
           return Number(value?.replaceAll(",", "")) > 0;
         });
       });
-      await expect
-        .poll(async () => {
-          const { aerialGreen, orange } = await coloredPixels(page);
-          return aerialGreen > 20_000 && orange > 200;
-        })
-        .toBe(true);
+      await waitForSceneFrame(page);
+      const withBasemap = await coloredPixels(page);
+      expect(withBasemap.aerialGreen).toBeGreaterThan(20_000);
+      expect(withBasemap.orange).toBeGreaterThan(200);
+      const beforeHide = await paintedFrame(page);
       await page
         .getByRole("checkbox", { name: "Basemap", exact: true })
         .uncheck();
-      await expect
-        .poll(async () => {
-          const { aerialGreen, orange } = await coloredPixels(page);
-          return aerialGreen < 100 && orange > 200;
-        })
-        .toBe(true);
+      await waitForSceneFrame(page, beforeHide);
+      const withoutBasemap = await coloredPixels(page);
+      expect(withoutBasemap.aerialGreen).toBeLessThan(100);
+      expect(withoutBasemap.orange).toBeGreaterThan(200);
     } finally {
       await page.close();
     }
@@ -839,7 +816,8 @@ describe("the WebGPU demo with a basemap", () => {
       expect(backgroundCorners).toBe(4);
       const beforeReset = await paintedFrame(page);
       await page.getByRole("button", { name: "Reset view" }).click();
-      await waitForSceneFrame(page, beforeReset);
+      await waitForSceneFrame(page, beforeReset, false);
+      await waitForBasemap(page);
       expect(await rendered()).toBe(true);
     } finally {
       await page.close();

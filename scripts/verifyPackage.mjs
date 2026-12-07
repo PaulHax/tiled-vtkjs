@@ -285,27 +285,7 @@ const checkBrowser = async (
         );
       });
     const call = (method) =>
-      page.evaluate(async (method) => {
-        let timer;
-        try {
-          return await Promise.race([
-            window.packedScene[method](),
-            new Promise((_, reject) => {
-              timer = setTimeout(
-                () =>
-                  reject(
-                    new Error(
-                      `packed fixture stalled at ${method}: ${JSON.stringify(window.packedScene.status())}`,
-                    ),
-                  ),
-                30_000,
-              );
-            }),
-          ]);
-        } finally {
-          clearTimeout(timer);
-        }
-      }, method);
+      page.evaluate((method) => window.packedScene[method](), method);
     if (frustumEntry) return { frustum: await call("recordFrustumEntry") };
     if (triangleBudget) {
       await call("root");
@@ -372,13 +352,10 @@ const checkBrowser = async (
           const contentUrl = `${origin}/codec-fixture/content/${file}.glb`;
           const content = await (await fetch(contentUrl)).arrayBuffer();
           const worker = new Worker(`${origin}/tiles3dDecodeWorker.classic.js`);
-          let timer;
           try {
             return await new Promise((done, reject) => {
-              timer = setTimeout(
-                () => reject(new Error("packed codec worker stalled")),
-                30_000,
-              );
+              worker.onmessageerror = () =>
+                reject(new Error("Packed codec result could not be read"));
               worker.onerror = (event) => reject(new Error(event.message));
               worker.onmessage = (event) => {
                 if (event.data.kind !== "complete") {
@@ -430,7 +407,6 @@ const checkBrowser = async (
               );
             });
           } finally {
-            clearTimeout(timer);
             worker.terminate();
           }
         },
