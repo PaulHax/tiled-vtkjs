@@ -72,7 +72,7 @@ export const createSurfaceCut = (options: {
   let camera: SceneCamera;
   let heightFrame = 0;
   let descriptionDeadline = 0;
-  let expandedThisPass = false;
+  let describedThisPass = false;
   let deferred = false;
   let eye: ReturnType<typeof sceneToEcef>;
   const nodeFor = (
@@ -107,11 +107,21 @@ export const createSurfaceCut = (options: {
     }
     return node.envelope;
   };
+  const canDescribe = () => {
+    if (describedThisPass && performance.now() >= descriptionDeadline) {
+      deferred = true;
+      return false;
+    }
+    describedThisPass = true;
+    return true;
+  };
   const boundsFor = (node: SurfaceStreamNode) => {
     if (!options.heights) return node.description;
     const envelope = node.parent ? inherit(node.parent) : undefined;
     if (!envelope) return node.description;
     if (node.boundedBy !== envelope) {
+      // Keep conservative bounds until this pass can tighten them.
+      if (!canDescribe()) return node.description;
       node.boundedBy = envelope;
       node.tight = options.describe(node.description.tile, envelope);
     }
@@ -131,11 +141,7 @@ export const createSurfaceCut = (options: {
     expand(node: StreamNode) {
       let next = children.get(node);
       if (!next) {
-        if (expandedThisPass && performance.now() >= descriptionDeadline) {
-          deferred = true;
-          return null;
-        }
-        expandedThisPass = true;
+        if (!canDescribe()) return null;
         const parent = node as SurfaceStreamNode;
         next = tileChildren(parent.description.tile).map((tile) =>
           nodeFor(tile, parent),
@@ -208,7 +214,7 @@ export const createSurfaceCut = (options: {
       heightFrame += 1;
       if (deferred) engine.invalidate();
       deferred = false;
-      expandedThisPass = false;
+      describedThisPass = false;
       descriptionDeadline = performance.now() + 4;
       return engine.update(view, frame);
     },
