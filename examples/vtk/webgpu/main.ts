@@ -156,6 +156,8 @@ const rasterSources: readonly RasterSource[] = earthImagery
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let loop: ReturnType<typeof createFrameLoop> | undefined;
+const observeRasterIdle = params.has("observeRasterIdle");
+let rasterSteadyFrames = 0;
 const schedulePaint = () => loop?.invalidate();
 const reportError = (error: unknown) => {
   document.body.dataset.error = String(
@@ -186,7 +188,11 @@ const geoid = geoidUrl
 const host = createSceneHost({
   deviceProfile: {
     cacheBytes: 1.5e9,
-    budgets: { points: 8e6, splats: 3e6, triangles: 8e6 },
+    budgets: {
+      points: 8e6,
+      splats: Number(params.get("splatBudget") ?? 3e6),
+      triangles: 8e6,
+    },
     maxPixelRatio: 2,
   },
   container,
@@ -1149,6 +1155,25 @@ loop = createFrameLoop({
     );
     if (result.uploadsPending && !earthImagery) return;
     const selection = surface?.drawSet();
+    if (observeRasterIdle && selection) {
+      const settled =
+        selection.drawn.length > 0 &&
+        selection.rasterLayers.some((images) => images.length > 1) &&
+        !selection.rasterPending &&
+        host.resources.requests.stats().pending === 0;
+      rasterSteadyFrames = settled ? rasterSteadyFrames + 1 : 0;
+      if (rasterSteadyFrames > 0) {
+        document.body.dataset.rasterSteadyFrames = String(
+          Math.min(4, rasterSteadyFrames),
+        );
+        queueMicrotask(() =>
+          requestAnimationFrame(() => {
+            if (!loop?.stats().running)
+              document.body.dataset.rasterIdle = "true";
+          }),
+        );
+      }
+    }
     if (
       surface &&
       !showRaster &&
@@ -1264,7 +1289,9 @@ loop = createFrameLoop({
     if (splats && !showSite) {
       const status =
         document.querySelector<HTMLOutputElement>("#surface-status")!;
-      status.value = splats.stats().renderer.drawnTiles
+      const stats = splats.stats();
+      document.body.dataset.splatsSelected = String(stats.selectedTiles > 0);
+      status.value = stats.renderer.drawnTiles
         ? "Splats ready"
         : "Loading splats";
       status.hidden = false;

@@ -65,7 +65,18 @@ export const createRasterPages = (
       let demand: readonly RasterImage[] = [];
       const available = new Map<string, ImageBinding>();
       let dirty = false;
+      let blocked = false;
       let pinned = new Set<RasterImage>();
+
+      const reusableSlots = (frame: number): number => {
+        let count = 0;
+        for (const [index, page] of pages.entries())
+          count += page?.free.length ?? Math.min(slots, limit - index * slots);
+        for (const binding of images.values())
+          if (binding.used < frame - 1 && !pinned.has(binding.image))
+            count += 1;
+        return count;
+      };
 
       const allocate = (frame: number) => {
         const index = pages.indexOf(undefined);
@@ -120,7 +131,10 @@ export const createRasterPages = (
             )
               oldest = binding;
           }
-          if (!oldest) return;
+          if (!oldest) {
+            blocked = true;
+            return;
+          }
           images.delete(oldest.image);
           page = oldest.page;
           pages[page]!.free.push(oldest.slot);
@@ -159,6 +173,8 @@ export const createRasterPages = (
             cancel();
             pending.delete(image);
           }
+          blocked = false;
+          let room = reusableSlots(resources.frame) - pending.size;
           for (const image of next) {
             if (
               image.size !== tileSize ||
@@ -166,6 +182,11 @@ export const createRasterPages = (
               pending.has(image)
             )
               continue;
+            if (room <= 0) {
+              blocked = true;
+              continue;
+            }
+            room -= 1;
             const cancel = resources.uploads.enqueue({
               priority: () => 1 / (2 + image.tile.z),
               run() {
@@ -184,6 +205,12 @@ export const createRasterPages = (
             const binding = images.get(image);
             if (binding) available.set(tileKey(image.tile), binding);
           }
+        },
+        finish(frame: number) {
+          // A previously drawn slot becomes reusable on the next frame after
+          // the current draw no longer retains it.
+          if (blocked && reusableSlots(frame + 1) > pending.size)
+            resources.invalidate();
         },
         bind(tile: TileId) {
           for (let it: TileId | undefined = tile; it; it = tileParent(it)) {

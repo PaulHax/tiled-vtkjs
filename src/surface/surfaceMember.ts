@@ -356,6 +356,7 @@ export const createSurfaceMember = (
       if (!rasterCovers(source, patch)) continue;
       const tile = keyAtZoom(patch, source.maxZoom);
       let nearest: TileId | undefined;
+      let hasIntermediate = false;
       for (
         let level: TileId | undefined = tile;
         level && level.z >= (source.minZoom ?? 0);
@@ -366,8 +367,11 @@ export const createSurfaceMember = (
         if (image) {
           contributing.set(key, image);
           overlay.current.use(key);
-          if (level.z > 2) break;
-        } else if (overlay.current.state(key) !== "failed") {
+          hasIntermediate ||= level.z > 2;
+        } else if (
+          !hasIntermediate &&
+          overlay.current.state(key) !== "failed"
+        ) {
           nearest = level;
         }
       }
