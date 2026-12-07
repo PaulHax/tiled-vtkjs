@@ -103,7 +103,7 @@ await build({
         },
       }
     : {}),
-  build: { outDir, emptyOutDir: true, sourcemap: false },
+  build: { outDir, emptyOutDir: true, sourcemap: "hidden" },
   logLevel: "warn",
   plugins: [plugin],
 });

@@ -16,7 +16,13 @@ import { chromium } from "playwright";
 import sharp from "sharp";
 import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
 import { createBenchServer, listen } from "./server.mjs";
-import { makeTrack, makeRecordedTrack } from "./track.mjs";
+import {
+  ecefToGeodetic,
+  makeTrack,
+  makeRecordedTrack,
+  poseAt,
+} from "./track.mjs";
+import { startChromeTrace } from "../pacing/chromeTrace.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const EVIDENCE = resolve(
@@ -45,8 +51,9 @@ const { values: args } = parseArgs({
   },
 });
 const recordedPath = join(EVIDENCE, "tracks", args.scene + ".json");
-const track =
-  args.scene === "city"
+const track = ["startup", "point-history"].includes(args.mode)
+  ? null
+  : args.scene === "city"
     ? args.mode === "record"
       ? null
       : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
@@ -57,16 +64,30 @@ const capture = args.capture === "1";
 const NET = {
   warm: { latency: 20, mbps: 0 },
   cold: { latency: 100, mbps: 40 },
+  "orbit-delivery": { latency: 100, mbps: 40 },
 }[args.net];
 
 const tls = {
   key: readFileSync(process.env.TILED_VTKJS_BENCH_TLS_KEY),
   cert: readFileSync(process.env.TILED_VTKJS_BENCH_TLS_CERT),
 };
+let orbitDelivery = null;
+let releaseOrbit = null;
+const endOrbitDelay = () => {
+  releaseOrbit?.();
+  releaseOrbit = orbitDelivery = null;
+};
 const bench = createBenchServer({
   cacheDir: join(EVIDENCE, "cache"),
   roots: [],
   latencyMs: NET.latency,
+  async beforeDelivery(record) {
+    if (orbitDelivery && record.path.startsWith("/gaussian-city/tiles/")) {
+      record.heldDuringOrbit = true;
+      await orbitDelivery;
+      record.orbitRelease = performance.timeOrigin + performance.now();
+    }
+  },
 });
 bench.net.mbps = NET.mbps;
 const peerModules = resolve(here, "../../node_modules");
@@ -96,6 +117,7 @@ const trackSource = readFileSync(join(here, "track.mjs"), "utf8").replace(
 );
 const COPC = "https://s3.amazonaws.com/hobu-lidar/autzen-classified.copc.laz";
 const nativeQuery = {
+  amsterdam: { native: "?basemap=amsterdam" },
   terrain: { native: `?url=${encodeURIComponent(COPC)}` },
   city: {
     native: "?basemap=jastrzebia-gora",
@@ -118,12 +140,15 @@ const installNative = (options) => {
   const epoch = () => performance.timeOrigin + performance.now();
   const paints = [];
   const frames = [];
+  const paintPoseTimes = [];
+  let appliedPoseTime = null;
   const inner = m.host.render;
   m.host.render = (tick) => {
     const t = epoch();
     const report = inner(tick);
     if (!report) return report;
     paints.push(t);
+    paintPoseTimes.push([t, epoch(), appliedPoseTime]);
     frames.push([
       t,
       epoch(),
@@ -164,8 +189,21 @@ const installNative = (options) => {
     paints,
     frames,
     telemetry,
+    paintPoseTimes,
     errors: [],
-    setPose(p) {
+    sceneCamera: () => b.navigation.camera(),
+    setSceneCamera(camera) {
+      b.navigation.setCamera(camera);
+    },
+    pointCount() {
+      return P.datasets()
+        .filter(({ kind }) => kind === "points")
+        .reduce(
+          (total, member) => total + (member.stats().renderer.drawnPoints ?? 0),
+          0,
+        );
+    },
+    setPose(p, poseTime = null) {
       const c = T.poseToEcef(p, 0);
       const eye = toScene(c.eye),
         target = toScene(c.target);
@@ -179,6 +217,7 @@ const installNative = (options) => {
           devicePixelRatio: cur.devicePixelRatio,
         }),
       );
+      appliedPoseTime = poseTime;
     },
     cameraEcef() {
       const cam = b.navigation.camera();
@@ -267,6 +306,7 @@ const installCommon = () => {
       );
       let t0 = null;
       let kind = "hold";
+      let segment;
       const step = (ts) => {
         try {
           const now = performance.timeOrigin + ts;
@@ -277,7 +317,11 @@ const installCommon = () => {
             window.bench.interaction?.(at.kind === "gesture");
             kind = at.kind;
           }
-          window.bench.setPose(at.pose);
+          if (at.segment !== segment) {
+            segment = at.segment;
+            void globalThis.__routeSegment?.(segment);
+          }
+          window.bench.setPose(at.pose, now);
           log.push([now, t]);
           if (t >= tr.duration) {
             if (useInteraction && kind === "gesture")
@@ -374,7 +418,7 @@ const W = Number(args.width),
   H = Number(args.height);
 const FOVY = args.scene === "city" ? Math.PI / 4 : 2 * Math.atan(1 / 3);
 
-async function openViewer(viewer, layout) {
+async function openViewer(viewer, layout, traceStartup = false) {
   const context = await gpu.browser.newContext({
     viewport: { width: W, height: H },
     deviceScaleFactor: Number(args.dpr),
@@ -394,6 +438,9 @@ async function openViewer(viewer, layout) {
     `globalThis.__track = (() => { ${trackSource}; return { SCENES, makeTrack, interpolate, poseAt, geodeticToEcef, ecefToGeodetic, enuBasis, poseToEcef }; })();`,
   );
   const url = viewerUrl(viewer, layout);
+  const stopTrace = traceStartup
+    ? await startChromeTrace(context, page, true)
+    : undefined;
   const loadStart = Date.now();
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
   if (viewer.startsWith("native")) {
@@ -426,7 +473,7 @@ async function openViewer(viewer, layout) {
       height: Math.round(r.height),
     };
   });
-  return { context, page, cdp, url, consoleLog, rect, loadStart };
+  return { context, page, cdp, url, consoleLog, rect, loadStart, stopTrace };
 }
 
 async function waitIdle(
@@ -495,6 +542,8 @@ async function settleShot(page, cdp, maxMs = 30_000) {
 
 const layoutPath = join(EVIDENCE, `layout-${args.scene}.json`);
 async function layout() {
+  if (["startup", "point-history"].includes(args.mode))
+    return { x: 0, y: 0, width: W, height: H };
   if (existsSync(layoutPath))
     return JSON.parse(readFileSync(layoutPath, "utf8"));
   const v = await openViewer(Object.keys(nativeQuery)[0], {
@@ -517,7 +566,7 @@ for (const viewer of viewers)
     const dir = join(
       out,
       viewer +
-        (args.mode === "route"
+        (["route", "visual", "startup", "point-history"].includes(args.mode)
           ? `-r${args.repeat}-${args.net}${capture ? "" : "-nocap"}`
           : ""),
     );
@@ -536,7 +585,7 @@ for (const viewer of viewers)
     let v;
     try {
       await serverLog(true);
-      v = await openViewer(viewer, L);
+      v = await openViewer(viewer, L, args.mode === "startup");
       Object.assign(record, { url: v.url, rect: v.rect });
       record.gpu = await v.page.evaluate(() => window.bench.gpuInfo());
       record.adapter = await v.page.evaluate(async () => {
@@ -560,6 +609,15 @@ for (const viewer of viewers)
       record.settings = await v.page.evaluate(() => window.bench.settings);
       record.userAgent = await v.page.evaluate(() => navigator.userAgent);
       if (args.mode === "route") {
+        if (args.net === "orbit-delivery") {
+          await v.page.exposeFunction("__routeSegment", (segment) => {
+            if (segment === "orbit") {
+              orbitDelivery = new Promise((resolve) => {
+                releaseOrbit = resolve;
+              });
+            } else if (segment === "orbit-hold") endOrbitDelay();
+          });
+        }
         await v.page.evaluate(
           (p) => window.bench.setPose(p),
           track.segments[0].from,
@@ -612,6 +670,9 @@ for (const viewer of viewers)
             (t0) => ({
               raf: globalThis.__raf.filter((t) => t >= t0 - 2000),
               paints: window.bench.paints.filter((t) => t >= t0 - 2000),
+              paintPoseTimes: window.bench.paintPoseTimes?.filter(
+                ([t]) => t >= t0 - 2000,
+              ),
               frames: window.bench.frames?.filter((f) => f[0] >= t0 - 2000),
               telemetry: window.bench.telemetry?.filter(
                 (f) => f[0] >= t0 - 2000,
@@ -629,6 +690,131 @@ for (const viewer of viewers)
           return { file, ts: f.ts };
         });
         record.track = track;
+      } else if (args.mode === "point-history") {
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 1500,
+          idleMs: 1000,
+          maxMs: 90_000,
+        });
+        if (record.initialSettleMs === null)
+          throw new Error("The point scene did not settle");
+        const anchor = await v.page.evaluate(() => {
+          window.bench.enableInput(true);
+          return window.bench.sceneCamera();
+        });
+        const recorded = join(out, "point-orbit-poses.json");
+        let orbit;
+        if (existsSync(recorded)) {
+          orbit = JSON.parse(readFileSync(recorded, "utf8"));
+        } else {
+          orbit = [];
+          const cx = 640;
+          const cy = 360;
+          await v.page.mouse.move(cx, cy);
+          await v.page.mouse.down({ button: "right" });
+          try {
+            for (let i = 0; i < 10; i++) {
+              const angle = (0.025 + i * 0.091) * Math.PI * 2;
+              await v.page.mouse.move(
+                cx + 140 * Math.sin(angle),
+                cy + 20 * Math.sin(angle * 0.5),
+                { steps: 1 },
+              );
+              orbit.push(
+                await v.page.evaluate(() => window.bench.sceneCamera()),
+              );
+            }
+          } finally {
+            await v.page.mouse.up({ button: "right" });
+          }
+          record.orbit = orbit;
+          if (new Set(orbit.map((pose) => JSON.stringify(pose))).size !== 10)
+            throw new Error(
+              "The point orbit did not produce ten distinct poses",
+            );
+          writeFileSync(recorded, JSON.stringify(orbit));
+        }
+        record.pointHistory = [];
+        for (const [history, order] of [
+          ["forward", [...orbit.keys()]],
+          ["reverse", [...orbit.keys()].reverse()],
+        ]) {
+          await v.page.evaluate(
+            (camera) => window.bench.setSceneCamera(camera),
+            anchor,
+          );
+          await waitIdle(v.page);
+          for (const index of order) {
+            await v.page.evaluate(
+              (camera) => window.bench.setSceneCamera(camera),
+              orbit[index],
+            );
+            const settledMs = await waitIdle(v.page);
+            if (settledMs === null)
+              throw new Error("Point pose did not settle");
+            const observed = await v.page.evaluate(() => ({
+              camera: window.bench.sceneCamera(),
+              count: window.bench.pointCount(),
+            }));
+            record.pointHistory.push({
+              history,
+              index,
+              settledMs,
+              ...observed,
+            });
+          }
+        }
+      } else if (args.mode === "startup") {
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 1500,
+          idleMs: 1000,
+          maxMs: 90_000,
+        });
+        record.loadToSettledMs = Date.now() - v.loadStart;
+        record.trace = await v.stopTrace(join(dir, "startup.trace.json.gz"));
+      } else if (args.mode === "visual") {
+        const zoom = track.segments.find(({ name }) => name === "zoom");
+        const heightAt = ({ eye }) => ecefToGeodetic(eye).h;
+        const poses = track.segments.flatMap(
+          (segment) => segment.samples ?? [segment.from, segment.to],
+        );
+        const closest = poses.reduce((best, pose) =>
+          heightAt(pose) < heightAt(best) ? pose : best,
+        );
+        const fixed = [
+          ["far", track.segments[0].from],
+          ["mid", poseAt(track, zoom.t0 + zoom.dur * 0.5).pose],
+          ["close", poseAt(track, zoom.t0 + zoom.dur * 0.9).pose],
+          ["closest", closest],
+        ];
+        record.fixed = [];
+        for (const [name, pose] of fixed) {
+          await v.page.evaluate((p) => window.bench.setPose(p), pose);
+          const settledMs = await waitIdle(v.page, {
+            minMs: 500,
+            idleMs: 1000,
+            maxMs: 90_000,
+          });
+          if (settledMs === null)
+            throw new Error("The view did not settle at " + name);
+          const gpuMs = await v.page.evaluate(() =>
+            globalThis.__probe.sampleGpu(),
+          );
+          const filename = name + ".png";
+          await v.page.screenshot({
+            path: join(dir, filename),
+            scale: "device",
+            clip: v.rect,
+          });
+          record.fixed.push({
+            name,
+            pose,
+            height: heightAt(pose),
+            filename,
+            settledMs,
+            gpuMs,
+          });
+        }
       } else if (args.mode === "debug") {
         // Prints window.bench.debug() at the first reference pose; for bringing up a viewer.
         await v.page.evaluate(
@@ -794,6 +980,7 @@ for (const viewer of viewers)
       console.log("ERROR", viewer, record.error);
       if (v) record.console = v.consoleLog;
     } finally {
+      endOrbitDelay();
       writeFileSync(join(dir, "run.json"), JSON.stringify(record));
       if (v) await v.context.close().catch(() => {});
     }
