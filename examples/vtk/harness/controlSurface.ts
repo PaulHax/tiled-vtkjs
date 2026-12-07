@@ -9,7 +9,12 @@
  */
 
 import type { SceneTelemetry } from "./telemetry";
-import type { HarnessDataset, SceneHandle } from "./sceneHandle";
+import {
+  cameraPose,
+  type HarnessDataset,
+  type SceneHandle,
+} from "./sceneHandle";
+import type { Vec3 } from "../../../src/webgpu";
 
 const required = <T>(
   dataset: HarnessDataset,
@@ -26,7 +31,7 @@ export const createControlSurface = (
   handle: SceneHandle,
   telemetry: SceneTelemetry,
 ) => {
-  const { host } = handle;
+  const { view } = handle;
 
   const datasetById = (id: string): HarnessDataset => {
     const found = handle.datasets().find((candidate) => candidate.id === id);
@@ -41,7 +46,7 @@ export const createControlSurface = (
       handle.datasets().map(({ id, kind, label }) => ({ id, kind, label })),
     /** Coordinator and per-member numbers, as the diagnostics panel reads them. */
     stats: () => ({
-      coordinator: host.coordinator.stats(),
+      coordinator: view.host.diagnostics(),
       memory: handle.memoryStats?.(),
       gaussian: handle.gaussianStats?.(),
       members: handle.datasets().map((dataset) => ({
@@ -50,8 +55,8 @@ export const createControlSurface = (
         label: dataset.label,
         stats: dataset.stats(),
       })),
-      lastFrameMs: host.lastFrameMs(),
-      paints: host.paintCount(),
+      lastFrameMs: view.lastFrameMs(),
+      paints: view.paintCount(),
       loading: handle.loading(),
       error: handle.error(),
     }),
@@ -72,23 +77,29 @@ export const createControlSurface = (
       height: handle.viewer.clientHeight,
     }),
     camera: {
-      read: () => ({
-        position: [...host.camera.getPosition()],
-        focalPoint: [...host.camera.getFocalPoint()],
-        viewUp: [...host.camera.getViewUp()],
-        parallelScale: host.camera.getParallelScale(),
-        viewAngle: host.camera.getViewAngle(),
-        parallelProjection: !!host.camera.getParallelProjection(),
-      }),
+      read: () => cameraPose(view.camera()),
       place: (next: {
         position?: readonly number[];
         focalPoint?: readonly number[];
         viewUp?: readonly number[];
       }) => {
-        if (next.position) host.camera.setPosition(...next.position);
-        if (next.focalPoint) host.camera.setFocalPoint(...next.focalPoint);
-        if (next.viewUp) host.camera.setViewUp(...next.viewUp);
-        host.scheduleRender();
+        const current = cameraPose(view.camera());
+        const vec = (
+          value: readonly number[] | undefined,
+          fallback: Vec3,
+        ): Vec3 => {
+          if (!value) return fallback;
+          if (value.length !== 3 || !value.every(Number.isFinite))
+            throw new RangeError(
+              "A camera vector must have three finite components",
+            );
+          return [value[0]!, value[1]!, value[2]!];
+        };
+        view.setCamera(
+          vec(next.position, current.position),
+          vec(next.focalPoint, current.focalPoint),
+          vec(next.viewUp, current.viewUp),
+        );
       },
       reset: () => handle.resetCamera(),
     },
@@ -147,9 +158,9 @@ export const createControlSurface = (
       summary: () => telemetry.summary(),
       trace: () => telemetry.trace(),
       download: () => telemetry.download(),
-      gpuTimingSupported: () => host.gpuTimingSupported(),
+      gpuTimingSupported: () => false,
     },
-    render: () => host.scheduleRender(),
-    needsFrame: () => host.coordinator.needsFrame(),
+    render: view.scheduleRender,
+    needsFrame: view.renderPending,
   };
 };

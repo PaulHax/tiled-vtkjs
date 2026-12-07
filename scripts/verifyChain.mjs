@@ -1,7 +1,6 @@
 // Prove the standalone example was built from the vtk.js the adapter requires.
 //
-// The adapter needs `vtkPointSpriteMapper`, its OpenGL override, and the
-// Geometry profile that registers them. All three are silent failures: a bundle
+// The adapter needs `vtkPointSpriteMapper` and the view profile that registers its override. All three are silent failures: a bundle
 // missing them builds fine and draws nothing. So assert them in the built
 // bundle, against a vtk.js checkout pinned to the commit in vtkjs-fork.env.
 //
@@ -139,14 +138,17 @@ const checkExampleBundle = () => {
     );
   };
 
-  const requiredFeatures = (text) => ({
+  const requiredFeatures = (text, webgpu) => ({
     // The mapper the renderer adapter instantiates.
     vtkPointSpriteMapper: registers(text, "vtkPointSpriteMapper"),
-    // Without the OpenGL override the mapper draws nothing.
-    vtkOpenGLPointSpriteMapper: registers(text, "vtkOpenGLPointSpriteMapper"),
-    // Both arrive with the Geometry profile the example must import.
-    vtkOpenGLPolyDataMapper: registers(text, "vtkOpenGLPolyDataMapper"),
-    vtkOpenGLActor: registers(text, "vtkOpenGLActor"),
+    pointSpriteOverride: registers(
+      text,
+      webgpu ? "vtkWebGPUPointSpriteMapper" : "vtkOpenGLPointSpriteMapper",
+    ),
+    renderWindow: registers(
+      text,
+      webgpu ? "vtkWebGPURenderWindow" : "vtkOpenGLRenderWindow",
+    ),
     // World-space point sizing is the fork feature the pinned commit adds.
     worldSize:
       /["'`]pointSizeScale["'`]\s*,\s*["'`]circle["'`]\s*,\s*["'`]worldSize["'`]/.test(
@@ -161,7 +163,10 @@ const checkExampleBundle = () => {
     ["explorer", explorerEntry],
     ["simple", simpleEntry],
   ]) {
-    const required = requiredFeatures(entryBundle(entry).toString("utf8"));
+    const required = requiredFeatures(
+      entryBundle(entry).toString("utf8"),
+      name === "explorer",
+    );
     const missing = Object.entries(required)
       .filter(([, present]) => !present)
       .map(([feature]) => feature);
@@ -250,7 +255,7 @@ const checkExampleBundle = () => {
     file,
     sha256: createHash("sha256").update(bytes).digest("hex"),
     bytes: bytes.length,
-    present: Object.keys(requiredFeatures(bytes.toString("utf8"))),
+    present: Object.keys(requiredFeatures(bytes.toString("utf8"), true)),
   };
 };
 

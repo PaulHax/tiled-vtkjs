@@ -5,7 +5,9 @@ import {
   createSurfaceMember,
   geodeticFromDegrees,
   lookAt,
+  type FrameReport,
   type RasterSource,
+  type SceneCamera,
   type Vec3,
 } from "../../../src/webgpu";
 import { decodeGeoidGrid } from "../../../src/core/geoidGrid";
@@ -144,6 +146,7 @@ export const createExplorerBasemap = async (
   memory: MemoryPool,
   onError: (error: unknown) => void,
   onCoordinateMode: (mapped: boolean) => void,
+  basemapEnabled: boolean,
 ) => {
   const response = await fetch(new URL("./egm96-15.pgm", import.meta.url));
   if (!response.ok)
@@ -182,6 +185,8 @@ export const createExplorerBasemap = async (
   const presentation = new Set<
     (timestamp: number, intervalMs: number | null) => void
   >();
+  const frames = new Set<(camera: SceneCamera, report: FrameReport) => void>();
+  let paintCount = 0;
   let scheduled = 0;
   let drawing: Promise<void> | undefined;
   let needsPaint = false;
@@ -200,17 +205,20 @@ export const createExplorerBasemap = async (
         return;
       }
       needsPaint = false;
-      host.setCamera(navigation.camera());
+      const camera = navigation.camera();
+      host.setCamera(camera);
       drawing = host
         .renderFrame()
         .then((report) => {
           if (disposed) return;
+          paintCount = report.frame;
+          for (const listener of frames) listener(camera, report);
           lastFrame =
             report.cpuPrepareMs + report.cpuSubmitMs + report.queueWaitMs;
           rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
             .filter(Boolean)
             .join(" · ");
-          if (toggle.checked && georeferenced) {
+          if (basemapEnabled && toggle.checked && georeferenced) {
             const { rasterLayers: layers } = member.drawSet();
             status.setAttribute(
               "aria-busy",
@@ -309,7 +317,7 @@ export const createExplorerBasemap = async (
         rasterTargets,
       );
     },
-    { id: "basemap", active: georeferenced },
+    { id: "basemap", active: basemapEnabled && georeferenced },
   );
   const viewport = () =>
     [
@@ -334,7 +342,7 @@ export const createExplorerBasemap = async (
       host.endInteraction();
       scheduleRender();
     },
-    terrainClearance: true,
+    terrainClearance: basemapEnabled,
     camera: lookAt(
       [0, -preset.distance * 0.25, preset.distance],
       [0, 0, 0],
@@ -349,7 +357,7 @@ export const createExplorerBasemap = async (
   const toggle = document.querySelector<HTMLInputElement>("#show-basemap")!;
   const status = document.querySelector<HTMLOutputElement>("#basemap-status")!;
   const controls = document.querySelector<HTMLElement>("#basemap-controls")!;
-  controls.hidden = false;
+  controls.hidden = !basemapEnabled;
   const credit = document.createElement("aside");
   credit.className = "basemap-credit";
   credit.setAttribute("aria-label", "Imagery attribution");
@@ -365,9 +373,9 @@ export const createExplorerBasemap = async (
   updateCredit();
   container.append(credit);
   const syncBasemap = () => {
-    registration.setActive(toggle.checked && georeferenced);
+    registration.setActive(basemapEnabled && toggle.checked && georeferenced);
     toggle.disabled = !georeferenced;
-    credit.hidden = !toggle.checked || !georeferenced;
+    credit.hidden = !basemapEnabled || !toggle.checked || !georeferenced;
     status.value = !georeferenced
       ? "Local coordinates"
       : toggle.checked
@@ -434,6 +442,23 @@ export const createExplorerBasemap = async (
   return {
     host,
     ecefToScene,
+    camera: navigation.camera,
+    setCamera(eye: Vec3, target: Vec3, up: Vec3) {
+      navigation.setCamera(
+        lookAt(eye, target, up, {
+          viewportCssPx: viewport(),
+          verticalFov,
+          devicePixelRatio: window.devicePixelRatio,
+        }),
+      );
+    },
+    onFrame(listener: (camera: SceneCamera, report: FrameReport) => void) {
+      frames.add(listener);
+      return () => {
+        frames.delete(listener);
+      };
+    },
+    paintCount: () => paintCount,
     scheduleRender,
     onPresentation: (
       listener: (timestamp: number, intervalMs: number | null) => void,
