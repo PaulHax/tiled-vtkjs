@@ -2,7 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { gzipSync } from "node:zlib";
 
-export const startChromeTrace = async (context, page) => {
+export const startChromeTrace = async (context, page, startup = false) => {
   const cdp = await context.newCDPSession(page);
   await cdp.send("Tracing.start", {
     transferMode: "ReturnAsStream",
@@ -13,6 +13,15 @@ export const startChromeTrace = async (context, page) => {
         "viz",
         "gpu",
         "benchmark",
+        ...(startup
+          ? [
+              "devtools.timeline",
+              "toplevel",
+              "v8",
+              "disabled-by-default-devtools.timeline",
+              "disabled-by-default-v8.cpu_profiler",
+            ]
+          : []),
       ],
     },
   });

@@ -16,7 +16,13 @@ import { chromium } from "playwright";
 import sharp from "sharp";
 import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
 import { createBenchServer, listen } from "./server.mjs";
-import { makeTrack, makeRecordedTrack } from "./track.mjs";
+import {
+  ecefToGeodetic,
+  makeTrack,
+  makeRecordedTrack,
+  poseAt,
+} from "./track.mjs";
+import { startChromeTrace } from "../pacing/chromeTrace.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const EVIDENCE = resolve(
@@ -46,11 +52,13 @@ const { values: args } = parseArgs({
 });
 const recordedPath = join(EVIDENCE, "tracks", args.scene + ".json");
 const track =
-  args.scene === "city"
-    ? args.mode === "record"
-      ? null
-      : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
-    : makeTrack(args.scene);
+  args.mode === "startup"
+    ? null
+    : args.scene === "city"
+      ? args.mode === "record"
+        ? null
+        : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
+      : makeTrack(args.scene);
 const out = resolve(args.out);
 mkdirSync(out, { recursive: true });
 const capture = args.capture === "1";
@@ -96,6 +104,7 @@ const trackSource = readFileSync(join(here, "track.mjs"), "utf8").replace(
 );
 const COPC = "https://s3.amazonaws.com/hobu-lidar/autzen-classified.copc.laz";
 const nativeQuery = {
+  amsterdam: { native: "?basemap=amsterdam" },
   terrain: { native: `?url=${encodeURIComponent(COPC)}` },
   city: {
     native: "?basemap=jastrzebia-gora",
@@ -374,7 +383,7 @@ const W = Number(args.width),
   H = Number(args.height);
 const FOVY = args.scene === "city" ? Math.PI / 4 : 2 * Math.atan(1 / 3);
 
-async function openViewer(viewer, layout) {
+async function openViewer(viewer, layout, traceStartup = false) {
   const context = await gpu.browser.newContext({
     viewport: { width: W, height: H },
     deviceScaleFactor: Number(args.dpr),
@@ -394,6 +403,9 @@ async function openViewer(viewer, layout) {
     `globalThis.__track = (() => { ${trackSource}; return { SCENES, makeTrack, interpolate, poseAt, geodeticToEcef, ecefToGeodetic, enuBasis, poseToEcef }; })();`,
   );
   const url = viewerUrl(viewer, layout);
+  const stopTrace = traceStartup
+    ? await startChromeTrace(context, page, true)
+    : undefined;
   const loadStart = Date.now();
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
   if (viewer.startsWith("native")) {
@@ -426,7 +438,7 @@ async function openViewer(viewer, layout) {
       height: Math.round(r.height),
     };
   });
-  return { context, page, cdp, url, consoleLog, rect, loadStart };
+  return { context, page, cdp, url, consoleLog, rect, loadStart, stopTrace };
 }
 
 async function waitIdle(
@@ -495,6 +507,7 @@ async function settleShot(page, cdp, maxMs = 30_000) {
 
 const layoutPath = join(EVIDENCE, `layout-${args.scene}.json`);
 async function layout() {
+  if (args.mode === "startup") return { x: 0, y: 0, width: W, height: H };
   if (existsSync(layoutPath))
     return JSON.parse(readFileSync(layoutPath, "utf8"));
   const v = await openViewer(Object.keys(nativeQuery)[0], {
@@ -536,7 +549,7 @@ for (const viewer of viewers)
     let v;
     try {
       await serverLog(true);
-      v = await openViewer(viewer, L);
+      v = await openViewer(viewer, L, args.mode === "startup");
       Object.assign(record, { url: v.url, rect: v.rect });
       record.gpu = await v.page.evaluate(() => window.bench.gpuInfo());
       record.adapter = await v.page.evaluate(async () => {
@@ -629,6 +642,57 @@ for (const viewer of viewers)
           return { file, ts: f.ts };
         });
         record.track = track;
+      } else if (args.mode === "startup") {
+        record.initialSettleMs = await waitIdle(v.page, {
+          minMs: 1500,
+          idleMs: 1000,
+          maxMs: 90_000,
+        });
+        record.loadToSettledMs = Date.now() - v.loadStart;
+        record.trace = await v.stopTrace(join(dir, "startup.trace.json.gz"));
+      } else if (args.mode === "visual") {
+        const zoom = track.segments.find(({ name }) => name === "zoom");
+        const heightAt = ({ eye }) => ecefToGeodetic(eye).h;
+        const poses = track.segments.flatMap(
+          (segment) => segment.samples ?? [segment.from, segment.to],
+        );
+        const closest = poses.reduce((best, pose) =>
+          heightAt(pose) < heightAt(best) ? pose : best,
+        );
+        const fixed = [
+          ["far", track.segments[0].from],
+          ["mid", poseAt(track, zoom.t0 + zoom.dur * 0.5).pose],
+          ["close", poseAt(track, zoom.t0 + zoom.dur * 0.9).pose],
+          ["closest", closest],
+        ];
+        record.fixed = [];
+        for (const [name, pose] of fixed) {
+          await v.page.evaluate((p) => window.bench.setPose(p), pose);
+          const settledMs = await waitIdle(v.page, {
+            minMs: 500,
+            idleMs: 1000,
+            maxMs: 90_000,
+          });
+          if (settledMs === null)
+            throw new Error("The view did not settle at " + name);
+          const gpuMs = await v.page.evaluate(() =>
+            globalThis.__probe.sampleGpu(),
+          );
+          const filename = name + ".png";
+          await v.page.screenshot({
+            path: join(dir, filename),
+            scale: "device",
+            clip: v.rect,
+          });
+          record.fixed.push({
+            name,
+            pose,
+            height: heightAt(pose),
+            filename,
+            settledMs,
+            gpuMs,
+          });
+        }
       } else if (args.mode === "debug") {
         // Prints window.bench.debug() at the first reference pose; for bringing up a viewer.
         await v.page.evaluate(

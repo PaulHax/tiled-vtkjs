@@ -255,6 +255,19 @@ Object.assign(globalThis, {
       pagesReady,
     }),
     renderer: host.renderer,
+    sampleGpu: () =>
+      new Promise<number[]>((resolve) => {
+        const times: number[] = [];
+        const off = host.onGpuFrameTimes(({ totalMs }) => {
+          times.push(totalMs);
+          if (times.length < 24) scene.invalidate();
+          else {
+            off();
+            resolve(times);
+          }
+        });
+        scene.invalidate();
+      }),
   },
 });
 scene.invalidate();
