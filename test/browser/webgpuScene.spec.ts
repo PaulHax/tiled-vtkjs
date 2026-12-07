@@ -1424,11 +1424,13 @@ describe("WebGPU decoded terrain", () => {
     const north = [208, 126, 51] as const;
     const south = [189, 45, 164] as const;
     const expected = [west, north, south];
-    let stage: "startup" | "overview" | "approach" = "startup";
+    let stage: "startup" | "overview" = "startup";
     let releaseStartup!: () => void;
     const startup = new Promise<void>((resolve) => (releaseStartup = resolve));
     let releaseDem!: () => void;
     const dem = new Promise<void>((resolve) => (releaseDem = resolve));
+    let demRequested!: () => void;
+    const requested = new Promise<void>((resolve) => (demRequested = resolve));
     let releaseImagery!: () => void;
     const imagery = new Promise<void>((resolve) => (releaseImagery = resolve));
     const matchingElevations = (
@@ -1478,23 +1480,19 @@ describe("WebGPU decoded terrain", () => {
       );
       await page.route("**/presidio-data/terrain/**", async (route) => {
         const tile = presidioTileFromUrl(route.request().url());
-        if (stage === "startup" && tile.z >= 12) {
-          await startup;
-          return route.abort();
-        }
-        if (stage === "approach" && sameTile(target, tile)) {
+        if (sameTile(target, tile)) {
+          demRequested();
           await dem;
           return route.fulfill({ body: fineDem, contentType: "image/png" });
         }
+        if (stage === "startup" && tile.z >= 12) await startup;
         await route.fulfill({ body: baseDem, contentType: "image/png" });
       });
       await page.route("**/presidio-data/imagery/**", async (route) => {
         const tile = presidioTileFromUrl(route.request().url());
         let body = coarseImage;
         if (tile.z === imageZoom) {
-          const shouldPublish = stage === "approach";
           await imagery;
-          if (!shouldPublish) return route.abort();
           if (sameTile(target, tile)) body = targetImage;
           if (sameTile(neighbor, tile)) body = westImage;
         }
@@ -1510,19 +1508,11 @@ describe("WebGPU decoded terrain", () => {
       await page.getByText(/^Altitude [2-9][0-9]{4}\./).waitFor();
       stage = "overview";
       releaseStartup();
-      await page.getByText(/^Presidio imagery z(?:9|10|11)$/).waitFor();
+      await page.getByText(/^Presidio imagery z(?:9|10|11|12)$/).waitFor();
       await page.waitForFunction(matchingElevations, [
         { position: { x: 320, y: 240 }, elevation: origin.height },
       ]);
 
-      stage = "approach";
-      const requested = page.waitForRequest((request) => {
-        const url = request.url();
-        return (
-          url.includes("/presidio-data/terrain/") &&
-          sameTile(target, presidioTileFromUrl(url))
-        );
-      });
       await page.mouse.wheel(0, -1200);
       await page.getByText(/^Altitude [0-9]{4}\./).waitFor();
       await waitFor(probes.map(() => coarse));
@@ -1549,16 +1539,28 @@ describe("WebGPU decoded terrain", () => {
       const submitted = await read();
       expect(submitted.length).toBeGreaterThan(beforeDem);
       expect(submitted.at(-1)?.pixels).toEqual(expected);
-      const detailed = probes.map(() => false);
+      const progress = probes.map(() => 0);
       for (const { pixels } of submitted.slice(start)) {
         pixels.forEach((color, i) => {
           const detail = expected[i]!;
-          detailed[i] ||= color.every(
-            (channel, index) => channel === detail[index],
+          const delta = detail.map((channel, c) => channel - coarse[c]!);
+          const dominant = delta.reduce(
+            (best, value, c) =>
+              Math.abs(value) > Math.abs(delta[best]!) ? c : best,
+            0,
           );
-          expect(color).toEqual(detailed[i] ? detail : coarse);
+          const mix = (color[dominant]! - coarse[dominant]!) / delta[dominant]!;
+          expect(mix).toBeGreaterThanOrEqual(progress[i]! - 0.025);
+          expect(mix).toBeLessThanOrEqual(1.025);
+          color.forEach((channel, c) => {
+            expect(
+              Math.abs(channel - (coarse[c]! + mix * delta[c]!)),
+            ).toBeLessThanOrEqual(2);
+          });
+          progress[i] = mix;
         });
       }
+      expect(progress).toEqual([1, 1, 1]);
     } finally {
       releaseStartup();
       releaseImagery();

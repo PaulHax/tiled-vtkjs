@@ -101,7 +101,8 @@ type Fade = {
 type Resident = {
   readonly slot: number;
   readonly patch: SurfacePatch;
-  readonly fades: Fade[];
+  readonly key: string;
+  fades: Fade[];
   entry?: SurfaceEntry;
   clip?: readonly [number, number];
   cancel?: () => void;
@@ -140,6 +141,7 @@ export const createSurfaceLayer = (
   const drawIndices = new Uint32Array(options.capacity);
   const free: number[] = [];
   const resident = new Map<SurfacePatch, Resident>();
+  const drawnByTile = new Map<string, Resident>();
   let buffers: Buffers | undefined;
   let raster: RasterTexturePages | undefined;
   let createBuffers: (() => void) | undefined;
@@ -178,6 +180,7 @@ export const createSurfaceLayer = (
     createBuffers = undefined;
     for (const entry of resident.values()) entry.cancel?.();
     resident.clear();
+    drawnByTile.clear();
     mapper.setDrawState(null);
     if (buffers) {
       buffers.positions.destroy();
@@ -209,7 +212,13 @@ export const createSurfaceLayer = (
       throw new RangeError(
         "Surface patches must use the layer's segment count",
       );
-    const item: Resident = { slot, patch, fades: [], ready: false };
+    const item: Resident = {
+      slot,
+      patch,
+      key: tileKey(patch.tile),
+      fades: [],
+      ready: false,
+    };
     item.cancel = resources.uploads.enqueue({
       priority: () => 3,
       run() {
@@ -453,18 +462,28 @@ export const createSurfaceLayer = (
       visibleCredits.clear();
       const visible = nextDraw.map((entry, i) => {
         const item = resident.get(entry.patch)!;
+        const prior = drawnByTile.get(item.key);
+        if (!item.fades.length && prior && prior !== item)
+          item.fades = prior.fades.map((fade) => ({ ...fade }));
         indicesChanged ||= drawIndices[i] !== item.slot;
         drawIndices[i] = item.slot;
         return { ...entry, rasterTile: writeRow(entry, item, frame, time) };
       });
-      if (indicesChanged && nextDraw.length)
-        buffers.device.queue.writeBuffer(
-          buffers.indices,
-          0,
-          drawIndices,
-          0,
-          nextDraw.length,
-        );
+      if (indicesChanged) {
+        drawnByTile.clear();
+        for (const { patch } of nextDraw) {
+          const item = resident.get(patch)!;
+          drawnByTile.set(item.key, item);
+        }
+        if (nextDraw.length)
+          buffers.device.queue.writeBuffer(
+            buffers.indices,
+            0,
+            drawIndices,
+            0,
+            nextDraw.length,
+          );
+      }
       indexCount = nextDraw.length;
       drawnPatches = visible.map(({ patch }) => patch);
       presented = { ...context, entries: visible };
