@@ -85,7 +85,15 @@ export type SurfacePresentation = FrameContext & {
   readonly entries: readonly PresentedSurfaceEntry[];
 };
 
+export type SurfaceLayerStats = {
+  readonly selected: number;
+  readonly presented: number;
+  /** Selected patches above the draw capacity. An oversized cut is rejected. */
+  readonly dropped: number;
+};
+
 export type SurfaceLayer = RenderLayer & {
+  stats(): SurfaceLayerStats;
   setEntries(
     entries: readonly SurfaceEntry[],
     images?: readonly (readonly RasterImage[])[],
@@ -154,6 +162,8 @@ export const createSurfaceLayer = (
   let createBuffers: (() => void) | undefined;
   let entries: readonly SurfaceEntry[] = [];
   let requested: readonly SurfaceEntry[] = [];
+  let selected = 0;
+  let dropped = 0;
   let imagery: readonly (readonly RasterImage[])[] = [];
   let footprints: ReturnType<typeof prepareFootprints> = [];
   let packedFootprints: ReturnType<typeof prepareFootprints> | undefined;
@@ -374,6 +384,11 @@ export const createSurfaceLayer = (
     setClipFootprints(next) {
       footprints = prepareFootprints(next);
     },
+    stats: () => ({
+      selected,
+      presented: presented?.entries.length ?? 0,
+      dropped,
+    }),
     presentedFrame: () => presented,
     transitioning: () => transitioning,
     attributions: () => [...visibleCredits],
@@ -412,9 +427,12 @@ export const createSurfaceLayer = (
       if (buffers && buffers.device !== device) release();
       if (previousEntries !== entries || cameraForCull !== context.camera) {
         const planes = cullingPlanes(context.camera);
-        requested = entries
-          .filter(({ patch }) => boxIntersectsPlanes(patch.bounds, planes))
-          .slice(0, options.capacity);
+        const visible = entries.filter(({ patch }) =>
+          boxIntersectsPlanes(patch.bounds, planes),
+        );
+        selected = visible.length;
+        dropped = Math.max(0, selected - options.capacity);
+        if (!dropped) requested = visible;
         previousEntries = entries;
         cameraForCull = context.camera;
       }
