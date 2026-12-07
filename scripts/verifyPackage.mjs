@@ -185,6 +185,8 @@ const checkBrowser = async (
   hiddenFailure,
   triangleBudget,
   terminalChild,
+  frustumEntry,
+  layerFailure,
 ) => {
   const output = join(consumer, "browser");
   const pageSource = (
@@ -255,6 +257,7 @@ const checkBrowser = async (
     if (hiddenFailure) pageUrl.searchParams.set("hiddenFailure", "1");
     if (triangleBudget) pageUrl.searchParams.set("triangleBudget", "1");
     if (terminalChild) pageUrl.searchParams.set("terminalChild", terminalChild);
+    if (frustumEntry) pageUrl.searchParams.set("frustumEntry", "1");
     await page.goto(pageUrl.href);
     if (hardware) {
       const adapter = await page.evaluate(async () => {
@@ -299,6 +302,7 @@ const checkBrowser = async (
           clearTimeout(timer);
         }
       }, method);
+    if (frustumEntry) return { frustum: await call("recordFrustumEntry") };
     if (triangleBudget) {
       await call("root");
       const otherLast = await call("budgetOtherLast");
@@ -313,6 +317,13 @@ const checkBrowser = async (
       );
       assert.deepEqual(otherFirst.after.pixels.mesh, [0, 255, 0, 255]);
       return { budgetHistory: { otherLast, otherFirst } };
+    }
+    if (layerFailure) {
+      await call("root");
+      const failure = await call(
+        layerFailure === "prepare" ? "failPrepare" : "failCommit",
+      );
+      return { layerFailure: failure };
     }
     const rootState = await call("root");
     assert.deepEqual(rootState.pixels.point, [255, 0, 0, 255]);
@@ -458,6 +469,8 @@ export const verifyPackedPackage = async ({
   hiddenFailure = false,
   triangleBudget = false,
   terminalChild = "",
+  frustumEntry = false,
+  layerFailure = "",
 } = {}) => {
   const directory = await mkdtemp(join(tmpdir(), "streaming-package-"));
   try {
@@ -591,6 +604,8 @@ export const verifyPackedPackage = async ({
           hiddenFailure,
           triangleBudget,
           terminalChild,
+          frustumEntry,
+          layerFailure,
         )
       : null;
     const result = {

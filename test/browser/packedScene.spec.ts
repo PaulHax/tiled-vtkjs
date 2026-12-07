@@ -31,3 +31,21 @@ it.each(["empty", "failed"])(
   },
   120_000,
 );
+
+it("draws a warmed mesh immediately as an unrelated mesh leaves the view", async () => {
+  const result = await verifyPackedPackage({ frustumEntry: true });
+  expect(result.browser?.frustum?.before).toEqual([255, 0, 0, 255]);
+  expect(result.browser?.frustum?.after).toEqual([0, 0, 255, 255]);
+}, 120_000);
+
+it.each(["prepare", "commit"])(
+  "keeps rendering other members when one layer throws in %s",
+  async (layerFailure) => {
+    const result = await verifyPackedPackage({ layerFailure });
+    const frame = result.browser?.layerFailure;
+    expect(frame?.reported).toContain("fixture " + layerFailure + " failure");
+    expect(frame?.rendered.pixels.point).toEqual([0, 0, 0, 255]);
+    expect(frame?.rendered.pixels.mesh).toEqual([0, 255, 0, 255]);
+  },
+  120_000,
+);
