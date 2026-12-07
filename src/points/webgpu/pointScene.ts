@@ -5,13 +5,10 @@ import { projectedErrorCssPx, type SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
 import {
   createSelectionEngine,
-  compareWantedCoarseFirst,
+  type SelectedNode,
   type StreamNode,
 } from "../../core/stream/selectionEngine";
-import {
-  mayRequestUnderCacheLimit,
-  selectionRequestRank,
-} from "../../core/stream/requestPriority";
+import { selectionRequestRank } from "../../core/stream/requestPriority";
 import { createTileData, type TileDemand } from "../../core/stream/tileData";
 import { createTileVolume } from "../../core/stream/tileVolume";
 import type { SceneHost } from "../../webgpu/sceneHost";
@@ -23,6 +20,8 @@ import {
   type PointPresentation,
 } from "../pointPresentation";
 import {
+  maxDecodedPointBytes,
+  pointTileByteLimit,
   tileBytes,
   type NodeInfo,
   type TileData,
@@ -30,6 +29,9 @@ import {
 } from "../tileSource";
 import {
   createPointPageLayer,
+  pointPageByteLimit,
+  pointPageBytes,
+  pointGpuTupleBytes,
   type PointPageDraw,
   type PointPageTile,
 } from "./pointPageLayer";
@@ -103,7 +105,11 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
   let camera: SceneCamera | undefined;
   let result = empty;
   let revision = 0;
-  let pointBudget = host.budgets()?.budgets.points ?? 8_000_000;
+  let requestedPointBudget = host.budgets()?.budgets.points ?? 8_000_000;
+  let pointBudget = requestedPointBudget;
+  let memoryLimited = false;
+  let desired: readonly SelectedNode[] = [];
+  let hierarchyPages = new Set<string>();
 
   const changed = () => {
     engine.invalidate();
@@ -113,7 +119,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
 
   const budget = {
     get maxCount() {
-      return pointBudget;
+      return requestedPointBudget;
     },
   };
   const engine = createSelectionEngine({
@@ -163,7 +169,8 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       geometricError: info.spacing * scale,
       hasContent: info.pointCount > 0 && !info.pageRef,
       count: info.pointCount,
-      bytes: info.pointCount * 16,
+      bytes:
+        pointTileByteLimit(info.pointCount) + pointPageBytes(info.pointCount),
       refine: "add",
       children: null,
     };
@@ -212,13 +219,15 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     datasets.get(key.slice(0, key.indexOf("\x00")))!;
   const localKey = (key: string) =>
     keyFromString(key.slice(key.indexOf("\x00") + 1));
+  const hierarchyBytes = (page: { nodes: readonly NodeInfo[] }) =>
+    page.nodes.length * 192;
   const pages = createTileData<{
     key: string;
     dataset: Dataset;
     nodes: readonly NodeInfo[];
   }>({
     resources,
-    byteLength: (page) => page.nodes.length * 192,
+    byteLength: hierarchyBytes,
     change: rebuild,
     onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
@@ -278,44 +287,98 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const key = namespaced(dataset.id, rootKey);
         if (dataset.active) hierarchy.set(key, { depth: 0, priority: 2 });
       }
-      for (let i = 0; i < engine.used.size; i += 1) {
-        const item = engine.used.get(i);
-        const entry = entries.get(item.key);
-        if (entry) pages.use(entry.page);
-        payloads.use(item.key);
-        const tile = payloads.get(item.key);
+      if (updated) {
+        hierarchyPages = new Set(hierarchy.keys());
+        const visible: SelectedNode[] = [];
+        for (let i = 0; i < engine.used.size; i += 1) {
+          const item = engine.used.get(i);
+          const entry = entries.get(item.key)!;
+          hierarchyPages.add(entry.page);
+          if (item.inFrustum && item.node.hasContent) visible.push(item);
+        }
+        for (let i = 0; i < engine.pendingChildren.size; i += 1) {
+          const { key, depth } = engine.pendingChildren.get(i);
+          hierarchy.set(key, { depth, priority: 2 });
+        }
+        pages.update(hierarchy);
+
+        let bytesLeft = resources.cache.maxBytes;
+        for (const key of hierarchyPages) {
+          const page = pages.get(key);
+          if (page) bytesLeft -= hierarchyBytes(page);
+        }
+        const device = host.webGpuDevice()?.getHandle();
+        let gpuBytesLeft = device ? pointPageByteLimit(device) : Infinity;
+        const memoryPointLimit = Math.floor(
+          Math.min(
+            (bytesLeft - pointTileByteLimit(0)) /
+              (maxDecodedPointBytes + pointGpuTupleBytes),
+            gpuBytesLeft / pointGpuTupleBytes,
+          ),
+        );
+        pointBudget = Math.min(
+          requestedPointBudget,
+          Math.max(0, memoryPointLimit),
+        );
+        memoryLimited = pointBudget < requestedPointBudget;
+        // Admission is a coarse-to-fine prefix of the desired cut. Its cost is
+        // known from the hierarchy, so warmed payloads cannot change the cut.
+        visible.sort(
+          (a, b) =>
+            a.depth - b.depth ||
+            b.error - a.error ||
+            a.centerOffset - b.centerOffset ||
+            (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+        );
+        let count = 0;
+        let keep = 0;
+        for (const item of visible) {
+          const gpuBytes = pointPageBytes(item.node.count);
+          if (item.node.bytes > bytesLeft || gpuBytes > gpuBytesLeft) break;
+          keep += 1;
+          count += item.node.count;
+          bytesLeft -= item.node.bytes;
+          gpuBytesLeft -= gpuBytes;
+        }
+        if (keep < visible.length) {
+          memoryLimited = true;
+          pointBudget = Math.min(pointBudget, count);
+          visible.length = keep;
+        }
+        desired = visible;
+      }
+
+      for (const key of hierarchyPages) pages.use(key);
+      for (const { key } of desired) {
+        payloads.use(key);
+        const tile = payloads.get(key);
         if (tile) layer.retain(tile);
       }
       if (!updated) return;
-      for (let i = 0; i < engine.pendingChildren.size; i += 1) {
-        const { key, depth } = engine.pendingChildren.get(i);
-        hierarchy.set(key, { depth, priority: 2 });
-      }
-      pages.update(hierarchy);
 
       const requests = new Map<string, TileDemand>();
       const waiting: PointPageTile[] = [];
-      const ordered = Array.from({ length: engine.wanted.size }, (_, i) =>
-        engine.wanted.get(i),
-      );
-      ordered.sort(compareWantedCoarseFirst);
-      for (const [i, item] of ordered.entries()) {
-        const tile = payloads.get(item.key);
-        if (tile) waiting.push(tile);
-        else if (mayRequestUnderCacheLimit(item, resources.saturated())) {
-          requests.set(item.key, {
-            depth: item.depth,
-            priority: selectionRequestRank(i),
-          });
-        }
-      }
-      payloads.update(requests);
+      const drawn = new Set<string>();
       const draw: PointPageDraw[] = [];
       let remaining = pointBudget;
-      for (let i = 0; i < engine.displayed.size && remaining > 0; i += 1) {
-        const entry = engine.displayed.get(i);
+      for (const [i, entry] of desired.entries()) {
         const tile = payloads.get(entry.key);
-        if (!entry.inFrustum || !tile) continue;
+        if (!tile) {
+          requests.set(entry.key, {
+            depth: entry.depth,
+            priority: selectionRequestRank(i),
+          });
+          continue;
+        }
+        if (!layer.ready(tile)) {
+          waiting.push(tile);
+          continue;
+        }
+        if (remaining <= 0) continue;
+        let parent = entry.parent;
+        while (parent && !parent.node.hasContent) parent = parent.parent;
+        if (parent && !drawn.has(parent.key)) continue;
+        drawn.add(entry.key);
         const { dataset } = entries.get(entry.key)!;
         const presentation = dataset.presentation;
         const count = Math.min(remaining, tile.data.pointCount);
@@ -337,6 +400,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         draw.push({ tile, count, diameterCssPx: css, worldSize: 0 });
         remaining -= count;
       }
+      payloads.update(requests);
       result = { load: waiting, draw };
     },
     drawSet: () => result,
@@ -353,16 +417,14 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     },
     dispose() {
       stopBudget();
-      stopPressure();
       pages.dispose();
       payloads.dispose();
       for (const { source } of datasets.values()) source.dispose?.();
       datasets.clear();
     },
   };
-  const stopPressure = resources.onCachePressure(changed);
   const stopBudget = host.onBudgets(({ budgets }) => {
-    pointBudget = budgets.points;
+    requestedPointBudget = budgets.points;
     changed();
   });
   const registration = host.addMember(member, layer, ({ load, draw }) =>
@@ -385,7 +447,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       setPointBudget(points: number) {
         if (!Number.isFinite(points) || points < 0)
           throw new RangeError("Point budget must be finite and non-negative");
-        pointBudget = points;
+        requestedPointBudget = points;
         changed();
       },
       stats() {
@@ -404,6 +466,8 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         return {
           kind: "points" as const,
           pointBudget,
+          requestedPointBudget,
+          memoryLimited,
           loadPending: pages.pendingFor(stem) + payloads.pendingFor(stem),
           residentBytes: layer.residentBytes(),
           renderer: {

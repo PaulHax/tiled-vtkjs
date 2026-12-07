@@ -70,8 +70,13 @@ export type TileData = {
  * so the controller's `decodedBytes` and the adapter's `gpuResidentBytes`
  * cannot disagree about what a tile costs — their docs promise they agree.
  */
+const tileOverhead = 64;
+export const maxDecodedPointBytes = 15;
+export const pointTileByteLimit = (points: number) =>
+  maxDecodedPointBytes * points + tileOverhead;
+
 export const tileBytes = (tile: TileData): number =>
-  tile.positions.byteLength + (tile.rgb?.byteLength ?? 0) + 64;
+  tile.positions.byteLength + (tile.rgb?.byteLength ?? 0) + tileOverhead;
 
 export type LoadOptions = {
   /**

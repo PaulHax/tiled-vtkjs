@@ -56,7 +56,15 @@ const datasetFields = (stats: MemberStats): Field[] =>
         ["errors", stats.lastError ?? "none"],
       ]
     : [
-        ["scene point budget", count(stats.pointBudget)],
+        [
+          "scene point budget",
+          stats.memoryLimited
+            ? count(stats.pointBudget) +
+              " (memory limited, requested " +
+              count(stats.requestedPointBudget) +
+              ")"
+            : count(stats.pointBudget),
+        ],
         ["drawn points", count(stats.renderer.drawnPoints)],
         ["drawn tiles", count(stats.renderer.drawnTileIds.length)],
         ["point GPU resources", megabytes(stats.residentBytes)],
