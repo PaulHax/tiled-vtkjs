@@ -2710,9 +2710,9 @@ describe("WebGPU XYZ imagery", () => {
       await waitForSurface(page);
       expect(rgb(await pixels(page), 320, 240)).toEqual(colors[1]);
 
-      const heldFrame = await fixtureFrame(page);
       release();
-      await waitForFixtureIdle(page, heldFrame);
+      await page.getByText("Imagery z3", { exact: true }).waitFor();
+      await waitForSurface(page);
       expect(await page.locator("#surface-status").textContent()).toBe(
         "Imagery z3",
       );
@@ -3180,7 +3180,7 @@ describe("WebGPU globe navigation", () => {
   it("keeps the local image heading through an off-center globe zoom", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
-      const frame = await settled(page);
+      await settled(page);
       const canvas = page.locator("#viewer canvas");
       const ground = async (x: number) => {
         await canvas.click({ position: { x, y: 278 } });
@@ -3199,9 +3199,22 @@ describe("WebGPU globe navigation", () => {
         );
       };
       const before = await heading();
+      const [altitudeBefore] = (await page
+        .locator("#navigation-status")
+        .textContent())!.split(" | ", 1);
       await page.mouse.move(395, 278);
       await page.mouse.wheel(0, -850);
-      await settled(page, frame);
+      await page.waitForFunction((previousAltitude) => {
+        const [altitude] =
+          document
+            .querySelector("#navigation-status")
+            ?.textContent?.split(" | ", 1) ?? [];
+        return (
+          altitude?.startsWith("Altitude ") &&
+          altitude !== previousAltitude &&
+          document.body.dataset.animating === "false"
+        );
+      }, altitudeBefore);
       const after = await heading();
       expect(Math.abs(((after - before) * 180) / Math.PI)).toBeLessThan(1.5);
     } finally {
