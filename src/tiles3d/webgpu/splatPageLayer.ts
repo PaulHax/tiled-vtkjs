@@ -556,10 +556,16 @@ export const createSplatPageLayer = (options: Options) => {
           recovery = { tiles: target, capacity: sortCapacity, reported: false };
         }
         const rangeCapacity = Math.min(maxPages, sortCapacity);
+        // A fade can retain two cuts. Keep their scratch reusable when the
+        // outgoing cut disappears instead of lowering the allowed bytes.
+        const scratchCapacity = Math.max(
+          count,
+          Math.min(2 * budget, maxPages * SPLAT_PAGE_TUPLES),
+        );
         const maximumBytes = getDepthSortScratchBytes(
           sorter.getDevice(),
-          sortCapacity,
-          rangeCapacity,
+          scratchCapacity,
+          Math.min(maxPages, scratchCapacity),
           maxPages,
           keyBits,
         );

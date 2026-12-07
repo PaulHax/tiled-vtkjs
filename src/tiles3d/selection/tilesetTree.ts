@@ -13,6 +13,7 @@ import { encloseTilesetVolume, type TilesetTile } from "../tilesetSource";
 
 export type TilesetTreeOptions = {
   readonly root: TilesetTile;
+  readonly placed?: ReadonlyMap<string, PlacedTile>;
   /** Caller-owned anchor x tileset-to-scene transform. */
   readonly modelMatrix?: readonly number[];
   readonly geometricErrorScale?: GeometricErrorScale;
@@ -34,6 +35,46 @@ export type TilesetTree = {
 
 const columnScale = (m: readonly number[], column: number): number =>
   Math.hypot(m[column * 4]!, m[column * 4 + 1]!, m[column * 4 + 2]!);
+
+type PlacedTile = Pick<StreamNode, "volume" | "geometricError">;
+
+const placeTile = (
+  tile: TilesetTile,
+  model: readonly number[],
+  transform: readonly number[],
+  scaleMode: GeometricErrorScale,
+): PlacedTile => {
+  const local = tile.boundingVolume;
+  const scale = Math.max(
+    columnScale(transform, 0),
+    columnScale(transform, 1),
+    scaleMode === "horizontal" ? 0 : columnScale(transform, 2),
+  );
+  return {
+    volume: createTileVolume(
+      encloseTilesetVolume(local),
+      "region" in local ? model : transform,
+      "radius" in local,
+    ),
+    geometricError: tile.geometricError * scale,
+  };
+};
+
+export const placeTileset = (
+  tiles: ReadonlyMap<string, TilesetTile>,
+  model: readonly number[],
+  scaleMode: GeometricErrorScale,
+) => {
+  const placed = new Map<string, PlacedTile>();
+  for (const tile of tiles.values())
+    placed.set(
+      tile.id,
+      placeTile(tile, model, multiply(model, tile.worldTransform), scaleMode),
+    );
+  return placed;
+};
+
+export type PlacedTileset = ReturnType<typeof placeTileset>;
 
 /**
  * Nodes are cached per tile object, so rebuilding after an implicit subtree
@@ -57,7 +98,10 @@ export const createTilesetTreeBuilder = () => {
     ): StreamNode => {
       const key = prefix + tile.id;
       tiles.set(key, tile);
-      const transform = multiply(parentTransform, tile.transform);
+      const prepared = options.placed?.get(tile.id);
+      const transform = prepared
+        ? parentTransform
+        : multiply(parentTransform, tile.transform);
       const cached = cache.get(tile);
       const count = options.count?.(tile) ?? 0;
       const bytes = options.bytes?.(tile) ?? 0;
@@ -76,23 +120,9 @@ export const createTilesetTreeBuilder = () => {
             cached.children.every((child, i) => child === children[i]))
       )
         return cached;
-      const volume = tile.boundingVolume;
-      const scale =
-        scaleMode === "horizontal"
-          ? Math.max(columnScale(transform, 0), columnScale(transform, 1))
-          : Math.max(
-              columnScale(transform, 0),
-              columnScale(transform, 1),
-              columnScale(transform, 2),
-            );
       const node: StreamNode = {
         key,
-        volume: createTileVolume(
-          encloseTilesetVolume(volume),
-          "region" in volume ? model : transform,
-          "radius" in volume,
-        ),
-        geometricError: tile.geometricError * scale,
+        ...(prepared ?? placeTile(tile, model, transform, scaleMode)),
         refine: "replace",
         hasContent: tile.contentUrl !== undefined,
         get count() {
