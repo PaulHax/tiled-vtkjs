@@ -9,7 +9,6 @@
       "tiled-vtkjs/surface": ["../../src/surface/index.ts"],
       "tiled-vtkjs/surface/webgpu": ["../../src/surface/webgpu/index.ts"],
       "tiled-vtkjs/points": ["../../src/points/index.ts"],
-      "tiled-vtkjs/points/vtk": ["../../src/points/vtk.ts"],
       "tiled-vtkjs/tiles3d": ["../../src/tiles3d/index.ts"]
     }
   },

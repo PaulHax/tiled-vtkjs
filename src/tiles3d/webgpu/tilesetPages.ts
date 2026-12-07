@@ -1,7 +1,10 @@
 import type { SceneCamera } from "../../core/sceneCamera";
 import { occlusionFromPick } from "../../core/streamedMember";
 import type { SceneHost } from "../../webgpu/sceneHost";
-import type { DecodeWorkerPoolHandle } from "../decode";
+import type {
+  CompressedTextureFormat,
+  DecodeWorkerPoolHandle,
+} from "../decode";
 import { pickSubmittedTriangles } from "../meshPicking";
 import { SPLAT_TUPLE_FLOATS } from "../splatPageData";
 import {
@@ -36,6 +39,8 @@ const selectionFor = (host: SceneHost) => {
         },
       },
     };
+    const engine = scene.selection.engine;
+    host.onBudgets(engine.invalidate);
     sceneSelections.set(host, scene);
   }
   return scene;
@@ -89,10 +94,24 @@ export const addPagedTileset = (
     onError,
   });
   const splat = registerSplatSource(host, () => member.changed(), onError);
+  const textureCapabilities = () => {
+    const features = host.device()?.features;
+    const compressedFormats: CompressedTextureFormat[] = [];
+    if (features?.has("texture-compression-astc"))
+      compressedFormats.push("astc-4x4");
+    if (features?.has("texture-compression-bc")) compressedFormats.push("bc7");
+    if (features?.has("texture-compression-etc2"))
+      compressedFormats.push("etc2-rgba8");
+    return {
+      capabilityKey: compressedFormats.join(",") || "webgpu-rgba",
+      compressedFormats,
+    };
+  };
   const member = createTilesetStream({
     ...options,
     resources: host.resources,
     maximumErrorCssPx: errorTarget,
+    textureCapabilities,
     selection,
     budget,
     workers,

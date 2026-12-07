@@ -10,14 +10,9 @@ import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
 import { deviceBudgets, type DeviceBudgets } from "../core/deviceBudgets";
-import { createMemoryPool, type MemoryPool } from "../core/memoryPool";
 import type { RenderLayer } from "../core/renderLayer";
 import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
-import type {
-  SceneStreamedMember,
-  SceneWorkMember,
-  StreamedMemberContext,
-} from "../core/streamedMember";
+import type { SceneStreamedMember } from "../core/streamedMember";
 import {
   createStreamedSceneCoordinator,
   type StreamedMemberRegistrationOptions,
@@ -27,7 +22,6 @@ import {
   createResourcePipeline,
   type ResourcePipeline,
 } from "../core/stream/resourcePipeline";
-import type { SubmissionScheduler } from "../core/submissionScheduler";
 import type { RenderTick } from "./frameLoop";
 
 export type SceneHostOptions = {
@@ -38,8 +32,7 @@ export type SceneHostOptions = {
   readonly background?: readonly [number, number, number];
   /** Use traversal order across translucent actors and depth-test against opaque geometry. */
   readonly translucency?: "source-over";
-  readonly maxUploadBytesPerFrame?: number;
-  readonly memory?: MemoryPool;
+  readonly cacheBytes?: number;
   /** Supply a fixed profile for an explicitly configured view. */
   readonly deviceProfile?: DeviceBudgets;
   readonly scheduleRender?: () => void;
@@ -53,9 +46,8 @@ export type SceneHostOptions = {
 export type FrameReport = {
   readonly frame: number;
   readonly uploadsPending: boolean;
+  readonly uploadJobs: number;
   readonly residentBytes: number;
-  /** Managed transfer work submitted in this frame. */
-  readonly managedUploadBytes: number;
   readonly cpuPrepareMs: number;
   readonly cpuSubmitMs: number;
   readonly surfaceLayerMs: number;
@@ -66,22 +58,16 @@ export type FrameReport = {
 
 export type SceneHost = {
   readonly renderer: ReturnType<typeof vtkRenderer.newInstance>;
-  readonly submissions: SubmissionScheduler;
-  readonly memory: MemoryPool;
   readonly resources: ResourcePipeline;
   device(): GPUDevice | null;
   webGpuDevice(): vtkWebGPUDevice | null;
-  memberContext(): StreamedMemberContext & {
+  memberContext(): {
     readonly resources: ResourcePipeline;
+    readonly scheduleRender: () => void;
   };
   diagnostics(): ReturnType<
     ReturnType<typeof createStreamedSceneCoordinator>["stats"]
   >;
-  /** Register source work whose actors are drawn by the underlying renderer. */
-  addActorMember(
-    member: SceneWorkMember,
-    options?: StreamedMemberRegistrationOptions,
-  ): StreamedWorkRegistration;
   addMember<DrawSet>(
     member: SceneStreamedMember<DrawSet>,
     layer: RenderLayer,
@@ -103,6 +89,7 @@ export type SceneHost = {
   onGpuFrameTimes(listener: (times: WebGPUFrameTimes) => void): () => void;
   budgets(): DeviceBudgets | undefined;
   setBudgets(budgets: DeviceBudgets): void;
+  onBudgets(listener: (budgets: DeviceBudgets) => void): () => void;
   /** Read the resolved color attachment after rendering a frame. */
   readColorPixels(): Promise<ImageData>;
   adapterInfo(): Record<string, unknown> | null;
@@ -137,6 +124,12 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const canvasParent = options.canvas?.parentNode;
   const canvasNeighbor = options.canvas?.nextSibling;
   const configuration = vtkWebGPUConfiguration.newInstance();
+  configuration.setOptionalFeatures([
+    ...configuration.getOptionalFeatures(),
+    "texture-compression-astc",
+    "texture-compression-bc",
+    "texture-compression-etc2",
+  ]);
   let view: Api;
   let deviceLoss: { unsubscribe(): void };
   let deleteTranslucentPass: (() => void) | undefined;
@@ -149,28 +142,22 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       readonly registration: StreamedWorkRegistration;
     }
   >();
-  const actorMembers = new Map<SceneWorkMember, StreamedWorkRegistration>();
   let camera: SceneCamera | undefined;
   let frame = 0;
   let deviceSeen: GPUDevice | null = null;
   let surfaceLayerMs = 0;
   let resetRequested = false;
 
-  const memory =
-    options.memory ??
-    createMemoryPool({ totalBytes: options.deviceProfile?.cacheBytes });
   const scheduleRender = options.scheduleRender ?? (() => {});
   const resources = createResourcePipeline(
-    memory.stats().totalBytes,
+    options.cacheBytes ?? options.deviceProfile?.cacheBytes ?? 512 * 1024 ** 2,
     scheduleRender,
     navigator.hardwareConcurrency || 4,
   );
-  const coordinator = createStreamedSceneCoordinator({
-    memory,
+  const coordinator = createStreamedSceneCoordinator(
     scheduleRender,
-    maxUploadBytesPerFrame: options.maxUploadBytesPerFrame,
-  });
-  const { submissions } = coordinator;
+    () => resources.uploads.pending > 0,
+  );
   const onFrameCadence = options.onFrameCadence;
   let lastCamera: SceneCamera | undefined;
   let telemetry = emptyGpuTelemetry();
@@ -190,10 +177,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   };
   let unbindDeviceError: (() => void) | undefined;
 
+  const budgetListeners = new Set<(budgets: DeviceBudgets) => void>();
   const setBudgets = (next: DeviceBudgets) => {
     profile = next;
-    memory.configure({ totalBytes: next.cacheBytes });
     resources.cache.setMaxBytes(next.cacheBytes);
+    for (const listener of budgetListeners) listener(next);
     scheduleRender();
   };
   const reduceBudgets = () => {
@@ -202,7 +190,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     const halve = (value: number) => Math.max(1, Math.floor(value / 2));
     setBudgets({
       ...profile,
-      cacheBytes: halve(memory.stats().totalBytes),
+      cacheBytes: halve(resources.cache.maxBytes),
       budgets: {
         points: halve(profile.budgets.points),
         splats: halve(profile.budgets.splats),
@@ -303,8 +291,10 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
           canvasPixels: width * height,
         },
       );
-      if (!options.memory) setBudgets(selected);
-      else profile = selected;
+      setBudgets({
+        ...selected,
+        cacheBytes: options.cacheBytes ?? selected.cacheBytes,
+      });
     }
     const onDeviceError = (event: GPUUncapturedErrorEvent) => {
       if (event.error instanceof GPUOutOfMemoryError) reduceBudgets();
@@ -388,53 +378,30 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     // vtk.js accepts an explicit matrix in GL clip space and remaps its depth
     // to reversed Z. Convert the infinite projection's depth row back for it.
     const projection = projectionMatrix(c);
-    projection[10] = -1;
-    projection[14] = -2 * c.near;
+    const isOrthographic = c.far !== undefined;
+    vtkCamera.setParallelProjection(isOrthographic);
+    if (isOrthographic) {
+      projection[10] = -2 * projection[10]!;
+      projection[14] = 1 - 2 * projection[14]!;
+    } else {
+      projection[10] = -1;
+      projection[14] = -2 * c.near;
+    }
     vtkCamera.setExplicitProjectionMatrix(projection);
     // WebGPU's perspective has no far plane, so far only feeds vtk.js's
     // stabilized center, placed halfway between near and far and moved once
     // it drifts 20 clipping ranges away. A far of twice the near plane keeps
     // that center within centimeters of the eye, which gives stock mappers
     // camera-relative precision too.
-    vtkCamera.setClippingRange(c.near, 2 * c.near);
+    vtkCamera.setClippingRange(c.near, c.far ?? 2 * c.near);
   };
 
   return {
     renderer,
-    submissions,
-    memory,
     resources,
     device,
     webGpuDevice,
-    memberContext: () => ({
-      ...coordinator.workContext(),
-      renderer,
-      submissions,
-      resources,
-      devicePixelRatio: pixelRatio(),
-    }),
-    addActorMember(member, registrationOptions) {
-      if (actorMembers.has(member))
-        throw new Error("actor member is already registered");
-      const registration = coordinator.registerWork(
-        member,
-        registrationOptions,
-      );
-      actorMembers.set(member, registration);
-      scheduleRender();
-      return {
-        ...registration,
-        setActive(active) {
-          registration.setActive(active);
-          scheduleRender();
-        },
-        release() {
-          actorMembers.delete(member);
-          registration.release();
-          scheduleRender();
-        },
-      };
-    },
+    memberContext: () => ({ resources, scheduleRender }),
     addLayer,
     removeLayer,
     addMember<DrawSet>(
@@ -523,6 +490,12 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       };
     },
     budgets: () => profile,
+    onBudgets(listener) {
+      budgetListeners.add(listener);
+      return () => {
+        budgetListeners.delete(listener);
+      };
+    },
     setBudgets(next) {
       budgetStepApplied = false;
       setBudgets(next);
@@ -553,18 +526,15 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       if (lastCamera && lastCamera !== camera) coordinator.cameraChanged();
       lastCamera = camera;
       for (const member of members.values()) member.setCamera(context.camera);
-      for (const member of actorMembers.keys())
-        member.setSceneCamera(context.camera);
       surfaceLayerMs = 0;
-      coordinator.prepareFrame(frame, undefined, () => {
-        for (const layer of layers) {
-          const start = performance.now();
-          members.get(layer)?.publish();
-          layer.prepare(context);
-          if (layer.pass === "ground")
-            surfaceLayerMs += performance.now() - start;
-        }
-      });
+      coordinator.prepareFrame();
+      for (const layer of layers) {
+        const start = performance.now();
+        members.get(layer)?.publish();
+        layer.prepare(context);
+        if (layer.pass === "ground")
+          surfaceLayerMs += performance.now() - start;
+      }
       const upload = resources.submit(coordinator.motion().moving);
       for (const layer of layers) {
         const start = performance.now();
@@ -577,20 +547,17 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       const ready = performance.now();
       renderWindow.render();
       const sent = performance.now();
-      const managedUploadBytes = submissions.stats().lastFrameAdmittedBytes;
       watchSubmission(current, sent);
       if (!document.hidden) onFrameCadence?.(timestamp, intervalMs);
-      if (coordinator.needsFrame()) scheduleRender();
       return {
         frame: context.frame,
-        managedUploadBytes,
         cpuPrepareMs: ready - start,
         cpuSubmitMs: sent - ready,
         surfaceLayerMs,
         uploadMs: upload.elapsedMs,
         queueWaitMs: telemetry.lastCompletionMs,
-        uploadsPending:
-          submissions.hasPending() || resources.uploads.pending > 0,
+        uploadsPending: resources.uploads.pending > 0,
+        uploadJobs: upload.jobs,
         residentBytes: layers.reduce(
           (sum, layer) => sum + layer.residentBytes(),
           0,
@@ -630,7 +597,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       for (const layer of layers) layer.dispose();
       layers.length = 0;
       members.clear();
-      actorMembers.clear();
       coordinator.dispose();
       resources.dispose();
       if (addedRenderer) renderWindow.removeRenderer(renderer);

@@ -9,10 +9,6 @@ import {
 } from "../../../src/points";
 import { wgs84ToEcef } from "../../../src/tiles3d";
 import { copcPointCloud, tileset3d } from "tiled-vtkjs/scene";
-import {
-  createMemoryPool,
-  defaultMemoryBudgetBytes,
-} from "../../../src/core/memoryPool";
 import { createGaussianSource, GAUSSIAN_CITY } from "./gaussian";
 import type { GaussianDataset } from "./gaussianDatasets";
 import type { TilesetOptions } from "tiled-vtkjs/scene";
@@ -405,11 +401,10 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   const benchmarkMemoryMiB = benchmarkParams?.get("benchmarkMemoryMiB") ?? null;
   const resourceBudgetBytes =
     benchmarkMemoryMiB === null
-      ? defaultMemoryBudgetBytes()
+      ? 512 * 1024 ** 2
       : Number(benchmarkMemoryMiB) * 1024 * 1024;
   if (!Number.isSafeInteger(resourceBudgetBytes) || resourceBudgetBytes <= 0)
     throw new RangeError("The benchmark memory budget must be positive");
-  const benchmarkOperations = benchmarkParams?.get("benchmarkOperations");
   const cameraParam = benchmarkParams?.get("benchmarkCamera");
   const sseParam = benchmarkParams?.get("benchmarkSse");
   const benchmarkSse = sseParam == null ? undefined : Number(sseParam);
@@ -418,14 +413,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     (!Number.isFinite(benchmarkSse) || benchmarkSse <= 0)
   )
     throw new RangeError("The benchmark screen-space error must be positive");
-  const memory = createMemoryPool({
-    totalBytes: resourceBudgetBytes,
-    ...(benchmarkOperations != null
-      ? { maxConcurrentOperations: Number(benchmarkOperations) }
-      : benchmarkParams
-        ? {}
-        : { maxConcurrentOperations: 8 }),
-  });
   const viewer = element<HTMLElement>("#viewer");
   const requestedMap = parameters.get("basemap");
   const placeParam = parameters.get("place");
@@ -464,7 +451,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   const viewHost = await createExplorerBasemap(
     benchmarkParams ? null : initialLocation,
     viewer,
-    memory,
+    benchmarkParams?.has("benchmarkBudget") ? resourceBudgetBytes : undefined,
     reportSceneError,
     setCoordinateMode,
     !benchmarkParams,
@@ -598,7 +585,6 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       operation.check();
       const source = await createCopcWorkerTileSource({
         signal: operation.signal,
-        admission: memory.admission,
         source: input.source,
         createWorker: () =>
           new Worker(new URL("../copc.worker.ts", import.meta.url), {
@@ -1311,7 +1297,10 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         preset,
         view: viewHost,
         benchmarkCamera: cameraParam != null,
-        memoryStats: () => memory.stats(),
+        cacheStats: () => ({
+          bytes: host.resources.cache.bytes,
+          maxBytes: host.resources.cache.maxBytes,
+        }),
         viewer: element<HTMLElement>("#viewer"),
         datasets: () =>
           datasets.map((dataset) => ({

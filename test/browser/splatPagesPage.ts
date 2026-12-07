@@ -80,7 +80,6 @@ const workers =
   new DecodeWorkerPool({
     workerUrl: "/decoder/tiles3dDecodeWorker.classic.js",
     size: 1,
-    admission: host.memory.admission,
   });
 const member =
   endpoint && workers

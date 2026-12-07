@@ -16,10 +16,7 @@ import {
   type SelectionEngine,
 } from "../core/stream/selectionEngine";
 import { createTileData, type TileDemand } from "../core/stream/tileData";
-import type {
-  SceneStreamedMember,
-  SceneStreamedMemberContext,
-} from "../core/streamedMember";
+import type { SceneStreamedMember } from "../core/streamedMember";
 import {
   createSurfaceCut,
   rasterCovers,
@@ -109,11 +106,9 @@ const patchBytes = (patch: SurfacePatch) =>
   (patch.renderedPositions?.byteLength ?? 0);
 
 export const createSurfaceMember = (
-  context: Pick<
-    SceneStreamedMemberContext,
-    "scheduleRender" | "onWorkChange"
-  > & {
+  context: {
     readonly resources: ResourcePipeline;
+    readonly scheduleRender: () => void;
   },
   options: SurfaceMemberOptions,
 ): SurfaceMember => {
@@ -139,7 +134,6 @@ export const createSurfaceMember = (
     changed = true;
     cut.engine.invalidate();
     context.scheduleRender();
-    context.onWorkChange?.();
   };
 
   const geometry = createTileData({
@@ -565,7 +559,6 @@ export const createSurfaceMember = (
         physicalHierarchyOperations: 0,
       };
     },
-    applyAllocation() {},
     beginInteraction() {},
     endInteraction() {},
     dispose() {

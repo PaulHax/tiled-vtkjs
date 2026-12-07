@@ -1,8 +1,3 @@
-import {
-  createMemoryPool,
-  defaultMemoryBudgetBytes,
-  type MemoryPoolOptions,
-} from "../../../src/core";
 import { IDENTITY } from "../../../src/core/mat4";
 import type { StreamedWorkRegistration } from "../../../src/core/streamedSceneCoordinator";
 import { addPagedPointCloud } from "../../../src/points/webgpu/pointScene";
@@ -21,17 +16,13 @@ const assets = decodeAssets({
   tilesetWorker: "tiles3d-decode-worker.js",
 });
 const parameters = new URLSearchParams(location.search);
-const budget =
-  Number(parameters.get("budget") ?? defaultMemoryBudgetBytes() / 1048576) *
-  1048576;
-const memory = createMemoryPool({ totalBytes: budget });
+const budget = Number(parameters.get("budget") ?? 512) * 1048576;
 if (parameters.get("views") === "2")
   document.querySelector<HTMLElement>("#viewer")!.style.height = "45vh";
 const viewer = document.querySelector<HTMLElement>("#viewer")!;
 const errors: string[] = [];
 const timings: { cpu: number[] } = { cpu: [] };
 const workers = new DecodeWorkerPool({
-  admission: memory.admission,
   workerUrl: assets.tilesetWorker,
 });
 const createView = (container: HTMLElement) => {
@@ -39,7 +30,11 @@ const createView = (container: HTMLElement) => {
   let camera: SceneCamera;
   let paints = 0;
   const scheduleRender = () => loop.invalidate();
-  const view = createSceneHost({ container, memory, scheduleRender });
+  const view = createSceneHost({
+    container,
+    cacheBytes: budget,
+    scheduleRender,
+  });
   const loop = createFrameLoop({
     host: view,
     beforeRender() {
@@ -223,7 +218,7 @@ Object.assign(window, {
     setActive(id: string, active: boolean) {
       members.find((entry) => entry.id === id)?.registration.setActive(active);
     },
-    configure(options: MemoryPoolOptions) {
+    configure(options: { readonly totalBytes?: number }) {
       for (const item of hosts)
         if (options.totalBytes != null)
           item.view.resources.cache.setMaxBytes(options.totalBytes);

@@ -130,7 +130,7 @@ const installNative = (options) => {
       report.cpuPrepareMs,
       report.cpuSubmitMs,
       report.queueWaitMs,
-      report.managedUploadBytes,
+      report.uploadJobs,
       report.uploadsPending ? 1 : 0,
     ]);
     return report;

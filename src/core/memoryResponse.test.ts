@@ -1,15 +1,8 @@
 import { expect, it } from "vitest";
-import { createMemoryPool } from "./memoryPool";
 import { ResourcePolicyError } from "./memoryResources";
 import { readMemoryResponse } from "./memoryResponse";
 
-it("holds the work reservation until an early body refusal acknowledges cancellation", async () => {
-  const pool = createMemoryPool({
-    totalBytes: 100,
-    workBytes: 8,
-    maxConcurrentOperations: 1,
-  });
-  const owner = pool.createOwner();
+it("waits for the response to acknowledge cancellation after the byte limit is exceeded", async () => {
   let acknowledge!: () => void;
   let cancelling!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -23,44 +16,27 @@ it("holds the work reservation until an early body refusal acknowledges cancella
       });
     },
   });
-  const read = pool.admission.run({
-    signal: new AbortController().signal,
-    stage: {
-      lane: "network",
-      async start(signal) {
-        const work = owner.work(signal, 2);
-        try {
-          const value = await readMemoryResponse(
-            {
-              headers: { get: () => "16" },
-              body,
-              arrayBuffer: async () => {
-                throw new Error("refused body must not be buffered");
-              },
-            },
-            work,
-            signal,
-          );
-          return { value };
-        } finally {
-          work.release();
-        }
+  let settled = false;
+  const read = readMemoryResponse(
+    {
+      headers: { get: () => "16" },
+      body,
+      arrayBuffer: async () => {
+        throw new Error("refused body must not be buffered");
       },
     },
+    {
+      bytes: () => 2,
+      resize(bytes) {
+        if (bytes > 8) throw new ResourcePolicyError("work", bytes, 8);
+      },
+    },
+  ).finally(() => {
+    settled = true;
   });
   const rejected = expect(read).rejects.toBeInstanceOf(ResourcePolicyError);
   await started;
-  owner.close();
-  expect(pool.stats()).toMatchObject({
-    activeOperations: 1,
-    workReservedBytes: 2,
-    owners: 1,
-  });
+  expect(settled).toBe(false);
   acknowledge();
   await rejected;
-  expect(pool.stats()).toMatchObject({
-    activeOperations: 0,
-    workReservedBytes: 0,
-    owners: 0,
-  });
 });

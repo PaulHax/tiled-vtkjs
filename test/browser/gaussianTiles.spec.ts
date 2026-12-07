@@ -121,7 +121,7 @@ describe("Gaussian tiles in the main dataset explorer", () => {
       root.release();
       await hasColor("red");
       expect(await card.count()).toBe(1);
-      expect(await page.locator("#governor-activity").count()).toBe(1);
+      expect(await page.locator("#scene-activity").count()).toBe(1);
       expect(await page.locator('a[href="/gaussian-tiles/"]').count()).toBe(0);
       expect(new URL(page.url()).searchParams.get("tiles")).toBe(fixtureUrl);
 

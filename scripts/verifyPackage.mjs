@@ -41,7 +41,6 @@ const entrypoints = [
   "./surface/webgpu",
   "./assets",
   "./points",
-  "./points/vtk",
   "./points/copc-worker",
   "./tiles3d",
   "./tiles3d/decode-worker",
@@ -472,14 +471,13 @@ export const verifyPackedPackage = async ({
     await writeFile(
       join(consumer, "consumer.ts"),
       [
-        `import { createMemoryPool, createStreamedSceneCoordinator, type Bounds, type Vec3 } from ${JSON.stringify(name)};`,
+        `import { type Bounds, type Vec3 } from ${JSON.stringify(name)};`,
         `import { createHttpTileSource, type TileSource } from ${JSON.stringify(name + "/points")};`,
-        `import { createPointCloudMember } from ${JSON.stringify(name + "/points/vtk")};`,
         `import { serveCopcTileSourceWorker } from ${JSON.stringify(name + "/points/copc-worker")};`,
         `import { DecodeWorkerPool } from ${JSON.stringify(name + "/tiles3d")};`,
         `const vector: Vec3 = [0, 0, 0]; const bounds: Bounds = { min: vector, max: vector };`,
         `const source: TileSource | null = null;`,
-        `void [createMemoryPool, createStreamedSceneCoordinator, bounds, source, createHttpTileSource, createPointCloudMember, serveCopcTileSourceWorker, DecodeWorkerPool];`,
+        `void [bounds, source, createHttpTileSource, serveCopcTileSourceWorker, DecodeWorkerPool];`,
       ].join("\n"),
     );
     await writeFile(

@@ -86,12 +86,17 @@ export const createTilesetStream = (
   sceneBounds(): Bounds | undefined;
 } => {
   const { resources } = options;
-  const endpoint = options.endpoint.replace(/\/$/, "");
-  const absoluteEndpoint = new URL(
-    endpoint,
+  const external = new URL(
+    options.endpoint,
     globalThis.location?.href ?? "http://localhost/",
-  ).href;
-  const manifest = endpoint + "/tileset.json";
+  );
+  const file = external.pathname.endsWith(".json");
+  const root = file ? new URL(".", external) : external;
+  const absoluteEndpoint = root.href.replace(/\/$/, "");
+  const endpoint = file
+    ? absoluteEndpoint
+    : options.endpoint.replace(/\/$/, "");
+  const manifest = file ? external.href : endpoint + "/tileset.json";
   const read = options.fetchContent ?? globalThis.fetch;
   const readSubtree = options.fetchSubtree ?? globalThis.fetch;
   const buildTree = createTilesetTreeBuilder();
@@ -520,7 +525,6 @@ export const createTilesetStream = (
       updateColors(camera.eye);
     },
     drawSet: () => current,
-    applyAllocation() {},
     workInputs() {
       return {
         residentBytes: 0,

@@ -1,13 +1,15 @@
 import type { Vec3 } from "./geometry";
 
 /**
- * A perspective camera in the scene frame. The eye is kept in doubles and is
+ * A camera in the scene frame. The eye is kept in doubles and is
  * never sent to the GPU; drawables receive `origin - eye` offsets instead, and
  * the GPU applies only the rotation and an infinite-far, reversed-Z
  * projection.
  */
 export type SceneCamera = {
   readonly eye: Vec3;
+  /** Distance along the view direction used for camera navigation and replay. */
+  readonly focusDistance?: number;
   /** Unit view direction. */
   readonly forward: Vec3;
   /** Unit, orthogonal to `forward`. */
@@ -18,6 +20,7 @@ export type SceneCamera = {
   readonly devicePixelRatio: number;
   /** Near plane in meters. With reversed Z and no far plane it can stay tiny. */
   readonly near: number;
+  readonly far?: number;
 };
 
 /** An image rect in canvas CSS pixels. Its origin is at the upper left. */
@@ -69,6 +72,10 @@ export type LookAtOptions = {
   readonly devicePixelRatio?: number;
   readonly near?: number;
   readonly calibration?: CameraCalibration;
+  readonly orthographic?: {
+    readonly parallelScale: number;
+    readonly far: number;
+  };
 };
 
 const cameraProjection = (options: LookAtOptions): CameraProjection => {
@@ -76,7 +83,10 @@ const cameraProjection = (options: LookAtOptions): CameraProjection => {
   const calibration = options.calibration;
   if (!calibration) {
     const focal =
-      canvasHeight / (2 * Math.tan((options.verticalFov ?? Math.PI / 3) / 2));
+      canvasHeight /
+      (2 *
+        (options.orthographic?.parallelScale ??
+          Math.tan((options.verticalFov ?? Math.PI / 3) / 2)));
     return {
       viewport: [0, 0, canvasWidth, canvasHeight],
       fx: focal,
@@ -117,19 +127,22 @@ export const lookAt = (
   upHint: Vec3,
   options: LookAtOptions,
 ): SceneCamera => {
-  const forward = normalize(sub(target, eye));
+  const offset = sub(target, eye);
+  const forward = normalize(offset);
   const right = cross(forward, upHint);
   if (Math.hypot(...right) < 1e-12) {
     throw new RangeError("up hint is parallel to the view direction");
   }
   return {
     eye,
+    focusDistance: Math.hypot(...offset),
     forward,
     up: normalize(cross(normalize(right), forward)),
     viewportCssPx: options.viewportCssPx,
     projection: cameraProjection(options),
     devicePixelRatio: options.devicePixelRatio ?? 1,
     near: options.near ?? DEFAULT_NEAR,
+    ...(options.orthographic ? { far: options.orthographic.far } : {}),
   };
 };
 
@@ -154,6 +167,20 @@ export const cullingPlanes = (camera: SceneCamera): Plane[] => {
     normal: camera.forward,
     d: -dot(camera.forward, camera.eye) - camera.near,
   };
+  if (camera.far !== undefined) {
+    const side = (normal: Vec3, margin: number): Plane => ({
+      normal,
+      d: margin - dot(normal, camera.eye),
+    });
+    return [
+      side(right, cx / fx),
+      side(scale(right, -1), (width - cx) / fx),
+      side(camera.up, (height - cy) / fy),
+      side(scale(camera.up, -1), cy / fy),
+      nearPlane,
+      side(scale(camera.forward, -1), camera.far),
+    ];
+  }
   return [
     plane(add(right, scale(camera.forward, cx / fx))),
     plane(add(scale(right, -1), scale(camera.forward, (width - cx) / fx))),
@@ -179,6 +206,14 @@ export const rayThroughCssPixel = (
   } = camera.projection;
   const x = (cssX - left - cx) / fx;
   const y = (top + cy - cssY) / fy;
+  if (camera.far !== undefined)
+    return {
+      origin: add(
+        camera.eye,
+        add(scale(cameraRight(camera), x), scale(camera.up, y)),
+      ),
+      direction: camera.forward,
+    };
   return {
     origin: camera.eye,
     direction: normalize(
@@ -219,9 +254,10 @@ export const projectToCssPx = (
     cx,
     cy,
   } = camera.projection;
+  const perspectiveDepth = camera.far === undefined ? depth : 1;
   return [
-    left + cx + (fx * dot(v, cameraRight(camera))) / depth,
-    top + cy - (fy * dot(v, camera.up)) / depth,
+    left + cx + (fx * dot(v, cameraRight(camera))) / perspectiveDepth,
+    top + cy - (fy * dot(v, camera.up)) / perspectiveDepth,
   ];
 };
 
@@ -232,7 +268,7 @@ export const projectedErrorCssPx = (
   distance: number,
 ): number =>
   (error * Math.max(camera.projection.fx, camera.projection.fy)) /
-  Math.max(distance, camera.near);
+  (camera.far === undefined ? Math.max(distance, camera.near) : 1);
 
 /**
  * Column-major world-to-view rotation with no translation. Drawables add their
@@ -271,6 +307,27 @@ export const projectionMatrix = (camera: SceneCamera): Float32Array => {
     cx,
     cy,
   } = camera.projection;
+  if (camera.far !== undefined) {
+    const depth = camera.far - camera.near;
+    return Float32Array.of(
+      (2 * fx) / width,
+      0,
+      0,
+      0,
+      0,
+      (2 * fy) / height,
+      0,
+      0,
+      0,
+      0,
+      1 / depth,
+      0,
+      (2 * cx) / width - 1,
+      1 - (2 * cy) / height,
+      camera.far / depth,
+      1,
+    );
+  }
   return Float32Array.of(
     (2 * fx) / width,
     0,

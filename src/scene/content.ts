@@ -328,7 +328,6 @@ export const copcPointCloud = ({
         ? options.source
         : await createCopcWorkerTileSource({
             signal,
-            admission: host.memory.admission,
             source: options.url,
             createWorker: () =>
               new Worker(assets.copcWorker, { type: "module" }),

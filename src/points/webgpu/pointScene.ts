@@ -1,7 +1,7 @@
 import type { Mat16 } from "../../core/mat4";
 import { transformPoint, transformVector, IDENTITY } from "../../core/mat4";
 import type { Bounds } from "../../core/geometry";
-import type { SceneCamera } from "../../core/sceneCamera";
+import { projectedErrorCssPx, type SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
 import {
   createSelectionEngine,
@@ -267,7 +267,6 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     setActive() {},
     beginInteraction() {},
     endInteraction() {},
-    applyAllocation() {},
     prepareFrame() {
       if (!camera) return;
       const updated = engine.update(camera, resources.frame);
@@ -315,21 +314,25 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const entry = engine.displayed.get(i);
         const tile = payloads.get(entry.key);
         if (!entry.inFrustum || !tile) continue;
-        const { dataset, info } = entries.get(entry.key)!;
+        const { dataset } = entries.get(entry.key)!;
         const presentation = dataset.presentation;
         const count = Math.min(remaining, tile.data.pointCount);
-        draw.push({
-          tile,
-          count,
-          diameterCssPx:
-            presentation.mode === "fixed"
-              ? presentation.diameterCssPx
-              : presentation.minDiameterCssPx,
-          worldSize:
-            presentation.mode === "fixed"
-              ? 0
-              : info.spacing * presentation.userScale,
-        });
+        const css =
+          presentation.mode === "fixed"
+            ? presentation.diameterCssPx
+            : Math.max(
+                presentation.minDiameterCssPx,
+                Math.min(
+                  presentation.maxDiameterCssPx,
+                  presentation.userScale *
+                    projectedErrorCssPx(
+                      camera,
+                      entry.node.geometricError,
+                      entry.distance,
+                    ),
+                ),
+              );
+        draw.push({ tile, count, diameterCssPx: css, worldSize: 0 });
         remaining -= count;
       }
       result = { load: waiting, draw };
@@ -347,12 +350,17 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       };
     },
     dispose() {
+      stopBudget();
       pages.dispose();
       payloads.dispose();
       for (const { source } of datasets.values()) source.dispose?.();
       datasets.clear();
     },
   };
+  const stopBudget = host.onBudgets(({ budgets }) => {
+    pointBudget = budgets.points;
+    changed();
+  });
   const registration = host.addMember(member, layer, ({ load, draw }) =>
     layer.setTiles(load, draw),
   );

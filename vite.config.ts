@@ -17,7 +17,6 @@ export default defineConfig({
         "surface-webgpu": "src/surface/webgpu/index.ts",
         assets: "src/assets/index.ts",
         points: "src/points/index.ts",
-        "points-vtk": "src/points/vtk.ts",
         copcWorker: "src/points/copcWorker.ts",
         tiles3d: "src/tiles3d/index.ts",
       },

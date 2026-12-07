@@ -39,7 +39,6 @@ const installSampler = () => {
   const depthOf = (id) => id.split("/").length - 1;
   globalThis.__snapshot = () => {
     const c = host.diagnostics();
-    const ga = p.gaussian.stats(p.renderer);
     const sets = p.datasets().map((d) => ({ kind: d.kind, s: d.stats() }));
     const tiles = sets.filter((d) => d.kind === "tiles").map((d) => d.s);
     const drawn = tiles
@@ -49,14 +48,19 @@ const installSampler = () => {
     return {
       t: epoch(),
       moving: c.motion.moving,
-      effSse: tiles.map((s) => s.effectiveScreenSpaceErrorPx),
+      effSse: tiles.map((s) => s.maximumScreenSpaceErrorPx),
       drawnTiles: drawn.length,
       maxDepth: drawn.length ? Math.max(...drawn) : 0,
-      displayed: ga?.displayedSplats ?? 0,
-      pendingSort: ga?.pendingSort ?? false,
-      pendingPrep: ga?.pendingPreparation ?? false,
+      displayed: tiles.reduce(
+        (sum, s) => sum + (s.renderer?.drawnSplats ?? 0),
+        0,
+      ),
+      pointCount: sets
+        .filter(({ kind }) => kind === "points")
+        .reduce((sum, { s }) => sum + (s.renderer?.drawnPoints ?? 0), 0),
+      actorCount: p.renderer.getActors().length,
       ops: Number(c.workPending) + host.resources.requests.stats().pending,
-      subJobs: c.submissions.queuedJobs,
+      uploadJobsPending: host.resources.uploads.pending,
       inputActive: c.motion.held,
       inFlight: host.gpuTelemetry().framesInFlight,
       loopSkips: loop?.inFlightSkips ?? null,

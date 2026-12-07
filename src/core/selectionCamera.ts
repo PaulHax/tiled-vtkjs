@@ -71,6 +71,7 @@ export const sameSelectionCamera = (
   const bp = b.projection;
   return (
     a.near === b.near &&
+    a.far === b.far &&
     equalCoordinates(a.eye, b.eye) &&
     equalCoordinates(a.forward, b.forward) &&
     equalCoordinates(a.up, b.up) &&
@@ -123,6 +124,8 @@ export const prepareSelectionCamera = (
   const [ox, oy, oz] = center.origin;
   const right = cameraRight(camera);
   const centerPlane = (axis: Vec3, slope: number): Plane => {
+    if (camera.far !== undefined)
+      return { normal: axis, d: -dot(axis, center.origin) };
     const normal = axis.map(
       (value, i) => value - slope * camera.forward[i]!,
     ) as unknown as Vec3;
@@ -146,7 +149,9 @@ export const prepareSelectionCamera = (
         z * dx - x * dz,
         x * dy - y * dx,
       );
-      return Math.atan2(cross, x * dx + y * dy + z * dz);
+      return camera.far === undefined
+        ? Math.atan2(cross, x * dx + y * dy + z * dz)
+        : cross;
     },
   };
 };

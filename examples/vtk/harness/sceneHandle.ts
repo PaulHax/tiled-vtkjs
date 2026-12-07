@@ -53,9 +53,7 @@ export type SceneHandle = {
   readonly preset: string;
   readonly view: Awaited<ReturnType<typeof createExplorerBasemap>>;
   readonly benchmarkCamera?: boolean;
-  memoryStats?: () => ReturnType<
-    import("../../../src/core").MemoryPool["stats"]
-  >;
+  cacheStats?: () => { readonly bytes: number; readonly maxBytes: number };
   /** The element a gesture is aimed at; recorded coordinates are relative to it. */
   readonly viewer: HTMLElement;
   datasets(): readonly HarnessDataset[];
@@ -69,9 +67,14 @@ export type SceneHandle = {
 export const cameraPose = (camera: SceneCamera) => {
   const [x, y, z] = camera.eye;
   const [dx, dy, dz] = camera.forward;
+  const distance = camera.focusDistance ?? 1;
   return {
     position: camera.eye,
-    focalPoint: [x + dx, y + dy, z + dz] as Vec3,
+    focalPoint: [
+      x + dx * distance,
+      y + dy * distance,
+      z + dz * distance,
+    ] as Vec3,
     viewUp: camera.up,
     viewAngle:
       (2 *

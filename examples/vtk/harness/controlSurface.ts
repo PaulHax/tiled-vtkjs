@@ -47,7 +47,7 @@ export const createControlSurface = (
     /** Coordinator and per-member numbers, as the diagnostics panel reads them. */
     stats: () => ({
       coordinator: view.host.diagnostics(),
-      memory: handle.memoryStats?.(),
+      cache: handle.cacheStats?.(),
       members: handle.datasets().map((dataset) => ({
         id: dataset.id,
         kind: dataset.kind,
