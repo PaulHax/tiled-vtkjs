@@ -342,6 +342,31 @@ describe("createSelectionEngine", () => {
     expect(perTree.a).toBeGreaterThan(0);
     expect(perTree.b).toBeGreaterThan(0);
   });
+  it("counts only visible render nodes against a node cap and keeps sibling coverage", () => {
+    const full = quadtree(2);
+    const near = { ...full.children![0]!, volume: full.volume };
+    const far = {
+      ...full.children![1]!,
+      volume: createTileVolume(
+        {
+          center: [20_000, 0, 0],
+          halfAxes: [100, 0, 0, 0, 100, 0, 0, 0, 20],
+        },
+        IDENTITY,
+      ),
+    };
+    const root = { ...full, children: [near, far] };
+    const engine = engineWith(root, () => "ready", {
+      trees: [{ root, budgetGroup: { maxNodes: 1 } }],
+    });
+    engine.update(views[1]!, 0);
+    const visible = Array.from({ length: engine.displayed.size }, (_, index) =>
+      engine.displayed.get(index),
+    ).filter((node) => node.inFrustum);
+    expect(visible.map((node) => node.key)).toEqual([near.key]);
+    expect(keys(engine.displayed)).toContain(far.key);
+  });
+
   it("spends a count across trees in one group and leaves a separate group independent", () => {
     const shared: BudgetGroup = { maxCount: 4000 };
     const independent: BudgetGroup = { maxCount: 4000 };

@@ -11,22 +11,6 @@ import { startStaticServer } from "./server";
 
 it("renders imagery into the supplied canvas and exposes visible attributions", async () => {
   const directory = await mkdtemp(resolve(tmpdir(), "streaming-scene-"));
-  const hardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
-  const gpu = hardware ? await launchHeadlessGpu(chromium) : undefined;
-  const browser: Browser =
-    gpu?.browser ??
-    (await chromium.launch({
-      headless: true,
-      args: [
-        "--enable-unsafe-webgpu",
-        "--enable-features=Vulkan",
-        "--use-vulkan=swiftshader",
-        "--use-webgpu-adapter=swiftshader",
-        "--enable-unsafe-swiftshader",
-        "--use-angle=swiftshader",
-      ],
-    }));
-  const page = await browser.newPage({ viewport: { width: 128, height: 156 } });
   try {
     await build({
       base: "./",
@@ -49,7 +33,29 @@ it("renders imagery into the supplied canvas and exposes visible attributions", 
 <script type="module" src="fixture.js"></script>`,
     );
     const server = await startStaticServer({ "/fixture": directory });
+    let closeGpu: (() => Promise<void>) | undefined;
+    let browser: Browser | undefined;
     try {
+      const hardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
+      const gpu = hardware ? await launchHeadlessGpu(chromium) : undefined;
+      closeGpu = gpu?.close;
+      const launched: Browser =
+        gpu?.browser ??
+        (await chromium.launch({
+          headless: true,
+          args: [
+            "--enable-unsafe-webgpu",
+            "--enable-features=Vulkan",
+            "--use-vulkan=swiftshader",
+            "--use-webgpu-adapter=swiftshader",
+            "--enable-unsafe-swiftshader",
+            "--use-angle=swiftshader",
+          ],
+        }));
+      browser = launched;
+      const page = await launched.newPage({
+        viewport: { width: 128, height: 156 },
+      });
       const tile = await sharp({
         create: {
           width: 1,
@@ -87,12 +93,11 @@ it("renders imagery into the supplied canvas and exposes visible attributions", 
         .getByText("Fixture imagery", { exact: true })
         .waitFor({ state: "hidden" });
     } finally {
+      if (closeGpu) await closeGpu();
+      else await browser?.close();
       await server.close();
     }
   } finally {
-    await page.close();
-    if (gpu) await gpu.close();
-    else await browser.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

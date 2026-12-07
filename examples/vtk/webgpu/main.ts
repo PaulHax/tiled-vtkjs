@@ -1315,6 +1315,8 @@ loop = createFrameLoop({
         document.querySelector<HTMLOutputElement>("#surface-status")!;
       const drawn = layer.presentedFrame()?.entries ?? [];
       const ready =
+        !result.uploadsPending &&
+        (surface?.workInputs().work.operations ?? 0) === 0 &&
         drawn.some(({ rasterTile }) => rasterTile) &&
         (mesh?.stats().renderer.drawnTiles ?? 0) > 0 &&
         (pointCloud?.stats().renderer.drawnPoints ?? 0) > 0 &&
