@@ -22,8 +22,11 @@ it("keeps visible splats through page growth, removal and device recreation", as
       build: {
         outDir: directory,
         lib: {
-          entry: resolve("test/browser/splatPagesPage.ts"),
-          fileName: "fixture",
+          entry: {
+            fixture: resolve("test/browser/splatPagesPage.ts"),
+            members: resolve("test/browser/splatMembersPage.ts"),
+          },
+          fileName: (_format, entry) => entry + ".js",
           formats: ["es"],
         },
       },
@@ -36,6 +39,10 @@ it("keeps visible splats through page growth, removal and device recreation", as
 <div id="view"></div><output role="status"></output>
 <button>Show both</button><button>Remove left</button><button>Recreate device</button><button>Orbit probe</button>
 <script type="module" src="fixture.js"></script>`,
+    );
+    await writeFile(
+      resolve(directory, "members.html"),
+      '<!doctype html><style>body{margin:0}#view{width:128px;height:128px}</style><div id="view"></div><output></output><script type="module" src="members.js"></script>',
     );
     const server = await startStaticServer({
       "/fixture": directory,
@@ -212,6 +219,69 @@ it("keeps visible splats through page growth, removal and device recreation", as
         expect(afterFade![1]!).toBeGreaterThan(180);
         expect(midpoint![0]!).toBeGreaterThan(afterFade![0]! + 25);
         expect(midpoint![1]!).toBeGreaterThan(beforeFade![1]! + 25);
+
+        const interrupted = await readOverlap("interrupt");
+        expect(interrupted[0]!).toBeLessThan(25);
+        expect(interrupted[1]!).toBeGreaterThan(20);
+        expect(interrupted[2]!).toBeGreaterThan(30);
+
+        const overlap = (a: boolean) =>
+          Buffer.from(
+            gaussianGlb({
+              mutate(_json, arrays) {
+                const colors = a
+                  ? [255, 0, 0, 0, 0, 255]
+                  : [0, 255, 0, 0, 255, 0];
+                arrays
+                  .get("POSITION")!
+                  .set(
+                    a
+                      ? [0, 0, 0, 0, -2, 0, 60, 0, 0]
+                      : [0, -1, 0, 50, 0, 0, 60, 0, 0],
+                  );
+                arrays.get("KHR_gaussian_splatting:SCALE")!.fill(0.3);
+                arrays.get("KHR_gaussian_splatting:OPACITY")!.fill(0.55);
+                arrays
+                  .get("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0")!
+                  .set(
+                    colors.map(
+                      (value) => (value / 255 - 0.5) / 0.2820947917738781,
+                    ),
+                  );
+              },
+            }),
+          );
+        const a = overlap(true);
+        const b = overlap(false);
+        await page.route(/\/overlap\/[ab]\/tileset\.json$/, (route) =>
+          route.fulfill({
+            json: {
+              asset: { version: "1.1" },
+              geometricError: 0,
+              root: {
+                boundingVolume: { box: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3] },
+                geometricError: 0,
+                refine: "REPLACE",
+                content: { uri: "points.glb" },
+              },
+            },
+          }),
+        );
+        await page.route(/\/overlap\/[ab]\/points\.glb$/, (route) =>
+          route.fulfill({
+            body: route.request().url().includes("/overlap/a/") ? a : b,
+          }),
+        );
+        const membersPixel = async (query: string) => {
+          await page.goto(server.origin + "/fixture/members.html" + query);
+          const rendered = page.locator('output[data-ready="true"]');
+          await rendered.waitFor();
+          return JSON.parse((await rendered.textContent())!) as number[];
+        };
+        const first = await membersPixel("");
+        expect(first[0]!).toBeGreaterThan(first[1]!);
+        expect(first[1]!).toBeGreaterThan(first[2]!);
+        expect(await membersPixel("?reverse")).toEqual(first);
       } finally {
         await page.close();
       }

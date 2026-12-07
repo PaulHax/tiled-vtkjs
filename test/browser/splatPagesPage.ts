@@ -170,8 +170,21 @@ const sampleReplacement = async () => {
   output.value = [before, during, await samples()].join(" / ");
 };
 
+const sampleInterruptedReplacement = async () => {
+  const parent = splat("root", 0, [210, 0, 0]);
+  const child = splat("root/0", 0, [0, 205, 0]);
+  const grandchild = splat("root/0/0", 0, [0, 0, 210]);
+  await render([parent], 1000);
+  await render([child], 2000);
+  host.render({ timestamp: 2050, intervalMs: null });
+  await render([grandchild], 2060);
+  host.render({ timestamp: 2110, intervalMs: null });
+  await colors();
+};
+
 if (member) void runTileset();
 else if (sort === "fade") void sampleReplacement();
+else if (sort === "interrupt") void sampleInterruptedReplacement();
 else if (sort) {
   const overlap = [
     splat("near", 0, [210, 30, 20]),

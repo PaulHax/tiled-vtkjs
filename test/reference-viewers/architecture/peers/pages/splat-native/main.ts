@@ -125,6 +125,7 @@ const phases: {
   readonly prepareMs: number;
   readonly commitMs: number;
   readonly count: number;
+  readonly targetCount: number;
   readonly publishing: readonly { id: string; delay: number | null }[];
 }[] = [];
 const gpu: unknown[] = [];
@@ -198,6 +199,14 @@ layer.commit = (context) => {
     prepareMs: prepMs,
     commitMs,
     count,
+    targetCount: layer
+      .drawnTiles()
+      .reduce(
+        (total, tile) =>
+          total +
+          tile.pages.reduce((sum, page) => sum + page.tuples.length / 16, 0),
+        0,
+      ),
     publishing,
   });
 };

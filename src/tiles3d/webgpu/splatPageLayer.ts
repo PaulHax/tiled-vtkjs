@@ -339,19 +339,20 @@ export const createSplatPageLayer = (options: Options) => {
       for (const tile of drawn) previous.set(tile, 1);
     }
     const retained = new Set(next);
-    const outgoing = [...previous].filter(
-      ([tile, alpha]) => alpha > 0 && !retained.has(tile),
-    );
+    const outgoing = drawn.flatMap((tile) => {
+      const opacity = previous.get(tile) ?? 0;
+      return opacity > 0 && !retained.has(tile) ? [{ tile, opacity }] : [];
+    });
     const ranges = next.map((tile) => ({
       tile,
       from:
         previous.get(tile) ??
-        (outgoing.some(([prior]) => related(tile, prior)) ? 0 : 1),
+        (outgoing.some(({ tile: prior }) => related(tile, prior)) ? 0 : 1),
       to: 1,
     }));
-    for (const [tile, from] of outgoing) {
+    for (const { tile, opacity } of outgoing) {
       if (next.some((nextTile) => related(tile, nextTile)))
-        ranges.push({ tile, from, to: 0 });
+        ranges.push({ tile, from: opacity, to: 0 });
     }
     if (ranges.some(({ from, to }) => from !== to))
       return { ranges, start: timestamp };
