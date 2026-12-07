@@ -50,6 +50,7 @@ type Options = {
   };
   readonly device: () => vtkWebGPUDevice | null;
   readonly resources: ResourcePipeline;
+  readonly member?: (tile: SplatTilePages) => string | undefined;
   readonly initialPages?: number;
   readonly maximumSplats?: number | (() => number);
   readonly onStaged?: (tile: SplatTilePages) => void;
@@ -309,6 +310,7 @@ export const createSplatPageLayer = (options: Options) => {
               tile.depth,
               resources.frame,
               () => remove(tile, entry),
+              options.member?.(tile),
             );
           }
           if (entry.written < tile.pages.length) {

@@ -20,6 +20,7 @@ export type TileCache = {
     depth: number,
     frame: number,
     onEvict?: () => void,
+    member?: string,
   ): void;
   clear(): void;
   has(id: string): boolean;
@@ -30,6 +31,7 @@ export type TileCache = {
   /** New content would not fit without evicting used content. */
   isFull(): boolean;
   setMaxBytes(bytes: number): void;
+  bytesByMember(): Readonly<Record<string, number>>;
   readonly bytes: number;
   readonly maxBytes: number;
   readonly size: number;
@@ -41,6 +43,7 @@ type Entry = {
   bytes: number;
   readonly depth: number;
   readonly onEvict?: () => void;
+  readonly member?: string;
   usedFrame: number;
 };
 
@@ -63,7 +66,7 @@ export const createTileCache = (options: TileCacheOptions): TileCache => {
   };
 
   const cache: TileCache = {
-    add(id, size, depth, frame, onEvict) {
+    add(id, size, depth, frame, onEvict, member) {
       const existing = entries.get(id);
       if (existing) {
         existing.usedFrame = frame;
@@ -71,7 +74,14 @@ export const createTileCache = (options: TileCacheOptions): TileCache => {
         existing.bytes = size;
         return;
       }
-      entries.set(id, { id, bytes: size, depth, usedFrame: frame, onEvict });
+      entries.set(id, {
+        id,
+        bytes: size,
+        depth,
+        usedFrame: frame,
+        onEvict,
+        member,
+      });
       bytes += size;
     },
     clear() {
@@ -111,6 +121,14 @@ export const createTileCache = (options: TileCacheOptions): TileCache => {
       return evicted;
     },
     isFull: () => bytes >= maxBytes,
+    bytesByMember() {
+      const charges = new Map<string, number>();
+      for (const { member, bytes } of entries.values()) {
+        if (member !== undefined)
+          charges.set(member, (charges.get(member) ?? 0) + bytes);
+      }
+      return Object.fromEntries(charges);
+    },
     get bytes() {
       return bytes;
     },

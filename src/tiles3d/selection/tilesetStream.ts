@@ -28,6 +28,7 @@ import {
   type SplatTilePages,
 } from "../splatPageData";
 import type { MeshTilePages } from "../meshPageData";
+import { buildTransferList } from "../decode/transfer";
 import type { ParsedSubtree } from "../subtree";
 import {
   type GeometricErrorScale,
@@ -55,6 +56,7 @@ export type TilesetDrawSet = {
 
 export type TilesetStreamOptions = {
   readonly endpoint: string;
+  readonly member?: string;
   readonly revision: string;
   readonly tilesetToScene: readonly number[];
   readonly workers: DecodeWorkerPoolHandle;
@@ -187,6 +189,7 @@ export const createTilesetStream = (
   let selectionPass = -1;
   const stopPressure = resources.onCachePressure(changed);
   const contents = createTileData<TilesetPageTile>({
+    member: options.member,
     resources,
     byteLength: ({ bytes }) => bytes,
     onError: options.onError,
@@ -266,9 +269,14 @@ export const createTilesetStream = (
                     value: {
                       mesh,
                       splat,
-                      bytes:
-                        result.byteEstimate.geometry +
-                        result.byteEstimate.textures,
+                      bytes: buildTransferList({
+                        primitives:
+                          splat?.appearance.sources.map(
+                            ({ primitive }) => primitive,
+                          ) ?? [],
+                        meshPages: mesh,
+                        splatPages: splat,
+                      }).reduce((size, buffer) => size + buffer.byteLength, 0),
                     },
                   };
                 } finally {
@@ -288,6 +296,7 @@ export const createTilesetStream = (
     bytes: number;
   }>({
     resources,
+    member: options.member,
     change: rebuild,
     onError: options.onError,
     byteLength: (record) => record.bytes,

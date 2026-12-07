@@ -10,6 +10,7 @@ export const createTileData = <T>(options: {
   readonly resources: ResourcePipeline;
   readonly stage: (key: string) => LoadStage<T>;
   readonly byteLength: (value: T) => number;
+  readonly member?: string | ((value: T) => string);
   readonly change: () => void;
   readonly onError?: (error: unknown, key: string) => void;
 }) => {
@@ -61,6 +62,9 @@ export const createTileData = <T>(options: {
                 records.delete(key);
                 options.change();
               },
+              typeof options.member === "function"
+                ? options.member(value)
+                : options.member,
             );
             options.change();
           },

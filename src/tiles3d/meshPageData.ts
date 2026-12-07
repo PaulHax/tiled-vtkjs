@@ -53,9 +53,13 @@ const normalsFor = (positions: Float32Array, indices: Uint32Array) => {
 
 const pack = (mesh: DecodedMeshPrimitive): MeshPagePrimitive => {
   const count = mesh.positions.length / 3;
-  const indices = mesh.indices
-    ? Uint32Array.from(mesh.indices)
-    : Uint32Array.from({ length: count }, (_, index) => index);
+  const source = mesh.indices;
+  const indices =
+    source instanceof Uint32Array && source.buffer instanceof ArrayBuffer
+      ? new Uint32Array(source.buffer, source.byteOffset, source.length)
+      : source
+        ? Uint32Array.from(source)
+        : Uint32Array.from({ length: count }, (_, index) => index);
   const normals = mesh.normals ?? normalsFor(mesh.positions, indices);
   const vertices = new Uint8Array(count * MESH_VERTEX_STRIDE);
   const packed = new DataView(vertices.buffer);
@@ -102,7 +106,7 @@ const pickData = ({
   material,
   colors,
 }: DecodedMeshPrimitive): SubmittedMeshPrimitive => {
-  const geometry = { positions, indices, uvs };
+  const geometry = { positions, indices };
   if (material.raw.alphaMode !== "MASK") return geometry;
   const source = material.baseColorTexture;
   const mask = {
@@ -123,7 +127,11 @@ const pickData = ({
       (_, i) => source.rgba[i * 4 + 3]!,
     ),
   };
-  return { ...geometry, alphaMask: { ...mask, kind: "known", texture } };
+  return {
+    ...geometry,
+    uvs: texture ? uvs : undefined,
+    alphaMask: { ...mask, kind: "known", texture },
+  };
 };
 
 const classSize = (dimension: number) => 2 ** Math.ceil(Math.log2(dimension));

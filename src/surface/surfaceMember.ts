@@ -75,6 +75,7 @@ export type SurfaceGeometrySource = {
 };
 
 export type SurfaceMemberOptions = {
+  readonly member?: string;
   readonly frame: SceneFrame;
   readonly geometry?: PatchOptions;
   readonly source?: SurfaceGeometrySource;
@@ -168,6 +169,7 @@ export const createSurfaceMember = (
   const lookup: SurfacePatchLookup = (tile) => geometry.get(tileKey(tile));
   const geometry = createTileData<SurfacePatch>({
     resources,
+    member: options.member,
     onError: reportNetworkFailure,
     change: invalidate,
     byteLength: (patch) =>
@@ -217,6 +219,7 @@ export const createSurfaceMember = (
   const previousFallback = new Map<string, string>();
   const fallback = createTileData({
     resources,
+    member: options.member,
     change: invalidate,
     byteLength: patchBytes,
     stage(key): LoadStage<SurfacePatch> {
@@ -253,6 +256,7 @@ export const createSurfaceMember = (
   const createOverlay = (source: RasterSource) =>
     createTileData({
       resources,
+      member: options.member,
       onError: reportNetworkFailure,
       change: invalidate,
       byteLength: (image: RasterImage) => image.pixels.byteLength,

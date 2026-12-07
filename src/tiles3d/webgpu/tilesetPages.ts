@@ -92,11 +92,13 @@ export const addPagedTileset = (
     renderer: host.renderer,
     device: host.device,
     resources: host.resources,
+    member: options.id,
     onReady: () => member.changed(),
     onError,
   });
   const splat = registerSplatSource(
     host,
+    options.id,
     () => member.changed(),
     onError,
     splatQuality,
@@ -116,6 +118,7 @@ export const addPagedTileset = (
   };
   const member = createTilesetStream({
     ...options,
+    member: options.id,
     resources: host.resources,
     maximumErrorCssPx: errorTarget,
     textureCapabilities,

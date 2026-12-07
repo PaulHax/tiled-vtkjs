@@ -39,7 +39,9 @@ afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-const observe = async (mode: "sibling" | "first" | "implicit" | "gaussian") => {
+const observe = async (
+  mode: "sibling" | "first" | "implicit" | "gaussian" | "memory",
+) => {
   const browser = await browserFor(
     process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
       ? "headless-gpu"
@@ -97,4 +99,18 @@ it("reports physical Gaussian page saturation and retains the painted member", a
   expect(errors.join("\n")).toMatch(
     /splat page capacity 1 cannot hold 2 pages/i,
   );
+});
+
+it("reports visible cache overshoot and the charges for both drawn members", async () => {
+  const result = await observe("memory");
+  expect(result).toMatchObject({ before: 0, limit: 1 });
+  expect(result.after).toBe(result.total - result.limit);
+  expect(result.after).toBeGreaterThan(0);
+  expect(result.members).toEqual({
+    east: expect.any(Number),
+    west: expect.any(Number),
+  });
+  expect(result.members.east).toBeGreaterThan(0);
+  expect(result.members.west).toBe(result.members.east);
+  expect(result.members.east + result.members.west).toBe(result.total);
 });
