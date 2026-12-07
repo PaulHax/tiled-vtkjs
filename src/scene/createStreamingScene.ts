@@ -277,6 +277,11 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
     stats: () => ({
       cacheBytes: host.resources.cache.bytes,
       cacheLimitBytes: host.resources.cache.maxBytes,
+      cacheOverageBytes: Math.max(
+        0,
+        host.resources.cache.bytes - host.resources.cache.maxBytes,
+      ),
+      cacheBytesByMember: host.resources.cache.bytesByMember(),
       gpuBackingBytes: host.gpuBackingBytes(),
       requests: host.resources.requests.stats(),
       gpu: host.gpuTelemetry(),

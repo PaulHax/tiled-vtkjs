@@ -26,7 +26,10 @@ const failures = [];
 const scene = await createStreamingScene({
   container: document.querySelector("#view"),
   frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
-  initialCamera: mode !== "first" ? near : view([0, 0, 300], [0, 1, 0]),
+  initialCamera:
+    mode !== "first" && mode !== "replacement"
+      ? near
+      : view([0, 0, 300], [0, 1, 0]),
   assets: decodeAssets({ base: new URL("../dist/", location.href) }),
   onError(error) {
     failures.push(String(error));
@@ -82,6 +85,67 @@ const siblingOrder = async () => {
       },
     }),
   ).ready;
+  await finished.promise;
+  return observed;
+};
+
+const coveredGroupOrder = async () => {
+  const observed = [];
+  const finished = Promise.withResolvers();
+  const root = {
+    boundingVolume: { sphere: [0, 0, 0, 3] },
+    geometricError: 4,
+    refine: "REPLACE",
+    content: { uri: "root.gltf" },
+    children: [
+      {
+        boundingVolume: { sphere: [0.65, 0, 0, 0.6] },
+        geometricError: 2,
+        children: [
+          {
+            boundingVolume: { sphere: [0.65, 0, 0, 0.6] },
+            geometricError: 0,
+            content: { uri: "outer.gltf" },
+          },
+        ],
+      },
+      {
+        boundingVolume: { sphere: [0, 0, 0, 1] },
+        geometricError: 4,
+        children: [
+          {
+            boundingVolume: { sphere: [0, 0, 0, 1] },
+            geometricError: 4,
+            children: [
+              {
+                boundingVolume: { sphere: [0, 0, 0, 1] },
+                geometricError: 0,
+                content: { uri: "foreground.gltf" },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const member = await scene.add(
+    tileset3d({
+      url: new URL("replacement.json", location.href).href,
+      tilesetToScene: identity,
+      fetchTileset: async () =>
+        Response.json({ asset: { version: "1.1" }, geometricError: 4, root }),
+      fetchContent: async (url) => {
+        observed.push(new URL(url).pathname.split("/").at(-1));
+        if (observed.length === 3) finished.resolve();
+        return new Response(triangleSource);
+      },
+    }),
+  ).ready;
+  await painted(
+    () => {},
+    () => member.stats().renderer.drawnTiles === 1,
+  );
+  scene.navigation.setCamera(near);
   await finished.promise;
   return observed;
 };
@@ -205,6 +269,50 @@ const implicitResult = async () => {
   }
 };
 
+const visibleMemory = async () => {
+  const root = {
+    boundingVolume: { sphere: [0, 0, 0, 2] },
+    geometricError: 0,
+    refine: "REPLACE",
+    content: { uri: "triangle.gltf" },
+  };
+  const members = await Promise.all(
+    ["east", "west"].map(
+      (id) =>
+        scene.add(
+          tileset3d({
+            url: new URL(id + ".json", location.href).href,
+            tilesetToScene: identity,
+            fetchTileset: async () =>
+              Response.json({
+                asset: { version: "1.1" },
+                geometricError: 0,
+                root,
+              }),
+            fetchContent: async () => new Response(triangleSource),
+          }),
+          id,
+        ).ready,
+    ),
+  );
+  const bothDrawn = () =>
+    members.every((member) => member.stats().renderer.drawnTiles === 1);
+  await painted(() => {}, bothDrawn);
+  const before = scene.stats();
+  await painted(
+    () => scene.setBudgets({ ...scene.host.budgets(), cacheBytes: 1 }),
+    bothDrawn,
+  );
+  const after = scene.stats();
+  return {
+    before: before.cacheOverageBytes,
+    after: after.cacheOverageBytes,
+    limit: after.cacheLimitBytes,
+    total: after.cacheBytes,
+    members: after.cacheBytesByMember,
+  };
+};
+
 const physicalGaussianCapacity = async () => {
   const device = scene.host.device();
   const limits = device.limits;
@@ -286,14 +394,18 @@ try {
   const result =
     mode === "implicit"
       ? await implicitResult()
-      : mode === "gaussian"
-        ? await physicalGaussianCapacity()
-        : {
-            requests: await (mode === "sibling"
-              ? siblingOrder()
-              : firstPassOrder()),
-            failures,
-          };
+      : mode === "memory"
+        ? await visibleMemory()
+        : mode === "gaussian"
+          ? await physicalGaussianCapacity()
+          : {
+              requests: await (mode === "sibling"
+                ? siblingOrder()
+                : mode === "replacement"
+                  ? coveredGroupOrder()
+                  : firstPassOrder()),
+              failures,
+            };
   output.value = JSON.stringify(result);
 } catch (error) {
   output.value = JSON.stringify({ error: String(error) });

@@ -13,6 +13,7 @@ import {
 type Options = {
   readonly device: () => GPUDevice | null;
   readonly resources: ResourcePipeline;
+  readonly member: string;
   readonly renderer: {
     addActor(actor: unknown): void;
     removeActor(actor: unknown): void;
@@ -161,6 +162,7 @@ export const createMeshPageLayer = (options: Options) => {
             tile.depth,
             resources.frame,
             () => drop(tile, record),
+            options.member,
           );
           options.onReady();
           resources.invalidate();

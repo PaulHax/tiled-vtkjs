@@ -228,6 +228,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
   }>({
     resources,
     byteLength: hierarchyBytes,
+    member: ({ dataset }) => dataset.id,
     change: rebuild,
     onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
@@ -251,6 +252,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
   const payloads = createTileData<PointPageTile>({
     resources,
     byteLength: ({ data }) => tileBytes(data),
+    member: ({ member }) => member,
     change: changed,
     onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
@@ -264,6 +266,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
             value: {
               key,
               depth: info.key.level,
+              member: dataset.id,
               data: place(data, dataset.placement),
             },
           };

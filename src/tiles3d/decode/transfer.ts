@@ -55,7 +55,15 @@ export const collectContentBuffers = (
 };
 
 export const buildTransferList = (
-  content: DecodedTileContent,
+  content: Pick<
+    DecodedTileContent,
+    | "primitives"
+    | "meshPages"
+    | "splatPages"
+    | "splatColors"
+    | "tileset"
+    | "subtree"
+  >,
 ): ArrayBuffer[] => {
   const { geometry, textures } = collectContentBuffers(content.primitives);
   // A buffer shared by both buckets must still be transferred exactly once.
@@ -63,24 +71,34 @@ export const buildTransferList = (
     ...new Set([
       ...geometry,
       ...textures,
-      ...(content.meshPages?.pick.primitives.flatMap(({ alphaMask }) =>
-        [
-          alphaMask?.vertexColors?.buffer,
-          alphaMask?.kind === "known"
-            ? alphaMask.texture?.alpha.buffer
-            : undefined,
-        ].filter(
-          (buffer): buffer is ArrayBuffer => buffer instanceof ArrayBuffer,
-        ),
+      ...(content.meshPages?.pick.primitives.flatMap(
+        ({ positions, indices, uvs, alphaMask }) =>
+          [
+            positions.buffer,
+            indices?.buffer,
+            uvs?.buffer,
+            alphaMask?.vertexColors?.buffer,
+            alphaMask?.kind === "known"
+              ? alphaMask.texture?.alpha.buffer
+              : undefined,
+          ].filter(
+            (buffer): buffer is ArrayBuffer => buffer instanceof ArrayBuffer,
+          ),
       ) ?? []),
       ...(content.meshPages?.primitives.flatMap(
         ({ vertices, indices, material }) => {
           const texture = material.baseColorTexture;
           const pixels =
-            texture?.kind === "rgba" ? texture.rgba.buffer : undefined;
-          return pixels instanceof ArrayBuffer
-            ? [vertices.buffer, indices.buffer, pixels]
-            : [vertices.buffer, indices.buffer];
+            texture?.kind === "rgba"
+              ? [texture.rgba.buffer]
+              : (texture?.levels.map(({ data }) => data.buffer) ?? []);
+          return [
+            vertices.buffer,
+            indices.buffer,
+            ...pixels.filter(
+              (buffer): buffer is ArrayBuffer => buffer instanceof ArrayBuffer,
+            ),
+          ];
         },
       ) ?? []),
       ...(content.splatPages?.pages.map(({ tuples }) => tuples.buffer) ?? []),

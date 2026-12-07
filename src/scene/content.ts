@@ -112,7 +112,7 @@ export const terrainRgb = ({
 
 export type GlobeOptions = Omit<
   SurfaceMemberOptions,
-  "frame" | "source" | "rasterLayers"
+  "frame" | "source" | "rasterLayers" | "member"
 > & {
   readonly terrain?: TerrainSource;
   readonly imagery?: readonly RasterSource[];
@@ -133,6 +133,7 @@ export const globe = ({
       ...options,
       onError: options.onError ?? onError,
       frame,
+      member: id,
       geometry: { ...geometry, segments },
       source,
       rasterLayers: imagery,
@@ -142,6 +143,7 @@ export const globe = ({
       renderer: host.renderer,
       device: host.device,
       resources: host.resources,
+      member: id,
       segments,
       capacity: maximumPatches,
       capMode: "stretch",

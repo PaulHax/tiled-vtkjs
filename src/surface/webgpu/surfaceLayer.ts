@@ -56,6 +56,7 @@ export type SurfaceEntry = {
 };
 
 export type SurfaceLayerOptions = {
+  readonly member?: string;
   readonly renderer: {
     addActor(actor: unknown): void;
     removeActor(actor: unknown): void;
@@ -443,7 +444,12 @@ export const createSurfaceLayer = (
               ),
               clipping: storage(device, "surface footprints", 16),
             };
-            raster = createRasterPages(device, resources, rasterOptions);
+            raster = createRasterPages(
+              device,
+              resources,
+              rasterOptions,
+              options.member,
+            );
             for (let slot = slots - 1; slot >= 0; slot -= 1) free.push(slot);
             resources.invalidate();
           },
@@ -546,7 +552,14 @@ export const createSurfaceLayer = (
         eyeLow,
         time,
       });
-      resources.cache.add(cacheKey, geometryBytes(), 0, resources.frame);
+      resources.cache.add(
+        cacheKey,
+        geometryBytes(),
+        0,
+        resources.frame,
+        undefined,
+        options.member,
+      );
     },
     residentBytes: bytes,
     releaseGraphicsResources: release,

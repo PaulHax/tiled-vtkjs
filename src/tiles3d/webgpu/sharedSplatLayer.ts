@@ -4,6 +4,7 @@ import type { SplatTilePages } from "../splatPageData";
 import { createSplatPageLayer, type SplatQuality } from "./splatPageLayer";
 
 type Source = {
+  readonly id: string;
   load: readonly SplatTilePages[];
   show: readonly SplatTilePages[];
   readonly onReady: () => void;
@@ -19,6 +20,7 @@ const createSharedSplatLayer = (host: SceneHost, quality?: SplatQuality) => {
     resources: host.resources,
     quality,
     maximumSplats: () => host.budgets()?.budgets.splats ?? 2_000_000,
+    member: (tile) => owners.get(tile)?.id,
     onReady: (tile) => owners.get(tile)?.onReady(),
     sameSource: (a, b) => owners.get(a) === owners.get(b),
     onError(error) {
@@ -32,8 +34,12 @@ const createSharedSplatLayer = (host: SceneHost, quality?: SplatQuality) => {
       [...sources].flatMap(({ show }) => show),
     );
   return {
-    register(onReady: Source["onReady"], onError: Source["onError"]) {
-      const source: Source = { load: [], show: [], onReady, onError };
+    register(
+      id: string,
+      onReady: Source["onReady"],
+      onError: Source["onError"],
+    ) {
+      const source: Source = { id, load: [], show: [], onReady, onError };
       sources.add(source);
       const belongs = (tile: SplatTilePages) => owners.get(tile) === source;
       return {
@@ -73,6 +79,7 @@ const shared = new WeakMap<
 
 export const registerSplatSource = (
   host: SceneHost,
+  id: string,
   onReady: Source["onReady"],
   onError: Source["onError"],
   quality?: SplatQuality,
@@ -82,5 +89,5 @@ export const registerSplatSource = (
     scene = createSharedSplatLayer(host, quality);
     shared.set(host, scene);
   }
-  return scene.register(onReady, onError);
+  return scene.register(id, onReady, onError);
 };
