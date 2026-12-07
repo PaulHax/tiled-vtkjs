@@ -41,6 +41,7 @@ const { values: args } = parseArgs({
     label: { type: "string", default: "" },
     width: { type: "string", default: "1280" },
     height: { type: "string", default: "720" },
+    dpr: { type: "string", default: "1" },
   },
 });
 const recordedPath = join(EVIDENCE, "tracks", args.scene + ".json");
@@ -363,7 +364,7 @@ const FOVY = args.scene === "city" ? Math.PI / 4 : 2 * Math.atan(1 / 3);
 async function openViewer(viewer, layout) {
   const context = await gpu.browser.newContext({
     viewport: { width: W, height: H },
-    deviceScaleFactor: 1,
+    deviceScaleFactor: Number(args.dpr),
     ignoreHTTPSErrors: true,
   });
   const page = await context.newPage();
@@ -770,6 +771,9 @@ for (const viewer of viewers)
           ),
         );
       }
+      record.splatMeasurement = await v.page.evaluate(() =>
+        globalThis.__probe?.splatMeasurement?.(),
+      );
       record.console = v.consoleLog;
     } catch (error) {
       failed = true;
