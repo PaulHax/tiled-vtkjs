@@ -6,14 +6,6 @@ export {
   type SceneHostOptions,
 } from "./sceneHost";
 export {
-  createSurfaceLayer,
-  type SurfaceEntry,
-  type SurfaceLayer,
-  type SurfaceLayerOptions,
-  type SurfacePresentation,
-} from "./surfaceLayer";
-
-export {
   WGS84_A,
   WGS84_B,
   geodeticFromDegrees,
@@ -26,7 +18,6 @@ export type {
   RenderLayer,
   RenderPassKind,
 } from "../core/renderLayer";
-export type { RasterSource } from "../core/rasterImagery";
 export {
   cameraRight,
   lookAt,
@@ -49,35 +40,6 @@ export {
   type SceneNavigation,
   type SceneNavigationOptions,
 } from "../core/sceneNavigation";
-export {
-  createSurfaceMember,
-  type SurfaceDrawSet,
-  type SurfaceGeometrySource,
-  type SurfaceMember,
-  type SurfaceMemberOptions,
-} from "../core/surfaceMember";
-export {
-  tessellatePatch,
-  type HeightExaggeration,
-  type HeightSampler,
-  type PatchOptions,
-  type SurfacePatch,
-} from "../core/surfacePatch";
-export type { SurfaceHit } from "../core/surfacePicking";
-export {
-  createTerrainSurfaceSource,
-  type TerrainSource,
-} from "../core/terrainHeight";
-export {
-  mercatorYToLatitude,
-  tileChildren,
-  tileContaining,
-  tileRectangle,
-  type TileId,
-} from "../core/webMercator";
-
-export type { SurfaceFootprint } from "../core/surfaceClipping";
-
 export {
   createFrameLoop,
   type FrameLoop,

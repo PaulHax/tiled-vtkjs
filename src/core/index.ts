@@ -31,15 +31,6 @@ export {
 } from "./memoryResources";
 
 export {
-  createSubmissionScheduler,
-  type SubmissionSchedulerOptions,
-  type Submission,
-  type SubmissionJob,
-  type SubmissionScheduler,
-  type SubmissionSchedulerStats,
-} from "./submissionScheduler";
-
-export {
   createStreamedMemberFactoryRegistry,
   type MemberFactoryRegistration,
   type StreamedMemberFactory,
@@ -68,13 +59,7 @@ export {
   type StreamedSceneCoordinatorStats,
 } from "./streamedSceneCoordinator";
 
-export {
-  createRequestAdmission,
-  getPageRequestAdmission,
-  type RequestAdmission,
-} from "./requestAdmission";
 
-export { createMotionSignal, type MotionState } from "./motionSignal";
 
 export {
   deviceBudgets,

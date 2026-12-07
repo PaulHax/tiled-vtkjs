@@ -59,13 +59,20 @@ export default defineConfig({
       },
     },
     {
-      name: "stage-owned-tiles3d-codecs",
+      name: "stage-owned-decode-assets",
       writeBundle(outputOptions) {
         const outputDirectory = resolve(
           outputOptions.dir ?? "dist",
           "tiles3d-codecs",
         );
         mkdirSync(outputDirectory, { recursive: true });
+        copyFileSync(
+          resolve(
+            dependencyDist("laz-perf/package.json"),
+            "lib/web/laz-perf.wasm",
+          ),
+          resolve(outputDirectory, "../laz-perf.wasm"),
+        );
         for (const [name, source] of codecSources) {
           copyFileSync(source, resolve(outputDirectory, name));
         }

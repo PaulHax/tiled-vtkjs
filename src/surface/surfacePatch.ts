@@ -1,13 +1,22 @@
-import { enuBasis, geodeticNormal, geodeticToEcef, WGS84_A } from "./ellipsoid";
-import type { Vec3 } from "./geometry";
-import { occludeeFromPositions, type Occludee } from "./horizon";
-import { orientedBoxOfPoints, type OrientedBox } from "./orientedBox";
+import {
+  enuBasis,
+  geodeticNormal,
+  geodeticToEcef,
+  WGS84_A,
+} from "../core/ellipsoid";
+import type { Vec3 } from "../core/geometry";
+import { occludeeFromPositions, type Occludee } from "../core/horizon";
+import { orientedBoxOfPoints, type OrientedBox } from "../core/orientedBox";
 import {
   ecefDirectionToScene,
   ecefToScene,
   type SceneFrame,
-} from "./sceneFrame";
-import { mercatorYToLatitude, tileRectangle, type TileId } from "./webMercator";
+} from "../core/sceneFrame";
+import {
+  mercatorYToLatitude,
+  tileRectangle,
+  type TileId,
+} from "../core/webMercator";
 
 /** Ellipsoidal height in meters at a longitude and latitude in radians. */
 export type HeightSampler = (

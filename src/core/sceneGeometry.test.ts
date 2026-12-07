@@ -34,8 +34,8 @@ import {
   describeFlatPatch,
   f32Step,
   tessellatePatch,
-} from "./surfacePatch";
-import { createSurfaceCut, surfaceDescription } from "./surfaceCut";
+} from "../surface/surfacePatch";
+import { createSurfaceCut, surfaceDescription } from "../surface/surfaceCut";
 import {
   MAX_MERCATOR_LATITUDE,
   tileContaining,

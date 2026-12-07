@@ -1,28 +1,33 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
-import type { Vec3 } from "../core/geometry";
-import { boxIntersectsPlanes } from "../core/orientedBox";
-import type { RasterImage } from "../core/rasterImagery";
-import type { FrameContext, RenderLayer } from "../core/renderLayer";
-import { cullingPlanes, viewRotationMatrix } from "../core/sceneCamera";
-import { sceneToGeodetic, type SceneFrame } from "../core/sceneFrame";
-import type { ResourcePipeline } from "../core/stream/resourcePipeline";
+import type { Attribution } from "../../core/attribution";
+import type { Vec3 } from "../../core/geometry";
+import { boxIntersectsPlanes } from "../../core/orientedBox";
+import type { RasterImage } from "../rasterImagery";
+import type { FrameContext, RenderLayer } from "../../core/renderLayer";
+import { cullingPlanes, viewRotationMatrix } from "../../core/sceneCamera";
+import { sceneToGeodetic, type SceneFrame } from "../../core/sceneFrame";
+import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import {
   layoutSurfaceClips,
   prepareFootprints,
   type SurfaceClipLayout,
   type SurfaceFootprint,
-} from "../core/surfaceClipping";
+} from "../surfaceClipping";
 import {
   patchReferenceHeight,
   patchVertexCount,
   type SurfacePatch,
-} from "../core/surfacePatch";
+} from "../surfacePatch";
 import {
   pickSurface,
   surfaceHeightAt,
   type SurfaceHit,
-} from "../core/surfacePicking";
-import { latitudeToMercatorY, tileKey, type TileId } from "../core/webMercator";
+} from "../surfacePicking";
+import {
+  latitudeToMercatorY,
+  tileKey,
+  type TileId,
+} from "../../core/webMercator";
 import {
   createRasterPages,
   rasterTransform,
@@ -81,6 +86,7 @@ export type SurfaceLayer = RenderLayer & {
   ): void;
   setClipFootprints(footprints: readonly SurfaceFootprint[]): void;
   presentedFrame(): SurfacePresentation | null;
+  attributions(): readonly Attribution[];
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
   heightAt(frame: SceneFrame, point: Vec3): number | undefined;
   referenceHeightAt(frame: SceneFrame, point: Vec3): number | undefined;
@@ -147,6 +153,7 @@ export const createSurfaceLayer = (
   let presented: SurfacePresentation | null = null;
   let drawnPatches: SurfacePatch[] = [];
   let indexCount = 0;
+  const visibleCredits = new Set<Attribution>();
   let cameraForCull: FrameContext["camera"] | undefined;
   let previousEntries: readonly SurfaceEntry[] | undefined;
 
@@ -185,6 +192,7 @@ export const createSurfaceLayer = (
     resources.cache.remove(cacheKey);
     free.length = 0;
     indexCount = 0;
+    visibleCredits.clear();
     presented = null;
     drawnPatches = [];
     clipOrder = [];
@@ -296,6 +304,10 @@ export const createSurfaceLayer = (
       }
       fading ||= !!fade.previous;
       page.retain(fade.current, frame);
+      const currentCredit = fade.current?.image.attribution;
+      const previousCredit = fade.previous?.image.attribution;
+      if (currentCredit) visibleCredits.add(currentCredit);
+      if (previousCredit) visibleCredits.add(previousCredit);
       const tile = fade.current?.image.tile;
       if (tile && (rasterTile === undefined || tile.z > rasterTile.z))
         rasterTile = tile;
@@ -343,6 +355,7 @@ export const createSurfaceLayer = (
       footprints = prepareFootprints(next);
     },
     presentedFrame: () => presented,
+    attributions: () => [...visibleCredits],
     pick(cssX, cssY) {
       return presented && drawnPatches.length
         ? pickSurface(presented.camera, drawnPatches, cssX, cssY, clipLayout)
@@ -437,6 +450,7 @@ export const createSurfaceLayer = (
       uploadClips(nextDraw);
       const time = timestamp / 1000;
       let indicesChanged = nextDraw.length !== indexCount;
+      visibleCredits.clear();
       const visible = nextDraw.map((entry, i) => {
         const item = resident.get(entry.patch)!;
         indicesChanged ||= drawIndices[i] !== item.slot;

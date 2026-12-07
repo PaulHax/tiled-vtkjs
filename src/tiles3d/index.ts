@@ -58,7 +58,6 @@ export {
 } from "./contentAdapter";
 
 export {
-  createGaussianDistanceSorter,
   createGaussianSortController,
   createGaussianSortWorkerBackend,
   GaussianSortWorkerError,

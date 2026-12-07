@@ -67,29 +67,11 @@ const replayCacheDirectory = resolve(
   process.env.TILED_VTKJS_TELEMETRY_CACHE_DIR?.trim() ||
     "artifacts/telemetry/cache",
 );
-const budgetMode = (
-  process.env.TILED_VTKJS_TELEMETRY_BUDGET_MODE ?? "adaptive"
-).trim();
-if (budgetMode !== "adaptive" && budgetMode !== "fixed") {
-  throw new Error(
-    "TILED_VTKJS_TELEMETRY_BUDGET_MODE must be either adaptive or fixed",
-  );
-}
-const fixedPointBudget = finiteEnvironmentNumber(
+const pointBudget = finiteEnvironmentNumber(
   "TILED_VTKJS_TELEMETRY_POINT_BUDGET",
   2_000_000,
   1,
 );
-const fixedInteractionDensity = finiteEnvironmentNumber(
-  "TILED_VTKJS_TELEMETRY_INTERACTION_DENSITY",
-  1,
-  0,
-);
-if (fixedInteractionDensity > 1) {
-  throw new Error(
-    "TILED_VTKJS_TELEMETRY_INTERACTION_DENSITY must be at most 1",
-  );
-}
 
 const captureSource = async (): Promise<Parameters<typeof openExample>[0]> => {
   if (networkMode === "live") {
@@ -282,12 +264,10 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
 
       const session = await openExample(await captureSource());
       try {
-        if (budgetMode === "fixed") {
-          await session.page
-            .locator("#point-budget")
-            .fill(String(Math.floor(fixedPointBudget)));
-          await session.page.locator("#point-budget").dispatchEvent("change");
-        }
+        await session.page
+          .locator("#point-budget")
+          .fill(String(Math.floor(pointBudget)));
+        await session.page.locator("#point-budget").dispatchEvent("change");
         const environment = await session.telemetryEnvironment();
         if (environment.webgpu.softwareRenderer) {
           throw new Error(
@@ -306,10 +286,6 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
 
         await session.markTelemetry("source-opened");
         await session.settle(300_000);
-        // Prove the converged view can produce a clean presentation, then
-        // converge again in case that sample caused a governor adjustment.
-        // Marking before a train of forced renders would let the measurement
-        // driver change the state after calling it settled.
         await session.render();
         await session.frame();
         await session.settle(300_000);
@@ -509,14 +485,7 @@ describe("hardware telemetry capture", { tags: ["perf"] }, () => {
                     latencyMs: replayLatencyMs,
                     mbpsPerRequest: replayMbps,
                   },
-            budget:
-              budgetMode === "fixed"
-                ? {
-                    mode: "fixed",
-                    points: Math.floor(fixedPointBudget),
-                    requestedInteractionDensity: fixedInteractionDensity,
-                  }
-                : { mode: "adaptive" },
+            budget: { points: Math.floor(pointBudget) },
           })}\nTELEMETRY_ARTIFACT ${outputPath}\n`,
         );
       } finally {

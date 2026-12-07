@@ -492,18 +492,11 @@ export async function threeRasterViewer(config) {
 }
 
 export async function webGpuRasterViewer(config) {
-  const {
-    WGS84_A,
-    createSceneFrame,
-    createSceneHost,
-    createSurfaceLayer,
-    createSurfaceMember,
-    createTerrainSurfaceSource,
-    decodeGeoidGrid,
-    geodeticFromDegrees,
-    geodeticToScene,
-    lookAt,
-  } = await import("tiled-vtkjs/webgpu");
+  const { WGS84_A, createSceneFrame, createSceneHost, geodeticFromDegrees,
+    geodeticToScene, lookAt } = await import("tiled-vtkjs/webgpu");
+  const { createSurfaceMember, createTerrainSurfaceSource, decodeGeoidGrid } =
+    await import("tiled-vtkjs/surface");
+  const { createSurfaceLayer } = await import("tiled-vtkjs/surface/webgpu");
   const element = container();
   const frame = createSceneFrame(
     geodeticFromDegrees(...config.camera.center, 0),
@@ -535,7 +528,6 @@ export async function webGpuRasterViewer(config) {
     memory,
     background: config.background.map((channel) => channel / 255),
     scheduleRender,
-    maxUploadBytesPerInteractionFrame: config.maxUploadBytesPerInteractionFrame,
   });
   const terrain = config.terrain;
   if (

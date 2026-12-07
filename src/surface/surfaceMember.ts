@@ -1,33 +1,37 @@
-import { boxOccludee } from "./horizon";
+import { boxOccludee } from "../core/horizon";
 import {
   rasterTileUrl,
   type RasterImage,
   type RasterSource,
 } from "./rasterImagery";
-import type { SceneCamera } from "./sceneCamera";
-import type { SceneFrame } from "./sceneFrame";
-import type { LoadStage } from "./stream/loadStages";
-import { selectionRequestRank } from "./stream/requestPriority";
-import type { ResourcePipeline } from "./stream/resourcePipeline";
+import type { SceneCamera } from "../core/sceneCamera";
+import type { SceneFrame } from "../core/sceneFrame";
+import type { LoadStage } from "../core/stream/loadStages";
+import { leavesViewportBeforeLoad } from "../core/stream/requestVisibility";
+import { selectionRequestRank } from "../core/stream/requestPriority";
+import type { ResourcePipeline } from "../core/stream/resourcePipeline";
 import {
   compareWantedCoarseFirst,
   type SelectedNode,
-} from "./stream/selectionEngine";
-import { createTileData, type TileDemand } from "./stream/tileData";
+  type SelectionEngine,
+} from "../core/stream/selectionEngine";
+import { createTileData, type TileDemand } from "../core/stream/tileData";
 import type {
   SceneStreamedMember,
   SceneStreamedMemberContext,
-} from "./streamedMember";
+} from "../core/streamedMember";
 import {
   createSurfaceCut,
   rasterCovers,
   surfaceDescription,
   type SurfaceNode,
+  type HeightEnvelope,
 } from "./surfaceCut";
 import {
   DEFAULT_SEGMENTS,
   describeFlatPatch,
   samplePatchHeights,
+  exaggerateHeight,
   type PatchOptions,
   type SurfacePatch,
 } from "./surfacePatch";
@@ -35,12 +39,12 @@ import {
   createSurfacePreparation,
   type SurfacePreparation,
 } from "./surfacePreparation";
-import { TileResponseError } from "./tileResponse";
-import { tileKey, tileParent, type TileId } from "./webMercator";
+import { TileResponseError } from "../core/tileResponse";
+import { tileKey, tileParent, type TileId } from "../core/webMercator";
 
 export type SurfaceGeometrySource = {
   readonly maxZoom?: number;
-  describe(tile: TileId): SurfaceNode;
+  describe(tile: TileId, envelope?: HeightEnvelope): SurfaceNode;
   upsample?(
     tile: TileId,
     ancestor: SurfacePatch,
@@ -72,6 +76,7 @@ export type SurfaceDrawSet = {
 };
 
 export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
+  readonly engine: SelectionEngine;
   setRasterSource(layer: number, source: RasterSource): void;
 };
 
@@ -124,6 +129,9 @@ export const createSurfaceMember = (
   let changed = true;
   let progress = 0;
   let preparedFrame = 0;
+  let previousView: SceneCamera | undefined;
+  let previousTime = 0;
+  let deferred = false;
   let selection = empty;
 
   const invalidate = () => {
@@ -203,7 +211,9 @@ export const createSurfaceMember = (
                     },
                     signal,
                   );
-                  return { value };
+                  return {
+                    value: { ...value, attribution: source.attribution },
+                  };
                 },
               },
             };
@@ -216,6 +226,26 @@ export const createSurfaceMember = (
     previous: [] as RasterImage[],
   }));
 
+  const envelopes = new WeakMap<SurfacePatch, HeightEnvelope | null>();
+  const elevationEnvelope = (key: string) => {
+    const patch = geometry.get(key);
+    if (!patch || patch.elevationAncestor) return;
+    if (!envelopes.has(patch)) {
+      let min = Infinity;
+      let max = -Infinity;
+      for (let i = 0; i < patch.heights.length; i += 1) {
+        if (patch.validHeights?.[i] === 0) continue;
+        const value = exaggerateHeight(patch.heights[i]!, patch.exaggeration);
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+      envelopes.set(
+        patch,
+        min <= max ? [min - patch.errors.data, max + patch.errors.data] : null,
+      );
+    }
+    return envelopes.get(patch) ?? undefined;
+  };
   const cut = createSurfaceCut({
     frame: options.frame,
     maximumPatches: options.maximumPatches ?? 384,
@@ -243,6 +273,7 @@ export const createSurfaceMember = (
         };
       }),
     contentState: ({ tile }) => geometry.state(tileKey(tile)),
+    heights: source ? elevationEnvelope : undefined,
   });
 
   const updateOverlay = (index: number, patches: readonly TileId[]) => {
@@ -276,6 +307,12 @@ export const createSurfaceMember = (
         });
     }
     overlay.current.update(wants);
+    for (const image of overlay.current.values()) {
+      if (image.tile.z > 2) continue;
+      const key = tileKey(image.tile);
+      overlay.current.use(key);
+      contributing.set(key, image);
+    }
     const available = [...contributing.values()];
     if (available.length) overlay.previous = [];
     return available.length ? available : overlay.previous;
@@ -287,6 +324,7 @@ export const createSurfaceMember = (
   };
 
   return {
+    engine: cut.engine,
     setSceneCamera(next) {
       camera = next;
     },
@@ -319,6 +357,10 @@ export const createSurfaceMember = (
       if (!active || disposed || !camera || preparedFrame === resources.frame)
         return;
       preparedFrame = resources.frame;
+      const lastView = previousView;
+      const elapsed = resources.timestamp - previousTime;
+      previousView = camera;
+      previousTime = resources.timestamp;
       const updated = cut.update(camera, resources.frame);
       const engine = cut.engine;
       const wanted = new Map<string, TileDemand>();
@@ -345,13 +387,31 @@ export const createSurfaceMember = (
         for (const { tile } of selection.rasterLayers[i] ?? [])
           layer.current.use(tileKey(tile));
       }
-      if (!changed && !updated) return;
+      if (!changed && !updated && !deferred) return;
       changed = false;
+      deferred = false;
       for (let i = 0; i < engine.wanted.size; i += 1)
         ordered.push(engine.wanted.get(i));
       ordered.sort(compareWantedCoarseFirst);
       for (const [index, entry] of ordered.entries()) {
-        const { tile } = surfaceDescription(entry.node);
+        const { tile, surfaceBounds } = surfaceDescription(entry.node);
+        if (
+          entry.leaf &&
+          entry.belowDisplayed > 1 &&
+          lastView &&
+          lastView !== camera &&
+          leavesViewportBeforeLoad(
+            lastView,
+            camera,
+            surfaceBounds.center,
+            Math.hypot(...surfaceBounds.halfExtents),
+            elapsed,
+            resources.requests.networkMs(),
+          )
+        ) {
+          deferred = true;
+          continue;
+        }
         const rank = selectionRequestRank(
           entry,
           index,
@@ -372,6 +432,7 @@ export const createSurfaceMember = (
       if (!geometry.get(tileKey(root)) && regions.size)
         wanted.set(tileKey(root), { depth: 0, priority: 2 });
       geometry.update(wanted);
+      if (deferred) resources.invalidate();
       const layers = overlays.map((_, index) =>
         updateOverlay(index, [...regions.values()]),
       );

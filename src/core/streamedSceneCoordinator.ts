@@ -2,7 +2,7 @@ import { copyCameraView, sameCameraView, type CameraView } from "./camera";
 import { sameMatrix, type Mat16 } from "./mat4";
 import type { MemoryPool, MemoryPoolMember } from "./memoryPool";
 import { createMotionSignal, type MotionState } from "./motionSignal";
-import { finiteNonNegative, wholeAtLeast } from "./numeric";
+import { finiteNonNegative } from "./numeric";
 import {
   createSubmissionFrameBudget,
   createSubmissionScheduler,
@@ -39,7 +39,6 @@ export type StreamedSceneCoordinatorOptions = {
   readonly memory: MemoryPool;
   readonly devicePixelRatio?: number;
   readonly maxUploadBytesPerFrame?: number;
-  readonly maxUploadBytesPerInteractionFrame?: number;
   readonly now?: () => number;
 };
 
@@ -143,14 +142,6 @@ export const createStreamedSceneCoordinator = (
   options: StreamedSceneCoordinatorOptions,
 ): StreamedSceneCoordinator => {
   const memory = options.memory;
-  const interactionUploadBytes =
-    options.maxUploadBytesPerInteractionFrame === undefined
-      ? undefined
-      : wholeAtLeast(
-          "maxUploadBytesPerInteractionFrame",
-          options.maxUploadBytesPerInteractionFrame,
-          1,
-        );
   let budget = preparationBudgets.get(memory);
   if (!budget) {
     budget = createSubmissionFrameBudget(options.maxUploadBytesPerFrame);
@@ -284,11 +275,7 @@ export const createStreamedSceneCoordinator = (
       }
     }
     prepareLayers?.();
-    submissions.prepareFrame(
-      pageFrame,
-      painting,
-      motion.state().moving ? interactionUploadBytes : undefined,
-    );
+    submissions.prepareFrame(pageFrame, painting);
     if (first || submissions.stats().lastFrameAdmittedJobs > 0) observe();
     if (first) {
       for (const state of members) {
