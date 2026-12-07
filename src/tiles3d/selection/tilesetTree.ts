@@ -20,6 +20,7 @@ export type TilesetTreeOptions = {
   /** Primitive count of a tile's content, for count budgets. */
   readonly count?: (tile: TilesetTile) => number;
   readonly triangles?: (tile: TilesetTile) => number;
+  readonly costKnown?: (tile: TilesetTile) => boolean;
   /** Tiles whose children are not known yet, such as unloaded subtrees. */
   readonly childrenPending?: (tile: TilesetTile) => boolean;
   /** Prefix that keeps keys unique when trees share one engine. */
@@ -99,6 +100,9 @@ export const createTilesetTreeBuilder = () => {
         },
         get triangles() {
           return options.triangles?.(tile) ?? 0;
+        },
+        get costKnown() {
+          return options.costKnown?.(tile) ?? true;
         },
         bytes,
         children,

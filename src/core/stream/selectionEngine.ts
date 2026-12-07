@@ -51,6 +51,8 @@ export type StreamNode = {
   /** Primitives drawn by the node's own content: points, splats. */
   readonly count: number;
   readonly triangles?: number;
+  /** False until the provider knows the primitive counts for this content. */
+  readonly costKnown?: boolean;
   readonly bytes: number;
   /** `null` while the children are not known, for example an unread page. */
   readonly children: readonly StreamNode[] | null;
@@ -189,6 +191,7 @@ type State = {
   visitPass: number;
   usedPass: number;
   retainPass: number;
+  costProbePass: number;
   activePass: number;
   kickedPass: number;
   leafPass: number;
@@ -262,7 +265,7 @@ export const createSelectionEngine = (
   let bestFirst = !!budget || !!options.bestFirst;
   const totals = new Map<
     BudgetGroup,
-    { count: number; triangles: number; nodes: number }
+    { count: number; triangles: number; nodes: number; unknownRoots: boolean }
   >();
   let distances = new Float64Array(256);
   let errors = new Float64Array(256);
@@ -350,6 +353,7 @@ export const createSelectionEngine = (
         visitPass: 0,
         usedPass: 0,
         retainPass: 0,
+        costProbePass: 0,
         activePass: 0,
         kickedPass: 0,
         leafPass: 0,
@@ -565,10 +569,12 @@ export const createSelectionEngine = (
 
   const collect = (s: State, displayedDepth: number): void => {
     const nodeUsed = isUsed(s);
-    if (!nodeUsed && s.retainPass !== pass) return;
+    const probing = s.costProbePass === pass;
+    if (!nodeUsed && s.retainPass !== pass && !probing) return;
     used.push(s);
-    s.leaf = s.leafPass === pass;
+    s.leaf = s.leafPass === pass || probing;
     s.belowDisplayed = s.depth - displayedDepth;
+    if (probing && !nodeUsed) wanted.push(s);
     if (nodeUsed) {
       if (!childrenKnown(s) && wantsRefinement(s)) pendingChildren.push(s);
       if (
@@ -643,28 +649,47 @@ export const createSelectionEngine = (
     s.node.hasContent ? (s.node.triangles ?? 0) : 0;
   const ownNodes = (s: State) => (s.node.hasContent ? 1 : 0);
 
+  const hasUnknownCost = (s: State, group: BudgetGroup | undefined) =>
+    (group?.maxCount !== undefined || group?.maxTriangles !== undefined) &&
+    s.node.hasContent &&
+    s.node.costKnown === false &&
+    contentState(s.node) !== "failed";
+
   /** Queue a node for refinement with its cost and score. */
   const offer = (s: State): void => {
     if (!wantsRefinement(s)) return;
+    const group = s.tree.budgetGroup ?? budget;
+    if (group && totals.get(group)?.unknownRoots && s.node.hasContent) return;
     const children = childrenOf(s);
     if (children.length === 0) return;
     let count = 0;
     let triangles = 0;
     let nodes = 0;
+    let discoveringCost = false;
     for (let i = 0; i < children.length; i += 1) {
       const child = children[i]!;
       reset(child);
       if (child.inFrustum) nodes += ownNodes(child);
       if (child.inFrustum || (loadSiblings && !additive(s))) {
+        if (hasUnknownCost(child, group)) {
+          child.costProbePass = pass;
+          discoveringCost = true;
+        }
         count += ownCount(child);
         triangles += ownTriangles(child);
       }
+    }
+    if (discoveringCost) {
+      if (!unconditional(s)) return;
+      // A contentless root needs its children to provide the first coverage.
+      // Reserve the budget for that coverage before spending it on refinements.
+      const total = group && totals.get(group);
+      if (total) total.unknownRoots = true;
     }
     const replaces = !additive(s);
     s.deltaCount = count - (replaces ? ownCount(s) : 0);
     s.deltaTriangles = triangles - (replaces ? ownTriangles(s) : 0);
     s.deltaNodes = nodes - (replaces ? ownNodes(s) : 0);
-    const group = s.tree.budgetGroup ?? budget;
     const kept = s.refinePass === pass - 1 ? 1 + (group?.hysteresis ?? 0) : 1;
     s.score = unconditional(s)
       ? Number.POSITIVE_INFINITY
@@ -684,6 +709,7 @@ export const createSelectionEngine = (
       total.count = 0;
       total.triangles = 0;
       total.nodes = 0;
+      total.unknownRoots = false;
     }
     let count = 0;
     let nodes = 0;
@@ -699,21 +725,23 @@ export const createSelectionEngine = (
       if (group) {
         let total = totals.get(group);
         if (!total) {
-          total = { count: 0, triangles: 0, nodes: 0 };
+          total = { count: 0, triangles: 0, nodes: 0, unknownRoots: false };
           totals.set(group, total);
         }
         total.count += rootCount;
         total.triangles += ownTriangles(root);
         total.nodes += rootNodes;
+        total.unknownRoots ||= hasUnknownCost(root, group);
       }
-      offer(root);
     }
+    for (const root of roots) if (root.inFrustum) offer(root);
     while (heap.size > 0) {
       const s = heapPop();
       const group = s.tree.budgetGroup ?? budget;
       if (group && !unconditional(s)) {
         const total = totals.get(group)!;
         if (
+          total.unknownRoots ||
           total.count + s.deltaCount > (group.maxCount ?? Infinity) ||
           total.triangles + s.deltaTriangles >
             (group.maxTriangles ?? Infinity) ||

@@ -145,6 +145,7 @@ export const createTilesetStream = (
       geometricErrorScale: options.geometricErrorScale,
       count: (tile) => counts.get(selection.prefix + tile.id) ?? 0,
       triangles: (tile) => triangles.get(selection.prefix + tile.id) ?? 0,
+      costKnown: (tile) => counts.has(selection.prefix + tile.id),
       childrenPending: (tile) => unknownSubtrees.has(tile.id),
     });
     publishTree();
