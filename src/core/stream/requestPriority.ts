@@ -2,8 +2,12 @@ import type { SelectedNode } from "./selectionEngine";
 
 export const selectionRequestRank = (order: number): number => 1 / (1 + order);
 
-/** Details below ready coverage wait until the cache can make room. */
+/** Cover the view and finish its replacement cut even when both cuts overlap in memory. */
 export const mayRequestUnderCacheLimit = (
-  { belowDisplayed, depth }: Pick<SelectedNode, "belowDisplayed" | "depth">,
+  {
+    belowDisplayed,
+    depth,
+    leaf,
+  }: Pick<SelectedNode, "belowDisplayed" | "depth" | "leaf">,
   saturated: boolean,
-): boolean => !saturated || belowDisplayed > depth;
+): boolean => !saturated || leaf || belowDisplayed > depth;

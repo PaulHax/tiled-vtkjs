@@ -217,6 +217,7 @@ describe("createCopcTileSource", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock).toHaveBeenLastCalledWith(url, {
       headers: { Range: "bytes=10-19" },
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -263,7 +264,7 @@ describe("createCopcTileSource", () => {
     );
     await vi.runAllTimersAsync();
     await rejected;
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it("cancels a pending HTTP retry when the tile is no longer needed", async () => {

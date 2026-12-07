@@ -948,6 +948,7 @@ const manualSurface =
 const surface = manualSurface
   ? undefined
   : createSurfaceMember(host.memberContext(), {
+      onError: reportError,
       frame,
       geometry: { segments: SEGMENTS, dataError: fixtureDataError },
       maximumPatches: surfaceLayerOptions.capacity,

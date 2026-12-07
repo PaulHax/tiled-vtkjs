@@ -1,3 +1,5 @@
+import { retryTileRequest } from "../core/retryPolicy";
+import { TileResponseError, TileTransportError } from "../core/tileResponse";
 /**
  * TileSource reading COPC (Cloud-Optimized Point Cloud) files directly via
  * the 'copc' package — typically over HTTP Range requests, so any static
@@ -46,26 +48,6 @@ export type CopcTileSourceOptions = {
 };
 
 const ABORT_CHECK_STRIDE = 4096;
-const HTTP_RANGE_ATTEMPTS = 3;
-const HTTP_RETRY_BASE_MS = 100;
-
-const delay = (
-  milliseconds: number,
-  signal: AbortSignal | undefined,
-): Promise<void> =>
-  new Promise((resolve, reject) => {
-    signal?.throwIfAborted();
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, milliseconds);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal!.reason);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-
 /**
  * Length of a shorter response that is proven to end at the file's EOF.
  *
@@ -98,44 +80,26 @@ const eofClampedLength = (
   return last - first + 1;
 };
 
-/**
- * HTTP byte ranges with bounded recovery from transport and server failures.
- *
- * `copc`'s HTTP getter makes one unchecked fetch. A transient S3 connection
- * failure therefore tears down an otherwise healthy tile and reaches the UI
- * as the browser's context-free "TypeError: Failed to fetch". Range reads are
- * idempotent, so retry network failures, truncated bodies, throttling and 5xx
- * responses here. Permanent HTTP responses fail immediately, and every final
- * error names the byte range and source that could not be read.
- */
 const httpRangeGetter =
   (url: string): RangeGetter =>
   async (begin, end, signal) => {
     signal?.throwIfAborted();
-    if (begin < 0 || end < 0 || begin > end) {
-      throw new Error(`Invalid byte range ${begin}-${end}`);
-    }
+    if (begin < 0 || end < 0 || begin > end)
+      throw new Error("Invalid byte range " + begin + "-" + end);
     const expectedLength = end - begin;
     if (expectedLength === 0) return new Uint8Array();
-    let lastError: unknown = null;
-    let attempt = 0;
-
-    while (attempt < HTTP_RANGE_ATTEMPTS) {
-      attempt += 1;
-      let retryable = true;
-      try {
+    const range = begin + "-" + (end - 1);
+    const description = "Fetching bytes " + range + " from " + url;
+    return retryTileRequest(
+      description,
+      async (attemptSignal) => {
         const response = await fetch(url, {
-          headers: { Range: `bytes=${begin}-${end - 1}` },
-          signal,
+          headers: { Range: "bytes=" + range },
+          signal: attemptSignal,
         });
         if (response.status !== 206) {
-          retryable =
-            response.status === 408 ||
-            response.status === 429 ||
-            response.status >= 500;
-          throw new Error(
-            `HTTP ${response.status} ${response.statusText || "response"}`,
-          );
+          void response.body?.cancel().catch(() => {});
+          throw new TileResponseError(description, response.status);
         }
         const bytes = new Uint8Array(await response.arrayBuffer());
         const clampedLength = eofClampedLength(
@@ -146,28 +110,18 @@ const httpRangeGetter =
         if (
           bytes.byteLength !== expectedLength &&
           bytes.byteLength !== clampedLength
-        ) {
-          throw new Error(
-            `Expected ${expectedLength} bytes, received ${bytes.byteLength}`,
+        )
+          throw new TileTransportError(
+            description +
+              ": Expected " +
+              expectedLength +
+              " bytes, received " +
+              bytes.byteLength,
           );
-        }
-        signal?.throwIfAborted();
+        attemptSignal.throwIfAborted();
         return bytes;
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (error instanceof Error && error.name === "AbortError") throw error;
-        lastError = error;
-        if (!retryable || attempt === HTTP_RANGE_ATTEMPTS) break;
-        await delay(HTTP_RETRY_BASE_MS * 2 ** (attempt - 1), signal);
-      }
-    }
-
-    const detail =
-      lastError instanceof Error ? lastError.message : String(lastError);
-    throw new Error(
-      `Could not fetch bytes ${begin}-${end - 1} from ${url} after ` +
-        `${attempt} ${attempt === 1 ? "attempt" : "attempts"}: ${detail}`,
-      { cause: lastError },
+      },
+      signal,
     );
   };
 

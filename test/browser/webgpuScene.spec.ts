@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import createSpzModule from "@adobe/spz";
+import { Copc } from "copc";
 import { chromium, type Browser, type Page } from "playwright";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -82,6 +83,7 @@ beforeAll(async () => {
       const adapter = await probe.evaluate(
         () => JSON.parse(document.body.dataset.report ?? "{}").adapter,
       );
+      console.log("WebGPU adapter", JSON.stringify(adapter));
       if (
         !adapter?.vendor ||
         !adapter?.architecture ||
@@ -352,12 +354,13 @@ describe("WebGPU source-over composition", () => {
 
 describe("WebGPU streamed meshes", () => {
   it.each([
-    { bound: "sphere", mask: false },
-    { bound: "region", mask: false },
-    { bound: "region", mask: true },
+    { bound: "sphere", mask: false, outage: false },
+    { bound: "region", mask: false, outage: false },
+    { bound: "region", mask: true, outage: false },
+    { bound: "region", mask: true, outage: true },
   ])(
-    "renders and picks an ECEF tileset with $bound bounds and mask=$mask",
-    async ({ bound, mask }) => {
+    "renders and picks an ECEF tileset with $bound bounds and mask=$mask, dependency outage=$outage",
+    async ({ bound, mask, outage }) => {
       const page = await browser.newPage({
         viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
       });
@@ -487,8 +490,13 @@ describe("WebGPU streamed meshes", () => {
           })
             .png()
             .toBuffer();
+          let requests = 0;
           await page.route("**/mesh-fixture/mask.png", (route) =>
-            route.fulfill({ body: image, contentType: "image/png" }),
+            route.fulfill(
+              outage && requests++ < 3
+                ? { status: 503 }
+                : { body: image, contentType: "image/png" },
+            ),
           );
         }
 
@@ -637,7 +645,10 @@ describe("WebGPU streamed meshes", () => {
   });
 });
 
-const routePct1 = async (page: Page) => {
+const routePct1 = async (
+  page: Page,
+  failures: readonly (number | "network")[] = [],
+) => {
   const pointCount = 25;
   const origin = [6378137, -2000000, 1000000];
   const points = Buffer.alloc(40 + pointCount * 15);
@@ -671,12 +682,16 @@ const routePct1 = async (page: Page) => {
       },
     }),
   );
-  await page.route("**/point-fixture/tile/0-0-0-0.bin", (route) =>
-    route.fulfill({
+  let attempts = 0;
+  await page.route("**/point-fixture/tile/0-0-0-0.bin", (route) => {
+    const status = failures[attempts++];
+    if (status === "network") return route.abort("failed");
+    if (status) return route.fulfill({ status });
+    return route.fulfill({
       body: points,
       contentType: "application/octet-stream",
-    }),
-  );
+    });
+  });
 };
 
 describe("WebGPU streamed points", () => {
@@ -709,6 +724,116 @@ describe("WebGPU streamed points", () => {
       expect(await page.locator("#hit").textContent()).toBe("No surface");
     } finally {
       await page.close();
+    }
+  });
+
+  it("draws points after request timeouts, throttling, and server errors", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await routePct1(page, [408, 429, 503]);
+      await page.goto(
+        server.origin + "/webgpu/fixtures.html?scenario=points&format=pct1",
+      );
+      const ready = page.getByText("25 points", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      const shown = await error.isVisible();
+      expect(shown, shown ? ((await error.textContent()) ?? "") : "").toBe(
+        false,
+      );
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 230, y: 190 } });
+      expect(await page.locator("#hit").textContent()).toBe("Point 15.00 m");
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("reports an error when the point source exhausts its network attempts", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await routePct1(page, ["network", "network", "network", "network"]);
+      await page.goto(
+        server.origin + "/webgpu/fixtures.html?scenario=points&format=pct1",
+      );
+      const ready = page.getByText("25 points", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      expect(await error.isVisible()).toBe(true);
+      expect(await error.textContent()).toMatch(/4 attempts/i);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("recovers a COPC node range after a short outage", async () => {
+    const file = join(FIXTURES, "multipage.copc.laz");
+    const { info } = await Copc.create(file);
+    const root = await Copc.loadHierarchyPage(file, info.rootHierarchyPage);
+    const ranges = new Set<string>();
+    for (const [key, leaf] of Object.entries(root.pages)) {
+      const { nodes } = await Copc.loadHierarchyPage(file, leaf!);
+      const { pointDataOffset, pointDataLength } = nodes[key]!;
+      ranges.add(
+        "bytes=" +
+          pointDataOffset +
+          "-" +
+          (pointDataOffset + pointDataLength - 1),
+      );
+    }
+    let affected: string | undefined;
+    let attempts = 0;
+    const fixture = await startStaticServer(
+      { "/fixtures": FIXTURES, "/": EXAMPLE_DIST },
+      {},
+      undefined,
+      undefined,
+      (path, headers) => {
+        const range = headers.range;
+        if (
+          path !== "/fixtures/multipage.copc.laz" ||
+          !range ||
+          !ranges.has(range)
+        )
+          return;
+        affected ??= range;
+        if (affected === range && ++attempts <= 3) return 503;
+      },
+    );
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const ready = page.getByText(/^(2[5-9][0-9]{2}|3000) points$/);
+      const error = page.getByRole("alert");
+      const recovery = page.waitForResponse(
+        (response) =>
+          !!affected &&
+          response.request().headers().range === affected &&
+          response.status() === 206,
+      );
+      await page.goto(
+        fixture.origin + "/webgpu/fixtures.html?scenario=points&format=copc",
+      );
+      await Promise.race([recovery, error.waitFor()]);
+      await ready.or(error).first().waitFor();
+      const shown = await error.isVisible();
+      expect(shown, shown ? ((await error.textContent()) ?? "") : "").toBe(
+        false,
+      );
+      expect(attempts).toBe(4);
+      await page
+        .locator("#viewer canvas")
+        .click({ position: { x: 230, y: 190 } });
+      expect(await page.locator("#hit").textContent()).toMatch(/^Point /);
+    } finally {
+      await page.close();
+      await fixture.close();
     }
   });
 
@@ -2356,6 +2481,31 @@ describe("WebGPU XYZ imagery", () => {
       for (let x = 316; x <= 324; x += 1) {
         expect(isBackground(rgb(image, x, 210))).toBe(false);
       }
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("reports exhausted imagery fetches without blocking the globe", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      let attempts = 0;
+      await page.route("**/webgpu-fixtures/imagery/*.png*", (route) =>
+        ++attempts <= 4 ? route.fulfill({ status: 503 }) : route.continue(),
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=0&geometryZoom=0",
+      );
+      const ready = page.getByText("Imagery z0", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      expect(await error.isVisible()).toBe(true);
+      expect(await error.textContent()).toMatch(/4 attempts/i);
+      const image = await pixels(page);
+      expect(isBackground(rgb(image, 420, 340))).toBe(false);
     } finally {
       await page.close();
     }

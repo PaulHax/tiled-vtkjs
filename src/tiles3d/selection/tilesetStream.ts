@@ -2,7 +2,7 @@ import { volumeCorners } from "../../core/stream/tileVolume";
 import type { Vec3, Bounds } from "../../core/geometry";
 import type { SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
-import { TileResponseError } from "../../core/tileResponse";
+import { readTileTransport, TileResponseError } from "../../core/tileResponse";
 import { loadStages, type LoadStage } from "../../core/stream/loadStages";
 import type { RequestTicket } from "../../core/stream/requestQueue";
 import {
@@ -135,6 +135,7 @@ export const createTilesetStream = (
           new Map(
             [...subtreeRecords.values()].map(({ id, parsed }) => [id, parsed]),
           ),
+          (id) => subtreeRecords.state(selection.prefix + id) === "failed",
         )
       : undefined;
     unknownSubtrees = hierarchy?.unknownRequestByTileId ?? new Map();
@@ -145,6 +146,7 @@ export const createTilesetStream = (
       geometricErrorScale: options.geometricErrorScale,
       count: (tile) => counts.get(selection.prefix + tile.id) ?? 0,
       triangles: (tile) => triangles.get(selection.prefix + tile.id) ?? 0,
+      costKnown: (tile) => counts.has(selection.prefix + tile.id),
       childrenPending: (tile) => unknownSubtrees.has(tile.id),
     });
     publishTree();
@@ -157,6 +159,11 @@ export const createTilesetStream = (
   const shared = options.selection ?? createTilesetSelection();
   const { engine } = shared;
   const selection = shared.register((key) => {
+    if (
+      !tree?.tileOf(key)?.contentUrl &&
+      subtreeRecords.state(key) === "failed"
+    )
+      return "failed";
     const packed = contents.get(key);
     return packed
       ? options.isReady(packed)
@@ -190,10 +197,14 @@ export const createTilesetStream = (
         lane: "network",
         url: contentUrl,
         async run(signal) {
-          const response = await read(contentUrl, { signal });
+          const response = await readTileTransport(contentUrl, () =>
+            read(contentUrl, { signal }),
+          );
           if (!response.ok)
             throw new TileResponseError("3D tile", response.status);
-          const content = await response.arrayBuffer();
+          const content = await readTileTransport(contentUrl, () =>
+            response.arrayBuffer(),
+          );
           return {
             next: {
               lane: "decode",
@@ -285,10 +296,14 @@ export const createTilesetStream = (
         lane: "network",
         url: request.url,
         async run(signal) {
-          const response = await readSubtree(request.url, { signal });
+          const response = await readTileTransport(request.url, () =>
+            readSubtree(request.url, { signal }),
+          );
           if (!response.ok)
             throw new TileResponseError("3D Tiles subtree", response.status);
-          const buffer = await response.arrayBuffer();
+          const buffer = await readTileTransport(request.url, () =>
+            response.arrayBuffer(),
+          );
           return {
             next: {
               lane: "decode",
@@ -318,10 +333,14 @@ export const createTilesetStream = (
       url: manifest,
       async run(signal) {
         const reader = options.fetchTileset ?? globalThis.fetch;
-        const response = await reader(manifest, { signal });
+        const response = await readTileTransport(manifest, () =>
+          reader(manifest, { signal }),
+        );
         if (!response.ok)
           throw new TileResponseError("3D tileset", response.status);
-        const document = await response.json();
+        const document = await readTileTransport(manifest, () =>
+          response.json(),
+        );
         return {
           next: {
             lane: "decode",
