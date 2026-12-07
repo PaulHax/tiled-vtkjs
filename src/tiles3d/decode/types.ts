@@ -1,6 +1,13 @@
+import type { MeshTilePages } from "../meshPageData";
 import type { Mat4 } from "../../core/mat4";
 import type { MemoryWork } from "../../core/memoryResources";
-import type { SplatPagePreparation, SplatTilePages } from "../splatPageData";
+import type { Vec3 } from "../../core/geometry";
+import type {
+  SplatColorUpdate,
+  SplatLightingSource,
+  SplatPagePreparation,
+  SplatTilePages,
+} from "../splatPageData";
 
 export type CompressedTextureFormat =
   | "astc-4x4"
@@ -188,7 +195,9 @@ export type DecodedGaussianPrimitive = {
 export type DecodedPrimitive = DecodedMeshPrimitive | DecodedGaussianPrimitive;
 
 export type DecodedTileContent = {
+  meshPages?: MeshTilePages;
   splatPages?: SplatTilePages;
+  splatColors?: readonly SplatColorUpdate[];
   primitives: DecodedPrimitive[];
   /** Float64 scene-local origin retained as JavaScript numbers. */
   origin: [number, number, number];
@@ -221,7 +230,12 @@ export type BasisTargetTimingStats = {
 };
 
 export type DecodeTileRequest = {
+  prepareMeshPages?: { readonly id: string; readonly depth: number };
   prepareSplatPages?: SplatPagePreparation;
+  relightSplatPages?: {
+    readonly eye: Vec3;
+    readonly sources: readonly SplatLightingSource[];
+  };
   content: ArrayBuffer;
   contentUrl: string;
   /** Root below which external glTF dependencies may resolve. */

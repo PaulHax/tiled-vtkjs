@@ -10,10 +10,8 @@ import {
   parseTileset,
   type TilesetTile,
 } from "../../src/tiles3d/tilesetSource";
-import {
-  implicitHierarchy,
-  type SubtreeHierarchyState,
-} from "../../src/tiles3d/traversal";
+import { implicitHierarchy } from "../../src/tiles3d/selection/implicitTileset";
+import type { SubtreeHierarchyState } from "../../src/tiles3d/traversal";
 import { createRandom, hashString } from "./prng";
 
 export type Vec3 = readonly [number, number, number];
@@ -217,7 +215,7 @@ export const implicitFixture = (): SimTileset => {
     ],
     subtreeById: new Map([["subtree/0/0/0", parsed]]),
   };
-  const hierarchy = implicitHierarchy(source.root, subtrees);
+  const hierarchy = implicitHierarchy(source.root, subtrees.subtreeById);
   const modelMatrix = invert(source.root.worldTransform)!;
   const { tileById, parentOf } = index(hierarchy.root);
   const { bytes, splats } = contentSizes(tileById, 13, 400_000, 600_000);

@@ -34,7 +34,7 @@ it("keeps visible splats through page growth, removal and device recreation", as
 <link rel="icon" href="data:,">
 <style>body{margin:0} #view{width:128px;height:128px}</style>
 <div id="view"></div><output role="status"></output>
-<button>Show both</button><button>Remove left</button><button>Recreate device</button>
+<button>Show both</button><button>Remove left</button><button>Recreate device</button><button>Orbit probe</button>
 <script type="module" src="fixture.js"></script>`,
     );
     const server = await startStaticServer({
@@ -90,9 +90,14 @@ it("keeps visible splats through page growth, removal and device recreation", as
           boundingVolume: box(x, 0.3),
           geometricError: 0,
         });
-        const glb = (x: readonly [number, number], color: readonly number[]) =>
+        const glb = (
+          x: readonly [number, number],
+          color: readonly number[],
+          directional = false,
+        ) =>
           Buffer.from(
             gaussianGlb({
+              degree: directional ? 1 : 0,
               mutate(_json, arrays) {
                 arrays.get("POSITION")!.set([x[0], 0, 0, x[1], 0, 0, 0, 50, 0]);
                 arrays.get("KHR_gaussian_splatting:SCALE")!.fill(0.24);
@@ -103,6 +108,20 @@ it("keeps visible splats through page growth, removal and device recreation", as
                 arrays
                   .get("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0")!
                   .set([...coefficients, ...coefficients, ...coefficients]);
+                if (directional) {
+                  for (let coefficient = 0; coefficient < 3; coefficient += 1) {
+                    arrays
+                      .get(
+                        "KHR_gaussian_splatting:SH_DEGREE_1_COEF_" +
+                          coefficient,
+                      )!
+                      .set(
+                        coefficient === 2
+                          ? [0.6, 0, 0, 0.6, 0, 0, 0.6, 0, 0]
+                          : new Float32Array(9),
+                      );
+                  }
+                }
               },
             }),
           );
@@ -126,7 +145,7 @@ it("keeps visible splats through page growth, removal and device recreation", as
         );
         const leftLoaded = page.waitForResponse("**/pyramid/left.glb");
         await page.route("**/pyramid/left.glb", (route) =>
-          route.fulfill({ body: glb([-0.75, -0.75], [20, 40, 210]) }),
+          route.fulfill({ body: glb([-0.75, -0.75], [20, 40, 210], true) }),
         );
         let releaseRight!: () => void;
         const held = new Promise<void>((release) => {
@@ -143,7 +162,27 @@ it("keeps visible splats through page growth, removal and device recreation", as
           await leftLoaded;
           await expectColors([210, 30, 20, 210, 30, 20]);
           releaseRight();
-          await expectColors([20, 40, 210, 20, 205, 40]);
+          await page.waitForFunction(() => {
+            const v = document
+              .querySelector("output")
+              ?.textContent?.split(/[,/]/)
+              .map(Number);
+            return v?.length === 6 && v[2]! > 170 && v[4]! > 160 && v[0]! > 30;
+          });
+          const before = Number((await output.textContent())!.split(",")[0]);
+          await page.getByRole("button", { name: "Orbit probe" }).click();
+          await page.waitForFunction((previous) => {
+            const v = document
+              .querySelector("output")
+              ?.textContent?.split(/[,/]/)
+              .map(Number);
+            return (
+              v?.length === 6 &&
+              v[2]! > 170 &&
+              v[4]! > 160 &&
+              v[0]! < previous - 12
+            );
+          }, before);
           expect(failures).toEqual([]);
         } finally {
           releaseRight();

@@ -1,0 +1,166 @@
+import { geodeticFromDegrees } from "../../../../../../src/core/ellipsoid";
+import {
+  ecefToScene,
+  geodeticToScene,
+  createSceneFrame,
+  sceneToGeodetic,
+} from "../../../../../../src/core/sceneFrame";
+import { lookAt } from "../../../../../../src/core/sceneCamera";
+import { createStreamingScene } from "../../../../../../src/scene/createStreamingScene";
+import { DecodeWorkerPool } from "../../../../../../src/tiles3d/decode/pool";
+import { createTilesetStream } from "../../../../../../src/tiles3d/selection/tilesetStream";
+import { createSplatPageLayer } from "../../../../../../src/tiles3d/webgpu/splatPageLayer";
+
+const frame = createSceneFrame(geodeticFromDegrees(18.31, 54.83, 0));
+const ecefPlacement = [
+  frame.east[0],
+  frame.north[0],
+  frame.up[0],
+  0,
+  frame.east[1],
+  frame.north[1],
+  frame.up[1],
+  0,
+  frame.east[2],
+  frame.north[2],
+  frame.up[2],
+  0,
+  ...ecefToScene(frame, [0, 0, 0]),
+  1,
+];
+const params = new URL(location.href).searchParams;
+const tuned = params.get("splatQuality") === "compact";
+const maximumSplats = 2_000_000;
+const maximumSse = Number(params.get("sse") ?? 16);
+const container = document.querySelector<HTMLElement>("#viewer")!;
+const errors: string[] = [];
+
+const scene = await createStreamingScene({
+  container,
+  frame,
+  budgets: { splats: maximumSplats },
+  onError: (error) => errors.push(String(error)),
+});
+const { host, navigation } = scene;
+const workers = new DecodeWorkerPool({
+  workerUrl: new URL("./tiles3dDecodeWorker.classic.js", location.href),
+  admission: host.memory.admission,
+});
+
+const pageReadyFrames = new Map<string, number>();
+const phases: {
+  readonly frame: number;
+  readonly t: number;
+  readonly prepareMs: number;
+  readonly commitMs: number;
+  readonly count: number;
+  readonly publishing: readonly { id: string; delay: number | null }[];
+}[] = [];
+const gpu: unknown[] = [];
+host.onGpuFrameTimes((times) =>
+  gpu.push({ t: performance.timeOrigin + performance.now(), ...times }),
+);
+
+const layer = createSplatPageLayer({
+  renderer: host.renderer,
+  device: host.webGpuDevice,
+  resources: host.resources,
+  maximumSplats,
+  alphaCutoff: tuned ? 1 / 255 : 0,
+  keyBits: tuned ? 16 : undefined,
+  onReady: (data) => {
+    pageReadyFrames.set(data.id, host.resources.frame);
+    member.changed();
+  },
+  onError: (error) => errors.push(String(error)),
+});
+const member = createTilesetStream({
+  endpoint: new URL("/gaussian-city", location.href).href,
+  revision: "city",
+  tilesetToScene: ecefPlacement,
+  workers,
+  resources: host.resources,
+  budget: { maxCount: maximumSplats },
+  maximumErrorCssPx: maximumSse,
+  isReady: ({ splat }) => !!splat && layer.ready(splat),
+  applyColors: layer.applyColors,
+  onError: (error) => errors.push(String(error)),
+});
+
+const prepare = layer.prepare;
+const commit = layer.commit;
+let prepMs = 0;
+let drawn = new Set<string>();
+let count = 0;
+layer.prepare = () => {
+  const start = performance.now();
+  prepare();
+  prepMs = performance.now() - start;
+};
+layer.commit = () => {
+  const start = performance.now();
+  commit();
+  const frame = host.resources.frame;
+  const commitMs = performance.now() - start;
+  const next = new Set<string>();
+  count = 0;
+  const publishing: { id: string; delay: number | null }[] = [];
+  for (const tile of layer.drawnTiles()) {
+    next.add(tile.id);
+    count += tile.pages.reduce((sum, page) => sum + page.tuples.length / 16, 0);
+    if (drawn.has(tile.id)) continue;
+    const readyAt = pageReadyFrames.get(tile.id);
+    publishing.push({
+      id: tile.id,
+      delay: readyAt === undefined ? null : frame - readyAt,
+    });
+  }
+  drawn = next;
+  phases.push({
+    frame,
+    t: performance.timeOrigin + start,
+    prepareMs: prepMs,
+    commitMs,
+    count,
+    publishing,
+  });
+};
+host.addMember(member, layer, ({ wanted, displayed }) =>
+  layer.setTiles(
+    wanted.flatMap(({ splat }) => (splat ? [splat] : [])),
+    displayed.flatMap(({ splat }) => (splat ? [splat] : [])),
+  ),
+);
+
+const dataset = {
+  kind: "tiles",
+  stats: () => ({
+    maximumScreenSpaceErrorPx: maximumSse,
+    effectiveScreenSpaceErrorPx: maximumSse,
+    renderer: { drawnTiles: drawn.size },
+  }),
+};
+Object.assign(globalThis, {
+  __probe: {
+    map: {
+      host,
+      bench: {
+        frame,
+        lookAt,
+        geodeticFromDegrees,
+        geodeticToScene,
+        sceneToGeodetic,
+        navigation,
+      },
+      diagnostics: () => ({ drawnPatches: 0 }),
+      renderPending: () => Boolean(scene.stats().loop?.running),
+      scheduleRender: scene.invalidate,
+    },
+    datasets: () => [dataset],
+    loading: () => member.workInputs().work.operations,
+    gaussian: { stats: () => ({ displayedSplats: count }) },
+    splatMeasurement: () => ({ phases, gpu, errors }),
+    renderer: host.renderer,
+  },
+});
+scene.invalidate();

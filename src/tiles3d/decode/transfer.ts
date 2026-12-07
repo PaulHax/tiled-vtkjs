@@ -63,7 +63,12 @@ export const buildTransferList = (
     ...new Set([
       ...geometry,
       ...textures,
+      ...(content.meshPages?.primitives.flatMap(({ vertices, indices }) => [
+        vertices.buffer,
+        indices.buffer,
+      ]) ?? []),
       ...(content.splatPages?.pages.map(({ tuples }) => tuples.buffer) ?? []),
+      ...(content.splatColors?.map(({ colors }) => colors.buffer) ?? []),
     ]),
   ];
 };

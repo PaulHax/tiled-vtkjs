@@ -93,7 +93,9 @@ export const createTilesetTreeBuilder = () => {
         geometricError: tile.geometricError * scale,
         refine: "replace",
         hasContent: tile.contentUrl !== undefined,
-        count,
+        get count() {
+          return options.count?.(tile) ?? 0;
+        },
         bytes,
         children,
       };

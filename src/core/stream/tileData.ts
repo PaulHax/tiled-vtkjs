@@ -11,6 +11,7 @@ export const createTileData = <T>(options: {
   readonly stage: (key: string) => LoadStage<T>;
   readonly byteLength: (value: T) => number;
   readonly change: () => void;
+  readonly onError?: (error: unknown) => void;
 }) => {
   const { cache, requests } = options.resources;
   const prefix = (nextOwner++).toString(36) + ":";
@@ -61,14 +62,24 @@ export const createTileData = <T>(options: {
           (error: unknown) => {
             if (disposed || loading.get(key) !== ticket) return;
             loading.delete(key);
-            if (!(error instanceof Error) || error.name !== "AbortError")
+            if (!(error instanceof Error) || error.name !== "AbortError") {
               failed.add(key);
+              options.onError?.(error);
+            }
             options.change();
           },
         );
       }
     },
     values: () => records.values(),
+    remove(key: string) {
+      const ticket = loading.get(key);
+      loading.delete(key);
+      ticket?.cancel();
+      failed.delete(key);
+      records.delete(key);
+      cache.remove(prefix + key);
+    },
     get pending() {
       let count = 0;
       for (const key of loading.keys()) if (demand.has(key)) count += 1;

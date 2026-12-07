@@ -1,10 +1,14 @@
 export const rasterMipCount = (size: number): number =>
   Math.floor(Math.log2(size)) + 1;
 
-export const rasterTileBytes = (size: number): number => {
+export const rasterTileBytes = (width: number, height = width): number => {
   let bytes = 0;
-  for (let side = size; side >= 1; side = Math.floor(side / 2)) {
-    bytes += side * side * 4;
+  for (
+    let level = 0;
+    level < rasterMipCount(Math.max(width, height));
+    level += 1
+  ) {
+    bytes += Math.max(1, width >> level) * Math.max(1, height >> level) * 4;
   }
   return bytes;
 };
