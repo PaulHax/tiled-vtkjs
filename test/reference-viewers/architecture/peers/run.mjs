@@ -429,12 +429,11 @@ const viewerUrl = (viewer, layout) => {
   return `${peerOrigin}/?${q}`;
 };
 
-const gpu = await launchBenchmarkGpu(chromium);
 const W = Number(args.width),
   H = Number(args.height);
 const FOVY = args.scene === "city" ? Math.PI / 4 : 2 * Math.atan(1 / 3);
 
-async function openViewer(viewer, layout, traceStartup = false) {
+async function openViewer(gpu, viewer, layout, traceStartup = false) {
   const context = await gpu.browser.newContext({
     viewport: { width: W, height: H },
     deviceScaleFactor: Number(args.dpr),
@@ -562,19 +561,26 @@ async function layout() {
     return { x: 0, y: 0, width: W, height: H };
   if (existsSync(layoutPath))
     return JSON.parse(readFileSync(layoutPath, "utf8"));
-  const v = await openViewer(Object.keys(nativeQuery)[0], {
-    x: 0,
-    y: 0,
-    width: W,
-    height: H,
+  return withMachineLock(async () => {
+    const gpu = await launchBenchmarkGpu(chromium);
+    try {
+      const v = await openViewer(gpu, Object.keys(nativeQuery)[0], {
+        x: 0,
+        y: 0,
+        width: W,
+        height: H,
+      });
+      writeFileSync(layoutPath, JSON.stringify(v.rect));
+      await v.context.close();
+      return v.rect;
+    } finally {
+      await gpu.close();
+    }
   });
-  writeFileSync(layoutPath, JSON.stringify(v.rect));
-  await v.context.close();
-  return v.rect;
 }
 
 const viewers = args.viewers.split(",");
-const L = await withMachineLock(layout);
+const L = await layout();
 const results = [];
 let failed = false;
 for (const viewer of viewers)
@@ -598,10 +604,11 @@ for (const viewer of viewers)
       started: new Date().toISOString(),
       layout: L,
     };
-    let v;
+    let v, gpu;
     try {
+      gpu = await launchBenchmarkGpu(chromium);
       await serverLog(true);
-      v = await openViewer(viewer, L, args.mode === "startup");
+      v = await openViewer(gpu, viewer, L, args.mode === "startup");
       Object.assign(record, { url: v.url, rect: v.rect });
       record.gpu = await v.page.evaluate(() => window.bench.gpuInfo());
       record.adapter = { webgpu: record.gpu, renderer: gpu.renderer };
@@ -992,6 +999,7 @@ for (const viewer of viewers)
       endOrbitDelay();
       writeFileSync(join(dir, "run.json"), JSON.stringify(record));
       if (v) await v.context.close().catch(() => {});
+      await gpu?.close();
     }
     console.log(
       "done",
@@ -1003,7 +1011,6 @@ for (const viewer of viewers)
     );
     results.push(dir);
   });
-await gpu.close();
 nativeServer.close();
 peerServer.close();
 process.exitCode = failed ? 1 : 0;
