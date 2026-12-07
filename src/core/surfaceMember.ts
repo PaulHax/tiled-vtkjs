@@ -1,396 +1,258 @@
-import { indexCoverageDescendants } from "./coverage";
-import { isBelowHorizon } from "./horizon";
-import { createLruCache } from "./lru";
-import { finiteAtLeast } from "./numeric";
-import { boxIntersectsPlanes, distanceToBox } from "./orientedBox";
-import { rasterFootprint } from "./rasterFootprint";
+import { boxOccludee } from "./horizon";
 import {
-  createRasterImagery,
+  decodeRasterImage,
+  rasterTileUrl,
   type RasterImage,
   type RasterSource,
-  type RasterSurface,
-  type VisibleRasterTile,
 } from "./rasterImagery";
-import type { RequestStage } from "./requestAdmission";
+import type { SceneCamera } from "./sceneCamera";
+import type { SceneFrame } from "./sceneFrame";
+import type { LoadStage } from "./stream/loadStages";
+import { selectionRequestRank } from "./stream/requestPriority";
+import type { ResourcePipeline } from "./stream/resourcePipeline";
 import {
-  cullingPlanes,
-  projectedErrorCssPx,
-  type SceneCamera,
-} from "./sceneCamera";
-import { sceneToEcef, type SceneFrame } from "./sceneFrame";
-import {
-  type SceneStreamedMember,
-  type SceneStreamedMemberContext,
+  compareWantedCoarseFirst,
+  type SelectedNode,
+} from "./stream/selectionEngine";
+import { createTileData, type TileDemand } from "./stream/tileData";
+import type {
+  SceneStreamedMember,
+  SceneStreamedMemberContext,
 } from "./streamedMember";
 import {
+  createSurfaceCut,
+  rasterCovers,
+  surfaceDescription,
+  type SurfaceNode,
+} from "./surfaceCut";
+import {
+  DEFAULT_SEGMENTS,
+  describeFlatPatch,
   tessellatePatch,
   type PatchOptions,
   type SurfacePatch,
 } from "./surfacePatch";
-import { seamSource } from "./surfaceSeams";
-import {
-  selectSurfacePatches,
-  type SurfaceNode,
-  type SurfaceSelection,
-  type SurfaceSelectionOptions,
-} from "./surfaceSelection";
-import {
-  tileAncestorKeys,
-  tileChildren,
-  tileContains,
-  tileKey,
-  tileParent,
-  type TileId,
-} from "./webMercator";
+import { TileResponseError } from "./tileResponse";
+import { tileKey, tileParent, type TileId } from "./webMercator";
 
 export type SurfaceGeometrySource = {
-  /** A conservative description available synchronously for traversal. */
+  readonly maxZoom?: number;
   describe(tile: TileId): SurfaceNode;
-  /** Subdivide a resident height field without requesting additional elevation. */
   upsample?(tile: TileId, ancestor: SurfacePatch): SurfacePatch;
-  /** Return the first stage for this tile, such as network followed by compute. */
-  request(tile: TileId): RequestStage<SurfacePatch>;
-  /** Retry a transient source failure once while the tile is needed. */
-  shouldRetry?(error: unknown): boolean;
+  request(tile: TileId): LoadStage<SurfacePatch>;
 };
 
-export type SurfaceMemberOptions = Omit<
-  SurfaceSelectionOptions,
-  "patch" | "refine"
-> & {
+export type SurfaceMemberOptions = {
   readonly frame: SceneFrame;
   readonly geometry?: PatchOptions;
   readonly source?: SurfaceGeometrySource;
   readonly rasterLayers?: readonly RasterSource[];
-  readonly cacheBytes?: number;
-  /** Subdivide when the selected raster tiles need smaller sampling cells. */
-  readonly refineForImagery?: boolean;
-  /** Geometry already submitted by the renderer, for covering a widening view. */
-  readonly presentedPatches?: () => readonly SurfacePatch[];
-  /** Renderer demand for the layer's current page layout. */
-  readonly rendererBytes: number;
+  readonly maximumErrorCssPx?: number;
+  readonly maximumPatches?: number;
+  readonly maximumZoom?: number;
+  readonly maximumDataZoom?: number;
 };
 
-const EMPTY: SurfaceDrawSet = {
-  drawn: [],
-  visited: 0,
-  frustumCulled: 0,
-  horizonCulled: 0,
-};
-
-const ROOT = { z: 0, x: 0, y: 0 } as const;
-const rootKey = tileKey(ROOT);
-
-/** Keep overlapping terrain and fill only the newly exposed regions. */
-const fallbackCoverage = (
-  previous: readonly SurfacePatch[],
-  desired: readonly SurfaceNode[],
-  descendants: ReadonlyMap<string, readonly SurfacePatch[]>,
-  limit: number,
-  available: (key: string) => SurfacePatch | undefined,
-  preview: (tile: TileId) => SurfacePatch,
-  pending?: ReadonlySet<string>,
-): readonly SurfacePatch[] => {
-  const old = new Map(previous.map((patch) => [tileKey(patch.tile), patch]));
-  const cut = new Map<string, TileId>();
-  for (const { tile } of desired) {
-    let covering = tile;
-    for (let parent = tileParent(tile); parent; parent = tileParent(parent))
-      if (
-        old.has(tileKey(parent)) &&
-        (!pending || pending.has(tileKey(parent)))
-      ) {
-        covering = parent;
-        break;
-      }
-    cut.set(tileKey(covering), covering);
-  }
-  // Split within available slots so newly exposed regions always keep a fill.
-  for (const [key, tile] of cut) {
-    if (cut.size + 3 > limit) break;
-    if (!descendants.has(key)) continue;
-    cut.delete(key);
-    for (const child of tileChildren(tile)) cut.set(tileKey(child), child);
-  }
-  return [...cut].map(
-    ([key, tile]) => available(key) ?? old.get(key) ?? preview(tile),
-  );
-};
-
-export type SurfaceDrawSet = Omit<SurfaceSelection, "visible"> & {
-  readonly rasterLayers?: readonly (readonly RasterImage[])[];
-  readonly rasterTargets?: readonly (readonly TileId[])[];
-  readonly rasterPending?: boolean;
+export type SurfaceDrawSet = {
+  readonly drawn: readonly SurfacePatch[];
+  readonly visited: number;
+  readonly rasterLayers: readonly (readonly RasterImage[])[];
+  readonly rasterPending: boolean;
 };
 
 export type SurfaceMember = SceneStreamedMember<SurfaceDrawSet> & {
-  /** Replace a source in an existing layer, preserving its tile size and capacity. */
   setRasterSource(layer: number, source: RasterSource): void;
-  /** Scale the screen error and texel sizes requested for new terrain and imagery. */
-  setDetailScale(scale: number): void;
 };
 
-const sourcesCanOverlap = (first: RasterSource, second: RasterSource) => {
-  const a = first.coverage;
-  const b = second.coverage;
-  if (!a || !b) return true;
-  if (a.north <= b.south || b.north <= a.south) return false;
-  // Wrapped bounds may overlap on either side of the antimeridian.
-  return (
-    a.east < a.west || b.east < b.west || (a.east > b.west && b.east > a.west)
-  );
+const empty: SurfaceDrawSet = {
+  drawn: [],
+  visited: 0,
+  rasterLayers: [],
+  rasterPending: false,
 };
-
-const createRasterSlot = (
-  context: SceneStreamedMemberContext,
-  initial: RasterSource,
-) => {
-  let source = initial;
-  let imagery = createRasterImagery(context, source);
-  let fallback: readonly RasterImage[] | undefined;
-  let updated = false;
-  let retiredProgress = 0;
+const root = { z: 0, x: 0, y: 0 };
+const parseTileKey = (id: string): TileId => {
+  const [z, x, y] = id.split("/").map(Number);
+  return { z: z!, x: x!, y: y! };
+};
+const keyAtZoom = (tile: TileId, maximum: number): TileId => {
+  const z = Math.min(tile.z, maximum);
+  const divisor = 2 ** (tile.z - z);
   return {
-    replace(next: RasterSource) {
-      if (source === next) return false;
-      if (
-        next.tileSize !== initial.tileSize ||
-        next.maximumTiles > initial.maximumTiles
-      ) {
-        throw new RangeError(
-          "Replacement raster source exceeds the existing layer layout",
-        );
-      }
-      const replacement = createRasterImagery(context, next);
-      fallback = sourcesCanOverlap(source, next)
-        ? (fallback ?? imagery.images())
-        : undefined;
-      retiredProgress += imagery.work().progressSerial;
-      imagery.dispose();
-      source = next;
-      imagery = replacement;
-      updated = false;
-      return true;
-    },
-    update(
-      patches: readonly RasterSurface[],
-      camera?: SceneCamera,
-      finer?: readonly RasterSurface[],
-      visibleRasterTile?: VisibleRasterTile,
-      detailScale?: number,
-    ) {
-      imagery.update(patches, camera, finer, visibleRasterTile, detailScale);
-      updated = true;
-      if (!camera) fallback = undefined;
-    },
-    finishTransition: () => imagery.finishTransition(),
-    targets: () => imagery.targets(),
-    needsSubdivision: (
-      patch: RasterSurface,
-      camera: SceneCamera,
-      detailScale: number,
-    ) => imagery.needsSubdivision(patch, camera, detailScale),
-    images() {
-      if (fallback && updated && imagery.work().operations === 0)
-        fallback = undefined;
-      return fallback ?? imagery.images();
-    },
-    work() {
-      const work = imagery.work();
-      return { ...work, progressSerial: retiredProgress + work.progressSerial };
-    },
-    dispose() {
-      fallback = undefined;
-      imagery.dispose();
-    },
+    z,
+    x: Math.floor(tile.x / divisor),
+    y: Math.floor(tile.y / divisor),
   };
 };
+const patchBytes = (patch: SurfacePatch) =>
+  patch.offsets.byteLength +
+  patch.uvs.byteLength +
+  patch.scenePositions.byteLength +
+  patch.heights.byteLength +
+  (patch.validHeights?.byteLength ?? 0) +
+  (patch.renderedPositions?.byteLength ?? 0);
 
 export const createSurfaceMember = (
-  context: SceneStreamedMemberContext,
+  context: Pick<
+    SceneStreamedMemberContext,
+    "scheduleRender" | "onWorkChange"
+  > & {
+    readonly resources: ResourcePipeline;
+  },
   options: SurfaceMemberOptions,
 ): SurfaceMember => {
-  const imagery = (options.rasterLayers ?? []).map((source) =>
-    createRasterSlot(context, source),
-  );
-  const geometry = createLruCache<string, SurfacePatch>({
-    maxBytes: options.cacheBytes ?? 32 * 1024 * 1024,
-  });
-  const remember = (key: string, patch: SurfacePatch) =>
-    geometry.set(
-      key,
-      patch,
-      patch.offsets.byteLength +
-        patch.uvs.byteLength +
-        patch.scenePositions.byteLength +
-        patch.heights.byteLength +
-        (patch.validHeights?.byteLength ?? 0) +
-        (patch.renderedPositions?.byteLength ?? 0),
-    );
-  const patchFor = (tile: TileId): SurfacePatch => {
-    const key = tileKey(tile);
-    const cached = geometry.get(key);
-    if (cached) return cached;
-    const patch = tessellatePatch(options.frame, tile, options.geometry);
-    remember(key, patch);
-    return patch;
-  };
-  const cutoff = options.maximumErrorCssPx ?? 1;
+  const { resources } = context;
+  const source = options.source;
+  const maxData =
+    options.maximumDataZoom ?? source?.maxZoom ?? options.maximumZoom ?? 22;
+  const rasterSources = [...(options.rasterLayers ?? [])];
   let camera: SceneCamera | undefined;
-  let selectedFor: SceneCamera | undefined;
-  let selection: SurfaceDrawSet = EMPTY;
-  let rootError = 0;
   let active = true;
   let disposed = false;
-
-  const source = options.source;
-  const footprints = new WeakMap<
-    SurfacePatch,
-    Map<string, ReturnType<typeof rasterFootprint>>
-  >();
-  const resident = new Map<string, SurfacePatch>();
-  let demanded = new Map<string, TileId>();
+  let changed = true;
   let progress = 0;
-  let publishedProgress = -1;
-  let complete: readonly SurfacePatch[] = [];
-  let waitingForImagery = false;
-  let waitingForCoverage = false;
-  const previews = new Map<string, SurfacePatch>();
-  const preview = (tile: TileId): SurfacePatch => {
-    const key = tileKey(tile);
-    const existing = previews.get(key);
-    if (existing) return existing;
-    const patch = tessellatePatch(options.frame, tile, {
-      segments: complete[0]?.segments ?? options.geometry?.segments,
-      // The interim mesh provides coverage without reporting invented terrain heights.
-      height: () => undefined,
+  let preparedFrame = 0;
+  let selection = empty;
+
+  const invalidate = () => {
+    progress += 1;
+    changed = true;
+    cut.engine.invalidate();
+    context.scheduleRender();
+    context.onWorkChange?.();
+  };
+
+  const geometry = createTileData({
+    resources,
+    change: invalidate,
+    byteLength: patchBytes,
+    stage(key): LoadStage<SurfacePatch> {
+      const tile = parseTileKey(key);
+      if (source && tile.z <= maxData) return source.request(tile);
+      return {
+        lane: "decode",
+        run() {
+          if (source?.upsample) {
+            const ancestor = geometry.get(tileKey(keyAtZoom(tile, maxData)));
+            if (!ancestor) throw new Error("Elevation ancestor is unavailable");
+            return { value: source.upsample(tile, ancestor) };
+          }
+          return {
+            value: tessellatePatch(options.frame, tile, options.geometry),
+          };
+        },
+      };
+    },
+  });
+  const createOverlay = (source: RasterSource) =>
+    createTileData({
+      resources,
+      change: invalidate,
+      byteLength: (image: RasterImage) => image.pixels.byteLength,
+      stage(key): LoadStage<RasterImage> {
+        const tile = parseTileKey(key);
+        const url = rasterTileUrl(source, tile);
+        return {
+          lane: "network",
+          url,
+          async run(signal) {
+            const response = await fetch(url, { signal });
+            if (!response.ok)
+              throw new TileResponseError("Imagery " + key, response.status);
+            const blob = await response.blob();
+            return {
+              next: {
+                lane: "decode",
+                async run(signal) {
+                  const value = await decodeRasterImage(
+                    blob,
+                    tile,
+                    source.tileSize,
+                    source.noDataRgb,
+                  );
+                  signal.throwIfAborted();
+                  return { value };
+                },
+              },
+            };
+          },
+        };
+      },
     });
-    previews.set(key, patch);
-    return patch;
-  };
-  const derived = new Map<string, SurfacePatch>();
-  const sampledAncestor = new WeakMap<SurfacePatch, SurfacePatch>();
-  const upsample = (
-    tile: TileId,
-    base: SurfacePatch,
-    subdivide: NonNullable<SurfaceGeometrySource["upsample"]>,
-  ) => {
-    const ancestor = sampledAncestor.get(base) ?? base;
-    const key = tileKey(tile);
-    const cached = derived.get(key);
-    if (cached && sampledAncestor.get(cached) === ancestor) return cached;
-    const patch = subdivide(tile, ancestor);
-    sampledAncestor.set(patch, ancestor);
-    derived.set(key, patch);
-    return patch;
-  };
-  // The globe's planar triangle error is independent of DEM resolution.
-  const refineFallbackCurvature = (
-    drawn: readonly SurfacePatch[],
-    desired: readonly SurfaceNode[],
-    terrain: SurfaceGeometrySource,
-    view: SceneCamera,
-    maximumErrorCssPx: number,
-  ): readonly SurfacePatch[] => {
-    const subdivide = terrain.upsample?.bind(terrain);
-    if (!subdivide || !drawn.length) return drawn;
-    const needsCurvature = (node: SurfaceNode) =>
-      projectedErrorCssPx(
-        view,
-        node.errors.chordSag,
-        distanceToBox(node.surfaceBounds, view.eye),
-      ) > maximumErrorCssPx;
-    if (!drawn.some(needsCurvature)) return drawn;
-    const descendants = indexCoverageDescendants(desired, ({ tile }) =>
-      tileAncestorKeys(tile),
-    );
-    const targets = new Set(desired.map(({ tile }) => tileKey(tile)));
-    const pending = drawn
-      .map((patch) => ({ tile: patch.tile, base: patch }))
-      .reverse();
-    const curved: SurfacePatch[] = [];
-    while (pending.length) {
-      const { tile, base } = pending.pop()!;
-      const key = tileKey(tile);
-      const exact = resident.get(key) ?? geometry.get(key);
-      const ancestor = exact ?? base;
-      if (
-        descendants.has(key) &&
-        needsCurvature(exact ?? terrain.describe(tile))
+  const overlays = rasterSources.map((source) => ({
+    current: createOverlay(source),
+    previous: [] as RasterImage[],
+  }));
+
+  const cut = createSurfaceCut({
+    frame: options.frame,
+    maximumPatches: options.maximumPatches ?? 384,
+    maximumZoom: options.maximumZoom ?? 22,
+    maximumDataZoom: maxData,
+    maximumErrorCssPx: options.maximumErrorCssPx ?? 1,
+    imagery: () => rasterSources,
+    describe:
+      source?.describe ??
+      ((tile) => {
+        const details = describeFlatPatch(
+          options.frame,
+          tile,
+          options.geometry?.segments ?? DEFAULT_SEGMENTS,
+          options.geometry?.dataError ?? 0,
+        );
+        return {
+          tile,
+          ...details,
+          occludee: boxOccludee(
+            options.frame,
+            details.bounds,
+            -details.errors.chordSag,
+          ),
+        };
+      }),
+    contentState: ({ tile }) => geometry.state(tileKey(tile)),
+  });
+
+  const updateOverlay = (index: number, patches: readonly TileId[]) => {
+    const source = rasterSources[index]!;
+    const overlay = overlays[index]!;
+    const wants = new Map<string, TileDemand>();
+    const contributing = new Map<string, RasterImage>();
+    for (const patch of patches) {
+      if (!rasterCovers(source, patch)) continue;
+      const tile = keyAtZoom(patch, source.maxZoom);
+      let nearest: TileId | undefined;
+      for (
+        let level: TileId | undefined = tile;
+        level && level.z >= (source.minZoom ?? 0);
+        level = tileParent(level)
       ) {
-        const children = tileChildren(tile).filter((child) => {
-          const id = tileKey(child);
-          return targets.has(id) || descendants.has(id);
-        });
-        if (
-          children.length &&
-          curved.length + pending.length + children.length <=
-            (options.maximumPatches ?? 4096)
-        ) {
-          for (const child of children.reverse())
-            pending.push({ tile: child, base: ancestor });
-          continue;
+        const key = tileKey(level);
+        const image = overlay.current.get(key);
+        if (image) {
+          contributing.set(key, image);
+          overlay.current.use(key);
+          if (level.z > 2) break;
+        } else if (overlay.current.state(key) !== "failed") {
+          nearest = level;
         }
       }
-      curved.push(
-        exact ??
-          (base.tile === tile ? base : upsample(tile, ancestor, subdivide)),
-      );
+      if (nearest)
+        wants.set(tileKey(nearest), {
+          depth: nearest.z,
+          priority: 1 / (2 + nearest.z),
+        });
     }
-    return curved;
-  };
-  const rasterPending = () =>
-    imagery.some((layer) => layer.work().operations > 0);
-  const requests =
-    source &&
-    context.memory.admission.createOwner({
-      concurrency: context.memory.admission.capacity(),
-      retryLimit: source.shouldRetry ? 2 : 1,
-      shouldRetry: source.shouldRetry,
-      operation: (key) => source.request(demanded.get(key)!),
-      onLoaded(key, patch) {
-        if (tileKey(patch.tile) === key) resident.set(key, patch);
-        progress += 1;
-        context.scheduleRender();
-      },
-      onFailed() {
-        progress += 1;
-        context.scheduleRender();
-      },
-      onChange: context.onWorkChange,
-    });
-  const nodeFor = (tile: TileId): SurfaceNode => {
-    if (!source) return patchFor(tile);
-    const key = tileKey(tile);
-    return resident.get(key) ?? geometry.get(key) ?? source.describe(tile);
-  };
-  const readSourceCut = (desired: readonly SurfaceNode[]) => {
-    demanded = new Map(desired.length ? [[rootKey, ROOT]] : []);
-    for (const node of desired) demanded.set(tileKey(node.tile), node.tile);
-    for (const [key, patch] of resident) {
-      if (!demanded.has(key)) {
-        resident.delete(key);
-        remember(key, patch);
-      }
-    }
-    const missing: string[] = [];
-    for (const key of demanded.keys()) {
-      if (resident.has(key)) continue;
-      const cached = geometry.get(key);
-      if (cached) {
-        geometry.delete(key);
-        resident.set(key, cached);
-      } else {
-        missing.push(key);
-      }
-    }
-    return {
-      ready: desired.every(({ tile }) => resident.has(tileKey(tile))),
-      missing,
-    };
+    overlay.current.update(wants);
+    const available = [...contributing.values()];
+    if (available.length) overlay.previous = [];
+    return available.length ? available : overlay.previous;
   };
 
-  let detailScale = 1;
+  const clearDemand = () => {
+    geometry.update(new Map());
+    for (const { current } of overlays) current.update(new Map());
+  };
 
   return {
     setSceneCamera(next) {
@@ -398,282 +260,105 @@ export const createSurfaceMember = (
     },
     setRasterSource(index, next) {
       if (disposed) return;
-      const layer = imagery[index];
-      if (!layer) throw new RangeError(`No raster layer at index ${index}`);
-      if (layer.replace(next)) {
-        selectedFor = undefined;
-        context.scheduleRender();
-      }
-    },
-    setDetailScale(scale) {
-      if (disposed) return;
-      const next = finiteAtLeast("detailScale", scale, 1);
-      if (next === detailScale) return;
-      detailScale = next;
-      selectedFor = undefined;
-      if (active) context.scheduleRender();
+      const layer = overlays[index];
+      const previous = rasterSources[index];
+      if (!layer || !previous)
+        throw new RangeError("Unknown raster layer " + index);
+      if (previous === next) return;
+      if (next.tileSize !== previous.tileSize)
+        throw new RangeError(
+          "Raster sources in a layer must have the same tile size",
+        );
+      layer.previous = [...layer.current.values()];
+      layer.current.dispose();
+      layer.current = createOverlay(next);
+      rasterSources[index] = next;
+      invalidate();
     },
     setActive(next) {
       active = next;
-      if (!active) {
-        selection = EMPTY;
-        complete = [];
-        previews.clear();
-        derived.clear();
-        waitingForImagery = false;
-        waitingForCoverage = false;
-        rootError = 0;
-        selectedFor = undefined;
-        if (requests) requests.want(readSourceCut([]).missing);
-        for (const layer of imagery) layer.update([]);
+      if (!next) {
+        clearDemand();
+        selection = empty;
       }
+      invalidate();
     },
     prepareFrame() {
-      if (
-        !camera ||
-        !active ||
-        (selectedFor === camera &&
-          publishedProgress === progress &&
-          !waitingForCoverage &&
-          (!waitingForImagery || rasterPending()))
-      )
+      if (!active || disposed || !camera || preparedFrame === resources.frame)
         return;
-      selectedFor = camera;
-      publishedProgress = progress;
-      const view = camera;
-      const selectionOptions = {
-        maximumPatches: options.maximumPatches,
-        maximumZoom: options.maximumZoom,
-        maximumDataZoom: options.maximumDataZoom,
-        maximumErrorCssPx: cutoff * detailScale,
-        refine: options.refineForImagery
-          ? (patch: RasterSurface) =>
-              imagery.some((layer) =>
-                layer.needsSubdivision(patch, view, detailScale),
-              )
-          : undefined,
-      };
-      const planes = cullingPlanes(camera);
-      const eye = sceneToEcef(options.frame, camera.eye);
-      const presented = options.presentedPatches?.();
-      const presentedBySource = new Map(
-        presented?.map((patch) => [seamSource(patch), patch] as const),
-      );
-      const metadataVisibility = new Map<string, RasterSurface | null>();
-      const visibleRasterTile: VisibleRasterTile = (tile, parent) => {
-        const key = tileKey(tile);
-        if (
-          source &&
-          "scenePositions" in parent &&
-          "uvs" in parent &&
-          "segments" in parent
-        ) {
-          const mesh = parent as SurfacePatch;
-          // This part of an ancestral image already has visible geometry.
-          if (tileContains(tile, parent.tile)) return parent;
-          const drawn = presentedBySource.get(mesh) ?? mesh;
-          let regions = footprints.get(drawn);
-          if (!regions) footprints.set(drawn, (regions = new Map()));
-          if (!regions.has(key))
-            regions.set(key, rasterFootprint(options.frame, drawn, tile));
-          const footprint = regions.get(key);
-          if (footprint) {
-            const visible =
-              boxIntersectsPlanes(footprint.bounds, planes) &&
-              (!footprint.occludee || !isBelowHorizon(eye, footprint.occludee));
-            return visible ? footprint : undefined;
+      preparedFrame = resources.frame;
+      const updated = cut.update(camera, resources.frame);
+      const engine = cut.engine;
+      const wanted = new Map<string, TileDemand>();
+      const ordered: SelectedNode[] = [];
+      const regions = new Map<string, TileId>();
+      const drawn: SurfacePatch[] = [];
+      for (let i = 0; i < engine.used.size; i += 1) {
+        const state = engine.used.get(i);
+        const { tile } = surfaceDescription(state.node);
+        geometry.use(state.key);
+        if (state.leaf && state.inFrustum) regions.set(state.key, tile);
+      }
+      for (let i = 0; i < engine.displayed.size; i += 1) {
+        const entry = engine.displayed.get(i);
+        const patch = geometry.get(entry.key);
+        if (patch && entry.inFrustum) {
+          drawn.push(patch);
+          regions.set(entry.key, patch.tile);
+        }
+      }
+      for (const [i, layer] of overlays.entries()) {
+        for (const image of layer.current.values())
+          if (image.tile.z <= 2) layer.current.use(tileKey(image.tile));
+        for (const { tile } of selection.rasterLayers[i] ?? [])
+          layer.current.use(tileKey(tile));
+      }
+      if (!changed && !updated) return;
+      changed = false;
+      for (let i = 0; i < engine.wanted.size; i += 1)
+        ordered.push(engine.wanted.get(i));
+      ordered.sort(compareWantedCoarseFirst);
+      for (const [index, entry] of ordered.entries()) {
+        const { tile } = surfaceDescription(entry.node);
+        const rank = selectionRequestRank(
+          entry,
+          index,
+          (key) => geometry.state(key) === "ready",
+        );
+        if (rank < 0) continue;
+        if (source?.upsample && tile.z > maxData) {
+          const base = tileKey(keyAtZoom(tile, maxData));
+          if (!geometry.get(base)) {
+            if (!wanted.has(base))
+              wanted.set(base, { depth: maxData, priority: rank });
+            continue;
           }
+          geometry.use(base);
         }
-        const cached = metadataVisibility.get(key);
-        if (cached !== undefined) return cached ?? undefined;
-        const node = nodeFor(tile);
-        const visible =
-          boxIntersectsPlanes(node.bounds, planes) &&
-          (!node.occludee || !isBelowHorizon(eye, node.occludee));
-        metadataVisibility.set(key, visible ? node : null);
-        return visible ? node : undefined;
+        wanted.set(entry.key, { depth: tile.z, priority: rank });
+      }
+      if (!geometry.get(tileKey(root)) && regions.size)
+        wanted.set(tileKey(root), { depth: 0, priority: 2 });
+      geometry.update(wanted);
+      const layers = overlays.map((_, index) =>
+        updateOverlay(index, [...regions.values()]),
+      );
+      selection = {
+        drawn,
+        visited: engine.stats.lastNodesVisited,
+        rasterLayers: layers,
+        rasterPending: overlays.some(({ current }) => current.pending > 0),
       };
-      if (source) {
-        const desired = selectSurfacePatches(options.frame, camera, {
-          ...selectionOptions,
-          patch: nodeFor,
-        });
-        const terrainTargets = imagery.length ? desired.visible : desired.drawn;
-        const { ready, missing } = readSourceCut(terrainTargets);
-        const previous = presented ?? complete;
-        const partial =
-          imagery.length > 0 &&
-          !ready &&
-          desired.visible.some(({ tile }) => resident.has(tileKey(tile)));
-        const preserved = partial
-          ? previous.filter(({ tile }) => tile.z > 0)
-          : previous;
-        const descendants = indexCoverageDescendants(preserved, ({ tile }) =>
-          tileAncestorKeys(tile),
-        );
-        const keepFiner =
-          imagery.length > 0 &&
-          desired.drawn.some(({ tile }) => descendants.has(tileKey(tile)));
-        const pendingParents = partial
-          ? new Set(
-              desired.drawn.flatMap(({ tile }) =>
-                resident.has(tileKey(tile)) ? [] : [...tileAncestorKeys(tile)],
-              ),
-            )
-          : undefined;
-        const retained =
-          (partial || preserved.length) &&
-          desired.drawn.length &&
-          (!ready || keepFiner)
-            ? fallbackCoverage(
-                preserved,
-                desired.drawn,
-                descendants,
-                options.maximumPatches ?? 4096,
-                (key) => resident.get(key) ?? geometry.get(key),
-                preview,
-                pendingParents,
-              )
-            : undefined;
-        for (const layer of imagery)
-          layer.update(
-            desired.visible,
-            camera,
-            retained,
-            visibleRasterTile,
-            detailScale,
-          );
-        requests?.want(missing);
-        const pending = rasterPending();
-        waitingForImagery = keepFiner && pending;
-        const shown = new Set(previous.map(({ tile }) => tileKey(tile)));
-        const filling =
-          !!options.presentedPatches &&
-          keepFiner &&
-          (retained?.some(({ tile }) => !shown.has(tileKey(tile))) ?? false);
-        if (filling && !waitingForCoverage) context.scheduleRender();
-        waitingForCoverage = filling;
-        let drawn: readonly SurfacePatch[];
-        if (retained && (!ready || waitingForImagery || filling)) {
-          drawn = retained;
-        } else if (ready) {
-          complete = desired.drawn.map(({ tile }) => {
-            const key = tileKey(tile);
-            return resident.get(key) ?? geometry.get(key) ?? preview(tile);
-          });
-          drawn = complete;
-          for (const layer of imagery) layer.finishTransition();
-        } else {
-          const root = resident.get(rootKey);
-          drawn = root ? [root] : [];
-        }
-        if (!ready) {
-          drawn = refineFallbackCurvature(
-            drawn,
-            desired.drawn,
-            source,
-            view,
-            selectionOptions.maximumErrorCssPx,
-          );
-        }
-        const usedPreviews = new Set(drawn.map(({ tile }) => tileKey(tile)));
-        for (const key of derived.keys())
-          if (!usedPreviews.has(key)) derived.delete(key);
-        for (const key of previews.keys())
-          if (!usedPreviews.has(key)) previews.delete(key);
-        selection = {
-          drawn,
-          visited: desired.visited,
-          frustumCulled: desired.frustumCulled,
-          horizonCulled: desired.horizonCulled,
-        };
-      } else {
-        const desired = selectSurfacePatches(options.frame, camera, {
-          ...selectionOptions,
-          patch: patchFor,
-        });
-        const previous = presented ?? [];
-        const descendants = indexCoverageDescendants(previous, ({ tile }) =>
-          tileAncestorKeys(tile),
-        );
-        const coarsening = desired.drawn.some(({ tile }) =>
-          descendants.has(tileKey(tile)),
-        );
-        const fallback = coarsening
-          ? fallbackCoverage(
-              previous,
-              desired.drawn,
-              descendants,
-              options.maximumPatches ?? 4096,
-              (key) => geometry.get(key),
-              patchFor,
-            )
-          : undefined;
-        const shown = new Set(previous.map(({ tile }) => tileKey(tile)));
-        const filling =
-          fallback?.some(({ tile }) => !shown.has(tileKey(tile))) ?? false;
-        if (filling && !waitingForCoverage) context.scheduleRender();
-        waitingForCoverage = filling;
-        for (const layer of imagery)
-          layer.update(
-            desired.visible,
-            camera,
-            filling ? fallback : undefined,
-            visibleRasterTile,
-            detailScale,
-          );
-        selection = {
-          drawn: filling ? fallback! : desired.drawn,
-          visited: desired.visited,
-          frustumCulled: desired.frustumCulled,
-          horizonCulled: desired.horizonCulled,
-        };
-      }
-      if (source ? demanded.size > 0 : selection.drawn.length > 0) {
-        const root = nodeFor(ROOT);
-        rootError = projectedErrorCssPx(
-          camera,
-          root.geometricError,
-          distanceToBox(root.surfaceBounds, camera.eye),
-        );
-      } else {
-        rootError = 0;
-      }
     },
-    drawSet: () =>
-      imagery.length
-        ? {
-            ...selection,
-            rasterLayers: imagery.map((layer) => layer.images()),
-            rasterTargets: imagery.map((layer) => layer.targets()),
-            rasterPending: rasterPending(),
-          }
-        : selection,
+    drawSet: () => selection,
     workInputs() {
-      const pageBytes = rootError > 0 ? options.rendererBytes : 0;
-      const counts = requests?.counts();
-      const rasterWork = imagery.reduce(
-        (total, layer) => {
-          const work = layer.work();
-          return {
-            operations: total.operations + work.operations,
-            progressSerial: total.progressSerial + work.progressSerial,
-            physical: total.physical + work.physical,
-          };
-        },
-        { operations: 0, progressSerial: 0, physical: 0 },
-      );
+      const operations =
+        geometry.pending +
+        overlays.reduce((sum, { current }) => sum + current.pending, 0);
       return {
-        memoryDemand: { minimumBytes: pageBytes, desiredBytes: pageBytes },
         residentBytes: 0,
-        work: {
-          operations:
-            (counts
-              ? counts.queued + counts.retrying + counts.wantedReading
-              : 0) + rasterWork.operations,
-          progressSerial: progress + rasterWork.progressSerial,
-        },
-        physicalTileOperations: (counts?.physical ?? 0) + rasterWork.physical,
+        work: { operations, progressSerial: progress },
+        physicalTileOperations: operations,
         physicalHierarchyOperations: 0,
       };
     },
@@ -681,19 +366,10 @@ export const createSurfaceMember = (
     beginInteraction() {},
     endInteraction() {},
     dispose() {
-      if (disposed) return;
       disposed = true;
-      active = false;
-      camera = selectedFor = undefined;
-      selection = EMPTY;
-      complete = [];
-      previews.clear();
-      derived.clear();
-      requests?.dispose();
-      for (const layer of imagery) layer.dispose();
-      resident.clear();
-      geometry.clear();
-      demanded.clear();
+      geometry.dispose();
+      for (const { current } of overlays) current.dispose();
+      selection = empty;
     },
   };
 };

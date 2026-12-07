@@ -5,6 +5,7 @@ import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
 import vtkWebGPUForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
 import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
+import type { WebGPUFrameTimes } from "@kitware/vtk.js/Rendering/WebGPU/FrameTimer";
 import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
@@ -56,6 +57,7 @@ export type FrameReport = {
   readonly managedUploadBytes: number;
   readonly cpuPrepareMs: number;
   readonly cpuSubmitMs: number;
+  readonly surfaceLayerMs: number;
   /** Time from submit to the most recently observed GPU completion. */
   readonly queueWaitMs: number | null;
 };
@@ -67,7 +69,9 @@ export type SceneHost = {
   readonly resources: ResourcePipeline;
   device(): GPUDevice | null;
   webGpuDevice(): vtkWebGPUDevice | null;
-  memberContext(): StreamedMemberContext;
+  memberContext(): StreamedMemberContext & {
+    readonly resources: ResourcePipeline;
+  };
   diagnostics(): ReturnType<
     ReturnType<typeof createStreamedSceneCoordinator>["stats"]
   >;
@@ -94,6 +98,7 @@ export type SceneHost = {
   /** Prepares and submits synchronously. Returns null while a device is needed. */
   render(tick: RenderTick): FrameReport | null;
   gpuTelemetry(): GpuTelemetry;
+  onGpuFrameTimes(listener: (times: WebGPUFrameTimes) => void): () => void;
   budgets(): DeviceBudgets | undefined;
   setBudgets(budgets: DeviceBudgets): void;
   /** Read the resolved color attachment after rendering a frame. */
@@ -167,6 +172,16 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let initialization: Promise<void> | undefined;
   let profile = options.deviceProfile;
   let budgetStepApplied = false;
+  const gpuTimingListeners = new Set<(times: WebGPUFrameTimes) => void>();
+  let gpuTimingSubscription: { unsubscribe(): void } | undefined;
+  const attachGpuTimer = () => {
+    const timer = view.getFrameTimer();
+    timer.setEnabled(gpuTimingListeners.size > 0);
+    if (gpuTimingListeners.size && !gpuTimingSubscription)
+      gpuTimingSubscription = timer.onFrameTimes((times: WebGPUFrameTimes) => {
+        for (const listener of gpuTimingListeners) listener(times);
+      });
+  };
   let unbindDeviceError: (() => void) | undefined;
 
   const setBudgets = (next: DeviceBudgets) => {
@@ -314,6 +329,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     }
     view.setContainer(options.container);
     renderWindow.addView(view as never);
+    if (gpuTimingListeners.size) attachGpuTimer();
     deviceLoss = view.onDeviceLost(
       ({ recoverable }: { recoverable: boolean }) => {
         releaseLayers();
@@ -327,6 +343,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   };
 
   const detachView = () => {
+    gpuTimingSubscription?.unsubscribe();
+    gpuTimingSubscription = undefined;
     unbindDeviceError?.();
     unbindDeviceError = undefined;
     deviceLoss.unsubscribe();
@@ -383,6 +401,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       ...coordinator.workContext(),
       renderer,
       submissions,
+      resources,
       devicePixelRatio: pixelRatio(),
     }),
     addActorMember(member, registrationOptions) {
@@ -409,16 +428,28 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     },
     addLayer,
     removeLayer,
-    addMember(member, layer, publish, registrationOptions) {
+    addMember<DrawSet>(
+      member: SceneStreamedMember<DrawSet>,
+      layer: RenderLayer,
+      publish: (drawSet: DrawSet) => void,
+      registrationOptions?: StreamedMemberRegistrationOptions,
+    ) {
       if (members.has(layer))
         throw new Error("render layer already has a member");
       const registration = coordinator.registerWork(
         member,
         registrationOptions,
       );
+      let previous: DrawSet | undefined;
+      let published = false;
       members.set(layer, {
         setCamera: (camera) => member.setSceneCamera(camera),
-        publish: () => publish(member.drawSet()),
+        publish() {
+          const next = member.drawSet();
+          if (!published || next !== previous) publish(next);
+          previous = next;
+          published = true;
+        },
         registration,
       });
       addLayer(layer);
@@ -463,6 +494,17 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
     },
     gpuTelemetry: () => ({ ...telemetry }),
+    onGpuFrameTimes(listener) {
+      gpuTimingListeners.add(listener);
+      attachGpuTimer();
+      return () => {
+        gpuTimingListeners.delete(listener);
+        if (gpuTimingListeners.size || disposed) return;
+        gpuTimingSubscription?.unsubscribe();
+        gpuTimingSubscription = undefined;
+        attachGpuTimer();
+      };
+    },
     budgets: () => profile,
     setBudgets(next) {
       budgetStepApplied = false;
@@ -489,20 +531,30 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
             ? camera
             : { ...camera, devicePixelRatio: dpr },
         frame,
+        timestamp,
       };
       if (lastCamera && lastCamera !== camera) coordinator.cameraChanged();
       lastCamera = camera;
       for (const member of members.values()) member.setCamera(context.camera);
       for (const member of actorMembers.keys())
         member.setSceneCamera(context.camera);
+      let surfaceLayerMs = 0;
       coordinator.prepareFrame(frame, undefined, () => {
         for (const layer of layers) {
+          const start = performance.now();
           members.get(layer)?.publish();
           layer.prepare(context);
+          if (layer.pass === "ground")
+            surfaceLayerMs += performance.now() - start;
         }
       });
       resources.submit(coordinator.motion().moving);
-      for (const layer of layers) layer.commit(context);
+      for (const layer of layers) {
+        const start = performance.now();
+        layer.commit(context);
+        if (layer.pass === "ground")
+          surfaceLayerMs += performance.now() - start;
+      }
       resources.endFrame();
       applyCamera(context.camera);
       const ready = performance.now();
@@ -517,6 +569,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         managedUploadBytes,
         cpuPrepareMs: ready - start,
         cpuSubmitMs: sent - ready,
+        surfaceLayerMs,
         queueWaitMs: telemetry.lastCompletionMs,
         uploadsPending:
           submissions.hasPending() || resources.uploads.pending > 0,
@@ -555,6 +608,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       disposed = true;
       observer.disconnect();
       detachView();
+      gpuTimingListeners.clear();
       for (const layer of layers) layer.dispose();
       layers.length = 0;
       members.clear();

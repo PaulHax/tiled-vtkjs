@@ -3,7 +3,7 @@ import { readRgbaTile } from "./imagePixels";
 import { createLruCache } from "./lru";
 import { finiteAtLeast, integerAtLeast } from "./numeric";
 import type { OrientedBox } from "./orientedBox";
-import type { RequestStage } from "./requestAdmission";
+import type { LoadStage } from "./stream/loadStages";
 import { rasterTileUrl, type RasterSource } from "./rasterImagery";
 import type { SceneFrame } from "./sceneFrame";
 import type { SurfaceGeometrySource } from "./surfaceMember";
@@ -16,8 +16,8 @@ import {
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
-import { retryTileResponse, TileResponseError } from "./tileResponse";
-import type { SurfaceNode } from "./surfaceSelection";
+import { TileResponseError } from "./tileResponse";
+import type { SurfaceNode } from "./surfaceCut";
 import {
   latitudeToMercatorY,
   tileKey,
@@ -181,10 +181,6 @@ export const createTerrainSurfaceSource = (
   const metadata = createLruCache<string, SurfaceNode>({
     maxBytes: 512 * 1024,
   });
-  const decoded = createLruCache<string, ElevationTile | null>({
-    maxBytes: 16 * 1024 * 1024,
-  });
-  const reading = new Set<string>();
   const dataError = (tile: TileId) =>
     finestError *
     2 ** Math.max(0, maxZoom - tile.z) *
@@ -248,7 +244,7 @@ export const createTerrainSurfaceSource = (
         ? exaggerateHeight(overlay.height, source.exaggeration)
         : patchHeight;
     },
-    shouldRetry: retryTileResponse,
+    maxZoom,
     describe(tile) {
       const key = tileKey(tile);
       const saved = metadata.get(key);
@@ -276,66 +272,35 @@ export const createTerrainSurfaceSource = (
       metadata.set(key, description, 256);
       return description;
     },
-    request(tile) {
-      const z = Math.min(maxZoom, tile.z);
-      const divisor = 2 ** (tile.z - z);
-      const id = {
-        z,
-        x: Math.floor(tile.x / divisor),
-        y: Math.floor(tile.y / divisor),
-      };
-      const key = tileKey(id);
-      const mesh = (
-        elevation: ElevationTile | null,
-      ): RequestStage<SurfacePatch> => ({
-        lane: "compute",
-        start: () => ({ value: patchFor(tile, elevation ?? undefined) }),
-      });
-      const cached = decoded.get(key);
-      if (cached !== undefined) return mesh(cached);
+    request(tile): LoadStage<SurfacePatch> {
+      const url = rasterTileUrl(source, tile);
       return {
         lane: "network",
-        // Overzoomed patches share the decoded DEM. An adjacent DEM is only
-        // needed when its own patch is selected, and drawn edges meet in the renderer.
-        ready: () => !reading.has(key),
-        async start(signal) {
-          const saved = decoded.get(key);
-          if (saved !== undefined) return { next: mesh(saved) };
-          reading.add(key);
-          let decoding = false;
-          try {
-            const response = await fetch(rasterTileUrl(source, id), { signal });
-            if (response.status === 404 || response.status === 410) {
-              decoded.set(key, null, 1);
-              return { next: mesh(null) };
-            }
-            if (!response.ok)
-              throw new TileResponseError(`Elevation ${key}`, response.status);
-            const body = await response.blob();
-            decoding = true;
-            return {
-              next: {
-                lane: "compute",
-                release: () => {
-                  reading.delete(key);
-                },
-                async start(signal) {
-                  const elevation = await decodeElevationTile(
-                    body,
-                    id,
-                    size,
-                    source.encoding,
-                    source.noDataAlpha,
-                  );
-                  signal.throwIfAborted();
-                  decoded.set(key, elevation, elevation.heights.byteLength);
-                  return { value: patchFor(tile, elevation) };
-                },
+        url,
+        async run(signal) {
+          const response = await fetch(url, { signal });
+          if (!response.ok)
+            throw new TileResponseError(
+              "Elevation " + tileKey(tile),
+              response.status,
+            );
+          const body = await response.blob();
+          return {
+            next: {
+              lane: "decode",
+              async run(signal) {
+                const elevation = await decodeElevationTile(
+                  body,
+                  tile,
+                  size,
+                  source.encoding,
+                  source.noDataAlpha,
+                );
+                signal.throwIfAborted();
+                return { value: patchFor(tile, elevation) };
               },
-            };
-          } finally {
-            if (!decoding) reading.delete(key);
-          }
+            },
+          };
         },
       };
     },
