@@ -57,6 +57,7 @@ export type InertiaOptions = {
   readonly deceleration?: number;
   /** Below this release speed, in CSS pixels per second, no glide starts. */
   readonly minSpeed?: number;
+  readonly dragDistance?: number;
 };
 
 /** Defaults follow MapLibre's pan inertia. */
@@ -94,10 +95,14 @@ export const inertiaFromSamples = (
   const recent = samples.filter((sample) => now - sample.t <= windowMs);
   const first = recent[0];
   const last = recent.at(-1);
-  if (!first || !last || last.t <= first.t) return null;
+  if (!first || !last || last.t - first.t < 16) return null;
+  const dx = last.x - first.x;
+  const dy = last.y - first.y;
+  const dragDistance = options.dragDistance ?? Math.hypot(dx, dy);
+  if (dragDistance < 8) return null;
   const seconds = (last.t - first.t) / 1000;
-  let vx = (last.x - first.x) / seconds;
-  let vy = (last.y - first.y) / seconds;
+  let vx = dx / seconds;
+  let vy = dy / seconds;
   const speed = Math.hypot(vx, vy);
   if (speed < minSpeed) return null;
   if (speed > maxSpeed) {
@@ -105,7 +110,10 @@ export const inertiaFromSamples = (
     vy *= maxSpeed / speed;
   }
   const capped = Math.min(speed, maxSpeed);
-  const durationSeconds = capped / deceleration;
+  const durationSeconds = Math.min(
+    capped / deceleration,
+    (2 * 1.9 * dragDistance) / capped,
+  );
   // Constant deceleration from the release velocity covers v * t / 2.
   return {
     x: last.x,

@@ -1,4 +1,14 @@
 import {
+  easeActive,
+  easedValueAt,
+  inertiaActive,
+  inertiaFromSamples,
+  inertiaPointAt,
+  type EasedValue,
+  type Inertia,
+  type PointerSample,
+} from "../../../src/core/cameraAnimation";
+import {
   createSceneNavigation,
   createLocalSceneNavigation,
   type SceneCamera,
@@ -27,7 +37,6 @@ type Options = {
 export const installGlobeNavigation = (options: Options) => {
   const { container, frame, layer } = options;
   let camera = options.camera;
-  let flight = 0;
   let enabled = true;
   const controller = createSceneNavigation({
     frame,
@@ -62,6 +71,8 @@ export const installGlobeNavigation = (options: Options) => {
     | {
         readonly id: number;
         readonly move: (x: number, y: number) => SceneCamera;
+        readonly samples: PointerSample[];
+        distance: number;
       }
     | undefined;
   let wheel:
@@ -70,11 +81,35 @@ export const installGlobeNavigation = (options: Options) => {
         readonly y: number;
         readonly move: (ratio: number) => SceneCamera;
         ratio: number;
+        value: number;
+        ease: EasedValue | null;
       }
     | undefined;
+  let glide:
+    | { move: (x: number, y: number) => SceneCamera; inertia: Inertia }
+    | undefined;
+  let flight:
+    | { move: (fraction: number) => SceneCamera; startedAt?: number }
+    | undefined;
+
+  const advance = (now: number) => {
+    if (flight) {
+      flight.startedAt ??= now;
+      const fraction = Math.min(1, (now - flight.startedAt) / 400);
+      update(flight.move(fraction));
+      if (fraction === 1) flight = undefined;
+    } else if (glide) {
+      update(glide.move(...inertiaPointAt(glide.inertia, now)));
+      if (!inertiaActive(glide.inertia, now)) glide = undefined;
+    } else if (wheel?.ease) {
+      wheel.value = easedValueAt(wheel.ease, now);
+      update(wheel.move(wheel.value));
+      if (!easeActive(wheel.ease, now)) wheel.ease = null;
+    }
+  };
 
   const cancelGestures = () => {
-    flight += 1;
+    flight = glide = undefined;
     wheel = undefined;
     if (drag) {
       const { id } = drag;
@@ -91,21 +126,45 @@ export const installGlobeNavigation = (options: Options) => {
     const [x, y] = pointer(event);
     const begin =
       event.button === 0 ? navigation().beginPan : navigation().beginOrbit;
-    flight += 1;
+    flight = glide = undefined;
     wheel = undefined;
-    drag = { id: event.pointerId, move: begin(camera, x, y) };
+    drag = {
+      id: event.pointerId,
+      move: begin(camera, x, y),
+      samples: [{ t: event.timeStamp, x, y }],
+      distance: 0,
+    };
     container.setPointerCapture(event.pointerId);
     options.beginInteraction();
   });
   container.addEventListener("pointermove", (event) => {
-    if (drag?.id === event.pointerId) update(drag.move(...pointer(event)));
-    else if (wheel) {
+    if (drag?.id === event.pointerId) {
+      const [x, y] = pointer(event);
+      const last = drag.samples.at(-1)!;
+      drag.distance += Math.hypot(x - last.x, y - last.y);
+      drag.samples.push({ t: event.timeStamp, x, y });
+      while (
+        drag.samples.length > 1 &&
+        event.timeStamp - drag.samples[0]!.t > 160
+      )
+        drag.samples.shift();
+      update(drag.move(x, y));
+    } else if (wheel && !wheel.ease) {
       const [x, y] = pointer(event);
       if (x !== wheel.x || y !== wheel.y) wheel = undefined;
     }
   });
   const end = (event: PointerEvent) => {
     if (drag?.id !== event.pointerId) return;
+    if (event.type === "pointerup") {
+      const inertia = inertiaFromSamples(drag.samples, event.timeStamp, {
+        dragDistance: drag.distance,
+      });
+      if (inertia) {
+        glide = { inertia, move: drag.move };
+        options.schedulePaint();
+      }
+    }
     drag = undefined;
     options.endInteraction();
   };
@@ -117,7 +176,8 @@ export const installGlobeNavigation = (options: Options) => {
     (event) => {
       event.preventDefault();
       if (!enabled || drag || event.deltaY === 0) return;
-      flight += 1;
+      advance(event.timeStamp);
+      flight = glide = undefined;
       const [x, y] = pointer(event);
       if (!wheel || wheel.x !== x || wheel.y !== y) {
         wheel = {
@@ -125,6 +185,8 @@ export const installGlobeNavigation = (options: Options) => {
           y,
           move: navigation().beginZoom(camera, x, y),
           ratio: 0,
+          value: 0,
+          ease: null,
         };
       }
       const step =
@@ -134,12 +196,26 @@ export const installGlobeNavigation = (options: Options) => {
             ? camera.viewportCssPx[1]
             : 1;
       wheel.ratio += event.deltaY * step * 0.002;
-      update(wheel.move(wheel.ratio));
+      if (event.deltaMode === 0 && Math.abs(event.deltaY) < 50) {
+        wheel.ease = null;
+        wheel.value = wheel.ratio;
+        update(wheel.move(wheel.value));
+      } else {
+        wheel.ease = {
+          from: wheel.value,
+          to: wheel.ratio,
+          startedAt: event.timeStamp,
+          durationMs: 120,
+        };
+        options.schedulePaint();
+      }
     },
     { passive: false },
   );
   return {
     camera: () => camera,
+    advance,
+    animating: () => Boolean(flight || glide || wheel?.ease),
     setCamera(next: SceneCamera) {
       cancelGestures();
       update(next);
@@ -183,18 +259,9 @@ export const installGlobeNavigation = (options: Options) => {
       update(navigation().fit(camera, target, tilt));
     },
     flyTo(target: SceneExtent) {
-      const generation = ++flight;
-      wheel = undefined;
-      const move = controller.beginFlyTo(camera, target);
-      let start: number | undefined;
-      const step = (now: number) => {
-        if (generation !== flight) return;
-        start ??= now;
-        const fraction = (now - start) / 400;
-        update(move(fraction));
-        if (fraction < 1) requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
+      cancelGestures();
+      flight = { move: controller.beginFlyTo(camera, target) };
+      options.schedulePaint();
     },
   };
 };
