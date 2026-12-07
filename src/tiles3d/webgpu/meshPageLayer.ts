@@ -213,27 +213,26 @@ export const createMeshPageLayer = (options: Options) => {
     commit({ timestamp }: FrameContext) {
       if (!storage) return;
       if (previous !== displayed) {
-        const replacing =
-          previous.length > 0 &&
-          displayed.length > 0 &&
-          previous.some((old) => !displayed.includes(old));
-        for (const tile of displayed) {
+        const previousTiles = new Set(previous);
+        const nextTiles = new Set(displayed);
+        const incoming = displayed.filter((tile) => !previousTiles.has(tile));
+        const outgoing = previous.filter((tile) => !nextTiles.has(tile));
+        const related = (a: MeshTilePages, b: MeshTilePages) =>
+          a.id.startsWith(b.id + "/") || b.id.startsWith(a.id + "/");
+        for (const tile of incoming) {
           const record = tiles.get(tile);
-          if (!record?.ready || previous.includes(tile)) continue;
+          if (!record?.ready) continue;
           leaving.delete(tile);
-          if (replacing) entering.set(tile, timestamp);
+          if (outgoing.some((old) => related(tile, old)))
+            entering.set(tile, timestamp);
           else applyFade(tile, 1);
           record.ranges.forEach(storage.show);
           visible.add(tile);
         }
-        for (const tile of previous) {
-          if (displayed.includes(tile)) continue;
+        for (const tile of outgoing) {
           entering.delete(tile);
-          const related = displayed.some(
-            ({ id }) =>
-              id.startsWith(tile.id + "/") || tile.id.startsWith(id + "/"),
-          );
-          if (related) leaving.set(tile, timestamp);
+          if (incoming.some((next) => related(tile, next)))
+            leaving.set(tile, timestamp);
           else {
             tiles.get(tile)?.ranges.forEach(storage.hide);
             visible.delete(tile);
