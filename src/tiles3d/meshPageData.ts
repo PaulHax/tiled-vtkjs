@@ -1,6 +1,11 @@
 import type { Vec3 } from "../core/geometry";
 import type { SubmittedMeshTile, SubmittedMeshPrimitive } from "./meshPicking";
-import type { DecodedMaterial, DecodedMeshPrimitive } from "./decode/types";
+import type {
+  DecodedMaterial,
+  DecodedMeshPrimitive,
+  DecodedRgbaTexture,
+  DecodedTexture,
+} from "./decode/types";
 
 export const MESH_VERTEX_STRIDE = 28;
 
@@ -121,13 +126,99 @@ const pickData = ({
   return { ...geometry, alphaMask: { ...mask, kind: "known", texture } };
 };
 
+const classSize = (dimension: number) => 2 ** Math.ceil(Math.log2(dimension));
+
+const resampleSize = (material: DecodedMaterial) => {
+  const texture = material.baseColorTexture;
+  if (
+    texture?.kind !== "rgba" ||
+    material.raw.alphaMode !== "OPAQUE" ||
+    texture.sampler.magFilter !== 9729 ||
+    ![9729, 9985, 9987].includes(texture.sampler.minFilter) ||
+    Math.min(texture.width, texture.height) < 32
+  )
+    return;
+  const width = classSize(texture.width);
+  const height = classSize(texture.height);
+  if (
+    (width === texture.width && height === texture.height) ||
+    width > 1.25 * texture.width ||
+    height > 1.25 * texture.height ||
+    Math.max(width, height) > 1024
+  )
+    return;
+  return { texture, width, height };
+};
+
+const resample = (
+  source: DecodedRgbaTexture,
+  width: number,
+  height: number,
+): DecodedRgbaTexture => {
+  const sourceWidth = source.width;
+  const sourceHeight = source.height;
+  const rgba = new Uint8Array(width * height * 4);
+  const edge = (i: number, size: number, wrap: number) =>
+    wrap === 10497 ? (i + size) % size : Math.min(size - 1, Math.max(0, i));
+  for (let y = 0; y < height; y += 1) {
+    const sy = ((y + 0.5) * sourceHeight) / height - 0.5;
+    const top = Math.floor(sy);
+    const ty = sy - top;
+    const row0 = edge(top, sourceHeight, source.sampler.wrapT) * sourceWidth;
+    const row1 =
+      edge(top + 1, sourceHeight, source.sampler.wrapT) * sourceWidth;
+    for (let x = 0; x < width; x += 1) {
+      const sx = ((x + 0.5) * sourceWidth) / width - 0.5;
+      const left = Math.floor(sx);
+      const tx = sx - left;
+      const column0 = edge(left, sourceWidth, source.sampler.wrapS);
+      const column1 = edge(left + 1, sourceWidth, source.sampler.wrapS);
+      const i = (y * width + x) * 4;
+      for (let c = 0; c < 3; c += 1) {
+        const northwest = source.rgba[(row0 + column0) * 4 + c]!;
+        const northeast = source.rgba[(row0 + column1) * 4 + c]!;
+        const southwest = source.rgba[(row1 + column0) * 4 + c]!;
+        const southeast = source.rgba[(row1 + column1) * 4 + c]!;
+        const north = northwest + tx * (northeast - northwest);
+        const south = southwest + tx * (southeast - southwest);
+        rgba[i + c] = Math.round(north + ty * (south - north));
+      }
+      rgba[i + 3] = 255;
+    }
+  }
+  return { ...source, width, height, rgba };
+};
+
+export const meshTexturePreparationBytes = (
+  meshes: readonly DecodedMeshPrimitive[],
+) => {
+  const textures = new Map<DecodedRgbaTexture, number>();
+  for (const { material } of meshes) {
+    const size = resampleSize(material);
+    if (size) textures.set(size.texture, size.width * size.height * 4);
+  }
+  return [...textures.values()].reduce((total, bytes) => total + bytes, 0);
+};
+
 export const packMeshPages = (
   meshes: readonly DecodedMeshPrimitive[],
   origin: [number, number, number],
   tile: { readonly id: string; readonly depth: number },
-): MeshTilePages => ({
-  ...tile,
-  origin,
-  primitives: meshes.map(pack),
-  pick: { id: tile.id, origin, primitives: meshes.map(pickData) },
-});
+): MeshTilePages => {
+  const textures = new Map<DecodedTexture, DecodedRgbaTexture>();
+  return {
+    ...tile,
+    origin,
+    primitives: meshes.map((mesh) => {
+      const packed = pack(mesh);
+      const size = resampleSize(packed.material);
+      if (!size) return packed;
+      const baseColorTexture =
+        textures.get(size.texture) ??
+        resample(size.texture, size.width, size.height);
+      textures.set(size.texture, baseColorTexture);
+      return { ...packed, material: { ...packed.material, baseColorTexture } };
+    }),
+    pick: { id: tile.id, origin, primitives: meshes.map(pickData) },
+  };
+};

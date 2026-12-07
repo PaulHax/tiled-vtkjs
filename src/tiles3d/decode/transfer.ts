@@ -73,10 +73,16 @@ export const buildTransferList = (
           (buffer): buffer is ArrayBuffer => buffer instanceof ArrayBuffer,
         ),
       ) ?? []),
-      ...(content.meshPages?.primitives.flatMap(({ vertices, indices }) => [
-        vertices.buffer,
-        indices.buffer,
-      ]) ?? []),
+      ...(content.meshPages?.primitives.flatMap(
+        ({ vertices, indices, material }) => {
+          const texture = material.baseColorTexture;
+          const pixels =
+            texture?.kind === "rgba" ? texture.rgba.buffer : undefined;
+          return pixels instanceof ArrayBuffer
+            ? [vertices.buffer, indices.buffer, pixels]
+            : [vertices.buffer, indices.buffer];
+        },
+      ) ?? []),
       ...(content.splatPages?.pages.map(({ tuples }) => tuples.buffer) ?? []),
       ...(content.splatColors?.map(({ colors }) => colors.buffer) ?? []),
     ]),
