@@ -64,16 +64,30 @@ const capture = args.capture === "1";
 const NET = {
   warm: { latency: 20, mbps: 0 },
   cold: { latency: 100, mbps: 40 },
+  "orbit-delivery": { latency: 100, mbps: 40 },
 }[args.net];
 
 const tls = {
   key: readFileSync(process.env.TILED_VTKJS_BENCH_TLS_KEY),
   cert: readFileSync(process.env.TILED_VTKJS_BENCH_TLS_CERT),
 };
+let orbitDelivery = null;
+let releaseOrbit = null;
+const endOrbitDelay = () => {
+  releaseOrbit?.();
+  releaseOrbit = orbitDelivery = null;
+};
 const bench = createBenchServer({
   cacheDir: join(EVIDENCE, "cache"),
   roots: [],
   latencyMs: NET.latency,
+  async beforeDelivery(record) {
+    if (orbitDelivery && record.path.startsWith("/gaussian-city/tiles/")) {
+      record.heldDuringOrbit = true;
+      await orbitDelivery;
+      record.orbitRelease = performance.timeOrigin + performance.now();
+    }
+  },
 });
 bench.net.mbps = NET.mbps;
 const peerModules = resolve(here, "../../node_modules");
@@ -195,7 +209,7 @@ const installNative = (options) => {
           0,
         );
     },
-    setPose(p) {
+    setPose(p, poseTime = null) {
       const c = T.poseToEcef(p, 0);
       const eye = toScene(c.eye),
         target = toScene(c.target);
@@ -209,7 +223,7 @@ const installNative = (options) => {
           devicePixelRatio: cur.devicePixelRatio,
         }),
       );
-      appliedPoseTime = epoch();
+      appliedPoseTime = poseTime;
     },
     cameraEcef() {
       const cam = b.navigation.camera();
@@ -298,6 +312,7 @@ const installCommon = () => {
       );
       let t0 = null;
       let kind = "hold";
+      let segment;
       const step = (ts) => {
         try {
           const now = performance.timeOrigin + ts;
@@ -308,7 +323,11 @@ const installCommon = () => {
             window.bench.interaction?.(at.kind === "gesture");
             kind = at.kind;
           }
-          window.bench.setPose(at.pose);
+          if (at.segment !== segment) {
+            segment = at.segment;
+            void globalThis.__routeSegment?.(segment);
+          }
+          window.bench.setPose(at.pose, now);
           log.push([now, t]);
           if (t >= tr.duration) {
             if (useInteraction && kind === "gesture")
@@ -596,6 +615,15 @@ for (const viewer of viewers)
       record.settings = await v.page.evaluate(() => window.bench.settings);
       record.userAgent = await v.page.evaluate(() => navigator.userAgent);
       if (args.mode === "route") {
+        if (args.net === "orbit-delivery") {
+          await v.page.exposeFunction("__routeSegment", (segment) => {
+            if (segment === "orbit") {
+              orbitDelivery = new Promise((resolve) => {
+                releaseOrbit = resolve;
+              });
+            } else if (segment === "orbit-hold") endOrbitDelay();
+          });
+        }
         await v.page.evaluate(
           (p) => window.bench.setPose(p),
           track.segments[0].from,
@@ -945,6 +973,7 @@ for (const viewer of viewers)
       console.log("ERROR", viewer, record.error);
       if (v) record.console = v.consoleLog;
     } finally {
+      endOrbitDelay();
       writeFileSync(join(dir, "run.json"), JSON.stringify(record));
       if (v) await v.context.close().catch(() => {});
     }

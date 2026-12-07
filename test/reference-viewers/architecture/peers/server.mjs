@@ -36,6 +36,7 @@ export function createBenchServer({
   latencyMs = 20,
   mbps = 0,
   offline = false,
+  beforeDelivery,
 }) {
   const net = { latencyMs, mbps };
   let log = [];
@@ -233,6 +234,7 @@ export function createBenchServer({
         const entry = await cached(upstream);
         record.hit = entry.hit;
         if (entry.miss) record.miss = true;
+        await beforeDelivery?.(record);
         await sendBody(request, response, entry, record);
       } catch (error) {
         record.error = String(error);

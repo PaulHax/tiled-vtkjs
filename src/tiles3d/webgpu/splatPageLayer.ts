@@ -52,6 +52,7 @@ type Options = {
   readonly resources: ResourcePipeline;
   readonly initialPages?: number;
   readonly maximumSplats?: number | (() => number);
+  readonly onStaged?: (tile: SplatTilePages) => void;
   readonly onReady?: (tile: SplatTilePages) => void;
   readonly onError?: (error: unknown) => void;
   readonly quality?: SplatQuality;
@@ -230,6 +231,7 @@ export const createSplatPageLayer = (options: Options) => {
       uploaded: false,
     };
     resident.set(tile, entry);
+    options.onStaged?.(tile);
     const queuePage = () => {
       entry.cancel = resources.uploads.enqueue({
         priority: () => (wanted.has(tile) ? 1 : 0),
