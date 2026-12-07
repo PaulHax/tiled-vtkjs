@@ -22,6 +22,7 @@ export type TileCache = {
   trim(frame: number): number;
   /** New content would not fit without evicting used content. */
   isFull(): boolean;
+  setMaxBytes(bytes: number): void;
   readonly bytes: number;
   readonly maxBytes: number;
   readonly size: number;
@@ -41,7 +42,7 @@ const evictionOrder = (a: Entry, b: Entry): number =>
   (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 export const createTileCache = (options: TileCacheOptions): TileCache => {
-  const maxBytes = options.maxBytes;
+  let maxBytes = options.maxBytes;
   if (!(maxBytes >= 0)) throw new RangeError("maxBytes must be >= 0");
   const entries = new Map<string, Entry>();
   const candidates: Entry[] = [];
@@ -96,7 +97,13 @@ export const createTileCache = (options: TileCacheOptions): TileCache => {
     get bytes() {
       return bytes;
     },
-    maxBytes,
+    get maxBytes() {
+      return maxBytes;
+    },
+    setMaxBytes(next) {
+      if (!(next >= 0)) throw new RangeError("maxBytes must be >= 0");
+      maxBytes = next;
+    },
     get size() {
       return entries.size;
     },
