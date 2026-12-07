@@ -1,0 +1,285 @@
+import {
+  copcPointCloud,
+  createStreamingScene,
+  sceneFrameAt,
+} from "../../src/scene/index";
+import {
+  createLocalSceneNavigation,
+  lookAt,
+  projectToCssPx,
+  type SceneCamera,
+  type Vec3,
+} from "../../src/webgpu/index";
+
+const viewport = [128, 128] as const;
+const view = (distance: number, devicePixelRatio = 1, orthographic = false) =>
+  lookAt([0, 0, distance], [0, 0, 0], [0, 1, 0], {
+    viewportCssPx: viewport,
+    verticalFov: 2 * Math.atan(0.5),
+    devicePixelRatio,
+    orthographic: orthographic ? { parallelScale: 1.5, far: 40 } : undefined,
+  });
+
+const root = { level: 0, x: 0, y: 0, z: 0 };
+const child = { level: 1, x: 1, y: 0, z: 0 };
+const rootPoint = [-1.2, 0, 0] as const;
+const detailPoint = [1.2, 0, 0] as const;
+const rootBounds = { min: [-1.3, -1, -0.1], max: [1.3, 1, 0.1] } as const;
+const detailBounds = { min: [0, -1, -0.1], max: [1.3, 1, 0.1] } as const;
+const presentation = { mode: "fixed", diameterCssPx: 7 } as const;
+
+const afterPaint = (
+  scene: Awaited<ReturnType<typeof createStreamingScene>>,
+  errors: readonly string[],
+  act: () => void,
+) =>
+  new Promise<SceneCamera>((resolve, reject) => {
+    const off = scene.onFrame((camera, report) => {
+      queueMicrotask(() =>
+        requestAnimationFrame(() => {
+          if (
+            !errors.length &&
+            (report.uploadsPending ||
+              scene.stats().requests.pending ||
+              scene.stats().loop?.running)
+          )
+            return;
+          off();
+          if (errors.length) reject(new Error(errors.join("\n")));
+          else resolve(camera);
+        }),
+      );
+    });
+    act();
+    scene.invalidate();
+  });
+
+const run = async () => {
+  const output = document.querySelector("output")!;
+  const errors: string[] = [];
+  const loaded = new Set<string>();
+  const held = new URLSearchParams(location.search).has("held");
+  const scene = await createStreamingScene({
+    container: document.querySelector<HTMLElement>("#view")!,
+    frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
+    initialCamera: view(20),
+    background: [0, 0, 0],
+    onError: (error) => errors.push(String(error)),
+  });
+  const cloud = scene.add(
+    copcPointCloud({
+      errorTarget: 5,
+      presentation,
+      source: {
+        metadata: () => ({ pointCount: 2, bounds: rootBounds }),
+        nodes: async () => [
+          {
+            key: root,
+            pointCount: 1,
+            bounds: rootBounds,
+            spacing: 0.25,
+            children: [child],
+          },
+          {
+            key: child,
+            pointCount: 1,
+            bounds: detailBounds,
+            spacing: 0.05,
+            children: [],
+          },
+        ],
+        async loadTile({ level }) {
+          loaded.add(level ? "detail" : "overview");
+          return {
+            origin: [0, 0, 0],
+            positions: new Float32Array(level ? detailPoint : rootPoint),
+            rgb: new Uint8Array(level ? [0, 255, 0] : [255, 0, 0]),
+            pointCount: 1,
+          };
+        },
+      },
+    }),
+  );
+  const points = await cloud.ready;
+  scene.setBudgets({ ...scene.host.budgets()!, maxPixelRatio: 2 });
+  const settled = (act: () => void) => afterPaint(scene, errors, act);
+  const sample = async (camera: SceneCamera) => {
+    const { data, width, height } = await scene.host.readColorPixels();
+    const colorAndPick = (position: Vec3) => {
+      const [x, y] = projectToCssPx(camera, position)!;
+      const index =
+        4 *
+        (Math.floor((y * height) / viewport[1]) * width +
+          Math.floor((x * width) / viewport[0]));
+      const picked = points.pick(camera, x, y);
+      return {
+        color: Array.from(data.subarray(index, index + 3)),
+        pick: picked?.status,
+        distancePx: picked?.status === "hit" ? picked.distancePx : undefined,
+      };
+    };
+    return {
+      width,
+      root: colorAndPick(rootPoint),
+      detail: colorAndPick(detailPoint),
+      loaded: [...loaded].sort(),
+    };
+  };
+
+  const overview = await sample(await settled(() => {}));
+  if (held) scene.host.beginInteraction();
+  let near;
+  try {
+    near = await sample(
+      await settled(() => scene.navigation.setCamera(view(4))),
+    );
+  } finally {
+    if (held) scene.host.endInteraction();
+  }
+  const pixelRatio = await sample(
+    await settled(() => scene.navigation.setCamera(view(4, 2))),
+  );
+  const orthographic = await sample(
+    await settled(() => scene.navigation.setCamera(view(4, 2, true))),
+  );
+  const hidden = await sample(await settled(() => cloud.setVisible(false)));
+  const restored = await sample(await settled(() => cloud.setVisible(true)));
+  const recreated = await sample(
+    await settled(() => scene.host.requestDeviceReset()),
+  );
+  const local = createLocalSceneNavigation();
+  const start = view(4);
+  const [grabX, grabY] = projectToCssPx(start, rootPoint)!;
+  const moved = local.beginPan(start, grabX, grabY)(grabX + 24, grabY - 9);
+  const shifted = await settled(() => scene.navigation.setCamera(moved));
+  const panPick = points.pick(shifted, grabX + 24, grabY - 9)?.status;
+  output.value = JSON.stringify({
+    overview,
+    near,
+    pixelRatio,
+    orthographic,
+    hidden,
+    restored,
+    recreated,
+    panPick,
+  });
+  output.dataset.ready = "true";
+};
+
+const measureResidency = async (hidden: number) => {
+  const errors: string[] = [];
+  const scene = await createStreamingScene({
+    container: document.querySelector<HTMLElement>("#view")!,
+    frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
+    initialCamera: view(4),
+    background: [0, 0, 0],
+    memory: { cacheBytes: hidden ? 16 * 1024 * 1024 : 150 * 1024 },
+    onError: (error) => errors.push(String(error)),
+  });
+  const count = hidden ? 1 : 4096;
+  const make = (color: number[]) => {
+    let loads = 0;
+    const cloud = scene.add(
+      copcPointCloud({
+        presentation,
+        source: {
+          metadata: () => ({ pointCount: count, bounds: rootBounds }),
+          nodes: async () => [
+            {
+              key: root,
+              pointCount: count,
+              bounds: rootBounds,
+              spacing: 0.1,
+              children: [],
+            },
+          ],
+          async loadTile() {
+            loads += 1;
+            const rgb = new Uint8Array(count * 3);
+            for (let i = 0; i < rgb.length; i += 3) rgb.set(color, i);
+            return {
+              rgb,
+              pointCount: count,
+              origin: [0, 0, 0],
+              positions: new Float32Array(count * 3),
+            };
+          },
+        },
+      }),
+    );
+    return { cloud, loads: () => loads };
+  };
+  const red = make([255, 0, 0]);
+  const green = Array.from({ length: hidden || 1 }, () => make([0, 255, 0]));
+  if (!hidden) green[0]!.cloud.setVisible(false);
+  await Promise.all([
+    red.cloud.ready,
+    ...green.map(({ cloud }) => cloud.ready),
+  ]);
+  const paint = (action: () => void) => afterPaint(scene, errors, action);
+  const color = async () => {
+    const { data, height, width } = await scene.host.readColorPixels();
+    const i = 4 * (Math.floor(height / 2) * width + Math.floor(width / 2));
+    return Array.from(data.subarray(i, i + 3));
+  };
+  const output = document.querySelector("output")!;
+  let result;
+  if (hidden) {
+    let draws = 0;
+    let submitted = 0;
+    let baseline = 0;
+    const proto = GPURenderPassEncoder.prototype;
+    const draw = proto.draw;
+    proto.draw = function (...args) {
+      draws += 1;
+      draw.apply(this, args);
+    };
+    const off = scene.onFrame(() => {
+      submitted = draws - baseline;
+      baseline = draws;
+    });
+    try {
+      await paint(() => {});
+      await paint(() => green.forEach(({ cloud }) => cloud.setVisible(false)));
+      result = {
+        draws: submitted,
+        props: scene.host.renderer.getActors().length,
+        warmed: green.reduce((sum, item) => sum + item.loads(), 0),
+        pixel: await color(),
+      };
+    } finally {
+      off();
+      proto.draw = draw;
+    }
+  } else {
+    await paint(() => {});
+    const before = await color();
+    await paint(() => {
+      red.cloud.setVisible(false);
+      green[0]!.cloud.setVisible(true);
+    });
+    const other = await color();
+    await paint(() => {
+      green[0]!.cloud.setVisible(false);
+      red.cloud.setVisible(true);
+    });
+    result = {
+      before,
+      other,
+      restored: await color(),
+      redLoads: red.loads(),
+      cache: scene.stats().cacheBytes,
+    };
+  }
+  output.value = JSON.stringify(result);
+  output.dataset.ready = "true";
+};
+
+const residency = new URLSearchParams(location.search).get("residency");
+void (residency === null ? run() : measureResidency(Number(residency))).catch(
+  (error) => {
+    const output = document.querySelector("output")!;
+    output.value = String(error);
+    output.dataset.ready = "true";
+  },
+);

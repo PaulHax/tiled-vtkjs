@@ -59,13 +59,17 @@ const WEBGPU_ARGS = [
 let browser: Browser;
 let closeBrowser: (() => Promise<void>) | undefined;
 let server: StaticServer;
+let responseStatus: Parameters<typeof startStaticServer>[4];
 const requireHardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
 
 beforeAll(async () => {
-  server = await startStaticServer({
-    "/fixtures": FIXTURES,
-    "/": EXAMPLE_DIST,
-  });
+  server = await startStaticServer(
+    { "/fixtures": FIXTURES, "/": EXAMPLE_DIST },
+    {},
+    undefined,
+    undefined,
+    (path, headers) => responseStatus?.(path, headers),
+  );
   if (requireHardware) {
     const { launchHeadlessGpu } =
       await import("../reference-viewers/headless-gpu.mjs");
@@ -788,23 +792,17 @@ describe("WebGPU streamed points", () => {
     }
     let affected: string | undefined;
     let attempts = 0;
-    const fixture = await startStaticServer(
-      { "/fixtures": FIXTURES, "/": EXAMPLE_DIST },
-      {},
-      undefined,
-      undefined,
-      (path, headers) => {
-        const range = headers.range;
-        if (
-          path !== "/fixtures/multipage.copc.laz" ||
-          !range ||
-          !ranges.has(range)
-        )
-          return;
-        affected ??= range;
-        if (affected === range && ++attempts <= 3) return 503;
-      },
-    );
+    responseStatus = (path, headers) => {
+      const range = headers.range;
+      if (
+        path !== "/fixtures/multipage.copc.laz" ||
+        !range ||
+        !ranges.has(range)
+      )
+        return;
+      affected ??= range;
+      if (affected === range && ++attempts <= 3) return 503;
+    };
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
@@ -817,10 +815,12 @@ describe("WebGPU streamed points", () => {
           response.request().headers().range === affected &&
           response.status() === 206,
       );
-      await page.goto(
-        fixture.origin + "/webgpu/fixtures.html?scenario=points&format=copc",
-      );
-      await Promise.race([recovery, error.waitFor()]);
+      await Promise.all([
+        Promise.race([recovery, error.waitFor()]),
+        page.goto(
+          server.origin + "/webgpu/fixtures.html?scenario=points&format=copc",
+        ),
+      ]);
       await ready.or(error).first().waitFor();
       const shown = await error.isVisible();
       expect(shown, shown ? ((await error.textContent()) ?? "") : "").toBe(
@@ -833,7 +833,7 @@ describe("WebGPU streamed points", () => {
       expect(await page.locator("#hit").textContent()).toMatch(/^Point /);
     } finally {
       await page.close();
-      await fixture.close();
+      responseStatus = undefined;
     }
   });
 
@@ -1974,6 +1974,41 @@ describe("WebGPU decoded terrain", () => {
     },
   );
 
+  it("picks the same streamed terrain height on both sides of a tile seam", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      const dem = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 3,
+          background: { r: 128, g: 48, b: 0 },
+        },
+      })
+        .png()
+        .toBuffer();
+      await page.route("**/webgpu-fixtures/terrain/seam.png?**", (route) =>
+        route.fulfill({ body: dem, contentType: "image/png" }),
+      );
+      await page.goto(
+        server.origin + "/webgpu/fixtures.html?scenario=terrain&dem=seam",
+      );
+      await page.getByText("Terrain z16", { exact: true }).waitFor();
+      const image = await pixels(page);
+      for (const x of [312, 318, 322, 328]) {
+        expect(isBackground(rgb(image, x, 240))).toBe(false);
+        await page.locator("#viewer canvas").click({ position: { x, y: 240 } });
+        const label = await page.locator("#hit").textContent();
+        const height = Number(label?.match(/^Ground (-?[0-9.]+) m$/)?.[1]);
+        expect(Math.abs(height - 48)).toBeLessThan(0.05);
+      }
+    } finally {
+      await page.close();
+    }
+  });
+
   it("stops zoom above the known elevation while finer terrain is held", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
@@ -2919,12 +2954,26 @@ describe("WebGPU globe navigation", () => {
   it("preserves the image heading on the first drag pixel after an off-center zoom", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
-      const beforeWheel = await settled(page);
+      await settled(page);
+      await page.evaluate(() => {
+        const viewer = document.querySelector("#viewer")!;
+        let wheel = false;
+        let drag = false;
+        viewer.addEventListener("wheel", () => {
+          wheel = true;
+        });
+        viewer.addEventListener("pointermove", (event) => {
+          if ((event as PointerEvent).buttons & 1) drag = true;
+        });
+        new MutationObserver(() => {
+          if (wheel && document.body.dataset.cameraAnimating === "false")
+            document.body.dataset.headingZoomPainted = "true";
+          if (drag) document.body.dataset.headingDragPainted = "true";
+        }).observe(document.body, { attributeFilter: ["data-frame"] });
+      });
       await page.mouse.move(396, 278);
       await page.mouse.wheel(0, -850);
-      await settled(page, beforeWheel);
-      await page.locator("body[data-camera-animating=false]").waitFor();
-      const beforePan = await settled(page);
+      await page.locator('body[data-heading-zoom-painted="true"]').waitFor();
       const groundAt = (x: number) =>
         page.evaluate((px) => {
           document.querySelector("#viewer")!.dispatchEvent(
@@ -2950,7 +2999,7 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.move(396, 278);
       await page.mouse.down();
       await page.mouse.move(397, 278);
-      await settled(page, beforePan);
+      await page.locator('body[data-heading-drag-painted="true"]').waitFor();
       const end = await heading();
       expect(Math.abs(((end - start) * 180) / Math.PI)).toBeLessThan(0.5);
       await page.mouse.up();
