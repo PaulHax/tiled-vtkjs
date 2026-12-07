@@ -118,7 +118,7 @@ const checkExampleBundle = () => {
   );
   if (!explorerEntry || !simpleEntry || !webgpuEntry) {
     fail(
-      `an explorer, simple, or WebGPU example entry is missing from ${manifestPath} — run 'npm run example:build' first`,
+      `An explorer, simple, or WebGPU example entry is missing from ${manifestPath}. Run 'npm run example:build' first.`,
     );
   }
 
