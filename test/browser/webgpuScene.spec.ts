@@ -2529,6 +2529,68 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
+  it("keeps intermediate imagery while finer tiles cannot acquire a raster slot", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const colors = [
+      [220, 70, 15],
+      [15, 210, 45],
+      [20, 35, 220],
+    ] as const;
+    const images = await Promise.all(
+      colors.map(([r, g, b]) =>
+        sharp({
+          create: {
+            width: 128,
+            height: 128,
+            channels: 3,
+            background: { r, g, b },
+          },
+        })
+          .png()
+          .toBuffer(),
+      ),
+    );
+    try {
+      await page.route(
+        /\/webgpu-fixtures\/imagery\/[234]\.png\?/,
+        async (route) => {
+          const zoom = Number(new URL(route.request().url()).pathname.at(-5));
+          if (zoom === 4) await held;
+          await route.fulfill({
+            contentType: "image/png",
+            body: images[zoom - 2],
+          });
+        },
+      );
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=13",
+      );
+      const intermediate = page.getByText("Imagery z3 loading", {
+        exact: true,
+      });
+      await intermediate.waitFor();
+      release();
+      const settled = page.getByText(/^Imagery z[0-9]+$/);
+      await settled.waitFor();
+      expect(await page.locator("#surface-status").textContent()).toBe(
+        "Imagery z3",
+      );
+      await waitForSurface(page);
+      expect(rgb(await pixels(page), 320, 240)).toEqual(colors[1]);
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: "wait" });
+      await page.close();
+    }
+  });
+
   it("reports exhausted imagery fetches without blocking the globe", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
