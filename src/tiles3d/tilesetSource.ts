@@ -463,14 +463,19 @@ const boundingVolume = (
     });
   }
   if ("region" in volume) {
-    const raw = finiteArray(volume.region, 6, `${path}.region`);
-    const region = Object.freeze(raw) as TilesetRegion["region"];
-    const [west, south, east, north, low, high] = region;
+    const [west, south, east, north, low, high] = finiteArray(
+      volume.region,
+      6,
+      `${path}.region`,
+    ) as [number, number, number, number, number, number];
+    const halfPi = Math.PI / 2;
+    // Decimal export can round a longitude or latitude past a pole or seam.
+    const angleTolerance = 1e-10;
     if (
-      Math.abs(west) > Math.PI ||
-      Math.abs(east) > Math.PI ||
-      south < -Math.PI / 2 ||
-      north > Math.PI / 2 ||
+      Math.abs(west) > Math.PI + angleTolerance ||
+      Math.abs(east) > Math.PI + angleTolerance ||
+      Math.abs(south) > halfPi + angleTolerance ||
+      Math.abs(north) > halfPi + angleTolerance ||
       south > north ||
       low > high
     ) {
@@ -479,6 +484,16 @@ const boundingVolume = (
         "invalid geographic or height bounds",
       );
     }
+    const clampAngle = (value: number, limit: number) =>
+      Math.max(-limit, Math.min(limit, value));
+    const region = Object.freeze([
+      clampAngle(west, Math.PI),
+      clampAngle(south, halfPi),
+      clampAngle(east, Math.PI),
+      clampAngle(north, halfPi),
+      low,
+      high,
+    ] as const);
     return Object.freeze({ region, bounds: regionBounds(region) });
   }
   const raw = finiteArray(volume.box, 12, `${path}.box`);

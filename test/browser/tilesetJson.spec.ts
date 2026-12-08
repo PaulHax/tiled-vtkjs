@@ -17,6 +17,7 @@ import {
   external,
   externalCycle,
   flatBounds,
+  roundedRegion,
   failedAdditive,
   groupedReplacement,
   groupedReplacementFixtures,
@@ -318,6 +319,13 @@ it.each(["missing", "transparent"] as const)(
     );
   },
 );
+
+it("draws and picks a tile whose region rounds past the angle limits", async () => {
+  await observe({ path: roundedRegion.url }, async (page) => {
+    const rendered = await snapshot(page, { marker: roundedRegion.marker });
+    expectMarker(sample(rendered, "marker"), green, roundedRegion.marker);
+  });
+});
 
 it("draws and picks a tile with a flat bounding box", async () => {
   await observe({ path: flatBounds.url }, async (page) => {
