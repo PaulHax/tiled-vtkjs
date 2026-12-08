@@ -2,12 +2,12 @@ import createSpzModule from "@adobe/spz";
 
 export const spzGlb = async ({
   degree = 0,
-  opacity = false,
+  opacity,
   compressedBytes,
   mutate,
 }: {
   degree?: 0 | 1 | 2 | 3;
-  opacity?: boolean;
+  opacity?: readonly number[];
   compressedBytes?: Uint8Array;
   mutate?: (json: Record<string, any>) => void;
 } = {}): Promise<ArrayBuffer> => {
@@ -38,7 +38,8 @@ export const spzGlb = async ({
       },
     );
   const aligned = Math.ceil(bytes.length / 4) * 4;
-  const binary = new Uint8Array(aligned + (opacity ? 8 : 0));
+  const opacityBytes = (opacity?.length ?? 0) * Float32Array.BYTES_PER_ELEMENT;
+  const binary = new Uint8Array(aligned + opacityBytes);
   binary.set(bytes);
   const extensions: Record<string, unknown> = {
     KHR_gaussian_splatting_compression_spz_2: { bufferView: 0 },
@@ -81,15 +82,21 @@ export const spzGlb = async ({
   if (opacity) {
     extensions.EXT_splat_opacity = { opacityAccessor: 1 };
     json.extensionsUsed.push("EXT_splat_opacity");
-    json.bufferViews.push({ buffer: 0, byteOffset: aligned, byteLength: 8 });
+    json.bufferViews.push({
+      buffer: 0,
+      byteOffset: aligned,
+      byteLength: opacityBytes,
+    });
     json.accessors.push({
       componentType: 5126,
-      count: 2,
+      count: opacity.length,
       type: "SCALAR",
       bufferView: 1,
     });
-    new DataView(binary.buffer).setFloat32(aligned, 0.5, true);
-    new DataView(binary.buffer).setFloat32(aligned + 4, 1.25, true);
+    const view = new DataView(binary.buffer);
+    opacity.forEach((value, index) =>
+      view.setFloat32(aligned + 4 * index, value, true),
+    );
   }
   mutate?.(json);
   const encoded = new TextEncoder().encode(JSON.stringify(json));

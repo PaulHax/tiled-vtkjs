@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CopcDecodeState, CopcNodeEntry } from "./copcTileSource";
 import { createCopcWorkerTileSource } from "./copcWorkerTileSource";
@@ -13,8 +13,27 @@ class FakeWorker {
   terminated = false;
   private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
 
+  private readonly posts = new Set<() => void>();
+
   postMessage(message: CopcWorkerRequest): void {
     this.sent.push(message);
+    for (const notify of this.posts) notify();
+  }
+
+  waitForDecodes(count: number): Promise<void> {
+    return new Promise((resolve) => {
+      const notify = () => {
+        if (
+          this.sent.filter((request) => request.type === "decode-tile").length <
+          count
+        )
+          return;
+        this.posts.delete(notify);
+        resolve();
+      };
+      this.posts.add(notify);
+      notify();
+    });
   }
 
   addEventListener(type: string, listener: (event: unknown) => void): void {
@@ -94,7 +113,6 @@ const openDecoders = async (...decoders: FakeWorker[]) => {
   for (const decoder of decoders) {
     expect(decoder.sent[0]).toMatchObject({
       type: "open-decoder",
-      source: "https://example.test/cloud.copc.laz",
       state: STATE,
     });
     decoder.respond({ type: "decoder-opened", id: decoder.sent[0]!.id });
@@ -131,6 +149,15 @@ const readRootPage = async (
   });
   await nodesPromise;
 };
+
+beforeEach(() => {
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(new Uint8Array(10), { status: 206 }),
+  );
+});
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("COPC worker tile source", () => {
   it("proxies hierarchy and transferable tile payloads", async () => {
@@ -245,21 +272,17 @@ describe("COPC worker tile source", () => {
 
     for (const key of CHILDREN)
       leaveInFlight(source.loadTile(keyFromString(key)));
-    expect(hierarchy.sent.at(-1)).toMatchObject({
-      type: "load-tile",
-      key: keyFromString("1-0-0-0"),
-    });
-    expect(hierarchy.sent.at(-1)).not.toHaveProperty("entry");
-    expect(first.sent.at(-1)).toMatchObject({
-      type: "load-tile",
-      key: keyFromString("1-1-0-0"),
-      entry: entryAt(20),
-    });
-    expect(second.sent.at(-1)).toMatchObject({
-      type: "load-tile",
-      key: keyFromString("1-0-1-0"),
-      entry: entryAt(30),
-    });
+    await Promise.all(workers.map((worker) => worker.waitForDecodes(1)));
+    const requests = workers.map((worker) => worker.sent.at(-1)!);
+    expect(requests).toHaveLength(CHILDREN.length);
+    for (const [index, key] of CHILDREN.entries())
+      expect(requests).toContainEqual(
+        expect.objectContaining({
+          type: "decode-tile",
+          key: keyFromString(key),
+          entry: entryAt((index + 1) * 10),
+        }),
+      );
     source.dispose?.();
     expect(workers.every((worker) => worker.terminated)).toBe(true);
   });
@@ -271,6 +294,7 @@ describe("COPC worker tile source", () => {
     await openDecoders(decoder);
     await readRootPage(source, hierarchy);
     leaveInFlight(source.loadTile(keyFromString(CHILDREN[0]!)));
+    await hierarchy.waitForDecodes(1);
     leaveInFlight(source.loadTile(ROOT_KEY));
     expect(hierarchy.sent.at(-1)).toEqual({
       type: "load-tile",
@@ -287,9 +311,7 @@ describe("COPC worker tile source", () => {
     await readRootPage(source, hierarchy);
     for (const key of CHILDREN)
       leaveInFlight(source.loadTile(keyFromString(key)));
-    expect(
-      hierarchy.sent.filter((request) => request.type === "load-tile"),
-    ).toHaveLength(3);
+    await hierarchy.waitForDecodes(3);
     expect(decoder.sent).toHaveLength(1);
     source.dispose?.();
   });
@@ -308,7 +330,8 @@ describe("COPC worker tile source", () => {
     expect(hierarchy.terminated).toBe(false);
     await readRootPage(source, hierarchy);
     leaveInFlight(source.loadTile(keyFromString(CHILDREN[0]!)));
-    expect(hierarchy.sent.at(-1)).toMatchObject({ type: "load-tile" });
+    await hierarchy.waitForDecodes(1);
+    expect(hierarchy.sent.at(-1)).toMatchObject({ type: "decode-tile" });
     source.dispose?.();
   });
 
@@ -319,17 +342,17 @@ describe("COPC worker tile source", () => {
     await openDecoders(decoder);
     await readRootPage(source, hierarchy);
     const onHierarchy = source.loadTile(keyFromString(CHILDREN[0]!));
+    await hierarchy.waitForDecodes(1);
     const onDecoder = source.loadTile(keyFromString(CHILDREN[1]!));
-    expect(decoder.sent.at(-1)).toMatchObject({ type: "load-tile" });
+    await decoder.waitForDecodes(1);
+    expect(decoder.sent.at(-1)).toMatchObject({ type: "decode-tile" });
     decoder.crash("out of memory");
     await expect(onDecoder).rejects.toThrow("out of memory");
     expect(decoder.terminated).toBe(true);
     expect(hierarchy.terminated).toBe(false);
     leaveInFlight(onHierarchy);
     leaveInFlight(source.loadTile(keyFromString(CHILDREN[2]!)));
-    expect(
-      hierarchy.sent.filter((request) => request.type === "load-tile"),
-    ).toHaveLength(2);
+    await hierarchy.waitForDecodes(2);
     source.dispose?.();
   });
 });
@@ -359,6 +382,7 @@ describe("COPC optional worker construction", () => {
     expect(hierarchy.terminated).toBe(false);
     await readRootPage(source, hierarchy);
     const tile = source.loadTile(keyFromString(CHILDREN[0]!));
+    await hierarchy.waitForDecodes(1);
     const request = hierarchy.sent.at(-1)!;
     hierarchy.respond({
       type: "tile",

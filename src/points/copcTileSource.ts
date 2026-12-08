@@ -80,8 +80,14 @@ const eofClampedLength = (
   return last - first + 1;
 };
 
+type ByteRangeReader = (
+  begin: number,
+  end: number,
+  signal?: AbortSignal,
+) => Promise<Uint8Array<ArrayBuffer>>;
+
 const httpRangeGetter =
-  (url: string): RangeGetter =>
+  (url: string): ByteRangeReader =>
   async (begin, end, signal) => {
     signal?.throwIfAborted();
     if (begin < 0 || end < 0 || begin > end)
@@ -124,6 +130,16 @@ const httpRangeGetter =
       signal,
     );
   };
+
+export const copcByteRanges = (source: string | Blob): ByteRangeReader => {
+  if (typeof source === "string") return httpRangeGetter(source);
+  return async (begin, end, signal) => {
+    signal?.throwIfAborted();
+    const bytes = new Uint8Array(await source.slice(begin, end).arrayBuffer());
+    signal?.throwIfAborted();
+    return bytes;
+  };
+};
 
 /** One node's decoded points, as the copc reader hands them back. */
 type PointDataView = Awaited<ReturnType<typeof Copc.loadPointDataView>>;
@@ -457,39 +473,20 @@ export const createCopcTileSource = async (
   };
 };
 
-export type CopcTileDecoderOptions = {
-  /** The file the source was opened on, as a URL or a byte-range getter. */
-  readonly source: string | RangeGetter;
-  readonly lazPerf?: LazPerf;
-  readonly state: CopcDecodeState;
-};
-
-export type CopcTileDecoder = {
-  loadTile(
-    key: VoxelKey,
-    entry: CopcNodeEntry,
-    opts?: LoadOptions,
-  ): Promise<TileData>;
-};
-
-/**
- * Reads the tiles of a source opened elsewhere, from the entries its hierarchy
- * reads produced. It reads no header or hierarchy of its own, so opening one
- * costs no request.
- */
-export const createCopcTileDecoder = (
-  options: CopcTileDecoderOptions,
-): CopcTileDecoder => {
-  const getter = rangeGetterOf(options.source);
-  return {
-    loadTile: (key, entry, opts) =>
-      readTile(
-        getter,
-        options.state,
-        options.lazPerf,
-        key,
-        entry,
-        opts?.signal,
-      ),
-  };
-};
+/** Decode an already fetched node using the source header and color scale. */
+export const decodeCopcTile = (
+  state: CopcDecodeState,
+  lazPerf: LazPerf,
+  key: VoxelKey,
+  entry: CopcNodeEntry,
+  bytes: ArrayBuffer,
+  signal?: AbortSignal,
+): Promise<TileData> =>
+  readTile(
+    async () => new Uint8Array(bytes),
+    state,
+    lazPerf,
+    key,
+    entry,
+    signal,
+  );

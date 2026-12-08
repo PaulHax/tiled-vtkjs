@@ -2,12 +2,12 @@ import { TileAttemptsExhausted } from "../core/retryPolicy";
 import { createLazPerf } from "laz-perf/lib/worker";
 
 import {
-  createCopcTileDecoder,
+  copcByteRanges,
   createCopcTileSource,
+  decodeCopcTile,
+  type CopcDecodeState,
   type CopcNodeEntry,
-  type CopcTileDecoder,
   type CopcTileSource,
-  type RangeGetter,
 } from "./copcTileSource";
 import type {
   CopcWorkerError,
@@ -15,7 +15,6 @@ import type {
   CopcWorkerResponse,
 } from "./copcWorkerProtocol";
 import { keyToString } from "./octree";
-import type { LoadOptions, TileData } from "./tileSource";
 
 type WorkerScope = {
   addEventListener(
@@ -36,45 +35,23 @@ const serializedError = (error: unknown): CopcWorkerError =>
       }
     : { name: "Error", message: String(error) };
 
-const blobGetter =
-  (blob: Blob): RangeGetter =>
-  async (begin, end, signal) => {
-    signal?.throwIfAborted();
-    const bytes = new Uint8Array(await blob.slice(begin, end).arrayBuffer());
-    signal?.throwIfAborted();
-    return bytes;
-  };
-
-const rangeSource = (source: string | Blob): string | RangeGetter =>
-  typeof source === "string" ? source : blobGetter(source);
-
 /**
  * Start the worker endpoint used by `createCopcWorkerTileSource`.
  *
  * One worker of a source opens the file and reads its hierarchy; the rest are
- * decoders, opened from the state that one hands over, and read tiles from the
- * entries sent with each request.
+ * decoders, opened from the state that one hands over. Tile decode requests
+ * carry the node entry and its compressed bytes.
  */
 export const serveCopcTileSourceWorker = (
   scope: WorkerScope = globalThis as unknown as WorkerScope,
 ): void => {
   let source: CopcTileSource | null = null;
-  let decoder: CopcTileDecoder | null = null;
+  let decodeState: CopcDecodeState | undefined;
+  let lazPerf: Awaited<ReturnType<typeof createLazPerf>> | undefined;
   const operations = new Map<number, AbortController>();
 
   const respondError = (id: number, error: unknown): void =>
     scope.postMessage({ type: "error", id, error: serializedError(error) });
-
-  const loadTile = (
-    request: Extract<CopcWorkerRequest, { type: "load-tile" }>,
-    options: LoadOptions,
-  ): Promise<TileData> => {
-    if (source !== null) return source.loadTile(request.key, options);
-    if (decoder !== null && request.entry !== undefined) {
-      return decoder.loadTile(request.key, request.entry, options);
-    }
-    throw new Error("COPC worker is not open");
-  };
 
   const run = async (request: CopcWorkerRequest): Promise<void> => {
     if (request.type === "cancel") {
@@ -84,14 +61,15 @@ export const serveCopcTileSourceWorker = (
 
     if (request.type === "open" || request.type === "open-decoder") {
       try {
-        const lazPerf = await createLazPerf({
+        lazPerf = await createLazPerf({
           locateFile: () => request.lazPerfWasmUrl,
         });
         if (request.type === "open") {
           source = await createCopcTileSource({
-            source: rangeSource(request.source),
+            source: copcByteRanges(request.source),
             lazPerf,
           });
+          decodeState = source.decodeState;
           scope.postMessage({
             type: "opened",
             id: request.id,
@@ -99,11 +77,7 @@ export const serveCopcTileSourceWorker = (
             state: source.decodeState,
           });
         } else {
-          decoder = createCopcTileDecoder({
-            source: rangeSource(request.source),
-            lazPerf,
-            state: request.state,
-          });
+          decodeState = request.state;
           scope.postMessage({ type: "decoder-opened", id: request.id });
         }
       } catch (error) {
@@ -128,7 +102,22 @@ export const serveCopcTileSourceWorker = (
         }
         scope.postMessage({ type: "nodes", id: request.id, nodes, entries });
       } else {
-        const tile = await loadTile(request, { signal: operation.signal });
+        const signal = operation.signal;
+        let tile;
+        if (request.type === "decode-tile") {
+          if (!decodeState) throw new Error("COPC worker is not open");
+          tile = await decodeCopcTile(
+            decodeState,
+            lazPerf,
+            request.key,
+            request.entry,
+            request.bytes,
+            signal,
+          );
+        } else {
+          if (!source) throw new Error("COPC worker holds no hierarchy");
+          tile = await source.loadTile(request.key, { signal });
+        }
         operation.signal.throwIfAborted();
         const transfer: Transferable[] = [tile.positions.buffer];
         if (tile.rgb !== undefined) transfer.push(tile.rgb.buffer);

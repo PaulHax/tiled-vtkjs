@@ -12,7 +12,6 @@ export type CopcWorkerRequest =
   | {
       readonly type: "open-decoder";
       readonly id: number;
-      readonly source: string | Blob;
       readonly lazPerfWasmUrl: string;
       readonly state: CopcDecodeState;
     }
@@ -21,8 +20,13 @@ export type CopcWorkerRequest =
       readonly type: "load-tile";
       readonly id: number;
       readonly key: VoxelKey;
-      /** Present when the worker is a decoder, which holds no hierarchy. */
-      readonly entry?: CopcNodeEntry;
+    }
+  | {
+      readonly type: "decode-tile";
+      readonly id: number;
+      readonly key: VoxelKey;
+      readonly entry: CopcNodeEntry;
+      readonly bytes: ArrayBuffer;
     }
   | { readonly type: "cancel"; readonly id: number };
 
