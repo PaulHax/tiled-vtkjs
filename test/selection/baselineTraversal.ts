@@ -21,10 +21,9 @@ import {
 } from "../../src/tiles3d/tilesetSource";
 import type { ParsedSubtree } from "../../src/tiles3d/subtree";
 import {
-  explicitHierarchy,
-  implicitHierarchy,
+  fixtureHierarchy,
   type MaterializedHierarchy,
-} from "../../src/tiles3d/selection/implicitTileset";
+} from "./implicitHierarchy";
 import type {
   GeometricErrorScale,
   TileContentRequest,
@@ -347,10 +346,10 @@ export const createTilesetTraversal = () => {
             .filter(({ status }) => status === "failed" || status === "blocked")
             .map(({ id }) => id),
         );
-        hierarchy = implicitHierarchy(root, snapshot?.subtreeById, (id) =>
+        hierarchy = fixtureHierarchy(root, snapshot?.subtreeById, (id) =>
           unavailable.has(id),
         );
-      } else hierarchy = explicitHierarchy(root);
+      } else hierarchy = fixtureHierarchy(root);
     }
     return traverseHierarchy(options, hierarchy, placements);
   };

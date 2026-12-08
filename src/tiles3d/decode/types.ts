@@ -1,5 +1,5 @@
 import type { TilesetInspection } from "../inspectTilesetWorker";
-import type { ParsedSubtree } from "../subtree";
+import type { ParsedSubtree, SubtreeOptions } from "../subtree";
 import type { MeshTilePages } from "../meshPageData";
 import type { PackedTileset } from "../packedTileset";
 import type { TilesetRequestPolicy } from "../requestPolicy";
@@ -97,13 +97,13 @@ export class TileDecodeError extends Error {
   }
 }
 
-/** A protected glTF dependency refused the worker request. */
+/** A protected asset dependency refused the worker request. */
 export class TileDependencyAuthorizationError extends TileDecodeError {
   constructor(
     tileUri: string,
     readonly status: 401 | 403,
   ) {
-    super(tileUri, "decode", "glTF dependency returned HTTP " + status);
+    super(tileUri, "decode", "asset dependency returned HTTP " + status);
     this.name = "TileDependencyAuthorizationError";
   }
 }
@@ -272,7 +272,7 @@ export type BasisTargetTimingStats = {
 
 export type DecodeTileRequest = {
   inspectTileset?: { readonly url: string };
-  prepareSubtree?: { readonly levels: number; readonly schema: unknown };
+  prepareSubtree?: SubtreeOptions;
   prepareTileset?: PrepareTilesetRequest;
   stageTilesetContent?: {
     readonly path: string;

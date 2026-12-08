@@ -5,8 +5,18 @@ import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { Validators } from "3d-tiles-validator";
 import gltfValidator from "gltf-validator";
 import { afterAll, describe, expect, it } from "vitest";
+
+import {
+  childSubtreePath,
+  generalImplicitDocument,
+  octreeRootPath,
+  quadtreeRootPath,
+  tileContentPaths,
+  writeGeneralImplicitFixture,
+} from "./generalImplicit.mjs";
 
 const execute = promisify(execFile);
 const fixtureRoot = fileURLToPath(
@@ -35,10 +45,14 @@ const filesWithExtension = async (root, extension, relative = "") => {
   return files.sort();
 };
 
-const validateTileset = async (tilesetFile, label) => {
+const validateTileset = async (
+  tilesetFile,
+  label,
+  validateContentData = false,
+) => {
   const optionsFile = resolve(temporaryRoot, `${label}-options.json`);
   const reportFile = resolve(temporaryRoot, `${label}-report.json`);
-  await writeFile(optionsFile, '{"validateContentData":false}\n', "utf8");
+  await writeFile(optionsFile, JSON.stringify({ validateContentData }), "utf8");
   const validator = fileURLToPath(
     new URL("../../node_modules/.bin/3d-tiles-validator", import.meta.url),
   );
@@ -87,4 +101,48 @@ describe("the producer-owned implicit terrain fixture", () => {
       expect(report.issues.numWarnings).toBe(0);
     }
   });
+});
+
+describe("general implicit 3D Tiles fixture", () => {
+  it("validates nested roots, octree subtrees, extensionless GLBs, and both content streams", async () => {
+    const directory = resolve(temporaryRoot, "general");
+    await writeGeneralImplicitFixture(directory);
+    const [left, right] = generalImplicitDocument().root.children;
+    for (const [file, implicit] of [
+      [octreeRootPath, left.implicitTiling],
+      [childSubtreePath, left.implicitTiling],
+      [quadtreeRootPath, right.implicitTiling],
+    ]) {
+      const result = await Validators.validateSubtreeFile(
+        resolve(directory, file),
+        { wasPresent: false },
+        implicit,
+      );
+      expect(result.issues, JSON.stringify(result.issues, null, 2)).toEqual([]);
+    }
+    // The validator's implicit walker reads only content.uri. Validate the same
+    // nested tree once per content stream through the walker's single-content path.
+    for (const index of [0, 1]) {
+      const stream = resolve(temporaryRoot, "stream-" + index);
+      await writeGeneralImplicitFixture(stream, index);
+      await validateTileset(
+        resolve(stream, "tileset.json"),
+        "stream-" + index,
+        true,
+      );
+    }
+    for (const content of tileContentPaths) {
+      const report = await gltfValidator.validateBytes(
+        new Uint8Array(await readFile(resolve(directory, content))),
+        { uri: content, writeTimestamp: false },
+      );
+      expect(
+        report.issues,
+        JSON.stringify(report.issues.messages),
+      ).toMatchObject({
+        numErrors: 0,
+        numWarnings: 0,
+      });
+    }
+  }, 120_000);
 });

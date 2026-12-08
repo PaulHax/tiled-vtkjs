@@ -23,9 +23,10 @@ import {
   type TilesetRequestPolicy,
 } from "../requestPolicy";
 import { SPLAT_TUPLE_FLOATS, type SplatTilePages } from "../splatPageData";
-import type { ParsedSubtree } from "../subtree";
+import { MAX_SUBTREE_BYTES, type ParsedSubtree } from "../subtree";
 import {
   readTilesetDocumentBytes,
+  TilesetUnsupportedError,
   TilesetValidationError,
   type GeometricErrorScale,
   type TileContentReference,
@@ -132,13 +133,14 @@ const responseBytes = (
   response: BufferedResponse,
   signal: AbortSignal,
   path: string,
+  maximumBytes = MAX_TILESET_CONTENT_BYTES,
 ) =>
   readMemoryResponse(response, undefined, signal, {
-    maximumBytes: MAX_TILESET_CONTENT_BYTES,
+    maximumBytes,
     error: () =>
       new TilesetValidationError(
         path,
-        `content exceeds the ${MAX_TILESET_CONTENT_BYTES}-byte limit`,
+        `content exceeds the ${maximumBytes}-byte limit`,
       ),
   });
 
@@ -347,6 +349,11 @@ export const createTilesetStages = (options: StageOptions) => {
                   throw error;
                 });
                 if (!result) return { next: stages.content(key, slot) };
+                if (result.tileset && tile.implicitAddress)
+                  throw new TilesetUnsupportedError(
+                    "implicit tile external tileset content",
+                    reference.path,
+                  );
                 if (result.tileset)
                   return {
                     value: {
@@ -462,7 +469,7 @@ export const createTilesetStages = (options: StageOptions) => {
         lane: "network",
         url: schedulingOrigin(data.url, document.url),
         async run(signal) {
-          const path = "root.implicitTiling.subtrees.uri";
+          const path = descriptor.subtreePath;
           const url = resolveTilesetRequestUrl(
             options.policy(),
             data.url,
@@ -478,27 +485,40 @@ export const createTilesetStages = (options: StageOptions) => {
             signal,
           );
           const content = await readBody(path, signal, () =>
-            responseBytes(response, signal, path),
+            responseBytes(response, signal, path, MAX_SUBTREE_BYTES),
           );
-          const bytes = content.byteLength;
           return {
             next: {
               lane: "decode",
               canStart,
               async run(signal) {
-                const { subtree } = await send(
+                const pending = request(content, url);
+                const result = await send(
                   {
-                    ...request(content, url),
+                    ...pending,
                     prepareSubtree: {
+                      scheme: descriptor.subdivisionScheme,
                       levels: descriptor.subtreeLevels,
+                      contentCount: descriptor.contentTemplates.length,
                       schema: descriptor.metadataSchema,
                     },
                   },
                   signal,
-                );
+                ).catch((error: unknown) => {
+                  if (error instanceof TileDependencyAuthorizationError) {
+                    if (pending.requestPolicy !== options.policy())
+                      return undefined;
+                    options.onUnauthorized(key);
+                  }
+                  throw error;
+                });
+                if (!result) return { next: stages.subtree(key, data) };
+                const { subtree } = result;
                 if (!subtree)
                   throw new Error("The worker did not prepare the subtree");
-                return { value: { id, parsed: subtree, bytes } };
+                return {
+                  value: { id, parsed: subtree, bytes: subtree.byteLength },
+                };
               },
             },
           };

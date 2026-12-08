@@ -1,3 +1,4 @@
+import { implicitRootAddress } from "./implicitCoordinates";
 import { IDENTITY } from "../core/mat4";
 import type { PlacedTileset } from "./selection/tilesetTree";
 import type {
@@ -21,7 +22,7 @@ export type PackedTileset = {
   readonly geometry: Float64Array<ArrayBuffer>;
   readonly strings: Uint8Array<ArrayBuffer>;
   readonly placed?: PlacedTileset;
-  readonly implicitTiling?: TilesetImplicitTiling;
+  readonly implicitRoots?: Readonly<Record<number, TilesetImplicitTiling>>;
 };
 
 const enum NodeField {
@@ -115,7 +116,9 @@ export const packTileset = (
     stringBytes += bytes.length;
     return span;
   };
+  const implicitRoots: Record<number, TilesetImplicitTiling> = {};
   const packTile = (tile: TilesetTile): void => {
+    if (tile.implicitTiling) implicitRoots[nextNode] = tile.implicitTiling;
     const row = nextNode++ * NodeField.Stride;
     nodes[row + NodeField.Flags] = tile.refine === "add" ? Flags.Add : 0;
     nodes[row + NodeField.GeometricError] = appendGeometry(tile.geometricError);
@@ -179,9 +182,7 @@ export const packTileset = (
     geometry: packedGeometry,
     strings: packedStrings,
     ...(packedPlaced === undefined ? {} : { placed: packedPlaced }),
-    ...(source.root.implicitTiling === undefined
-      ? {}
-      : { implicitTiling: source.root.implicitTiling }),
+    ...(Object.keys(implicitRoots).length ? { implicitRoots } : {}),
   };
 };
 
@@ -202,7 +203,7 @@ export const unpackTilesetRoot = (packet: PackedTileset): TilesetTile => {
     geometry,
     contents: contentTable,
     strings,
-    implicitTiling,
+    implicitRoots,
   } = packet;
   const decoder = new TextDecoder();
   const matrices = new Map<number, readonly number[]>([[NONE, IDENTITY]]);
@@ -249,6 +250,7 @@ export const unpackTilesetRoot = (packet: PackedTileset): TilesetTile => {
     }
   };
   const tileAt = (index: number, id: string, path: string): TilesetTile => {
+    const implicitTiling = implicitRoots?.[index];
     const row = index * NodeField.Stride;
     const nextSubtree = nodes[row + NodeField.NextSubtree]!;
     const viewer = nodes[row + NodeField.ViewerVolume]!;
@@ -264,10 +266,12 @@ export const unpackTilesetRoot = (packet: PackedTileset): TilesetTile => {
       worldTransform: matrix(nodes[row + NodeField.WorldTransform]!),
       refine: nodes[row + NodeField.Flags] === Flags.Add ? "add" : "replace",
       ...(viewer === NONE ? {} : { viewerRequestVolume: volume(viewer) }),
-      ...(index === 0 && implicitTiling
+      ...(implicitTiling
         ? {
             implicitTiling,
-            implicitAddress: Object.freeze({ level: 0, x: 0, y: 0 }),
+            implicitAddress: Object.freeze(
+              implicitRootAddress(implicitTiling.subdivisionScheme),
+            ),
           }
         : {}),
       get contents() {

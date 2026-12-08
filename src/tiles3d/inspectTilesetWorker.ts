@@ -1,3 +1,8 @@
+import {
+  MAX_IMPLICIT_AVAILABLE_LEVELS,
+  maxSubtreeLevels,
+  type ImplicitSubdivisionScheme,
+} from "./implicitCoordinates";
 import { unpackTilesetDocument } from "./decode/stagedTilesetContent";
 import {
   REQUIRED_EXTENSION_ALLOWLIST,
@@ -39,7 +44,6 @@ export type TilesetContentKind =
   | "unknown";
 
 type Refinement = "ADD" | "REPLACE";
-type Scheme = "QUADTREE" | "OCTREE";
 
 export type TilesetInspection = {
   readonly version: string;
@@ -48,7 +52,7 @@ export type TilesetInspection = {
     readonly type: TilesetContentKind;
   }[];
   readonly refinementModes: readonly Refinement[];
-  readonly tilingSchemes: readonly Scheme[];
+  readonly tilingSchemes: readonly ImplicitSubdivisionScheme[];
   readonly gltfExtensionsRequired: readonly string[];
   readonly gltfExtensionsUsed: readonly string[];
   readonly unsupported: readonly {
@@ -381,7 +385,7 @@ const scanTiles = (
   const tiles = [{ value: root, path: "root", depth: 0 }];
   const references: Reference[] = [];
   const refinementModes = new Set<Refinement>();
-  const tilingSchemes = new Set<Scheme>();
+  const tilingSchemes = new Set<ImplicitSubdivisionScheme>();
   let truncated = false;
 
   const addReference = (
@@ -440,9 +444,6 @@ const scanTiles = (
           `${path}.refine`,
           "expected ADD or REPLACE",
         );
-      if (refine === "ADD" && tile.implicitTiling !== undefined) {
-        add("refine ADD for implicit tiles", path + ".refine");
-      }
       refinementModes.add(refine);
     }
     const implicit = tile.implicitTiling !== undefined;
@@ -457,20 +458,28 @@ const scanTiles = (
         );
       }
       tilingSchemes.add(scheme);
-      if (scheme === "OCTREE") add(scheme, `${tilingPath}.subdivisionScheme`);
-      if (depth !== 0) add("implicit tiling below the root", tilingPath);
-      if (tiling.subtreeLevels !== 4)
+      const maximum = maxSubtreeLevels(scheme);
+      if (
+        typeof tiling.subtreeLevels === "number" &&
+        tiling.subtreeLevels > maximum
+      )
         add(
-          "implicit subtreeLevels other than 4",
+          `implicit subtreeLevels above ${maximum}`,
           `${tilingPath}.subtreeLevels`,
         );
       if (
         typeof tiling.availableLevels === "number" &&
-        tiling.availableLevels > 31
+        tiling.availableLevels > MAX_IMPLICIT_AVAILABLE_LEVELS
       )
         add(
-          "implicit availableLevels above 31",
+          `implicit availableLevels above ${MAX_IMPLICIT_AVAILABLE_LEVELS}`,
           `${tilingPath}.availableLevels`,
+        );
+      const volume = objectAt(tile.boundingVolume, `${path}.boundingVolume`);
+      if (volume.sphere !== undefined)
+        add(
+          "sphere bounding volume for implicit tiling",
+          `${path}.boundingVolume.sphere`,
         );
     }
     if (tile.content !== undefined)
@@ -482,7 +491,6 @@ const scanTiles = (
           `${path}.contents`,
           "expected an array",
         );
-      if (implicit) add("multiple implicit contents", path + ".contents");
       for (const [index, content] of contents.entries()) {
         addReference(content, `${path}.contents[${index}]`, depth, implicit);
       }
