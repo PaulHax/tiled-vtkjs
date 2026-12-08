@@ -1,5 +1,5 @@
 // Peer viewers driven by the shared camera route. Each exposes window.bench:
-//   setPose(pose), cameraEcef(), paints[], idle(), gpuInfo(), enableInput(on)
+//   setPose(pose), cameraEcef(), paints[], gpuInfo(), enableInput(on)
 import { poseToEcef, geodeticToEcef, enuBasis, SCENES } from "../track.mjs";
 
 const params = new URLSearchParams(location.search);
@@ -21,6 +21,11 @@ Object.assign(container.style, {
 });
 const epoch = () => performance.timeOrigin + performance.now();
 const paints = [];
+const publishIdle = (idle) => {
+  const pending = String(!idle);
+  if (container.dataset.scenePending !== pending)
+    container.dataset.scenePending = pending;
+};
 const errors = [];
 addEventListener("error", (e) => errors.push(String(e.message)));
 addEventListener("unhandledrejection", (e) => errors.push(String(e.reason)));
@@ -96,7 +101,11 @@ async function mapLibre() {
     center: [scene.fit.lon, scene.fit.lat],
     zoom: 12,
   });
+  publishIdle(false);
   map.on("render", () => paints.push(epoch()));
+  map.on("movestart", () => publishIdle(false));
+  map.on("dataloading", () => publishIdle(false));
+  map.on("idle", () => publishIdle(true));
   map.on("error", (e) => errors.push(String(e.error?.message ?? e.error)));
   await new Promise((r) => map.once("load", r));
   const zoomFor = (p) =>
@@ -147,7 +156,6 @@ async function mapLibre() {
         pixelRatio: map.getPixelRatio(),
       };
     },
-    idle: () => map.loaded() && map.areTilesLoaded() && !map.isMoving(),
     gpuInfo: () =>
       glInfo(map.painter?.context?.gl ?? map.getCanvas().getContext("webgl2")),
     enableInput(on) {
@@ -303,7 +311,21 @@ async function cesium() {
   s.fog.enabled = false;
   s.sun = undefined;
   s.moon = undefined;
-  s.postRender.addEventListener(() => paints.push(epoch()));
+  publishIdle(false);
+  let moving = false;
+  camera.moveStart.addEventListener(() => {
+    moving = true;
+    publishIdle(false);
+  });
+  camera.moveEnd.addEventListener(() => {
+    moving = false;
+  });
+  s.postRender.addEventListener(() => {
+    paints.push(epoch());
+    publishIdle(
+      !moving && (tileset ? tileset.tilesLoaded : s.globe.tilesLoaded),
+    );
+  });
   s.renderError.addEventListener((_s, e) => errors.push(String(e)));
   widget.resize();
   const aspect = s.canvas.width / s.canvas.height;
@@ -312,6 +334,7 @@ async function cesium() {
   return {
     name: "cesium",
     setPose(p) {
+      publishIdle(false);
       const c = poseToEcef(p, heightOffset);
       camera.setView({
         destination: new C.Cartesian3(...c.eye),
@@ -326,7 +349,6 @@ async function cesium() {
         d = camera.directionWC;
       return { eye: [e.x, e.y, e.z], forward: [d.x, d.y, d.z] };
     },
-    idle: () => (tileset ? tileset.tilesLoaded : s.globe.tilesLoaded),
     gpuInfo: () => glInfo(s.context._gl),
     enableInput(on) {
       s.screenSpaceCameraController.enableInputs = on;
@@ -503,11 +525,6 @@ async function three() {
         info: renderer.info?.render,
       };
     },
-    idle: () =>
-      tiles.loadProgress === 1 &&
-      (!drape ||
-        (!drape.needsUpdate && (drape.pendingTiles?.size ?? 0) === 0)) &&
-      (!splats || (!splats.sorting && !splats.sortDirty)),
     gpuInfo: () =>
       renderer.backend?.isWebGPUBackend
         ? gpuAdapterInfo(renderer.backend.device)

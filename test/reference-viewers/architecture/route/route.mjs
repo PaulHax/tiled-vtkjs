@@ -5,6 +5,11 @@
 import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { chromium } from "playwright";
+import {
+  installPeriodicReadbacks,
+  waitForExplorerDataset,
+  waitForPublishedIdle,
+} from "../browserWaits.mjs";
 import { launchBenchmarkGpu } from "../hardware.mjs";
 
 const [port, outPrefix, mode = "timing", extra = ""] = process.argv.slice(2);
@@ -232,42 +237,8 @@ const installSampler = () => {
       b64: btoa(bin),
     });
   };
-  let grabTimer = null;
-  globalThis.__grabEvery = (tag, fastMs, fastFor, slowMs) => {
-    clearTimeout(grabTimer);
-    const start = epoch();
-    let busy = false;
-    const tick = async () => {
-      if (!busy) {
-        busy = true;
-        try {
-          await globalThis.__grab(tag);
-        } catch (e) {
-          G.push({ t: epoch(), tag, err: String(e) });
-        }
-        busy = false;
-      }
-      grabTimer = setTimeout(tick, epoch() - start < fastFor ? fastMs : slowMs);
-    };
-    tick();
-  };
-  globalThis.__grabStop = () => clearTimeout(grabTimer);
   globalThis.__takeGrabs = () => G.splice(0, G.length);
   globalThis.__mark = (label) => E.push({ t: epoch(), label });
-  globalThis.__settled = () => {
-    const s = globalThis.__snapshot();
-    return (
-      !s.qPending &&
-      s.rPendingTiles === 0 &&
-      s.rPendingJobs === 0 &&
-      !s.pendingSort &&
-      !s.pendingPrep &&
-      s.subJobs === 0 &&
-      s.regime === "stationary" &&
-      s.qActive === 0 &&
-      s.qQueued === 0
-    );
-  };
 };
 
 const gpu = await launchBenchmarkGpu(chromium);
@@ -303,13 +274,7 @@ try {
       ua: navigator.userAgent,
     };
   });
-  await page.waitForFunction(
-    () =>
-      globalThis.__probe?.datasets().length > 0 &&
-      globalThis.__probe.loading() === 0,
-    null,
-    { timeout: 60_000 },
-  );
+  await waitForExplorerDataset(page, 60_000);
   result.network = [];
   if (process.env.TRACE) {
     page.on("requestfinished", (request) => {
@@ -344,6 +309,7 @@ try {
     },
   );
   await page.evaluate(installSampler);
+  await page.evaluate(installPeriodicReadbacks);
   const viewer = await page.evaluate(() => {
     const r = document.querySelector("#viewer").getBoundingClientRect();
     return { x: r.x, y: r.y, width: r.width, height: r.height };
@@ -370,36 +336,16 @@ try {
     page.evaluate((t) => globalThis.__grabEvery(t, 250, 9000, 1000), tag);
   const stopGrabs = async () => {
     await page.evaluate(() => globalThis.__grabStop());
-    await page.waitForTimeout(300);
     await flush();
   };
-  const waitSettled = async (maxMs, stableMs = 1500) => {
-    const t0 = Date.now();
-    let since = null;
-    while (Date.now() - t0 < maxMs) {
-      const ok = await page.evaluate(() => {
-        try {
-          return globalThis.__settled();
-        } catch {
-          return false;
-        }
-      });
-      if (ok) {
-        since ??= Date.now();
-        if (Date.now() - since >= stableMs) return Date.now() - t0;
-      } else since = null;
-      await page.waitForTimeout(100);
-    }
-    return null;
-  };
+  const waitSettled = (maxMs, idleMs = 1500) =>
+    waitForPublishedIdle(page, { maxMs, idleMs });
   // Phase 0: initial load settle.
   result.initialSettleMs = await waitSettled(90_000, 2000);
-  await page.waitForTimeout(1000);
   await mark("fitted");
   await shot("fitted");
   // Phase 1: wheel zoom into the town.
   await page.mouse.move(ZOOM_AT[0], ZOOM_AT[1]);
-  await page.waitForTimeout(300);
   await mark("zoom-start");
   await startGrabs("zoom");
   for (let i = 0; i < ZOOM_STEPS; i++) {
@@ -414,7 +360,6 @@ try {
   await hold("zoomhold", 6000);
   result.zoomSettleAfterHoldMs = await waitSettled(60_000, 3000);
   await stopGrabs();
-  await page.waitForTimeout(500);
   await mark("zoom-ref");
   await shot("zoomref");
   // Phase 2: small orbit with the right button.
@@ -432,7 +377,6 @@ try {
   await hold("orbithold", 6000);
   result.orbitSettleAfterHoldMs = await waitSettled(60_000, 3000);
   await stopGrabs();
-  await page.waitForTimeout(500);
   await mark("orbit-ref");
   await shot("orbitref");
   result.final = await page.evaluate(() => globalThis.__snapshot());
