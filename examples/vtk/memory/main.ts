@@ -103,7 +103,8 @@ const members: {
   id: string;
   asset: string;
   member:
-    ReturnType<typeof addPagedPointCloud> | ReturnType<typeof addPagedTileset>;
+    | ReturnType<typeof addPagedPointCloud>
+    | ReturnType<typeof addPagedTileset>;
   registration: StreamedWorkRegistration;
   view: number;
 }[] = [];
