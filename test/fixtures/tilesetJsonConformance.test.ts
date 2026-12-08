@@ -14,6 +14,10 @@ import {
   multiple,
   tilesetJsonFixtures,
 } from "./tilesetJson";
+import {
+  dracoBatchMetadata,
+  dracoBatchMetadataFixtures,
+} from "./tilesetMetadata";
 
 type Reference = { uri?: string; url?: string };
 type Tile = {
@@ -42,6 +46,7 @@ it("validates the generated geometries and tileset hierarchies with Cesium", asy
       ...tilesetJsonFixtures(),
       ...broadReplacementFixtures(),
       ...groupedReplacementFixtures(),
+      ...(await dracoBatchMetadataFixtures()),
     ];
     for (const [path, fixture] of fixtures) {
       const file = join(directory, new URL(path, "http://localhost").pathname);
@@ -60,6 +65,7 @@ it("validates the generated geometries and tileset hierarchies with Cesium", asy
       external,
       broadReplacement,
       groupedReplacement,
+      dracoBatchMetadata,
     ]) {
       const result = await Validators.validateTilesetFile(join(directory, url));
       expect(result, JSON.stringify(result.issues, null, 2)).toMatchObject({
