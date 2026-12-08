@@ -54,9 +54,9 @@ it("validates the generated geometries and tileset hierarchies with Cesium", asy
       if (fixture.kind === "binary") {
         await writeFile(file, fixture.body);
       } else {
-        const tileset: { root: Tile } = JSON.parse(String(fixture.body));
-        standardizeTransport(tileset.root);
-        await writeFile(file, JSON.stringify(tileset));
+        const document: { root?: Tile } = JSON.parse(String(fixture.body));
+        if (document.root) standardizeTransport(document.root);
+        await writeFile(file, JSON.stringify(document));
       }
     }
     for (const { url } of [
