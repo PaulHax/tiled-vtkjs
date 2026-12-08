@@ -233,7 +233,13 @@ export type PrepareTilesetRequest = ParseTilesetOptions & {
   readonly place?: false;
 };
 
+export type UnsupportedMetadata = {
+  readonly feature: string;
+  readonly path: string;
+};
+
 export type DecodedTileContent = {
+  unsupportedMetadata?: readonly UnsupportedMetadata[];
   inspection?: TilesetInspection;
   ignoredExtensions?: readonly string[];
   copyright?: string;

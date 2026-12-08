@@ -236,6 +236,8 @@ function binaryGlb(document: object, meshBody: Buffer): Buffer {
 export const legacyMetadata = {
   mesh: "/metadata-b3dm/tileset.json",
   point: "/metadata-pnts/tileset.json",
+  meshHierarchy: "/metadata-b3dm-hierarchy/tileset.json",
+  pointHierarchy: "/metadata-pnts-hierarchy/tileset.json",
   marker: [0, 0, 0] as const,
 };
 
@@ -287,35 +289,56 @@ export const legacyMetadataFixtures = (): Map<string, JsonFixture> => {
     ],
   };
   const glb = binaryGlb(doc, meshBody);
-  const b3dm = wrapped(
-    "b3dm",
-    { BATCH_LENGTH: 2 },
-    Buffer.alloc(0),
-    properties,
-    values,
-    glb,
-  );
+  const b3dm = (table: object) =>
+    wrapped("b3dm", { BATCH_LENGTH: 2 }, Buffer.alloc(0), table, values, glb);
 
   const pointBinary = Buffer.alloc(24);
   pointBinary.writeUInt16LE(1, 12);
-  const pnts = wrapped(
-    "pnts",
-    {
-      POINTS_LENGTH: 1,
-      POSITION: { byteOffset: 0 },
-      CONSTANT_RGBA: [255, 0, 0, 255],
-      BATCH_LENGTH: 2,
-      BATCH_ID: { byteOffset: 12 },
+  const pnts = (table: object) =>
+    wrapped(
+      "pnts",
+      {
+        POINTS_LENGTH: 1,
+        POSITION: { byteOffset: 0 },
+        CONSTANT_RGBA: [255, 0, 0, 255],
+        BATCH_LENGTH: 2,
+        BATCH_ID: { byteOffset: 12 },
+      },
+      pointBinary,
+      table,
+      values,
+      Buffer.alloc(0),
+    );
+  const propertiesWithHierarchy = {
+    ...properties,
+    extensions: {
+      "3DTILES_batch_table_hierarchy": {
+        instancesLength: 2,
+        classIds: [0, 0],
+        classes: [
+          {
+            name: "building",
+            length: 2,
+            instances: { roof: ["tile", "steel"] },
+          },
+        ],
+      },
     },
-    pointBinary,
-    properties,
-    values,
-    Buffer.alloc(0),
-  );
+  };
   const entries = new Map<string, JsonFixture>();
   for (const [url, name, body] of [
-    [legacyMetadata.mesh, "featured.b3dm", b3dm],
-    [legacyMetadata.point, "featured.pnts", pnts],
+    [legacyMetadata.mesh, "featured.b3dm", b3dm(properties)],
+    [legacyMetadata.point, "featured.pnts", pnts(properties)],
+    [
+      legacyMetadata.meshHierarchy,
+      "featured.b3dm",
+      b3dm(propertiesWithHierarchy),
+    ],
+    [
+      legacyMetadata.pointHierarchy,
+      "featured.pnts",
+      pnts(propertiesWithHierarchy),
+    ],
   ] as const) {
     entries.set(url, {
       kind: "json",

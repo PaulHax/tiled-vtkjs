@@ -13,12 +13,20 @@ import {
   readBatchedTile,
   type TileByteSpan,
 } from "./tileContainers";
-import type { DecodeTileRequest, DecodedTileContent } from "./types";
+import type {
+  DecodeTileRequest,
+  DecodedTileContent,
+  UnsupportedMetadata,
+} from "./types";
+
+type GeometryDecodeOptions = DecodeTileOptions & {
+  readonly onUnsupportedMetadata: (finding: UnsupportedMetadata) => void;
+};
 
 const decodeBatched = async (
   request: DecodeTileRequest,
   tile: TileByteSpan,
-  options: DecodeTileOptions,
+  options: GeometryDecodeOptions,
 ): Promise<DecodedTileContent> => {
   const { glb, rtcCenter, batchLength, batchTable } = readBatchedTile(tile);
   await options.reserveMemory?.(
@@ -32,6 +40,7 @@ const decodeBatched = async (
           batchTable?.binary ?? new Uint8Array(),
           batchLength,
           tile.path + ".batchTable",
+          options.onUnsupportedMetadata,
         )
       : undefined;
   return decodeTileContent(
@@ -54,7 +63,7 @@ const decodeBatched = async (
 const decodePointTile = async (
   request: DecodeTileRequest,
   tile: TileByteSpan,
-  options: DecodeTileOptions,
+  options: GeometryDecodeOptions,
 ): Promise<DecodedTileContent> => {
   const data = await decodePnts(
     tile.bytes,
@@ -63,6 +72,7 @@ const decodePointTile = async (
     {
       reserveMemory: options.reserveMemory,
       pickMetadata: request.pickMetadata,
+      onUnsupportedMetadata: options.onUnsupportedMetadata,
       decodeDraco: pntsDracoDecoder(request.wasm?.draco),
     },
   );
@@ -85,7 +95,7 @@ const TIMING_SAMPLE_LIMIT = 64;
 const combineComposite = async (
   request: DecodeTileRequest,
   tile: TileByteSpan,
-  options: DecodeTileOptions,
+  options: GeometryDecodeOptions,
 ): Promise<DecodedTileContent> => {
   const result: DecodedTileContent = {
     primitives: [],
@@ -145,7 +155,7 @@ const combineComposite = async (
   return result;
 };
 
-export const decodeStagedGeometry = (
+export const decodeStagedGeometry = async (
   request: DecodeTileRequest,
   staged: StagedTileGeometry,
   path: string,
@@ -154,8 +164,17 @@ export const decodeStagedGeometry = (
   if (staged.kind === "gltf")
     return decodeTileContent({ ...request, content: staged.content }, options);
   const tile = { bytes: new Uint8Array(staged.content), path };
-  if (staged.kind === "pnts") return decodePointTile(request, tile, options);
-  return staged.kind === "b3dm"
-    ? decodeBatched(request, tile, options)
-    : combineComposite(request, tile, options);
+  const unsupportedMetadata: UnsupportedMetadata[] = [];
+  const geometryOptions: GeometryDecodeOptions = {
+    ...options,
+    onUnsupportedMetadata: (finding) => unsupportedMetadata.push(finding),
+  };
+  const result = await (staged.kind === "pnts"
+    ? decodePointTile(request, tile, geometryOptions)
+    : staged.kind === "b3dm"
+      ? decodeBatched(request, tile, geometryOptions)
+      : combineComposite(request, tile, geometryOptions));
+  if (unsupportedMetadata.length)
+    result.unsupportedMetadata = unsupportedMetadata;
+  return result;
 };
