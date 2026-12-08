@@ -16,6 +16,7 @@ import {
   deepExternal,
   external,
   externalCycle,
+  flatBounds,
   groupedReplacement,
   groupedReplacementFixtures,
   legacyContent,
@@ -289,6 +290,13 @@ function expectMarker(value: Sample, rgb: number[], marker?: Point) {
     expect(coordinate).toBeCloseTo(marker[axis]!, 4),
   );
 }
+
+it("draws and picks a tile with a flat bounding box", async () => {
+  await observe({ path: flatBounds.url }, async (page) => {
+    const rendered = await snapshot(page, { marker: flatBounds.marker });
+    expectMarker(sample(rendered, "marker"), green, flatBounds.marker);
+  });
+});
 
 it("draws and picks each visible content slot, requesting a culled slot only when revealed", async () => {
   await observe({ path: multiple.url }, async (page) => {

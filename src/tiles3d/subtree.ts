@@ -8,7 +8,7 @@ import {
 } from "./implicitCoordinates";
 import {
   integerAtLeast,
-  boxAxesSpanVolume,
+  boxAxesAreIndependent,
   TilesetValidationError,
   type TilesetBox,
 } from "./tilesetSource";
@@ -77,8 +77,11 @@ const boxFrom = (values: readonly number[], path: string): TilesetBox => {
     );
   }
   const halfAxes = values.slice(3);
-  if (!boxAxesSpanVolume(halfAxes)) {
-    throw new TilesetValidationError(path, "box half axes must span a volume");
+  if (!boxAxesAreIndependent(halfAxes)) {
+    throw new TilesetValidationError(
+      path,
+      "nonzero box half axes must be linearly independent",
+    );
   }
   return Object.freeze({
     center: Object.freeze(values.slice(0, 3)) as TilesetBox["center"],

@@ -297,17 +297,27 @@ const determinant3 = (m: readonly number[]): number =>
   m[3]! * (m[1]! * m[8]! - m[7]! * m[2]!) +
   m[6]! * (m[1]! * m[5]! - m[4]! * m[2]!);
 
-/** Test linear independence without imposing a minimum box size in meters. */
-export const boxAxesSpanVolume = (axes: readonly number[]): boolean => {
-  const lengths = [0, 3, 6].map((offset) =>
-    Math.hypot(axes[offset]!, axes[offset + 1]!, axes[offset + 2]!),
+/** Zero half axes are valid for flat bounds, lines and points. */
+export const boxAxesAreIndependent = (axes: readonly number[]): boolean => {
+  const normalized: number[][] = [];
+  for (const offset of [0, 3, 6]) {
+    const axis = axes.slice(offset, offset + 3);
+    const length = Math.hypot(...axis);
+    if (!Number.isFinite(length)) return false;
+    if (length !== 0) normalized.push(axis.map((value) => value / length));
+  }
+  if (normalized.length < 2) return true;
+  if (normalized.length === 3)
+    return Math.abs(determinant3(normalized.flat())) > Number.EPSILON;
+  const [ax, ay, az] = normalized[0]!;
+  const [bx, by, bz] = normalized[1]!;
+  return (
+    Math.hypot(
+      ay! * bz! - az! * by!,
+      az! * bx! - ax! * bz!,
+      ax! * by! - ay! * bx!,
+    ) > Number.EPSILON
   );
-  if (lengths.some((length) => !Number.isFinite(length) || length === 0))
-    return false;
-  const normalized = axes.map(
-    (value, index) => value / lengths[Math.floor(index / 3)]!,
-  );
-  return Math.abs(determinant3(normalized)) > Number.EPSILON;
 };
 
 const affineMatrix = (value: unknown, path: string): readonly number[] => {
@@ -473,10 +483,10 @@ const boundingVolume = (
   }
   const raw = finiteArray(volume.box, 12, `${path}.box`);
   const halfAxes = raw.slice(3);
-  if (!boxAxesSpanVolume(halfAxes)) {
+  if (!boxAxesAreIndependent(halfAxes)) {
     throw new TilesetValidationError(
       `${path}.box`,
-      "box half axes must span a volume",
+      "nonzero box half axes must be linearly independent",
     );
   }
   return Object.freeze({

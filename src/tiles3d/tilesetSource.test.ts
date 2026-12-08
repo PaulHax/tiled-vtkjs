@@ -374,12 +374,12 @@ describe("loadTileset", () => {
       "root.boundingVolume.box",
     ],
     [
-      "degenerate box",
+      "box with dependent nonzero half axes",
       {
         ...document(),
         root: {
           ...tile(),
-          boundingVolume: { box: [...box.slice(0, 9), 0, 0, 0] },
+          boundingVolume: { box: [...box.slice(0, 9), ...box.slice(3, 6)] },
         },
       },
       "root.boundingVolume.box",
