@@ -1,4 +1,6 @@
+import { retryTileStatus, TileTransportError } from "../core/tileResponse";
 import type { PackedTileset } from "./packedTileset";
+import { TilesetRequestError } from "./requestPolicy";
 
 type SessionState = "idle" | "opening" | "ready" | "failed" | "disposed";
 
@@ -69,7 +71,11 @@ type RootState =
       readonly result: Promise<GooglePhotorealisticRootLease>;
     }
   | { readonly kind: "ready"; readonly lease: GooglePhotorealisticRootLease }
-  | { readonly kind: "failed"; readonly error: GooglePhotorealisticRootError };
+  | {
+      readonly kind: "failed";
+      readonly error: GooglePhotorealisticRootError;
+      readonly retryable: boolean;
+    };
 
 type Generation = {
   readonly id: number;
@@ -194,7 +200,11 @@ export const createGooglePhotorealisticSession =
             error instanceof GooglePhotorealisticRootError
               ? new GooglePhotorealisticRootError(error.status)
               : new GooglePhotorealisticRootError();
-          target.root = { kind: "failed", error: failure };
+          const retryable =
+            (failure.status !== undefined && retryTileStatus(failure.status)) ||
+            error instanceof TileTransportError ||
+            (error instanceof TilesetRequestError && error.kind === "network");
+          target.root = { kind: "failed", error: failure, retryable };
           throw failure;
         });
       target.root = { kind: "opening", result };
@@ -238,7 +248,7 @@ export const createGooglePhotorealisticSession =
         }
         const root = current.root;
         if (root.kind === "ready") return root.lease;
-        if (root.kind === "failed") throw root.error;
+        if (root.kind === "failed" && !root.retryable) throw root.error;
         return waitFor(
           root.kind === "opening" ? root.result : startRoot(current, loadRoot),
           signal,
