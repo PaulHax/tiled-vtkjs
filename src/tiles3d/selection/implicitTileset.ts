@@ -9,6 +9,7 @@ import {
 import {
   substituteImplicitTemplate,
   type ImplicitTileAddress,
+  type TileContentReference,
   type TilesetBoundingVolume,
   type TilesetImplicitTiling,
   type TilesetTile,
@@ -21,9 +22,12 @@ export type MaterializedHierarchy = {
   readonly unknownRequestByTileId: ReadonlyMap<string, TileContentRequest>;
 };
 
-export const implicitTileId = (address: ImplicitTileAddress): string => {
-  if (address.level === 0) return "root";
-  const parts = ["root"];
+export const implicitTileId = (
+  address: ImplicitTileAddress,
+  rootId = "root",
+): string => {
+  if (address.level === 0) return rootId;
+  const parts = [rootId];
   for (let bit = address.level - 1; bit >= 0; bit -= 1) {
     parts.push(String(((address.x >> bit) & 1) + 2 * ((address.y >> bit) & 1)));
   }
@@ -43,25 +47,20 @@ const childAddress = (
 const implicitRequest = (
   descriptor: TilesetImplicitTiling,
   address: ImplicitTileAddress,
+  rootId: string,
 ): TileContentRequest =>
   Object.freeze({
-    id: `subtree/${address.level}/${address.x}/${address.y}`,
-    url: substituteImplicitTemplate(descriptor.subtreeUrlTemplate, address),
+    id: `${rootId}/@subtree/${address.level}/${address.x}/${address.y}`,
+    url: substituteImplicitTemplate(descriptor.subtreeUriTemplate, address),
   });
 
 const implicitContent = (
   descriptor: TilesetImplicitTiling,
   address: ImplicitTileAddress,
-): { readonly contentUri: string; readonly contentUrl: string } =>
+): TileContentReference =>
   Object.freeze({
-    contentUri: substituteImplicitTemplate(
-      descriptor.contentUriTemplate,
-      address,
-    ),
-    contentUrl: substituteImplicitTemplate(
-      descriptor.contentUrlTemplate,
-      address,
-    ),
+    uri: substituteImplicitTemplate(descriptor.contentUriTemplate, address),
+    path: "root.content.uri",
   });
 
 export const explicitHierarchy = (root: TilesetTile): MaterializedHierarchy => {
@@ -94,15 +93,22 @@ export const implicitHierarchy = (
     boundingVolume: TilesetBoundingVolume,
     pending: boolean,
   ): TilesetTile => {
-    const id = implicitTileId(address);
+    const id = implicitTileId(address, documentRoot.id);
     if (pending)
-      unknownRequestByTileId.set(id, implicitRequest(descriptor, address));
+      unknownRequestByTileId.set(
+        id,
+        implicitRequest(descriptor, address, documentRoot.id),
+      );
     const tile = Object.freeze({
       id,
       geometricError: documentRoot.geometricError / 2 ** address.level,
       boundingVolume,
       transform: address.level === 0 ? documentRoot.transform : IDENTITY,
       worldTransform: documentRoot.worldTransform,
+      refine: documentRoot.refine,
+      contents: Object.freeze([]),
+      viewerRequestVolume:
+        address.level === 0 ? documentRoot.viewerRequestVolume : undefined,
       children: Object.freeze([]),
       implicitAddress: address,
     });
@@ -114,7 +120,7 @@ export const implicitHierarchy = (
     subtreeRoot: ImplicitTileAddress,
     fallbackBounds: TilesetBoundingVolume,
   ): TilesetTile => {
-    const request = implicitRequest(descriptor, subtreeRoot);
+    const request = implicitRequest(descriptor, subtreeRoot, documentRoot.id);
     const parsed = subtrees?.get(request.id);
     if (!parsed)
       return proxy(subtreeRoot, fallbackBounds, !unavailable?.(request.id));
@@ -169,14 +175,17 @@ export const implicitHierarchy = (
       const content = subtreeAvailable(parsed.contentAvailability, tileIndex)
         ? implicitContent(descriptor, address)
         : undefined;
-      const id = implicitTileId(address);
+      const id = implicitTileId(address, documentRoot.id);
       const tile: TilesetTile = Object.freeze({
         id,
         geometricError: documentRoot.geometricError / 2 ** address.level,
         boundingVolume: bounds,
         transform: address.level === 0 ? documentRoot.transform : IDENTITY,
         worldTransform: documentRoot.worldTransform,
-        ...content,
+        refine: documentRoot.refine,
+        contents: Object.freeze(content ? [content] : []),
+        viewerRequestVolume:
+          address.level === 0 ? documentRoot.viewerRequestVolume : undefined,
         children: Object.freeze(children),
         implicitAddress: address,
         ...(address.level === 0 ? { implicitTiling: descriptor } : {}),

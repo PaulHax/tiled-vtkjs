@@ -1,3 +1,4 @@
+import { unpackTilesetDocument } from "./decode/stagedTilesetContent";
 import {
   REQUIRED_EXTENSION_ALLOWLIST,
   SUPPORTED_OPTIONAL_GLTF_EXTENSIONS,
@@ -5,6 +6,7 @@ import {
 import {
   binaryTileType,
   glbHeader,
+  jsonObjectStart,
   MAX_INSPECTION_PREFIX,
   readContentPrefix,
   type BinaryTileType,
@@ -15,10 +17,13 @@ import {
   MAX_TILESET_TILES,
   MAX_TILESET_TREE_DEPTH,
 } from "./tilesetLimits";
+import { TileDecodeError } from "./decode/types";
 import {
-  parseTilesetDocument,
+  createTilesetRequestPolicy,
+  resolveTilesetRequestUrl,
+} from "./requestPolicy";
+import {
   readTilesetDocumentBytes,
-  resolveTilesetContentUri,
   TilesetValidationError,
 } from "./tilesetSource";
 
@@ -130,13 +135,6 @@ const jsonObject = (
   return objectAt(value, path);
 };
 
-const looksLikeJson = (bytes: Uint8Array): boolean => {
-  let first =
-    bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
-  while ([9, 10, 13, 32].includes(bytes[first] ?? 0)) first += 1;
-  return bytes[first] === 0x7b;
-};
-
 type ContentSample = {
   readonly type: TilesetContentKind;
   readonly gltf?: DocumentRecord;
@@ -195,6 +193,7 @@ const sampleBinary = (
       throw new TilesetValidationError(path, `invalid ${type} declared length`);
     }
   }
+  if (type === "gzip") return { type, incomplete: true };
   add(type, path);
   return { type };
 };
@@ -209,12 +208,15 @@ const inspectContent = (
   if (binary === "glb") return sampleGlb(prefix, path, add);
   if (binary !== undefined) return sampleBinary(binary, prefix, path, add);
   if (!complete) return { type: "unknown", incomplete: true };
-  if (looksLikeJson(bytes)) {
+  if (jsonObjectStart(bytes) >= 0) {
     const document = jsonObject(bytes, path);
     if ("root" in document) {
-      versionOf(document.asset, `${path}.asset`);
-      objectAt(document.root, `${path}.root`);
-      add("external tileset", path);
+      const assetPath = path + ".asset";
+      const version = versionOf(document.asset, assetPath);
+      if (version !== "1.0" && version !== "1.1") {
+        add("3D Tiles version " + version, assetPath + ".version");
+      }
+      objectAt(document.root, path + ".root");
       return { type: "external-tileset" };
     }
     return { type: "gltf", gltf: document };
@@ -251,22 +253,13 @@ const collectExtensions = (
   }
 };
 
-const hasProfileContentExtension = (uri: string): boolean => {
-  let decoded = uri;
-  try {
-    for (let pass = 0; pass < 4; pass += 1) {
-      const next = decodeURIComponent(decoded);
-      if (next === decoded) break;
-      decoded = next;
-    }
-  } catch {
-    return false;
-  }
-  return /\.gl(?:b|tf)$/iu.test(decoded.split(/[?#]/u, 1)[0]!);
-};
-
-const scanTiles = (root: unknown, documentUrl: URL, add: Finding) => {
-  const endpoint = new URL(".", documentUrl).href;
+const scanTiles = (
+  root: unknown,
+  version: string,
+  documentUrl: URL,
+  add: Finding,
+) => {
+  const policy = createTilesetRequestPolicy(documentUrl.href);
   const tiles = [{ value: root, path: "root", depth: 0 }];
   const references: Reference[] = [];
   const refinementModes = new Set<Refinement>();
@@ -290,10 +283,7 @@ const scanTiles = (root: unknown, documentUrl: URL, add: Finding) => {
         "expected a non-empty content URI",
       );
     }
-    if (key === "url") add("content.url", uriPath);
-    if (!hasProfileContentExtension(uri)) add("content.uri extension", uriPath);
-    if (content.boundingVolume !== undefined)
-      add("content bounding volume", `${path}.boundingVolume`);
+    if (key === "url" && version !== "1.0") add("content.url", uriPath);
     if (
       implicit ||
       depth > SAMPLE_DEPTH ||
@@ -308,13 +298,12 @@ const scanTiles = (root: unknown, documentUrl: URL, add: Finding) => {
       truncated = true;
       return;
     }
-    try {
-      resolveTilesetContentUri(endpoint, uri);
-    } catch (error) {
-      if (!(error instanceof TilesetValidationError)) throw error;
-      add("URI outside the relative same-root profile", uriPath);
-    }
-    references.push({ path: uriPath, url });
+    references.push({
+      path: uriPath,
+      url: new URL(
+        resolveTilesetRequestUrl(policy, url.href, documentUrl.href, uriPath),
+      ),
+    });
   };
 
   for (const { value, depth, path } of tiles) {
@@ -333,11 +322,11 @@ const scanTiles = (root: unknown, documentUrl: URL, add: Finding) => {
           `${path}.refine`,
           "expected ADD or REPLACE",
         );
-      if (tile.refine !== "REPLACE") add(`refine ${refine}`, `${path}.refine`);
+      if (refine === "ADD" && tile.implicitTiling !== undefined) {
+        add("refine ADD for implicit tiles", path + ".refine");
+      }
       refinementModes.add(refine);
     }
-    if (tile.viewerRequestVolume !== undefined)
-      add("viewerRequestVolume", `${path}.viewerRequestVolume`);
     const implicit = tile.implicitTiling !== undefined;
     if (implicit) {
       const tilingPath = `${path}.implicitTiling`;
@@ -375,7 +364,7 @@ const scanTiles = (root: unknown, documentUrl: URL, add: Finding) => {
           `${path}.contents`,
           "expected an array",
         );
-      add("multiple contents", `${path}.contents`);
+      if (implicit) add("multiple implicit contents", path + ".contents");
       for (const [index, content] of contents.entries()) {
         addReference(content, `${path}.contents[${index}]`, depth, implicit);
       }
@@ -418,17 +407,23 @@ export const inspectTilesetInWorker = async (
       "could not fetch a complete tileset document",
     );
   }
-  const raw = parseTilesetDocument(await readTilesetDocumentBytes(response));
+  const content = await readTilesetDocumentBytes(response);
+  const raw = await unpackTilesetDocument(content).catch((error: unknown) => {
+    if (error instanceof TileDecodeError) {
+      throw new TilesetValidationError("tileset", error.reason);
+    }
+    throw error;
+  });
   const document = objectAt(raw, "tileset");
   const version = versionOf(document.asset, "asset");
   const findings = new Map<string, string>();
   const add: Finding = (feature, path) => {
     if (!findings.has(feature)) findings.set(feature, path);
   };
-  if (version !== "1.1") add(`3D Tiles version ${version}`, "asset.version");
-  if (objectAt(document.asset, "asset").gltfUpAxis !== undefined)
-    add("asset.gltfUpAxis", "asset.gltfUpAxis");
-  const tree = scanTiles(document.root, url, add);
+  if (version !== "1.0" && version !== "1.1") {
+    add("3D Tiles version " + version, "asset.version");
+  }
+  const tree = scanTiles(document.root, version, url, add);
   const required = new Set<string>();
   const used = new Set<string>();
   const sampledContents: { path: string; type: TilesetContentKind }[] = [];

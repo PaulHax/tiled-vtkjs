@@ -6,18 +6,28 @@ import {
   MESH_VERTEX_STRIDE,
 } from "../meshPageData";
 import { packSplatPages, relightSplatPages } from "../splatPageData";
+import { packTileset } from "../packedTileset";
+import {
+  stageTilesetContent,
+  unpackTilesetDocument,
+} from "./stagedTilesetContent";
 import { placeTileset } from "../selection/tilesetTree";
 import { inspectTilesetInWorker } from "../inspectTilesetWorker";
 import {
   parseTileset,
-  parseTilesetDocument,
   TilesetUnsupportedError,
   TilesetValidationError,
 } from "../tilesetSource";
-import type { DecodedGaussianPrimitive, DecodedTileContent } from "./types";
+import type {
+  DecodeTileRequest,
+  DecodedGaussianPrimitive,
+  DecodedTileContent,
+  PrepareTilesetRequest,
+} from "./types";
 import { decodeTileContent } from "./decoder";
 import {
   TileDecodeError,
+  TileDependencyAuthorizationError,
   TileUnsupportedExtensionError,
   TileUnsupportedGaussianProfileError,
 } from "./types";
@@ -58,6 +68,9 @@ const errorMessage = (
             tileUri: error.tileUri,
             stage: error.stage,
             reason: error.reason,
+            ...(error instanceof TileDependencyAuthorizationError
+              ? { dependencyStatus: error.status }
+              : {}),
             ...(error instanceof TileUnsupportedExtensionError
               ? { extension: error.extension }
               : {}),
@@ -92,6 +105,30 @@ const errorMessage = (
                   : {}),
               },
 });
+
+const prepareDocument = async (
+  request: DecodeTileRequest,
+  prepare: PrepareTilesetRequest,
+  document: unknown,
+  reserveMemory?: (bytes: number) => Promise<void>,
+): Promise<DecodedTileContent> => {
+  const source = parseTileset(document, prepare);
+  await reserveMemory?.(source.tileById.size * 2048);
+  const placed = source.root.implicitTiling
+    ? undefined
+    : placeTileset(
+        source.root,
+        source.tileById.size,
+        request.tilesetToScene,
+        prepare.geometricErrorScale,
+      );
+  return {
+    primitives: [],
+    origin: [0, 0, 0],
+    byteEstimate: { geometry: 0, textures: 0 },
+    tileset: packTileset(source, placed),
+  };
+};
 
 export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
   let nextReservation = 1;
@@ -168,11 +205,13 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           });
         }
       : undefined;
+    const request = message.request;
     const {
       prepareSubtree,
       prepareTileset,
+      stageTilesetContent: staged,
       relightSplatPages: relight,
-    } = message.request;
+    } = request;
     const run: Promise<DecodedTileContent> = prepareSubtree
       ? Promise.resolve().then(() => ({
           primitives: [],
@@ -185,30 +224,16 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
           ),
         }))
       : prepareTileset
-        ? Promise.resolve().then(() => {
-            const source = parseTileset(
+        ? Promise.resolve().then(async () =>
+            prepareDocument(
+              request,
+              prepareTileset,
               prepareTileset.document === undefined
-                ? parseTilesetDocument(message.request.content)
+                ? await unpackTilesetDocument(request.content, reserveMemory)
                 : prepareTileset.document,
-              prepareTileset.endpoint,
-            );
-            return {
-              primitives: [],
-              origin: [0, 0, 0],
-              byteEstimate: { geometry: 0, textures: 0 },
-              tileset: {
-                tree: JSON.stringify(source.root),
-                placed: source.root.implicitTiling
-                  ? undefined
-                  : placeTileset(
-                      source.root,
-                      source.tileById.size,
-                      message.request.tilesetToScene,
-                      prepareTileset.geometricErrorScale,
-                    ),
-              },
-            };
-          })
+              reserveMemory,
+            ),
+          )
         : relight
           ? Promise.resolve().then(() => {
               const splatColors = relightSplatPages(
@@ -222,7 +247,25 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
                 splatColors,
               };
             })
-          : decodeTileContent(message.request, { reserveMemory });
+          : staged
+            ? stageTilesetContent(
+                request.content,
+                staged.path,
+                reserveMemory,
+              ).then((payload) =>
+                payload.kind === "tileset"
+                  ? prepareDocument(
+                      request,
+                      staged.external,
+                      payload.document,
+                      reserveMemory,
+                    )
+                  : decodeTileContent(
+                      { ...request, content: payload.content },
+                      { reserveMemory },
+                    ),
+              )
+            : decodeTileContent(request, { reserveMemory });
     void run
       .then(async (result) => {
         const prepare = message.request.prepareSplatPages;

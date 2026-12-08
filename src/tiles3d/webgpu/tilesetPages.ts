@@ -13,8 +13,8 @@ import {
   type TilesetPageTile,
   type TilesetStreamOptions,
 } from "../selection/tilesetStream";
-import { createMeshPageLayer } from "./meshPageLayer";
-import type { SplatQuality } from "./splatPageLayer";
+import { createMeshPageLayer, meshTileBytes } from "./meshPageLayer";
+import { SPLAT_RENDERER_PAGE_BYTES, type SplatQuality } from "./splatPageLayer";
 import { registerSplatSource } from "./sharedSplatLayer";
 import { createTilesetSelection } from "../selection/tilesetSelection";
 
@@ -58,6 +58,9 @@ export type PagedTilesetOptions = Pick<
   | "fetchContent"
   | "fetchSubtree"
   | "onError"
+  | "allowedOrigins"
+  | "restrictContentToRoot"
+  | "requestRules"
 > & {
   readonly id: string;
   readonly active?: boolean;
@@ -129,6 +132,9 @@ export const addPagedTileset = (
     isReady: (tile) =>
       (!tile.mesh || mesh.ready(tile.mesh)) &&
       (!tile.splat || splat.ready(tile.splat)),
+    rendererBytes: ({ mesh, splat }) =>
+      (mesh ? meshTileBytes(mesh) : 0) +
+      (splat ? splat.pages.length * SPLAT_RENDERER_PAGE_BYTES : 0),
     retainContent({ mesh: meshTile, splat: splatTile }) {
       if (meshTile) mesh.retain(meshTile);
       if (splatTile) splat.retain(splatTile);
@@ -178,6 +184,7 @@ export const addPagedTileset = (
     engine: member.engine,
     ignoredExtensions,
     sceneBounds: member.sceneBounds,
+    setRequestRules: member.setRequestRules,
     setScreenSpaceErrorPx(value: number) {
       member.setErrorTarget(value);
       errorTarget = value;
@@ -206,6 +213,7 @@ export const addPagedTileset = (
         errorCount,
         lastError,
         ignoredExtensions: ignoredExtensions(),
+        memoryLimited: member.memoryLimited(),
         renderer: {
           drawnTiles: drawnTileIds.length,
           drawnTileIds,

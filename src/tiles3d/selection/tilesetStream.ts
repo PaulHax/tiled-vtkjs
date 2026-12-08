@@ -1,10 +1,17 @@
-import { volumeCorners } from "../../core/stream/tileVolume";
+import {
+  volumeCorners,
+  volumeInFrustum,
+  type TileVolume,
+} from "../../core/stream/tileVolume";
 import type { Vec3, Bounds } from "../../core/geometry";
-import type { SceneCamera } from "../../core/sceneCamera";
+import { multiply } from "../../core/mat4";
+import { cullingPlanes, type SceneCamera } from "../../core/sceneCamera";
+import {
+  copySelectionCamera,
+  sameSelectionCamera,
+} from "../../core/selectionCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
-import { readTileTransport, TileResponseError } from "../../core/tileResponse";
-import type { BufferedResponse } from "../../core/memoryResponse";
-import { loadStages, type LoadStage } from "../../core/stream/loadStages";
+import { loadStages } from "../../core/stream/loadStages";
 import type { RequestTicket } from "../../core/stream/requestQueue";
 import {
   compareReplacementRequests,
@@ -14,6 +21,7 @@ import {
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import {
   type BudgetGroup,
+  type SelectedNode,
   type SelectionEngine,
 } from "../../core/stream/selectionEngine";
 import { createTileData, type TileDemand } from "../../core/stream/tileData";
@@ -23,41 +31,50 @@ import type {
   PreparedTileset,
   TextureCapabilities,
 } from "../decode/types";
+import type { SplatColorUpdate, SplatTilePages } from "../splatPageData";
 import {
-  SPLAT_TUPLE_FLOATS,
-  type SplatColorUpdate,
-  type SplatTilePages,
-} from "../splatPageData";
-import type { MeshTilePages } from "../meshPageData";
-import { buildTransferList } from "../decode/transfer";
-import type { ParsedSubtree } from "../subtree";
-import {
-  readTilesetDocumentBytes,
-  type GeometricErrorScale,
-  type TilesetContentFetch,
-  type TilesetFetch,
-  type TilesetTile,
+  createTilesetRequestPolicy,
+  tilesetDocumentUrl,
+  withTilesetRequestRules,
+  type TilesetRequestOptions,
+  type TilesetRequestRules,
+} from "../requestPolicy";
+import type {
+  GeometricErrorScale,
+  TilesetContentFetch,
+  TilesetFetch,
+  TilesetTile,
 } from "../tilesetSource";
-import { implicitHierarchy, implicitTileId } from "./implicitTileset";
+import {
+  createTilesetDocuments,
+  documentRootOrigin,
+  packedDocumentBytes,
+} from "./tilesetDocuments";
+import {
+  createTilesetStages,
+  type TilesetContentSlot,
+  type TilesetPageTile,
+  type TilesetSlotRecord,
+  type TilesetSubtreeRecord,
+} from "./tilesetStages";
 import {
   createTilesetSelection,
   type TilesetSelection,
 } from "./tilesetSelection";
-import { createTilesetTreeBuilder, type TilesetTree } from "./tilesetTree";
+import {
+  createTilesetTreeBuilder,
+  placeTilesetVolume,
+  type TilesetTree,
+} from "./tilesetTree";
 
-export type TilesetPageTile = {
-  readonly mesh?: MeshTilePages;
-  readonly splat?: SplatTilePages;
-  readonly ignoredExtensions?: readonly string[];
-  readonly bytes: number;
-};
+export type { TilesetPageTile } from "./tilesetStages";
 
 export type TilesetDrawSet = {
   readonly wanted: readonly TilesetPageTile[];
   readonly displayed: readonly TilesetPageTile[];
 };
 
-export type TilesetStreamOptions = {
+export type TilesetStreamOptions = TilesetRequestOptions & {
   readonly endpoint: string;
   readonly member?: string;
   readonly revision: string;
@@ -71,6 +88,7 @@ export type TilesetStreamOptions = {
   readonly selection?: TilesetSelection;
   readonly resources: ResourcePipeline;
   readonly isReady: (data: TilesetPageTile) => boolean;
+  readonly rendererBytes: (data: TilesetPageTile) => number;
   readonly retainContent?: (data: TilesetPageTile) => void;
   readonly applyColors?: (
     data: SplatTilePages,
@@ -82,9 +100,22 @@ export type TilesetStreamOptions = {
   readonly onError?: (error: unknown) => void;
 };
 
+type Slot = TilesetContentSlot & {
+  readonly key: string;
+  readonly volume?: TileVolume;
+};
+
+// A small subdivision can be prefetched together. Grouping tiles can
+// represent entire offscreen subtrees and open only when they enter the view.
+const MAX_SIBLING_PREFETCH_COUNT = 8;
 const empty: TilesetDrawSet = { wanted: [], displayed: [] };
-const sameEye = (a: Vec3 | undefined, b: Vec3) =>
+const sameEye = (a: Vec3 | undefined, b: Vec3): boolean =>
   !!a && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+const additiveBranch = (entry: SelectedNode): boolean => {
+  for (let node: SelectedNode | null = entry; node; node = node.parent)
+    if (node.node.refine === "add") return true;
+  return false;
+};
 
 export const createTilesetStream = (
   options: TilesetStreamOptions,
@@ -92,37 +123,42 @@ export const createTilesetStream = (
   readonly engine: SelectionEngine;
   changed(): void;
   setErrorTarget(value: number): void;
+  setRequestRules(rules: TilesetRequestRules): void;
+  memoryLimited(): boolean;
   sceneBounds(): Bounds | undefined;
 } => {
-  const { resources } = options;
-  const external = new URL(
-    options.endpoint,
-    globalThis.location?.href ?? "http://localhost/",
-  );
-  const file = external.pathname.endsWith(".json");
-  const root = file ? new URL(".", external) : external;
-  const absoluteEndpoint = root.href.replace(/\/$/, "");
-  const endpoint = file
-    ? absoluteEndpoint
-    : options.endpoint.replace(/\/$/, "");
-  const manifest = file ? external.href : endpoint + "/tileset.json";
-  const read = options.fetchContent ?? globalThis.fetch;
-  const readSubtree = options.fetchSubtree ?? globalThis.fetch;
+  const { resources, tilesetToScene } = options;
+  const manifest = tilesetDocumentUrl(options.endpoint);
+  let policy = createTilesetRequestPolicy(manifest, options);
+  const documents = createTilesetDocuments();
   const buildTree = createTilesetTreeBuilder();
-  let rootTile: TilesetTile | undefined;
-  let placed: PreparedTileset["placed"];
-  let tree: TilesetTree | undefined;
-  let unknownSubtrees: ReadonlyMap<
+  const slotsByTile = new WeakMap<TilesetTile, readonly Slot[]>();
+  const graftVolumes = new WeakMap<TilesetTile, TileVolume>();
+  const pendingSlots = new Map<string, Slot>();
+  const costs = new Map<
     string,
-    { readonly id: string; readonly url: string }
-  > = new Map();
+    Pick<TilesetSlotRecord, "bytes" | "splats" | "triangles">
+  >();
+  const unauthorized = new Set<string>();
+  const stages = createTilesetStages({
+    ...options,
+    eye: () => camera?.eye,
+    policy: () => policy,
+    onUnauthorized: (key) => unauthorized.add(key),
+  });
+  let tree: TilesetTree | undefined;
   let camera: SceneCamera | undefined;
+  let selectionCamera: SceneCamera | undefined;
+  let planes: ReturnType<typeof cullingPlanes> = [];
   let current = empty;
-  let sourcePending = true;
+  let source: RequestTicket<PreparedTileset> | undefined;
+  let sourceFailed = false;
   let active = true;
   let disposed = false;
   let progress = 0;
   let moving = false;
+  let memoryLimited = false;
+  let admitted = new Set<string>();
   let lastEye: Vec3 | undefined;
   let relighting: RequestTicket<readonly SplatColorUpdate[]> | undefined;
   const coloredFrom = new WeakMap<SplatTilePages, Vec3>();
@@ -132,323 +168,228 @@ export const createTilesetStream = (
     engine.invalidate();
     resources.invalidate();
   };
-  const rebuild = () => {
-    if (!rootTile) return;
-    const root = rootTile;
-    const hierarchy = root.implicitTiling
-      ? implicitHierarchy(
-          root,
-          new Map(
-            [...subtreeRecords.values()].map(({ id, parsed }) => [id, parsed]),
-          ),
-          (id) => subtreeRecords.state(selection.prefix + id) === "failed",
-        )
-      : undefined;
-    unknownSubtrees = hierarchy?.unknownRequestByTileId ?? new Map();
-    tree = buildTree({
-      keyPrefix: selection.prefix,
-      root: hierarchy?.root ?? root,
-      placed,
-      modelMatrix: options.tilesetToScene,
-      geometricErrorScale: options.geometricErrorScale,
-      count: (tile) => counts.get(selection.prefix + tile.id) ?? 0,
-      triangles: (tile) => triangles.get(selection.prefix + tile.id) ?? 0,
-      costKnown: (tile) => counts.has(selection.prefix + tile.id),
-      childrenPending: (tile) => unknownSubtrees.has(tile.id),
+
+  const slots = (tile: TilesetTile): readonly Slot[] => {
+    const known = slotsByTile.get(tile);
+    if (known) return known;
+    const document = documents.owner(tile);
+    if (!document) return [];
+    const result = tile.contents.map((reference, index) => {
+      const externalId = tile.id + "/@content" + index;
+      const volume = reference.boundingVolume;
+      return {
+        key: selection.prefix + externalId,
+        id: tile.contents.length === 1 ? tile.id : externalId,
+        externalId,
+        reference,
+        tile,
+        document,
+        volume: volume
+          ? placeTilesetVolume(
+              volume,
+              tilesetToScene,
+              multiply(tilesetToScene, tile.worldTransform),
+            )
+          : undefined,
+      };
     });
-    publishTree();
-    changed();
+    slotsByTile.set(tile, result);
+    return result;
+  };
+  const geometrySlots = (tile: TilesetTile) => {
+    const available = slots(tile);
+    const visible = ({ key, volume }: Slot) =>
+      !contents.get(key)?.external &&
+      (!volume || volumeInFrustum(volume, planes));
+    return available.every(visible) ? available : available.filter(visible);
   };
 
   let errorTarget = options.maximumErrorCssPx ?? 16;
-  const counts = new Map<string, number>();
-  const triangles = new Map<string, number>();
   const shared = options.selection ?? createTilesetSelection();
   const { engine } = shared;
   const selection = shared.register((key) => {
-    if (
-      !tree?.tileOf(key)?.contentUrl &&
-      subtreeRecords.state(key) === "failed"
-    )
+    const tile = tree?.tileOf(key);
+    if (!tile) return "unloaded";
+    const subtree = documents.pendingSubtree(tile);
+    if (subtree && subtreeRecords.state(subtree.id) === "failed")
       return "failed";
-    const packed = contents.get(key);
-    return packed
-      ? options.isReady(packed)
-        ? "ready"
-        : "loading"
-      : contents.state(key);
+    const selected = geometrySlots(tile);
+    if (!selected.length) return "ready";
+    let drawable = false;
+    for (const { key } of selected) {
+      const record = contents.get(key);
+      if (record?.page && options.isReady(record.page)) {
+        drawable = true;
+      } else {
+        const state = contents.state(key);
+        if (state === "ready") return "loading";
+        if (state !== "failed") return state;
+      }
+    }
+    return drawable ? "ready" : "failed";
   });
-  const publishTree = () =>
+  const rootKey = selection.prefix + "@document";
+  const owns = (key: string) => key.startsWith(selection.prefix);
+  const stopPressure = resources.onCachePressure(changed);
+  let selectionPass = -1;
+
+  const publishTree = () => {
+    const current = tree;
     selection.setTree(
-      tree && active
+      current && active
         ? {
-            root: tree.root,
+            root: current.root,
+            eligible(node, view) {
+              if (!current.eligible(node, view.position)) return false;
+              const tile = current.tileOf(node.key);
+              const volume = tile && graftVolumes.get(tile);
+              return !volume || volumeInFrustum(volume, view.planes);
+            },
+            prefetchSibling: (child, siblingCount) =>
+              siblingCount <= MAX_SIBLING_PREFETCH_COUNT && child.hasContent,
             errorTargetPx: errorTarget,
             budgetGroup: options.budget,
           }
         : undefined,
     );
-  const owns = (key: string) => key.startsWith(selection.prefix);
-  let selectionPass = -1;
-  const stopPressure = resources.onCachePressure(changed);
-  const contents = createTileData<TilesetPageTile>({
+  };
+
+  const tileCost = (
+    tile: TilesetTile,
+    field: "splats" | "triangles" | "bytes",
+  ) =>
+    geometrySlots(tile).reduce(
+      (sum, { key }) => sum + (costs.get(key)?.[field] ?? 0),
+      0,
+    );
+
+  const rebuild = () => {
+    documents.rebuild(
+      new Map(
+        [...subtreeRecords.values()].map(({ id, parsed }) => [id, parsed]),
+      ),
+      (id) => subtreeRecords.state(id) === "failed",
+    );
+    const root = documents.root(rootKey);
+    tree = root
+      ? buildTree({
+          keyPrefix: selection.prefix,
+          root,
+          modelMatrix: tilesetToScene,
+          geometricErrorScale: options.geometricErrorScale,
+          count: (tile) => tileCost(tile, "splats"),
+          triangles: (tile) => tileCost(tile, "triangles"),
+          bytes: (tile) => tileCost(tile, "bytes"),
+          costKnown: (tile) =>
+            geometrySlots(tile).every(
+              ({ key }) => costs.has(key) || contents.state(key) === "failed",
+            ),
+          hasContent: (tile) =>
+            slots(tile).some(({ key }) => !contents.get(key)?.external),
+          children(tile) {
+            if (documents.pendingSubtree(tile)) return null;
+            const children = slots(tile).flatMap(({ key, volume }) => {
+              const child = documents.root(key);
+              if (child && volume) graftVolumes.set(child, volume);
+              return child ? [child] : [];
+            });
+            return children.length
+              ? [...tile.children, ...children]
+              : tile.children;
+          },
+        })
+      : undefined;
+    publishTree();
+    changed();
+  };
+
+  let hierarchyDirty = false;
+  const contents = createTileData<TilesetSlotRecord>({
     member: options.member,
     resources,
     byteLength: ({ bytes }) => bytes,
     onError: options.onError,
-    change: changed,
+    change() {
+      if (hierarchyDirty) {
+        hierarchyDirty = false;
+        rebuild();
+      } else {
+        changed();
+      }
+    },
+    validate({ external }) {
+      return external
+        ? documents.validate(external.packet, external.path)
+        : undefined;
+    },
+    onPublish({ bytes, splats, triangles, external, page }, key) {
+      costs.set(key, {
+        bytes: bytes + (page ? options.rendererBytes(page) : 0),
+        splats,
+        triangles,
+      });
+      if (external) {
+        documents.add(key, external.packet, external.origin);
+        hierarchyDirty = true;
+      }
+    },
+    onEvict({ external }, key) {
+      if (external) {
+        documents.drop(key);
+        hierarchyDirty = true;
+      }
+    },
     stage(key) {
-      const tile = tree?.tileOf(key);
-      const contentUrl = tile?.contentUrl;
-      if (!tile || !contentUrl) throw new Error("Missing 3D tile " + key);
-      return {
-        lane: "network",
-        url: contentUrl,
-        async run(signal) {
-          const response = await readTileTransport(contentUrl, () =>
-            read(contentUrl, { signal }),
-          );
-          if (!response.ok)
-            throw new TileResponseError("3D tile", response.status);
-          const content = await readTileTransport(contentUrl, () =>
-            response.arrayBuffer(),
-          );
-          return {
-            next: {
-              lane: "decode",
-              canStart: () => options.workers.hasCapacity?.() ?? true,
-              async run(signal) {
-                const depth =
-                  tile.implicitAddress?.level ?? tile.id.split("/").length - 1;
-                const job = options.workers.decode({
-                  content,
-                  contentUrl: new URL(contentUrl, absoluteEndpoint).href,
-                  dependencyRootUrl: absoluteEndpoint,
-                  revision: options.revision,
-                  accumulatedTransform: Array.from(
-                    tile.worldTransform,
-                  ) as DecodeTileRequest["accumulatedTransform"],
-                  tilesetToScene: Array.from(
-                    options.tilesetToScene,
-                  ) as DecodeTileRequest["tilesetToScene"],
-                  textureCapabilities: options.textureCapabilities?.() ?? {
-                    capabilityKey: "webgpu-rgba",
-                    compressedFormats: [],
-                  },
-                  gaussianColorSpaces: ["srgb_rec709_display"],
-                  wasm: options.wasm,
-                  prepareMeshPages: { id: tile.id, depth },
-                  prepareSplatPages: {
-                    id: tile.id,
-                    depth,
-                    eye: camera?.eye ?? [0, 0, 0],
-                  },
-                });
-                signal.addEventListener("abort", job.cancel, { once: true });
-                try {
-                  const result = await job.promise;
-                  const splat = result.splatPages?.pages.length
-                    ? result.splatPages
-                    : undefined;
-                  const mesh = result.meshPages;
-                  triangles.set(
-                    key,
-                    mesh?.primitives.reduce(
-                      (total, { indices }) => total + indices.length / 3,
-                      0,
-                    ) ?? 0,
-                  );
-                  if (!splat && !mesh)
-                    throw new Error("Tile contains no supported geometry");
-                  counts.set(
-                    key,
-                    splat?.pages.reduce(
-                      (sum, page) =>
-                        sum + page.tuples.length / SPLAT_TUPLE_FLOATS,
-                      0,
-                    ) ?? 0,
-                  );
-                  const ignoredExtensions = result.ignoredExtensions;
-                  const diagnosticBytes =
-                    ignoredExtensions?.reduce(
-                      (bytes, name) => bytes + name.length * 2,
-                      0,
-                    ) ?? 0;
-                  return {
-                    value: {
-                      mesh,
-                      splat,
-                      ignoredExtensions,
-                      bytes:
-                        diagnosticBytes +
-                        buildTransferList({
-                          primitives:
-                            splat?.appearance.sources.map(
-                              ({ primitive }) => primitive,
-                            ) ?? [],
-                          meshPages: mesh,
-                          splatPages: splat,
-                        }).reduce(
-                          (size, buffer) => size + buffer.byteLength,
-                          0,
-                        ),
-                    },
-                  };
-                } finally {
-                  signal.removeEventListener("abort", job.cancel);
-                }
-              },
-            },
-          };
-        },
-      } satisfies LoadStage<TilesetPageTile>;
+      return stages.content(key, pendingSlots.get(key)!);
     },
   });
 
-  const subtreeRecords = createTileData<{
-    id: string;
-    parsed: ParsedSubtree;
-    bytes: number;
-  }>({
+  const subtreeRecords = createTileData<TilesetSubtreeRecord>({
     resources,
     member: options.member,
     change: rebuild,
     onError: options.onError,
-    byteLength: (record) => record.bytes,
+    byteLength: ({ bytes }) => bytes,
     stage(key) {
-      const request = unknownSubtrees.get(key.slice(selection.prefix.length))!;
-      const descriptor = rootTile!.implicitTiling!;
-      return {
-        lane: "network",
-        url: request.url,
-        async run(signal) {
-          const response = await readTileTransport(request.url, () =>
-            readSubtree(request.url, { signal }),
-          );
-          if (!response.ok)
-            throw new TileResponseError("3D Tiles subtree", response.status);
-          const buffer = await readTileTransport(request.url, () =>
-            response.arrayBuffer(),
-          );
-          return {
-            next: {
-              lane: "decode",
-              canStart: () => options.workers.hasCapacity?.() ?? true,
-              async run(signal) {
-                const bytes = buffer.byteLength;
-                const placement = Array.from(
-                  options.tilesetToScene,
-                ) as DecodeTileRequest["tilesetToScene"];
-                const job = options.workers.decode({
-                  content: buffer,
-                  contentUrl: request.url,
-                  revision: options.revision,
-                  accumulatedTransform: placement,
-                  tilesetToScene: placement,
-                  textureCapabilities: {
-                    capabilityKey: "webgpu-rgba",
-                    compressedFormats: [],
-                  },
-                  prepareSubtree: {
-                    levels: descriptor.subtreeLevels,
-                    schema: descriptor.metadataSchema,
-                  },
-                });
-                signal.addEventListener("abort", job.cancel, { once: true });
-                try {
-                  const { subtree } = await job.promise;
-                  if (!subtree)
-                    throw new Error("The worker did not prepare the subtree");
-                  return { value: { id: request.id, parsed: subtree, bytes } };
-                } finally {
-                  signal.removeEventListener("abort", job.cancel);
-                }
-              },
-            },
-          };
-        },
-      };
+      return stages.subtree(key, documents.subtreeRequest(key)!);
     },
   });
-  const source = loadStages<PreparedTileset>(
-    resources.requests,
-    {
-      lane: "network",
-      url: manifest,
-      async run(signal) {
-        const reader = options.fetchTileset ?? globalThis.fetch;
-        const response = await readTileTransport(manifest, () =>
-          reader(manifest, { signal }),
-        );
-        if (!response.ok)
-          throw new TileResponseError("3D tileset", response.status);
-        const body = await readTileTransport(manifest, async () =>
-          response.arrayBuffer
-            ? {
-                content: await readTilesetDocumentBytes(
-                  response as BufferedResponse,
-                  signal,
-                ),
-              }
-            : { content: new ArrayBuffer(0), document: await response.json() },
-        );
-        return {
-          next: {
-            lane: "decode",
-            canStart: () => options.workers.hasCapacity?.() ?? true,
-            async run(decodeSignal) {
-              const placement = Array.from(
-                options.tilesetToScene,
-              ) as DecodeTileRequest["tilesetToScene"];
-              const job = options.workers.decode({
-                content: body.content,
-                contentUrl: manifest,
-                revision: options.revision,
-                accumulatedTransform: placement,
-                tilesetToScene: placement,
-                textureCapabilities: {
-                  capabilityKey: "webgpu-rgba",
-                  compressedFormats: [],
-                },
-                prepareTileset: {
-                  endpoint,
-                  document: body.document,
-                  geometricErrorScale: options.geometricErrorScale ?? "maximum",
-                },
-              });
-              decodeSignal.addEventListener("abort", job.cancel, {
-                once: true,
-              });
-              try {
-                const { tileset } = await job.promise;
-                if (!tileset)
-                  throw new Error("The worker did not prepare the tileset");
-                return { value: tileset };
-              } finally {
-                decodeSignal.removeEventListener("abort", job.cancel);
-              }
-            },
+
+  const startRoot = () => {
+    const loading = loadStages(
+      resources.requests,
+      stages.root(rootKey, manifest),
+      () => (active ? 2 : -1),
+    );
+    source = loading;
+    void loading.result.then(
+      (packet) => {
+        if (disposed || source !== loading) return;
+        source = undefined;
+        documents.add(rootKey, packet, documentRootOrigin(manifest));
+        resources.cache.add(
+          rootKey,
+          packedDocumentBytes(packet),
+          0,
+          resources.frame,
+          () => {
+            documents.drop(rootKey);
+            rebuild();
           },
-        };
+          options.member,
+        );
+        rebuild();
       },
-    },
-    () => 2,
-  );
-  void source.result.then(
-    ({ tree: serialized, placed: placement }) => {
-      if (disposed) return;
-      rootTile = JSON.parse(serialized) as TilesetTile;
-      placed = placement;
-      sourcePending = false;
-      rebuild();
-    },
-    (error: unknown) => {
-      if (disposed) return;
-      sourcePending = false;
-      options.onError?.(error);
-      changed();
-    },
-  );
+      (error: unknown) => {
+        if (disposed || source !== loading) return;
+        source = undefined;
+        sourceFailed = true;
+        options.onError?.(error);
+        changed();
+      },
+    );
+  };
+  startRoot();
 
   const updateColors = (eye: Vec3) => {
     if (!options.applyColors || moving || relighting) return;
@@ -521,6 +462,28 @@ export const createTilesetStream = (
   return {
     engine,
     changed,
+    memoryLimited: () => memoryLimited,
+    setRequestRules(rules) {
+      policy = withTilesetRequestRules(policy, rules);
+      for (const key of unauthorized) {
+        if (key === rootKey && sourceFailed) {
+          sourceFailed = false;
+          startRoot();
+        } else if (
+          contents.retryFailed(key) ||
+          subtreeRecords.retryFailed(key)
+        ) {
+          hierarchyDirty = true;
+        }
+      }
+      unauthorized.clear();
+      if (hierarchyDirty) {
+        hierarchyDirty = false;
+        rebuild();
+      } else {
+        changed();
+      }
+    },
     setErrorTarget(value) {
       if (!Number.isFinite(value) || value <= 0)
         throw new RangeError("Tile screen-space error must be positive");
@@ -542,6 +505,9 @@ export const createTilesetStream = (
     },
     setSceneCamera(next) {
       camera = next;
+      if (selectionCamera && sameSelectionCamera(selectionCamera, next)) return;
+      selectionCamera = copySelectionCamera(next);
+      planes = cullingPlanes(next);
     },
     setActive(next) {
       if (next === active) return;
@@ -549,6 +515,7 @@ export const createTilesetStream = (
       publishTree();
       if (!active) {
         current = empty;
+        memoryLimited = false;
         contents.update(new Map());
         subtreeRecords.update(new Map());
       }
@@ -562,36 +529,70 @@ export const createTilesetStream = (
       resources.invalidate();
     },
     prepareFrame() {
-      if (!active || disposed || !camera || !tree) return;
+      if (!active || disposed || !camera) return;
+      if (!tree) {
+        if (!source && !sourceFailed) startRoot();
+        return;
+      }
+      resources.cache.markUsed(rootKey, resources.frame);
       engine.update(camera, resources.frame);
+      const updated = selectionPass !== engine.stats.passes;
+      if (updated) {
+        const candidates: SelectedNode[] = [];
+        const hierarchy = new Set<string>();
+        for (let index = 0; index < engine.used.size; index += 1) {
+          const entry = engine.used.get(index);
+          if (!owns(entry.key)) continue;
+          const tile = tree.tileOf(entry.key);
+          if (!tile) continue;
+          const subtree = documents.residentSubtree(tile);
+          if (subtree) hierarchy.add(subtree.id);
+          if (entry.inFrustum && entry.node.hasContent && additiveBranch(entry))
+            candidates.push(entry);
+        }
+        let capacity = resources.cache.maxBytes;
+        const root = documents.root(rootKey);
+        const rootDocument = root && documents.owner(root);
+        if (rootDocument) capacity -= packedDocumentBytes(rootDocument.packet);
+        for (const key of hierarchy)
+          capacity -= subtreeRecords.get(key)?.bytes ?? 0;
+        candidates.sort(
+          (a, b) =>
+            a.depth - b.depth ||
+            b.error - a.error ||
+            a.centerOffset - b.centerOffset ||
+            (a.key < b.key ? -1 : 1),
+        );
+        admitted = new Set();
+        memoryLimited = false;
+        // Admit a prefix independent of cache history. Learn one unknown tile
+        // cost at a time, starting with coarse visible coverage.
+        for (const entry of candidates) {
+          const bytes = entry.node.bytes;
+          if (bytes > capacity) {
+            memoryLimited = true;
+            break;
+          }
+          admitted.add(entry.key);
+          capacity -= bytes;
+          if (!entry.node.costKnown) break;
+        }
+      }
       for (let index = 0; index < engine.used.size; index += 1) {
         const entry = engine.used.get(index);
         if (!owns(entry.key)) continue;
-        contents.use(entry.key);
-        const resident = contents.get(entry.key);
-        if (resident) options.retainContent?.(resident);
         const tile = tree.tileOf(entry.key);
-        for (
-          let level = tile?.implicitAddress?.level ?? 0;
-          level >= 0;
-          level -= 1
-        ) {
-          const address = tile?.implicitAddress;
-          if (
-            !address ||
-            !rootTile?.implicitTiling ||
-            level % rootTile.implicitTiling.subtreeLevels !== 0
-          )
-            continue;
-          const divisor = 2 ** (address.level - level);
-          const x = Math.floor(address.x / divisor);
-          const y = Math.floor(address.y / divisor);
-          subtreeRecords.use(
-            selection.prefix + implicitTileId({ level, x, y }),
-          );
+        if (!tile) continue;
+        const subtree = documents.residentSubtree(tile);
+        if (subtree) subtreeRecords.use(subtree.id);
+        const retain = !additiveBranch(entry) || admitted.has(entry.key);
+        for (const { key } of slots(tile)) {
+          const record = contents.get(key);
+          if (record?.external || retain) contents.use(key);
+          if (retain && record?.page) options.retainContent?.(record.page);
         }
       }
-      if (selectionPass === engine.stats.passes) {
+      if (!updated) {
         updateColors(camera.eye);
         return;
       }
@@ -599,7 +600,10 @@ export const createTilesetStream = (
       const subtreeDemand = new Map<string, TileDemand>();
       for (let index = 0; index < engine.pendingChildren.size; index += 1) {
         const { key, depth } = engine.pendingChildren.get(index);
-        if (owns(key)) subtreeDemand.set(key, { depth, priority: 2 });
+        if (!owns(key)) continue;
+        const tile = tree.tileOf(key);
+        const pending = tile && documents.pendingSubtree(tile);
+        if (pending) subtreeDemand.set(pending.id, { depth, priority: 2 });
       }
       subtreeRecords.update(subtreeDemand);
 
@@ -609,24 +613,57 @@ export const createTilesetStream = (
         engine.wanted.get(index),
       );
       ordered.sort(compareReplacementRequests);
+      pendingSlots.clear();
       for (const [order, entry] of ordered.entries()) {
         if (!owns(entry.key)) continue;
-        const data = contents.get(entry.key);
-        if (data) wanted.push(data);
-        else if (mayRequestUnderCacheLimit(entry, resources.saturated())) {
-          tileDemand.set(entry.key, {
-            depth: entry.depth,
-            priority: selectionRequestRank(order),
-          });
+        const tile = tree.tileOf(entry.key);
+        if (!tile) continue;
+        const additive = additiveBranch(entry);
+        if (additive && !admitted.has(entry.key)) continue;
+        for (const slot of geometrySlots(tile)) {
+          const record = contents.get(slot.key);
+          if (record?.page) {
+            wanted.push(record.page);
+          } else if (
+            additive ||
+            mayRequestUnderCacheLimit(entry, resources.saturated())
+          ) {
+            pendingSlots.set(slot.key, slot);
+            tileDemand.set(slot.key, {
+              depth: entry.depth,
+              priority: selectionRequestRank(order),
+            });
+          }
         }
       }
       contents.update(tileDemand);
+      pendingSlots.clear();
+
       const displayed: TilesetPageTile[] = [];
+      const drawn = new Set<string>();
       for (let index = 0; index < engine.displayed.size; index += 1) {
         const entry = engine.displayed.get(index);
-        if (!owns(entry.key)) continue;
-        const data = contents.get(entry.key);
-        if (entry.inFrustum && data) displayed.push(data);
+        if (!owns(entry.key) || !entry.inFrustum) continue;
+        const tile = tree.tileOf(entry.key);
+        if (!tile) continue;
+        if (additiveBranch(entry) && !admitted.has(entry.key)) continue;
+        let missingAncestor = false;
+        for (let parent = entry.parent; parent; parent = parent.parent) {
+          if (parent.node.refine !== "add" || drawn.has(parent.key)) continue;
+          const parentTile = tree.tileOf(parent.key);
+          if (parentTile && geometrySlots(parentTile).length) {
+            missingAncestor = true;
+            break;
+          }
+        }
+        if (missingAncestor) continue;
+        for (const { key } of geometrySlots(tile)) {
+          const page = contents.get(key)?.page;
+          if (page) {
+            displayed.push(page);
+            drawn.add(entry.key);
+          }
+        }
       }
       current = { wanted, displayed };
       updateColors(camera.eye);
@@ -637,10 +674,10 @@ export const createTilesetStream = (
         residentBytes: 0,
         physicalTileOperations: contents.pending,
         physicalHierarchyOperations:
-          Number(sourcePending) + subtreeRecords.pending,
+          Number(Boolean(source)) + subtreeRecords.pending,
         work: {
           operations:
-            Number(sourcePending) +
+            Number(Boolean(source)) +
             subtreeRecords.pending +
             contents.pending +
             Number(Boolean(relighting)),
@@ -652,8 +689,9 @@ export const createTilesetStream = (
       disposed = true;
       selection.release();
       stopPressure();
-      source.cancel();
+      source?.cancel();
       relighting?.cancel();
+      resources.cache.remove(rootKey);
       contents.dispose();
       subtreeRecords.dispose();
       current = empty;

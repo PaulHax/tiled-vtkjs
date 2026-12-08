@@ -93,6 +93,52 @@ Once a tileset is rendering, read `ignoredExtensions` from the scene or
 member `stats()` to see which optional glTF extensions were ignored in
 the currently selected content.
 
+### Load an external tileset
+
+Use `tileset3d({ url })` with a 3D Tiles 1.0 or 1.1 document. Content URLs
+resolve relative to the document that declares them. The scene loads nested
+tilesets when selection reaches them and recognizes content from the response
+bytes. Mixed additive and replacement branches, multiple contents, and
+request volumes are supported. If an additive cut exceeds the cache budget,
+the member reports `memoryLimited` and draws the admitted coarse coverage.
+
+Requests stay on the root document origin unless you name additional
+`allowedOrigins`. Set `restrictContentToRoot: true` to confine content to the
+root document directory. A reference keeps its authored query. A same-origin
+request also inherits missing query fields from its owning document. Request
+rules can add or replace headers and query fields for an exact origin.
+Redirects are refused and requests omit ambient credentials. A mounted
+member can replace its request rules without opening the tileset again.
+
+### Load a Cesium ion asset
+
+Resolve a 3D Tiles asset with the Cesium ion REST API, then pass its returned
+URL and asset-scoped access token to the scene. Display the required credits
+returned for that asset. [Cesium ion REST API](https://cesium.com/learn/ion/rest-api)
+
+```ts
+const response = await fetch(
+  `https://api.cesium.com/v1/assets/${assetId}/endpoint`,
+  { headers: { Authorization: `Bearer ${ionAccessToken}` } },
+);
+if (!response.ok) throw new Error("The asset endpoint could not be opened");
+const endpoint = await response.json();
+const assetOrigin = new URL(endpoint.url).origin;
+const makeRules = (token: string) => ({
+  [assetOrigin]: { headers: { Authorization: `Bearer ${token}` } },
+});
+const member = await scene.add(
+  tileset3d({
+    url: endpoint.url,
+    requestRules: makeRules(endpoint.accessToken),
+  }),
+).ready;
+```
+
+When the asset token expires, ask the API for a fresh endpoint response.
+Call `member.setRequestRules(makeRules(next.accessToken))` when the endpoint
+URL is the same. If the URL changes, open the new URL with the new rules.
+
 ## Memory policy
 
 Set retained tile storage with the scene's memory option.

@@ -4,6 +4,7 @@ import { createTilesetStream } from "../../src/tiles3d/selection/tilesetStream";
 import { lookAt, projectToCssPx } from "../../src/core/sceneCamera";
 import {
   createSplatPageLayer,
+  SPLAT_RENDERER_PAGE_BYTES,
   type SplatTilePages,
 } from "../../src/tiles3d/webgpu/splatPageLayer";
 import { createSceneHost } from "../../src/webgpu/sceneHost";
@@ -100,6 +101,8 @@ const member =
         workers,
         resources: host.resources,
         isReady: ({ splat }) => !!splat && layer.ready(splat),
+        rendererBytes: ({ splat }) =>
+          (splat?.pages.length ?? 0) * SPLAT_RENDERER_PAGE_BYTES,
         applyColors: layer.applyColors,
         onError(error) {
           output.value = String(error);

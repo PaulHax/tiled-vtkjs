@@ -29,6 +29,18 @@ type Tile = {
   ready: boolean;
 };
 
+export const meshTileBytes = (tile: MeshTilePages): number =>
+  tile.primitives.reduce(
+    (sum, { vertices, indices, material }) =>
+      sum +
+      vertices.byteLength +
+      indices.byteLength +
+      (material.baseColorTexture
+        ? meshTextureBytes(material.baseColorTexture)
+        : 0),
+    0,
+  );
+
 let nextLayer = 0;
 
 export const createMeshPageLayer = (options: Options) => {
@@ -149,16 +161,7 @@ export const createMeshPageLayer = (options: Options) => {
           record.ready = true;
           resources.cache.add(
             record.key,
-            tile.primitives.reduce(
-              (sum, { vertices, indices, material }) =>
-                sum +
-                vertices.byteLength +
-                indices.byteLength +
-                (material.baseColorTexture
-                  ? meshTextureBytes(material.baseColorTexture)
-                  : 0),
-              0,
-            ),
+            meshTileBytes(tile),
             tile.depth,
             resources.frame,
             () => drop(tile, record),
@@ -202,10 +205,6 @@ export const createMeshPageLayer = (options: Options) => {
       if (!handle) return;
       if (device && device !== handle) reset();
       device = handle;
-      for (const tile of visible) {
-        const record = tiles.get(tile);
-        if (record) resources.cache.markUsed(record.key, resources.frame);
-      }
       for (const tile of wanted) {
         const record = tiles.get(tile);
         if (record) resources.cache.markUsed(record.key, resources.frame);
@@ -255,6 +254,10 @@ export const createMeshPageLayer = (options: Options) => {
           visible.delete(tile);
           leaving.delete(tile);
         }
+      }
+      for (const tile of visible) {
+        const record = tiles.get(tile);
+        if (record) resources.cache.markUsed(record.key, resources.frame);
       }
       if (entering.size || leaving.size) resources.invalidate();
       actor.setVisibility(visible.size > 0);

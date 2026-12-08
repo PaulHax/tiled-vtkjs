@@ -370,7 +370,7 @@ export const createCurrentAlgorithm = (
     const ancestor = ancestorIds(id).find(
       (c) =>
         !unavailable.has(c) &&
-        tileset.tileById.get(c)?.contentUrl !== undefined,
+        (tileset.tileById.get(c)?.contents.length ?? 0) > 0,
     );
     if (ancestor === undefined || blockedGroupAncestors.has(ancestor)) return;
     blockedGroupAncestors.add(ancestor);
@@ -459,7 +459,7 @@ export const createCurrentAlgorithm = (
         for (const tile of demand.values()) tile.blocked = undefined;
       traversal = next;
       const requested = next.requestedTileIds.filter(
-        (id) => next.tileById.get(id)?.contentUrl !== undefined,
+        (id) => (next.tileById.get(id)?.contents.length ?? 0) > 0,
       );
       const nextRequested = new Set(requested);
       const published = presentedCoverage()?.held;
