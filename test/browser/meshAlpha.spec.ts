@@ -73,6 +73,54 @@ const patchMedian = (
 };
 
 describe("vtk glTF alpha realization", () => {
+  it("applies live mesh opacity, texture blend, and order to coplanar layers", async () => {
+    const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    try {
+      await page.goto(server.origin + "/fixture/index.html?mode=APPEARANCE");
+      await page.locator("html[data-ready='true']").waitFor();
+      const draw = async (options: {
+        opacity?: number;
+        textureBlend?: number;
+        overlayOrder: number;
+      }) => {
+        const hit = await page.evaluate((options) => {
+          const apply = (
+            window as unknown as {
+              meshAppearance(value: typeof options): { status: string } | null;
+            }
+          ).meshAppearance;
+          return apply(options);
+        }, options);
+        const image = await page.locator("canvas").screenshot();
+        const { data, info } = await sharp(image)
+          .ensureAlpha()
+          .raw()
+          .toBuffer({ resolveWithObject: true });
+        return { color: patchMedian(data, info.width, 72, 24), hit };
+      };
+      const opaque = await draw({ overlayOrder: 1 });
+      expect(opaque.color[0]).toBeGreaterThan(220);
+      expect(opaque.color[2]).toBeLessThan(30);
+      const partial = await draw({ opacity: 0.5, overlayOrder: 1 });
+      expect(partial.color[0]).toBeGreaterThan(80);
+      expect(partial.color[2]).toBeGreaterThan(80);
+      const shade = await draw({ textureBlend: 0, overlayOrder: 1 });
+      expect(shade.color[0]).toBeGreaterThan(120);
+      expect(shade.color[0]).toBeCloseTo(shade.color[2]);
+      const hidden = await draw({ opacity: 0, overlayOrder: 1 });
+      expect(hidden.color[2]).toBeGreaterThan(220);
+      expect(hidden.hit?.status).not.toBe("hit");
+      const restored = await draw({ overlayOrder: 1 });
+      expect(restored.color).toEqual(opaque.color);
+      expect(restored.hit?.status).toBe("hit");
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(["MASK", "OPAQUE", "BLEND"] as const)(
     "renders %s with its authored pass and fragment semantics",
     async (alphaMode) => {

@@ -25,7 +25,11 @@ import {
   type TilesetPageTile,
   type TilesetStreamOptions,
 } from "../selection/tilesetStream";
-import { createMeshPageLayer, meshTileBytes } from "./meshPageLayer";
+import {
+  createMeshPageLayer,
+  meshTileBytes,
+  type MeshAppearance,
+} from "./meshPageLayer";
 import { SPLAT_RENDERER_PAGE_BYTES, type SplatQuality } from "./splatPageLayer";
 import { registerSplatSource } from "./sharedSplatLayer";
 import { createTilesetSelection } from "../selection/tilesetSelection";
@@ -78,6 +82,7 @@ export type PagedTilesetOptions = Pick<
   readonly id: string;
   readonly active?: boolean;
   readonly maximumScreenSpaceErrorPx?: number;
+  readonly meshAppearance?: MeshAppearance;
 };
 
 const meshPages = (tiles: readonly TilesetPageTile[]) =>
@@ -112,6 +117,7 @@ export const addPagedTileset = (
     device: host.device,
     resources: host.resources,
     member: options.id,
+    appearance: options.meshAppearance,
     onReady: () => member.changed(),
     onError,
   });
@@ -296,6 +302,7 @@ export const addPagedTileset = (
     },
     sceneBounds: member.sceneBounds,
     setRequestRules: member.setRequestRules,
+    setMeshAppearance: mesh.setAppearance,
     setScreenSpaceErrorPx(value: number) {
       member.setErrorTarget(value);
       errorTarget = value;

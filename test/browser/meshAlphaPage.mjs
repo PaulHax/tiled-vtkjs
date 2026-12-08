@@ -12,7 +12,8 @@ if (
   mode !== "OPAQUE" &&
   mode !== "BLEND" &&
   mode !== "UNLIT" &&
-  mode !== "VERTEX_MASK"
+  mode !== "VERTEX_MASK" &&
+  mode !== "APPEARANCE"
 ) {
   throw new Error(`unsupported alpha mode ${mode}`);
 }
@@ -26,18 +27,6 @@ const camera = lookAt([0, 0, 3], [0, 0, 0], [0, 1, 0], {
 await host.ready();
 host.setCamera(camera);
 const adapterErrors = [];
-const layer = createMeshPageLayer({
-  device: host.device,
-  renderer: host.renderer,
-  resources: host.resources,
-  onReady() {
-    if (tiles.every(layer.ready)) layer.setTiles(tiles, tiles);
-  },
-  onError(error) {
-    adapterErrors.push(String(error));
-  },
-});
-host.addLayer(layer);
 const sampler = {
   magFilter: 9728,
   minFilter: 9728,
@@ -102,7 +91,15 @@ const primitive = (
 });
 const background = {
   origin: [0, 0, 0],
-  primitives: [primitive(-0.2, [0, 0, 1, 1], "OPAQUE", undefined, true)],
+  primitives: [
+    primitive(
+      mode === "APPEARANCE" ? 0 : -0.2,
+      [0, 0, 1, 1],
+      "OPAQUE",
+      undefined,
+      true,
+    ),
+  ],
   byteEstimate: { geometry: 0, textures: 0 },
 };
 const texture = {
@@ -151,7 +148,15 @@ const foreground = {
         ]
       : mode === "VERTEX_MASK"
         ? vertexMaskPrimitives()
-        : [primitive(0, [1, 1, 1, 1], mode, texture, true)],
+        : [
+            primitive(
+              0,
+              [1, 1, 1, 1],
+              mode === "APPEARANCE" ? "OPAQUE" : mode,
+              texture,
+              true,
+            ),
+          ],
   byteEstimate: {
     geometry: 0,
     textures: mode === "UNLIT" ? 0 : texture.rgba.byteLength,
@@ -163,11 +168,48 @@ const tiles = [background, foreground].map(({ primitives, origin }, i) =>
     depth: 0,
   }),
 );
-layer.setTiles(tiles, []);
+const mountLayer = (wanted) => {
+  const member = createMeshPageLayer({
+    device: host.device,
+    renderer: host.renderer,
+    resources: host.resources,
+    onReady() {
+      if (wanted.every(member.ready)) member.setTiles(wanted, wanted);
+    },
+    onError(error) {
+      adapterErrors.push(String(error));
+    },
+  });
+  host.addLayer(member);
+  member.setTiles(wanted, []);
+  return member;
+};
+const appearance = mode === "APPEARANCE";
+const layer = mountLayer(appearance ? tiles.slice(0, 1) : tiles);
+const foregroundLayer = appearance ? mountLayer(tiles.slice(1)) : layer;
+const render = () =>
+  host.render({ timestamp: performance.now(), intervalMs: null });
 do {
   await new Promise(requestAnimationFrame);
-  host.render({ timestamp: performance.now(), intervalMs: null });
-} while (!adapterErrors.length && layer.drawnTiles().length < tiles.length);
+  render();
+} while (
+  !adapterErrors.length &&
+  (foregroundLayer === layer
+    ? layer.drawnTiles().length < tiles.length
+    : !layer.drawnTiles().length || !foregroundLayer.drawnTiles().length)
+);
+if (mode === "APPEARANCE") {
+  window.meshAppearance = (appearance) => {
+    foregroundLayer.setAppearance(appearance);
+    render();
+    return pickSubmittedTriangles(
+      camera,
+      72,
+      24,
+      foregroundLayer.drawnTiles().map(({ pick }) => pick),
+    );
+  };
+}
 if (mode === "VERTEX_MASK") {
   const samples = [24, 72].map((x) =>
     pickSubmittedTriangles(

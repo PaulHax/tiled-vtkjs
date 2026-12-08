@@ -10,6 +10,12 @@ import {
   type TileMeshStorage,
 } from "./tileMeshStorage";
 
+export type MeshAppearance = {
+  readonly opacity?: number;
+  readonly textureBlend?: number;
+  readonly overlayOrder?: number;
+};
+
 type Options = {
   readonly device: () => GPUDevice | null;
   readonly resources: ResourcePipeline;
@@ -18,6 +24,7 @@ type Options = {
     addActor(actor: unknown): void;
     removeActor(actor: unknown): void;
   };
+  readonly appearance?: MeshAppearance;
   readonly onReady: () => void;
   readonly onError?: (error: unknown) => void;
 };
@@ -66,6 +73,36 @@ export const createMeshPageLayer = (options: Options) => {
   const visible = new Set<MeshTilePages>();
   const entering = new Map<MeshTilePages, number>();
   const leaving = new Map<MeshTilePages, number>();
+  let opacity = 1;
+
+  const unit = (value = 1) =>
+    Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
+  const setAppearance = ({
+    opacity: alpha,
+    textureBlend,
+    overlayOrder = 0,
+  }: MeshAppearance = {}) => {
+    const translucent = opacity < 1;
+    opacity = unit(alpha);
+    mapper.setOpacity(opacity);
+    mapper.setTextureBlend(unit(textureBlend));
+    mapper.setOverlayOrder(
+      Number.isFinite(overlayOrder) ? Math.max(0, overlayOrder) : 0,
+    );
+    if (translucent !== opacity < 1) {
+      for (const [tile, { ranges }] of tiles) {
+        ranges.forEach((range, i) => {
+          storage?.setTranslucent(
+            range,
+            opacity < 1 ||
+              tile.primitives[i]!.material.raw.alphaMode === "BLEND",
+          );
+        });
+      }
+    }
+    resources.invalidate();
+  };
+  if (options.appearance) setAppearance(options.appearance);
 
   const drop = (tile: MeshTilePages, record: Tile) => {
     record.cancel?.();
@@ -115,7 +152,6 @@ export const createMeshPageLayer = (options: Options) => {
       unlit: raw.unlit,
       opaque: raw.alphaMode === "OPAQUE",
       doubleSided: raw.doubleSided,
-      translucent: raw.alphaMode === "BLEND",
     });
   };
 
@@ -153,6 +189,10 @@ export const createMeshPageLayer = (options: Options) => {
           }
           storage.writeGeometry(range, vertices, indices);
           row(tile, range, primitive, 1);
+          storage.setTranslucent(
+            range,
+            opacity < 1 || material.raw.alphaMode === "BLEND",
+          );
           if (record.ranges.length < tile.primitives.length) {
             queue();
             return;
@@ -199,7 +239,8 @@ export const createMeshPageLayer = (options: Options) => {
       const record = tiles.get(tile);
       if (record?.ready) resources.cache.markUsed(record.key, resources.frame);
     },
-    drawnTiles: () => [...visible],
+    setAppearance,
+    drawnTiles: () => (opacity > 0 ? [...visible] : []),
     prepare() {
       const handle = options.device();
       if (!handle) return;
@@ -260,7 +301,7 @@ export const createMeshPageLayer = (options: Options) => {
         if (record) resources.cache.markUsed(record.key, resources.frame);
       }
       if (entering.size || leaving.size) resources.invalidate();
-      actor.setVisibility(visible.size > 0);
+      actor.setVisibility(opacity > 0 && visible.size > 0);
     },
     residentBytes: () => (storage?.bytes() ?? 0) + (images?.bytes() ?? 0),
     releaseGraphicsResources: reset,
@@ -278,5 +319,6 @@ export const createMeshPageLayer = (options: Options) => {
     ready(tile: MeshTilePages): boolean;
     retain(tile: MeshTilePages): void;
     drawnTiles(): readonly MeshTilePages[];
+    setAppearance(appearance: MeshAppearance): void;
   };
 };
