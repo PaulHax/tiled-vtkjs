@@ -10,7 +10,7 @@ export type PointTileData = {
    * because that is exactly what progressive drawing puts on the screen. LAS
    * and COPC record order promises no such thing, so a source that does not
    * already have one applies {@link orderTileForProgressiveDrawing} to the
-   * payload it decoded — see {@link TileSource.loadTile}.
+   * decoded payload before returning from {@link TileSource.loadTile}.
    */
   readonly positions: Float32Array;
   /** Optional per-point color, `3 * pointCount` bytes (RGB). */
@@ -21,9 +21,8 @@ export type PointTileData = {
 };
 
 /**
- * Decoded bytes a tile occupies, plus a per-tile object estimate. Lives here
- * so the controller's `decodedBytes` and the adapter's `gpuResidentBytes`
- * cannot disagree about what a tile costs — their docs promise they agree.
+ * Common per-tile object estimate for the controller's `decodedBytes` and
+ * the adapter's `gpuResidentBytes`.
  */
 const tileOverhead = 64;
 export const maxDecodedPointBytes = 15;

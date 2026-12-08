@@ -57,8 +57,7 @@ const swapTriplet = (
  *
  * Progressive drawing uses a prefix of each VBO, so every prefix needs to be
  * a representative sample of the complete node. COPC/LAS record order makes
- * no such promise. Points are cut into 256-point blocks — a block is a short
- * run of record order, so it is a small piece of the node — and every block
+ * no such promise. Each block contains 256 consecutive records. Every block
  * contributes to every {@link ROUND_ENDS} round, in a shuffled block order,
  * from a per-block rotated start. Any prefix therefore holds a comparable
  * slice of every block instead of all of some blocks. Typed-array bulk copies
@@ -71,9 +70,9 @@ const swapTriplet = (
  * contiguous run from each block, so a prefix samples the node at as many
  * distinct places as there are blocks, not at as many places as it has
  * points; going finer would mean scattering points individually, which costs
- * more than the bulk copies save. Below `4 * blockCount` points — the first
- * round — a prefix cannot reach every block at all, which for a 100k-point
- * node is under 1.6% and well below the 5% floor a view ever asks for.
+ * more than the bulk copies save. The first round draws `4 * blockCount`
+ * points. A shorter prefix may miss some blocks. For a 100k-point node the
+ * first round covers under 1.6% of its points, below the view's 5% floor.
  */
 export const orderTileForProgressiveDrawing = (
   tile: PointTileData,
