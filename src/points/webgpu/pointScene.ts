@@ -13,7 +13,7 @@ import { createTileData, type TileDemand } from "../../core/stream/tileData";
 import { createTileVolume } from "../../core/stream/tileVolume";
 import type { SceneHost } from "../../webgpu/sceneHost";
 import { childKeys, keyFromString, keyToString, ROOT_KEY } from "../octree";
-import { pickPointInTiles } from "../picking";
+import { pickPointInTiles } from "../../core/pointPicking";
 import {
   normalizePresentation,
   type NormalizedPresentation,
@@ -28,13 +28,13 @@ import {
   type TileSource,
 } from "../tileSource";
 import {
-  createPointPageLayer,
   pointPageByteLimit,
   pointPageBytes,
   pointGpuTupleBytes,
   type PointPageDraw,
   type PointPageTile,
-} from "./pointPageLayer";
+} from "../../webgpu/pointPageLayer";
+import { registerPointSource } from "../../webgpu/sharedPointLayer";
 
 type Dataset = {
   readonly id: string;
@@ -132,10 +132,9 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       return payloads.state(key);
     },
   });
-  const layer = createPointPageLayer({
-    renderer: host.renderer,
-    device: host.webGpuDevice,
-    resources,
+  const layer = registerPointSource(host, {
+    drawSet: () => result,
+    maximumPoints: () => requestedPointBudget,
     onReady: changed,
     onError(error, tile) {
       datasetFor(tile.key)?.onError?.(error);
@@ -438,6 +437,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     },
     dispose() {
       stopBudget();
+      layer.release();
       pages.dispose();
       payloads.dispose();
       for (const { source } of datasets.values()) source.dispose?.();
@@ -448,9 +448,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     requestedPointBudget = budgets.points;
     changed();
   });
-  const registration = host.addMember(member, layer, ({ load, draw }) =>
-    layer.setTiles(load, draw),
-  );
+  const registration = host.addWorkMember(member);
 
   return (dataset: Dataset) => {
     datasets.set(dataset.id, dataset);

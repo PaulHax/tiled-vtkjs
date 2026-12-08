@@ -1,3 +1,4 @@
+export const PNTS_HEADER_BYTES = 28;
 import { TilesetValidationError } from "./tilesetSource";
 
 export const MAX_INSPECTION_PREFIX = 128 * 1024;

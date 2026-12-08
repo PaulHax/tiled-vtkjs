@@ -23,7 +23,7 @@ import {
   type VoxelKey,
 } from "./octree";
 import type { Bounds } from "../core/geometry";
-import { orderTileForProgressiveDrawing } from "./progressiveOrder";
+import { orderTileForProgressiveDrawing } from "../core/pointProgressiveOrder";
 import type {
   LoadOptions,
   NodeInfo,

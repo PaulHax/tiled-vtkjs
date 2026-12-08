@@ -12,7 +12,7 @@ import {
   type PickQuery,
   type PickTile,
   type PointPickResult,
-} from "./picking";
+} from "../core/pointPicking";
 
 const VIEW = lookAt([0, 0, -1], [0, 0, 0], [0, -1, 0], {
   viewportCssPx: [200, 100],

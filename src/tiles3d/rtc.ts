@@ -207,30 +207,13 @@ const transformNormal = (
   return transformed.map((value) => value / length) as Vec3;
 };
 
-export const flattenPrimitiveToRtc = (
-  primitive: RtcPrimitiveInput,
-  sceneTransformInput: readonly number[],
-  nodeTransformInput: readonly number[],
-): RtcPrimitiveResult => {
-  const sceneTransform = finiteMatrix(sceneTransformInput, "scene transform");
-  const nodeTransform = finiteMatrix(nodeTransformInput, "node transform");
-  const combined = finiteMatrix(
-    multiply(sceneTransform, nodeTransform),
-    "composed matrix",
-  );
-  const { inverse: normalTransform, mirrored } =
-    inverseTransposeLinear(combined);
-  const { positions, normals } = primitive;
+const transformPositions = (
+  positions: RtcPrimitiveInput["positions"],
+  combined: Mat4,
+): Pick<RtcPrimitiveResult, "positions" | "origin"> => {
   if (positions.length === 0 || positions.length % 3 !== 0) {
     throw new Error("positions must contain complete XYZ tuples");
   }
-  if (
-    normals &&
-    (normals.length !== positions.length || normals.length % 3 !== 0)
-  ) {
-    throw new Error("normals must match the positions XYZ tuple count");
-  }
-
   const transformed = new Float64Array(positions.length);
   const minimum: Vec3 = [Infinity, Infinity, Infinity];
   const maximum: Vec3 = [-Infinity, -Infinity, -Infinity];
@@ -268,6 +251,42 @@ export const flattenPrimitiveToRtc = (
     localPositions[offset + 1] = transformed[offset + 1]! - origin[1];
     localPositions[offset + 2] = transformed[offset + 2]! - origin[2];
   }
+
+  return { positions: localPositions, origin };
+};
+
+export const flattenPointsToRtc = (
+  positions: RtcPrimitiveInput["positions"],
+  sceneTransform: readonly number[],
+  localTransform: readonly number[],
+): Pick<RtcPrimitiveResult, "positions" | "origin"> =>
+  transformPositions(positions, multiplyMat4(sceneTransform, localTransform));
+
+export const flattenPrimitiveToRtc = (
+  primitive: RtcPrimitiveInput,
+  sceneTransformInput: readonly number[],
+  nodeTransformInput: readonly number[],
+): RtcPrimitiveResult => {
+  const sceneTransform = finiteMatrix(sceneTransformInput, "scene transform");
+  const nodeTransform = finiteMatrix(nodeTransformInput, "node transform");
+  const combined = finiteMatrix(
+    multiply(sceneTransform, nodeTransform),
+    "composed matrix",
+  );
+  const { inverse: normalTransform, mirrored } =
+    inverseTransposeLinear(combined);
+  const { positions, normals } = primitive;
+  if (
+    normals &&
+    (normals.length !== positions.length || normals.length % 3 !== 0)
+  ) {
+    throw new Error("normals must match the positions XYZ tuple count");
+  }
+
+  const { origin, positions: localPositions } = transformPositions(
+    positions,
+    combined,
+  );
 
   let localNormals: Float32Array | undefined;
   if (normals) {

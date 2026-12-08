@@ -15,6 +15,16 @@ export const collectContentBuffers = (
   const geometry = new Set<ArrayBuffer>();
   const textures = new Set<ArrayBuffer>();
   for (const primitive of primitives) {
+    if (primitive.kind === "points") {
+      for (const array of [
+        primitive.positions,
+        primitive.rgb,
+        primitive.sourcePointIndices,
+      ]) {
+        if (array?.buffer instanceof ArrayBuffer) geometry.add(array.buffer);
+      }
+      continue;
+    }
     if (primitive.kind === "gaussian") {
       for (const array of [
         primitive.positions,

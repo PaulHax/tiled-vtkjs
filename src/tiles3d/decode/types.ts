@@ -10,6 +10,7 @@ import type {
 } from "../tilesetSource";
 import type { Mat4 } from "../../core/mat4";
 import type { MemoryWork } from "../../core/memoryResources";
+import type { PointTileData } from "../../core/pointTileData";
 import type { Vec3 } from "../../core/geometry";
 import type {
   SplatColorUpdate,
@@ -214,7 +215,12 @@ export type DecodedGaussianPrimitive = {
   modelToScene: Float64Array;
 };
 
-export type DecodedPrimitive = DecodedMeshPrimitive | DecodedGaussianPrimitive;
+export type DecodedPointPrimitive = PointTileData & { readonly kind: "points" };
+
+export type DecodedPrimitive =
+  | DecodedMeshPrimitive
+  | DecodedGaussianPrimitive
+  | DecodedPointPrimitive;
 
 export type PreparedTileset = PackedTileset;
 

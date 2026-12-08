@@ -16,7 +16,10 @@ import {
 } from "../core/deviceBudgets";
 import type { RenderLayer } from "../core/renderLayer";
 import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
-import type { SceneStreamedMember } from "../core/streamedMember";
+import type {
+  SceneStreamedMember,
+  SceneWorkMember,
+} from "../core/streamedMember";
 import {
   createStreamedSceneCoordinator,
   type StreamedMemberRegistrationOptions,
@@ -77,6 +80,10 @@ export type SceneHost = {
     member: SceneStreamedMember<DrawSet>,
     layer: RenderLayer,
     publish: (drawSet: DrawSet) => void,
+    options?: StreamedMemberRegistrationOptions,
+  ): StreamedWorkRegistration;
+  addWorkMember(
+    member: SceneWorkMember,
     options?: StreamedMemberRegistrationOptions,
   ): StreamedWorkRegistration;
   addLayer(layer: RenderLayer): void;
@@ -168,6 +175,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       readonly registration: StreamedWorkRegistration;
     }
   >();
+  const workMembers = new Set<SceneWorkMember>();
   let camera: SceneCamera | undefined;
   let frame = 0;
   let deviceSeen: GPUDevice | null = null;
@@ -473,6 +481,20 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         release: () => removeLayer(layer),
       };
     },
+    addWorkMember(member, options) {
+      if (workMembers.has(member))
+        throw new Error("scene work member already registered");
+      const registration = coordinator.registerWork(member, options);
+      workMembers.add(member);
+      scheduleRender();
+      return {
+        ...registration,
+        release() {
+          workMembers.delete(member);
+          registration.release();
+        },
+      };
+    },
     setCamera(next) {
       camera = next;
     },
@@ -556,6 +578,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       if (lastCamera && lastCamera !== camera) coordinator.cameraChanged();
       lastCamera = camera;
       for (const member of members.values()) member.setCamera(context.camera);
+      for (const member of workMembers) member.setSceneCamera(context.camera);
       surfaceLayerMs = 0;
       coordinator.prepareFrame();
       prepareFailures.clear();
@@ -638,6 +661,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       for (const layer of layers) layer.dispose();
       layers.length = 0;
       members.clear();
+      workMembers.clear();
       coordinator.dispose();
       resources.dispose();
       if (addedRenderer) renderWindow.removeRenderer(renderer);

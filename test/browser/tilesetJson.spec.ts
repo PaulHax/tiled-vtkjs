@@ -24,6 +24,7 @@ import {
   tilesetBoundaryFixtures,
   tilesetJsonFixtures,
 } from "../fixtures/tilesetJson";
+import { pointMarkers, pointTilesFixtures } from "../fixtures/pointTiles";
 import { browserFor, closeBrowsers } from "./browserSession";
 
 type Point = readonly [number, number, number];
@@ -33,6 +34,7 @@ type FixtureOpen = {
   camera?: Camera;
   placement?: number[];
   errorPx?: number;
+  copc?: boolean;
 };
 type Pick = { status: "hit"; scenePoint: Point } | { status: "miss" } | null;
 type Sample = { pick: Pick; rgb: number[] };
@@ -42,12 +44,19 @@ type Snapshot = {
   drawn: string[];
   cacheBytes: number;
   memoryLimited: boolean;
+  drawnPoints: number;
 };
 type FixturePage = {
   open(options: FixtureOpen): Promise<void>;
   move(camera: Camera): void;
-  snapshot(markers: Record<string, Point>, held?: number): Promise<Snapshot>;
+  snapshot(
+    markers: Record<string, Point>,
+    held?: number,
+    expectedPoints?: number,
+    markerColors?: readonly (readonly [Point, number[]])[],
+  ): Promise<Snapshot>;
   setCacheBytes(bytes: number): void;
+  setPointBudget(points: number): void;
   failure(): Promise<never>;
   inspect(path: string): Promise<TilesetInspection>;
   legacyFailure(): Promise<{
@@ -136,6 +145,15 @@ beforeAll(async () => {
       ],
     },
   });
+  for (const [path, fixture] of await pointTilesFixtures())
+    fixtures.set(path, fixture);
+  const dracoLibraries = new Map<string, Buffer>();
+  for (const file of ["draco_wasm_wrapper.js", "draco_decoder.wasm"]) {
+    dracoLibraries.set(
+      "/tiles3d-codecs/" + file,
+      await readFile(resolve("node_modules/@loaders.gl/draco/dist/libs", file)),
+    );
+  }
   const entry = await readFile(join(scratch, "fixture.js"));
   const worker = await readFile(resolve("dist/tiles3dDecodeWorker.classic.js"));
   server = createServer((request, response) => {
@@ -153,6 +171,17 @@ beforeAll(async () => {
       response
         .writeHead(200, { "Content-Type": "text/javascript" })
         .end(path === "/fixture.js" ? entry : worker);
+      return;
+    }
+    const draco = dracoLibraries.get(path);
+    if (draco) {
+      response
+        .writeHead(200, {
+          "Content-Type": path.endsWith(".wasm")
+            ? "application/wasm"
+            : "text/javascript",
+        })
+        .end(draco);
       return;
     }
     requested.push(path);
@@ -488,6 +517,170 @@ it("requests leaves only in the visible contentless replacement group", async ()
     expect([...requested].sort()).toEqual(
       [url, ...first.paths, ...panned.paths].sort(),
     );
+  });
+});
+
+const pointSnapshot = (
+  page: Page,
+  points: Record<string, Point>,
+  count: number,
+  color?: readonly (readonly [Point, number[]])[],
+  held = 0,
+) =>
+  page.evaluate(
+    ({ points, count, color, held }) =>
+      tilesetJsonFixture.snapshot(points, held, count, color),
+    { points, count, color, held },
+  );
+
+it("renders and picks PNTS encodings and indexed quantized meshopt POINTS", async () => {
+  await observe({ path: "/point-layout/tileset.json" }, async (page) => {
+    const colors = {
+      float: red,
+      quantized: green,
+      constant: blue,
+      draco: yellow,
+      gltf: [255, 0, 255],
+    };
+    const value = await pointSnapshot(
+      page,
+      pointMarkers,
+      5,
+      Object.entries(colors).map(([name, color]) => [
+        pointMarkers[name as keyof typeof pointMarkers],
+        color,
+      ]),
+    );
+    for (const [name, color] of Object.entries(colors)) {
+      const sample = value.samples[name]!;
+      expect(sample.rgb).toEqual(color);
+      expect(sample.pick?.status).toBe("hit");
+      if (sample.pick?.status !== "hit") throw new Error("Missing point pick");
+      const position = pointMarkers[name as keyof typeof pointMarkers];
+      for (const [axis, coordinate] of position.entries())
+        expect(sample.pick.scenePoint[axis]).toBeCloseTo(coordinate, 4);
+    }
+  });
+});
+
+it("keeps the coarse PNTS point while additive glTF loads and shares the COPC point budget", async () => {
+  const fine = hold("/point-add/near.glb");
+  await observe(
+    { path: "/point-add/tileset.json", copc: true },
+    async (page) => {
+      const markers = {
+        coarse: pointMarkers.float,
+        fine: pointMarkers.gltf,
+        copc: [0, 0.8, 0],
+      } as const;
+      await fine.requested.promise;
+      const coarse = await pointSnapshot(
+        page,
+        markers,
+        1,
+        [[pointMarkers.float, red]],
+        1,
+      );
+      expect(coarse.samples.coarse?.rgb).toEqual(red);
+      expect(coarse.samples.fine?.rgb).toEqual(black);
+      fine.released.resolve();
+      const detailed = await pointSnapshot(page, markers, 2, [
+        [pointMarkers.gltf, [255, 0, 255]],
+      ]);
+      expect(detailed.samples.coarse?.rgb).toEqual(red);
+      expect(detailed.samples.copc?.rgb).toEqual(cyan);
+      await page.evaluate(() => tilesetJsonFixture.setPointBudget(2));
+      const limited = await pointSnapshot(page, markers, 1, [
+        [pointMarkers.gltf, black],
+      ]);
+      expect(limited.samples.coarse?.rgb).toEqual(red);
+      expect(limited.samples.copc?.rgb).toEqual(cyan);
+    },
+  );
+});
+
+it.each([
+  ["/point-alpha/tileset.json", "root.content.uri.RGBA"],
+  [
+    "/point-alpha/meshopt.json",
+    "root.content.uri.gltf.meshes[0].primitives[0]",
+  ],
+])(
+  "reports prepared point alpha with its typed source path for %s",
+  async (path, featurePath) => {
+    await observe({ path }, async (page) => {
+      const failure = await page.evaluate(() =>
+        tilesetJsonFixture.reportedFailure(),
+      );
+      expect(failure).toEqual({
+        typed: true,
+        name: "TilesetUnsupportedError",
+        feature: "prepared point alpha",
+        path: featurePath,
+      });
+    });
+  },
+);
+
+it("renders nested composite PNTS with isolated byte spans", async () => {
+  await observe({ path: "/point-composite/tileset.json" }, async (page) => {
+    const points = {
+      float: pointMarkers.float,
+      quantized: pointMarkers.quantized,
+    };
+    const image = await pointSnapshot(page, points, 2, [
+      [pointMarkers.float, red],
+      [pointMarkers.quantized, green],
+    ]);
+    expect(image.samples.float?.rgb).toEqual(red);
+    expect(image.samples.quantized?.rgb).toEqual(green);
+    expect(image.samples.float?.pick?.status).toBe("hit");
+    expect(image.samples.quantized?.pick?.status).toBe("hit");
+    const report = await page.evaluate(() =>
+      tilesetJsonFixture.inspect("/point-composite/tileset.json"),
+    );
+    expect(report.sampledContents.map(({ type }) => type)).toEqual(["cmpt"]);
+    expect(report.unsupported).toEqual([]);
+  });
+});
+
+it("keeps the admitted coarse point when cache cannot hold a second point page", async () => {
+  const fine = hold("/point-add/near.glb");
+  await observe({ path: "/point-add/tileset.json" }, async (page) => {
+    const { float, gltf } = pointMarkers;
+    const markers = { float, gltf };
+    await fine.requested.promise;
+    const initial = await pointSnapshot(page, markers, 1, [[float, red]], 1);
+    fine.released.resolve();
+    await pointSnapshot(page, markers, 2, [
+      [float, red],
+      [gltf, [255, 0, 255]],
+    ]);
+    await page.evaluate(
+      (bytes) => tilesetJsonFixture.setCacheBytes(bytes),
+      initial.cacheBytes + 256,
+    );
+    const pressured = await pointSnapshot(page, markers, 1, [
+      [float, red],
+      [gltf, black],
+    ]);
+    expect(pressured.memoryLimited).toBe(true);
+    expect(pressured.samples.float?.rgb).toEqual(red);
+    expect(pressured.samples.gltf?.rgb).toEqual(black);
+  });
+});
+
+it("reports an out-of-bounds composite PNTS feature with its typed nested path", async () => {
+  await observe({ path: "/point-composite/bad.json" }, async (page) => {
+    const failure = await page.evaluate(() =>
+      tilesetJsonFixture.reportedFailure(),
+    );
+    expect(failure).toEqual({
+      typed: true,
+      name: "TilesetValidationError",
+      path: "root.content.uri.contents[0].POSITION",
+      reason: "attribute range lies outside the PNTS feature binary",
+    });
   });
 });
 
