@@ -157,6 +157,31 @@ const open = async (options: unknown): Promise<Page> => {
 const outcome = (page: Page) =>
   page.evaluate(() => Reflect.get(window, "tilesetPolicyMember").result);
 
+it("requires a readable byte body from a custom tileset fetcher", async () => {
+  routes[0].set("/custom-document/triangle.gltf", (response) =>
+    response
+      .writeHead(200, { "Content-Type": "model/gltf+json" })
+      .end(triangle),
+  );
+  routes[0].set("/resources/triangle.bin", (response) =>
+    response.writeHead(200).end(vertices),
+  );
+  const page = await open({
+    url: origins[0]! + "/custom-document/tileset.json",
+    jsonOnlyDocument: document("triangle.gltf"),
+  });
+  try {
+    expect(await outcome(page)).toMatchObject({
+      error: {
+        name: "TilesetValidationError",
+        message: expect.stringContaining("bytes"),
+      },
+    });
+  } finally {
+    await page.close();
+  }
+});
+
 it("uses each owning document and only the latest credentials for its exact destination", async () => {
   const [root, foreign] = origins as [string, string];
   const documentReceived = new Promise<ServerResponse>((resolve) => {

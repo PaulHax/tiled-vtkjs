@@ -231,7 +231,6 @@ export type PreparedTileset = PackedTileset;
 export type PrepareTilesetRequest = ParseTilesetOptions & {
   readonly geometricErrorScale: GeometricErrorScale;
   readonly place?: false;
-  readonly document?: unknown;
 };
 
 export type DecodedTileContent = {
@@ -294,8 +293,6 @@ export type DecodeTileRequest = {
   gltfUpAxis?: TilesetAsset["gltfUpAxis"];
   pickMetadata?: boolean;
   requestPolicy?: TilesetRequestPolicy;
-  /** Root below which external glTF dependencies may resolve. */
-  dependencyRootUrl?: string;
   revision: string;
   accumulatedTransform: Mat4;
   tilesetToScene: Mat4;

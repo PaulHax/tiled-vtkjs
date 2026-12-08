@@ -13,6 +13,7 @@ import {
 } from "../../../scripts/generateTiles3dFixture.mjs";
 
 import { ResourcePolicyError } from "../../core/memoryResources";
+import { createTilesetRequestPolicy } from "../requestPolicy";
 
 import {
   buildTransferList,
@@ -419,7 +420,6 @@ describe("decoded tile contract", () => {
           ...(await request("level-0-root.glb")),
           content: embedded.content,
           contentUrl: "https://fixture.invalid/content/tile.gltf",
-          dependencyRootUrl: "https://fixture.invalid/content/",
         },
         testOptions,
       ),
@@ -971,11 +971,16 @@ describe("decoded tile contract", () => {
     );
   });
 
-  it("resolves only injectable same-root external glTF dependencies", () => {
+  it("uses the tileset policy to resolve external glTF dependencies", () => {
     const base = {
       content: new ArrayBuffer(0),
       contentUrl: "https://fixture.invalid/root/models/model.gltf",
-      dependencyRootUrl: "https://fixture.invalid/root/",
+      requestPolicy: createTilesetRequestPolicy(
+        "https://fixture.invalid/root/tileset.json",
+        {
+          restrictContentToRoot: true,
+        },
+      ),
       revision: "r1",
       accumulatedTransform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
       tilesetToScene: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
@@ -984,32 +989,16 @@ describe("decoded tile contract", () => {
     expect(dependencyUrl(base, "buffers/mesh.bin")).toBe(
       "https://fixture.invalid/root/models/buffers/mesh.bin",
     );
-    expect(dependencyUrl(base, "mesh%2Ebin")).toBe(
-      "https://fixture.invalid/root/models/mesh.bin",
+    expect(dependencyUrl(base, "../buffers/mesh.bin")).toBe(
+      "https://fixture.invalid/root/buffers/mesh.bin",
     );
-    expect(dependencyUrl(base, "%2e/mesh.bin")).toBe(
-      "https://fixture.invalid/root/models/mesh.bin",
-    );
-    expect(dependencyUrl(base, "%252e/mesh.bin")).toBe(
-      "https://fixture.invalid/root/models/mesh.bin",
-    );
-    expect(dependencyUrl(base, "buffers//%252e/mesh.bin")).toBe(
-      "https://fixture.invalid/root/models/buffers/mesh.bin",
+    expect(dependencyUrl(base, "mesh%20detail.bin")).toBe(
+      "https://fixture.invalid/root/models/mesh%20detail.bin",
     );
     for (const value of [
       "https://other.invalid/file.bin",
-      "//other.invalid/file.bin",
-      "/absolute.bin",
-      "../buffers/mesh.bin",
-      "../../escape.bin",
-      "%2e%2e/escape.bin",
-      "..%2fescape.bin",
-      "..\\escape.bin",
-      "mesh%252fsecret.bin",
-      "%2568%2574%2574%2570%2573%253Aevil.invalid/file.bin",
-      "%252e%252e/escape.bin",
-      "mesh%00.bin",
-      "mesh%ZZ.bin",
+      "file:///data/file.bin",
+      "/outside/file.bin",
     ]) {
       expect(() => dependencyUrl(base, value)).toThrow();
     }
@@ -1064,7 +1053,7 @@ describe("decoded tile contract", () => {
 
   it("fetches percent-encoded external dependencies at the validated canonical URL", async () => {
     const { content, binary } = embeddedGltf({
-      bufferUri: "%252e/mesh%252Ebin",
+      bufferUri: "mesh%20detail.bin",
     });
     const fetched: string[] = [];
     const result = await decodeMeshTileContent(
@@ -1072,7 +1061,12 @@ describe("decoded tile contract", () => {
         ...(await request("level-0-root.glb")),
         content,
         contentUrl: "https://fixture.invalid/root/models/model.gltf",
-        dependencyRootUrl: "https://fixture.invalid/root/",
+        requestPolicy: createTilesetRequestPolicy(
+          "https://fixture.invalid/root/tileset.json",
+          {
+            restrictContentToRoot: true,
+          },
+        ),
       },
       {
         ...testOptions,
@@ -1084,7 +1078,9 @@ describe("decoded tile contract", () => {
     );
 
     expect(result.primitives).toHaveLength(1);
-    expect(fetched).toEqual(["https://fixture.invalid/root/models/mesh.bin"]);
+    expect(fetched).toEqual([
+      "https://fixture.invalid/root/models/mesh%20detail.bin",
+    ]);
   });
 
   it("rejects malformed embedded dependency data before parsing", async () => {

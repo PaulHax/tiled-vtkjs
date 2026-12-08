@@ -285,9 +285,7 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
             prepareDocument(
               request,
               prepareTileset,
-              prepareTileset.document === undefined
-                ? await unpackTilesetDocument(request.content, reserveMemory)
-                : prepareTileset.document,
+              await unpackTilesetDocument(request.content, reserveMemory),
               reserveMemory,
             ),
           )

@@ -1,4 +1,12 @@
-import { parseTileset } from "../../../src/tiles3d/tilesetSource";
+import {
+  parseTileset,
+  parseTilesetDocument,
+  readTilesetDocumentBytes,
+} from "../../../src/tiles3d/tilesetSource";
+import {
+  createTilesetRequestPolicy,
+  fetchTilesetRequest,
+} from "../../../src/tiles3d/requestPolicy";
 import type { TilesetOptions } from "tiled-vtkjs/scene";
 import { DATASETS } from "./gaussianDatasets";
 import { tilesetPlacement } from "./tilesetPlacement";
@@ -17,12 +25,18 @@ export const createGaussianSource = () => {
     ...source,
     async prepare(signal: AbortSignal) {
       const request = new URL(source.endpoint, location.href);
-      const response = await fetch(request, { signal });
+      const response = await fetchTilesetRequest(
+        createTilesetRequestPolicy(request.href),
+        request.href,
+        undefined,
+        signal,
+      );
       if (!response.ok)
         throw new Error(
           `Gaussian tileset: HTTP ${response.status} (${request.pathname})`,
         );
-      const document = (await response.json()) as unknown;
+      const content = await readTilesetDocumentBytes(response, signal);
+      const document = parseTilesetDocument(content);
       const parsed = parseTileset(document, { documentUrl: request.href });
       const placement = tilesetPlacement(parsed.root, true);
       const fetchTileset: TilesetOptions["fetchTileset"] = async (
@@ -30,12 +44,7 @@ export const createGaussianSource = () => {
         { signal },
       ) => {
         signal?.throwIfAborted();
-        return {
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          json: async () => document,
-        };
+        return new Response(content);
       };
       return {
         ...source,

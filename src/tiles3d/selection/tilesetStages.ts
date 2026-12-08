@@ -246,18 +246,13 @@ export const createTilesetStages = (options: StageOptions) => {
             (href, init) => reader(href, { ...init, signal }),
             signal,
           );
-          const body = await readBody("tileset", signal, async () =>
-            response.arrayBuffer
-              ? {
-                  content: await readTilesetDocumentBytes(
-                    response as BufferedResponse,
-                    signal,
-                  ),
-                }
-              : {
-                  content: new ArrayBuffer(0),
-                  document: await response.json(),
-                },
+          if (!response.body && typeof response.arrayBuffer !== "function")
+            throw new TilesetValidationError(
+              "tileset",
+              "response must provide bytes",
+            );
+          const content = await readBody("tileset", signal, () =>
+            readTilesetDocumentBytes(response, signal),
           );
           return {
             next: {
@@ -266,10 +261,9 @@ export const createTilesetStages = (options: StageOptions) => {
               async run(signal) {
                 const { tileset } = await send(
                   {
-                    ...request(body.content, url),
+                    ...request(content, url),
                     prepareTileset: {
                       documentUrl: url,
-                      document: body.document,
                       geometricErrorScale: errorScale,
                     },
                   },

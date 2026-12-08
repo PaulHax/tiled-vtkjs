@@ -1,7 +1,11 @@
 import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 /** NYT Freeman Alley example: expand external indexes and unwrap unbatched GLBs. */
-import type { TilesetFetch } from "../../../src/tiles3d/tilesetSource";
-import type { TilesetContentFetch } from "../../../src/tiles3d/tilesetSource";
+import {
+  parseTilesetDocument,
+  readTilesetDocumentBytes,
+  type TilesetContentFetch,
+  type TilesetFetch,
+} from "../../../src/tiles3d/tilesetSource";
 
 export const FREEMAN_URL =
   "https://int.nyt.com/data/3dscenes/ONA360/TILESET/0731_FREEMAN_ALLEY_10M_A_36x8K__10K-PN_50P_DB/tileset_tileset.json";
@@ -60,7 +64,8 @@ export const unwrapFreemanContent = (buffer: ArrayBuffer): ArrayBuffer => {
 
 export const createFreemanSource = () => {
   const contents = new Map<string, string>();
-  const fetchTileset: TilesetFetch = async (_url, { signal }) => {
+  const fetchTileset: TilesetFetch = async (rootUrl, init) => {
+    const { signal } = init;
     let active = 0;
     const waiting: (() => void)[] = [];
     const read = async (url: string): Promise<Document> => {
@@ -69,10 +74,12 @@ export const createFreemanSource = () => {
       else active += 1;
       try {
         signal?.throwIfAborted();
-        const response = await fetch(url, { signal });
+        const response = await fetch(url, init);
         if (!response.ok)
           throw new Error(`Freeman index: HTTP ${response.status}`);
-        return (await response.json()) as Document;
+        return parseTilesetDocument(
+          await readTilesetDocumentBytes(response, signal),
+        ) as Document;
       } finally {
         const next = waiting.shift();
         if (next) next();
@@ -106,19 +113,14 @@ export const createFreemanSource = () => {
       if (!result.children!.length) delete result.children;
       return result;
     };
-    const document = await read(FREEMAN_URL);
+    const document = await read(rootUrl);
     const root = await expand(document.root, FREEMAN_URL);
     root.refine = "REPLACE";
-    return {
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: async () => ({
-        asset: { version: "1.1" },
-        geometricError: document.geometricError,
-        root,
-      }),
-    };
+    return Response.json({
+      asset: { version: "1.1" },
+      geometricError: document.geometricError,
+      root,
+    });
   };
   const fetchContent: TilesetContentFetch = async (url, init) => {
     const source = contents.get(url);

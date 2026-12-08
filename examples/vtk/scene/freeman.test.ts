@@ -4,7 +4,10 @@ import {
   FREEMAN_URL,
   unwrapFreemanContent,
 } from "./freeman";
-import { parseTileset } from "../../../src/tiles3d/tilesetSource";
+import {
+  parseTileset,
+  parseTilesetDocument,
+} from "../../../src/tiles3d/tilesetSource";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -51,8 +54,8 @@ it("expands external roots without losing placement and fetches their original c
   });
   vi.stubGlobal("fetch", fetcher);
   const source = createFreemanSource();
-  const response = await source.fetchTileset("unused", {});
-  const document = await response.json();
+  const response = await source.fetchTileset(source.endpoint, {});
+  const document = parseTilesetDocument(await response.arrayBuffer());
   const parsed = parseTileset(document, {
     documentUrl: source.endpoint,
   });

@@ -6,7 +6,6 @@ export {
 } from "./inspectTileset";
 
 export {
-  TilesetFetchError,
   TilesetProfileError,
   TilesetUnsupportedError,
   TilesetValidationError,

@@ -1,12 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { IDENTITY } from "../core/mat4";
 import {
-  TilesetFetchError,
   TilesetUnsupportedError,
   TilesetValidationError,
-  loadTileset,
-  resolveTilesetContentUri,
+  parseTileset,
 } from "./tilesetSource";
 
 const box = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
@@ -75,17 +73,15 @@ const implicitDocument = () => ({
   },
 });
 
-const response = (body: unknown, status = 200) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  statusText: status === 200 ? "OK" : "Gone",
-  json: vi.fn().mockResolvedValue(body),
-});
+const parse = (body: unknown) =>
+  parseTileset(body, {
+    documentUrl: "https://fixture.invalid/tileset/asset/revision/tileset.json",
+  });
 
-describe("loadTileset", () => {
+describe("parseTileset", () => {
   it.each([1e-6, 1, 1e6])(
     "accepts full-rank box axes at a %i-meter scale",
-    async (scale) => {
+    (scale) => {
       const body = document();
       body.root.boundingVolume.box = [
         0,
@@ -101,10 +97,7 @@ describe("loadTileset", () => {
         scale,
         0,
       ];
-      const source = await loadTileset({
-        endpoint: "/tiles",
-        fetch: async () => response(body),
-      });
+      const source = parse(body);
       expect(source.root.boundingVolume).toMatchObject({
         halfAxes: [scale, 0, 0, 0, 0, -scale, 0, scale, 0],
       });
@@ -112,24 +105,21 @@ describe("loadTileset", () => {
     },
   );
 
-  it("inherits mixed REPLACE and ADD refinement per tile", async () => {
+  it("inherits mixed REPLACE and ADD refinement per tile", () => {
     const inherited = document();
     const child = inherited.root.children![0] as ReturnType<typeof tile>;
     child.refine = "ADD";
     const descendant = { ...tile("content/west-leaf.glb"), refine: undefined };
     child.children = [descendant];
     delete (inherited.root.children![1] as { refine?: string }).refine;
-    const source = await loadTileset({
-      endpoint: "/tiles",
-      fetch: vi.fn().mockResolvedValue(response(inherited)),
-    });
+    const source = parse(inherited);
     expect(source.root.refine).toBe("replace");
     expect(source.root.children[0]?.refine).toBe("add");
     expect(source.root.children[0]?.children[0]?.refine).toBe("add");
     expect(source.root.children[1]?.refine).toBe("replace");
   });
 
-  it("uses the shared affine tolerance for fixed matrix entries", async () => {
+  it("uses the shared affine tolerance for fixed matrix entries", () => {
     const tolerated = documentWithRootTransform([
       1,
       0,
@@ -138,31 +128,11 @@ describe("loadTileset", () => {
       ...IDENTITY.slice(4, 15),
       1 + 0.5e-12,
     ]);
-    await expect(
-      loadTileset({
-        endpoint: "/tiles",
-        fetch: vi.fn().mockResolvedValue(response(tolerated)),
-      }),
-    ).resolves.toBeDefined();
+    expect(parse(tolerated)).toBeDefined();
   });
 
-  it("fetches and validates the explicit hierarchy with stable IDs and authored URIs", async () => {
-    const fetcher = vi.fn().mockResolvedValue(response(document()));
-    const source = await loadTileset({
-      endpoint: "/tileset/asset/revision/tileset.json",
-      fetch: fetcher,
-    });
-
-    expect(fetcher).toHaveBeenCalledWith(
-      "http://localhost/tileset/asset/revision/tileset.json",
-      expect.objectContaining({
-        signal: undefined,
-        method: "GET",
-        credentials: "omit",
-        redirect: "error",
-        referrerPolicy: "no-referrer",
-      }),
-    );
+  it("preserves stable tile IDs and authored URIs", () => {
+    const source = parse(document());
     expect(source.root.id).toBe("root");
     expect([...source.tileById.keys()]).toEqual(["root", "root/0", "root/1"]);
     expect(
@@ -176,7 +146,7 @@ describe("loadTileset", () => {
     expect(source.root.children[1]?.worldTransform[12]).toBe(1);
   });
 
-  it("accepts contentless explicit ancestors while preserving their descendants", async () => {
+  it("accepts contentless explicit ancestors while preserving their descendants", () => {
     const contentless = document();
     delete (contentless.root as Partial<typeof contentless.root>).content;
     const children = contentless.root.children!;
@@ -185,10 +155,7 @@ describe("loadTileset", () => {
       tile("content/west-detail.glb"),
     ];
 
-    const source = await loadTileset({
-      endpoint: "/tiles",
-      fetch: vi.fn().mockResolvedValue(response(contentless)),
-    });
+    const source = parse(contentless);
 
     expect(
       [...source.tileById.values()].map(({ id, contents }) => [
@@ -203,11 +170,8 @@ describe("loadTileset", () => {
     ]);
   });
 
-  it("retains the producer quadtree descriptor and authored URI templates", async () => {
-    const source = await loadTileset({
-      endpoint: "/tiles/revision/tileset.json",
-      fetch: vi.fn().mockResolvedValue(response(implicitDocument())),
-    });
+  it("retains the producer quadtree descriptor and authored URI templates", () => {
+    const source = parse(implicitDocument());
 
     expect([...source.tileById.values()]).toEqual([source.root]);
     expect(source.root.contents).toEqual([]);
@@ -226,19 +190,16 @@ describe("loadTileset", () => {
     });
   });
 
-  it("rejects implicit coordinates beyond the exact integer range", async () => {
+  it("rejects implicit coordinates beyond the exact integer range", () => {
     const body = implicitDocument();
     body.root.implicitTiling.availableLevels = 55;
 
-    await expect(
-      loadTileset({
-        endpoint: "/tiles/revision/tileset.json",
-        fetch: vi.fn().mockResolvedValue(response(body)),
+    expect(() => parse(body)).toThrow(
+      expect.objectContaining({
+        name: "TilesetValidationError",
+        path: "root.implicitTiling.availableLevels",
       }),
-    ).rejects.toMatchObject({
-      name: "TilesetValidationError",
-      path: "root.implicitTiling.availableLevels",
-    });
+    );
   });
 
   it.each([
@@ -271,42 +232,12 @@ describe("loadTileset", () => {
       },
       "root.implicitTiling.subtreeLevels",
     ],
-  ])("rejects malformed implicit tiling: %s", async (_name, mutate, path) => {
+  ])("rejects malformed implicit tiling: %s", (_name, mutate, path) => {
     const body = implicitDocument();
     mutate(body);
-    await expect(
-      loadTileset({
-        endpoint: "/tiles",
-        fetch: vi.fn().mockResolvedValue(response(body)),
-      }),
-    ).rejects.toMatchObject({ name: "TilesetValidationError", path });
-  });
-
-  it("reports transport, status, and malformed JSON as typed fetch errors", async () => {
-    const networkFailure = loadTileset({
-      endpoint: "/tiles?token=fixture-root-secret",
-      fetch: vi.fn().mockRejectedValue(new TypeError("fixture-root-secret")),
-    });
-    await expect(networkFailure).rejects.toBeInstanceOf(TilesetFetchError);
-    await expect(networkFailure).rejects.toThrow(
-      "failed to fetch 3D Tiles source: network request failed",
+    expect(() => parse(body)).toThrow(
+      expect.objectContaining({ name: "TilesetValidationError", path }),
     );
-
-    await expect(
-      loadTileset({
-        endpoint: "/tiles",
-        fetch: vi.fn().mockResolvedValue(response({}, 410)),
-      }),
-    ).rejects.toMatchObject({ name: "TilesetFetchError", status: 410 });
-
-    const badJson = response({});
-    badJson.json.mockRejectedValue(new SyntaxError("bad json"));
-    await expect(
-      loadTileset({
-        endpoint: "/tiles",
-        fetch: vi.fn().mockResolvedValue(badJson),
-      }),
-    ).rejects.toBeInstanceOf(TilesetFetchError);
   });
 
   it.each([
@@ -405,26 +336,18 @@ describe("loadTileset", () => {
       { ...document(), root: { ...tile(), children: {} } },
       "root.children",
     ],
-  ])("rejects invalid documents: %s", async (_name, body, path) => {
-    await expect(
-      loadTileset({
-        endpoint: "/tiles",
-        fetch: vi.fn().mockResolvedValue(response(body)),
-      }),
-    ).rejects.toMatchObject({ name: "TilesetValidationError", path });
+  ])("rejects invalid documents: %s", (_name, body, path) => {
+    expect(() => parse(body)).toThrow(
+      expect.objectContaining({ name: "TilesetValidationError", path }),
+    );
   });
 
-  it("normalizes 1.0 content.url and permits references without a glTF suffix", async () => {
+  it("normalizes 1.0 content.url and permits references without a glTF suffix", () => {
     const { content: _content, ...root } = tile();
-    const source = await loadTileset({
-      endpoint: "/tiles",
-      fetch: vi.fn().mockResolvedValue(
-        response({
-          ...document(),
-          asset: { version: "1.0", gltfUpAxis: "Z" },
-          root: { ...root, content: { url: "nested" } },
-        }),
-      ),
+    const source = parse({
+      ...document(),
+      asset: { version: "1.0", gltfUpAxis: "Z" },
+      root: { ...root, content: { url: "nested" } },
     });
     expect(source.asset).toMatchObject({ version: "1.0", gltfUpAxis: "Z" });
     expect(source.root.contents).toEqual([
@@ -432,71 +355,33 @@ describe("loadTileset", () => {
     ]);
   });
 
-  it("rejects content.url on 1.1 tilesets", async () => {
-    await expect(
-      loadTileset({
-        endpoint: "/tiles",
-        fetch: vi.fn().mockResolvedValue(
-          response({
-            ...document(),
-            root: { ...tile(), content: { url: "root.glb" } },
-          }),
-        ),
+  it("rejects content.url on 1.1 tilesets", () => {
+    expect(() =>
+      parse({
+        ...document(),
+        root: { ...tile(), content: { url: "root.glb" } },
       }),
-    ).rejects.toMatchObject({
-      name: "TilesetUnsupportedError",
-      feature: "content.url",
-    });
+    ).toThrow(
+      expect.objectContaining({
+        name: "TilesetUnsupportedError",
+        feature: "content.url",
+      }),
+    );
   });
 
-  it("rejects simultaneous content and contents", async () => {
-    await expect(
-      loadTileset({
-        endpoint: "/tiles",
-        fetch: vi.fn().mockResolvedValue(
-          response({
-            ...document(),
-            root: { ...tile(), contents: [{ uri: "child" }] },
-          }),
-        ),
+  it("rejects simultaneous content and contents", () => {
+    expect(() =>
+      parse({
+        ...document(),
+        root: { ...tile(), contents: [{ uri: "child" }] },
       }),
-    ).rejects.toMatchObject({ name: "TilesetValidationError", path: "root" });
+    ).toThrow(
+      expect.objectContaining({ name: "TilesetValidationError", path: "root" }),
+    );
   });
 
   it("preserves the typed error hierarchy", () => {
     expect(new TilesetUnsupportedError("x", "root.x")).toBeInstanceOf(Error);
     expect(new TilesetValidationError("root.x", "bad")).toBeInstanceOf(Error);
-  });
-});
-
-describe("resolveTilesetContentUri", () => {
-  it.each([
-    ["content/a.glb", "/tiles/rev/content/a.glb"],
-    ["safe%20name.glb", "/tiles/rev/safe%20name.glb"],
-    ["nested/safe%20name.glb", "/tiles/rev/nested/safe%20name.glb"],
-    ["nested/./a.gltf", "/tiles/rev/nested/a.gltf"],
-  ])("resolves safe same-root references", (uri, expected) => {
-    expect(resolveTilesetContentUri("/tiles/rev/", uri)).toBe(expected);
-  });
-
-  it.each([
-    "https://example.test/a.glb",
-    "file:a.glb",
-    "//example.test/a.glb",
-    "/absolute/a.glb",
-    "C:/absolute/a.glb",
-    "../escape.glb",
-    "nested/../../escape.glb",
-    "%2e%2e/escape.glb",
-    "%252e%252e/escape.glb",
-    "nested%2f..%2fescape.glb",
-    "https%3a%2f%2fexample.test%2fa.glb",
-    "nested\\escape.glb",
-    "a.glb?remote=https://example.test",
-    "a.glb#fragment",
-  ])("rejects unsafe URI %s", (uri) => {
-    expect(() => resolveTilesetContentUri("/tiles/rev", uri)).toThrow(
-      TilesetValidationError,
-    );
   });
 });
