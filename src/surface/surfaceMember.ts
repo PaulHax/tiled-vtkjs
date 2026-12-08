@@ -498,22 +498,48 @@ export const createSurfaceMember = (
   const updateOverlay = (index: number, patches: readonly TileId[]) => {
     const source = rasterSources[index]!;
     const overlay = overlays[index]!;
+    const minimumZoom = source.minZoom ?? 0;
+    const regions = patches
+      .filter((patch) => rasterCovers(source, patch))
+      .map((patch) => keyAtZoom(patch, source.maxZoom));
+    const coverage = new Map<string, TileId>();
+    for (const tile of regions) {
+      for (
+        let level: TileId | undefined = tile;
+        level && level.z >= minimumZoom;
+        level = tileParent(level)
+      ) {
+        const key = tileKey(level);
+        if (coverage.has(key)) break;
+        coverage.set(key, level);
+      }
+    }
+    // Reserve coverage before loading details so the admitted cut is a
+    // function of the view and limit, independent of response arrival.
+    const admitted =
+      awaitingWiderImagery || coverage.size <= source.maximumTiles
+        ? coverage
+        : new Map(
+            [...coverage]
+              .sort(([, a], [, b]) => a.z - b.z || a.y - b.y || a.x - b.x)
+              .slice(0, source.maximumTiles),
+          );
     const wants = new Map<string, TileDemand>();
     const detailWants = new Map<string, TileDemand>();
-    const coverage = new Set<string>();
     const contributing = new Map<string, RasterImage>();
-    for (const patch of patches) {
-      if (!rasterCovers(source, patch)) continue;
-      const tile = keyAtZoom(patch, source.maxZoom);
+    for (const region of regions) {
+      let tile: TileId | undefined = region;
+      while (tile && tile.z >= minimumZoom && !admitted.has(tileKey(tile)))
+        tile = tileParent(tile);
+      if (!tile || tile.z < minimumZoom) continue;
       let nearest: TileId | undefined;
       let hasIntermediate = false;
       for (
         let level: TileId | undefined = tile;
-        level && level.z >= (source.minZoom ?? 0);
+        level && level.z >= minimumZoom;
         level = tileParent(level)
       ) {
         const key = tileKey(level);
-        coverage.add(key);
         const image = overlay.current.get(key);
         if (image) {
           contributing.set(key, image);
@@ -543,11 +569,13 @@ export const createSurfaceMember = (
     if (coverage.size <= source.maximumTiles)
       for (const [key, demand] of detailWants) wants.set(key, demand);
     overlay.current.update(wants);
-    for (const image of overlay.current.values()) {
-      if (image.tile.z > 2) continue;
-      const key = tileKey(image.tile);
-      overlay.current.use(key);
-      contributing.set(key, image);
+    if (awaitingWiderImagery) {
+      for (const image of overlay.current.values()) {
+        if (image.tile.z > 2) continue;
+        const key = tileKey(image.tile);
+        overlay.current.use(key);
+        contributing.set(key, image);
+      }
     }
     const available = [...contributing.values()];
     if (available.length) overlay.previous = [];
@@ -752,7 +780,11 @@ export const createSurfaceMember = (
       const layers = overlays.map((_, index) =>
         updateOverlay(index, [...regions.values()]),
       );
-      if (!held.length) awaitingWiderImagery = false;
+      if (awaitingWiderImagery && !held.length) {
+        awaitingWiderImagery = false;
+        // Reapply the stationary raster budget to the completed transition.
+        invalidate();
+      }
       if (
         fitted !== drawn &&
         (fitted.length !== selection.drawn.length ||

@@ -165,8 +165,6 @@ const rasterSources: readonly RasterSource[] = earthImagery
 const RASTER_BACKGROUND = [64 / 255, 89 / 255, 115 / 255, 1] as const;
 const showNavigation = scenario === "navigation";
 let loop: ReturnType<typeof createFrameLoop> | undefined;
-const observeRasterIdle = params.has("observeRasterIdle");
-let rasterSteadyFrames = 0;
 const schedulePaint = () => loop?.invalidate();
 const reportError = (error: unknown) => {
   document.body.dataset.error = String(
@@ -1164,25 +1162,6 @@ loop = createFrameLoop({
     );
     if (result.uploadsPending && !earthImagery) return;
     const selection = surface?.drawSet();
-    if (observeRasterIdle && selection) {
-      const settled =
-        selection.drawn.length > 0 &&
-        selection.rasterLayers.some((images) => images.length > 1) &&
-        !selection.rasterPending &&
-        host.resources.requests.stats().pending === 0;
-      rasterSteadyFrames = settled ? rasterSteadyFrames + 1 : 0;
-      if (rasterSteadyFrames > 0) {
-        document.body.dataset.rasterSteadyFrames = String(
-          Math.min(4, rasterSteadyFrames),
-        );
-        queueMicrotask(() =>
-          requestAnimationFrame(() => {
-            if (!loop?.stats().running)
-              document.body.dataset.rasterIdle = "true";
-          }),
-        );
-      }
-    }
     if (
       surface &&
       !showRaster &&
