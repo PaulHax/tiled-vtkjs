@@ -22,7 +22,8 @@ const view = ([x, distance]) =>
 
 let scene;
 let tiles;
-let error;
+let errors;
+let allowContentFailure;
 let failures;
 let drawnHistory;
 let previousIds;
@@ -34,12 +35,15 @@ async function open({
   errorPx = 16,
   copc,
   pickMetadata,
+  keepRenderingAfterContentError = false,
 }) {
+  allowContentFailure = keepRenderingAfterContentError;
+  errors = [];
   failures = Promise.withResolvers();
   drawnHistory = [];
   previousIds = "";
   const onError = (value) => {
-    error = value;
+    errors.push(value);
     failures.resolve(value);
   };
   const worker = new URL("/tiles3d-decode.js", location.href).href;
@@ -102,7 +106,7 @@ async function open({
 }
 
 function settled(held, expectedPoints, markerColors) {
-  if (error) return Promise.reject(error);
+  if (!allowContentFailure && errors.length) return Promise.reject(errors[0]);
   return new Promise((resolve, reject) => {
     const finish = scene.onFrame((camera, report) => {
       const state = tiles.stats();
@@ -145,10 +149,11 @@ function settled(held, expectedPoints, markerColors) {
       finish();
       resolve({ camera });
     });
-    void failures.promise.then((failure) => {
-      finish();
-      reject(failure);
-    });
+    if (!allowContentFailure)
+      void failures.promise.then((failure) => {
+        finish();
+        reject(failure);
+      });
     scene.invalidate();
   });
 }
@@ -182,6 +187,7 @@ async function snapshot(markers, held = 0, expectedPoints, markerColors) {
     cacheBytes: scene.stats().cacheBytes,
     memoryLimited: tiles.stats().memoryLimited,
     drawnPoints: tiles.stats().renderer.drawnPoints,
+    errorCount: errors.length,
   };
 }
 

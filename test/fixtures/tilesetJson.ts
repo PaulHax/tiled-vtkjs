@@ -169,6 +169,12 @@ export const external = {
   marker: [1.25, 0.1, 0.4] as const,
 };
 
+export const failedAdditive = {
+  missing: "/formats/failed-add/missing.json",
+  transparent: "/formats/failed-add/transparent.json",
+  marker: origin,
+};
+
 export const flatBounds = {
   url: "/formats/flat/tileset.json",
   marker: origin,
@@ -176,7 +182,18 @@ export const flatBounds = {
 
 export const tilesetJsonFixtures = (): Map<string, JsonFixture> => {
   const { left, right, distant } = multiple;
+  const failedAncestor = (uri: string) =>
+    document({
+      boundingVolume: sphere(origin, 3),
+      geometricError: 80,
+      refine: "ADD",
+      content: { uri },
+      children: [leaf(failedAdditive.marker, "child.glb")],
+    });
   return new Map([
+    [failedAdditive.missing, failedAncestor("missing.glb")],
+    [failedAdditive.transparent, failedAncestor("/point-alpha/rgba.pnts")],
+    ["/formats/failed-add/child.glb", mesh(failedAdditive.marker, green)],
     [
       flatBounds.url,
       document({
