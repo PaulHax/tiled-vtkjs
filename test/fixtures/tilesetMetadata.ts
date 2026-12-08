@@ -18,6 +18,13 @@ const schema = {
           offset: 2,
         },
         use: { type: "ENUM", enumType: "buildingUse" },
+        unlistedUse: { type: "ENUM", enumType: "buildingUse" },
+        potentialUses: {
+          type: "ENUM",
+          enumType: "buildingUse",
+          array: true,
+          count: 2,
+        },
         region: { type: "STRING", default: "historic" },
       },
     },
@@ -55,6 +62,8 @@ export const metadataFixtures = (): Map<string, JsonFixture> => {
   buffer.writeUInt16LE(7, 88);
   buffer.writeUInt16LE(36, 90);
   buffer.set([1, 2], 92);
+  buffer.set([1, 255], 94);
+  buffer.set([1, 2, 2, 255], 96);
   const gltf = {
     asset: { version: "2.0", copyright: "Mesh survey" },
     extensionsUsed: [
@@ -76,6 +85,8 @@ export const metadataFixtures = (): Map<string, JsonFixture> => {
               parcels: { values: 6, arrayOffsets: 7, arrayOffsetType: "UINT8" },
               height: { values: 8 },
               use: { values: 9 },
+              unlistedUse: { values: 10 },
+              potentialUses: { values: 11 },
             },
           },
         ],
@@ -126,6 +137,8 @@ export const metadataFixtures = (): Map<string, JsonFixture> => {
       [84, 3],
       [88, 4],
       [92, 2],
+      [94, 2],
+      [96, 4],
     ].map(([byteOffset, byteLength], index) => ({
       buffer: 0,
       byteOffset,
