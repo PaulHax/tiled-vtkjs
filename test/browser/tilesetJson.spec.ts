@@ -25,6 +25,12 @@ import {
   tilesetJsonFixtures,
 } from "../fixtures/tilesetJson";
 import { pointMarkers, pointTilesFixtures } from "../fixtures/pointTiles";
+import {
+  legacyMetadata,
+  legacyMetadataFixtures,
+  metadataFixtures,
+  tilesetMetadata,
+} from "../fixtures/tilesetMetadata";
 import { browserFor, closeBrowsers } from "./browserSession";
 
 type Point = readonly [number, number, number];
@@ -35,12 +41,14 @@ type FixtureOpen = {
   placement?: number[];
   errorPx?: number;
   copc?: boolean;
+  pickMetadata?: boolean;
 };
 type Pick = { status: "hit"; scenePoint: Point } | { status: "miss" } | null;
 type Sample = { pick: Pick; rgb: number[] };
 type Snapshot = {
   samples: Record<string, Sample>;
   history: string[][];
+  credits: Array<{ text: string; url?: string }>;
   drawn: string[];
   cacheBytes: number;
   memoryLimited: boolean;
@@ -100,6 +108,8 @@ const fixtures = new Map([
   ...tilesetBoundaryFixtures(),
   ...broadReplacementFixtures(),
   ...groupedReplacementFixtures(),
+  ...metadataFixtures(),
+  ...legacyMetadataFixtures(),
 ]);
 const requested: string[] = [];
 const held = new Map<string, HeldResponse>();
@@ -752,3 +762,64 @@ it("draws four-byte padded producer b3dm", async () => {
     expectMarker(sample(state, "marker"), green, legacyContent.near);
   });
 });
+
+it("adds feature properties to the same painted pick only when requested", async () => {
+  const markers = { building: tilesetMetadata.marker };
+  await observe({ path: tilesetMetadata.url }, async (page) => {
+    const state = await snapshot(page, markers);
+    expectMarker(sample(state, "building"), red, markers.building);
+    expect(sample(state, "building").pick).not.toHaveProperty("feature");
+    expect(state.credits).toEqual(
+      expect.arrayContaining([
+        { text: "Mesh survey" },
+        { text: "City data" },
+        { text: "Planning office", url: "https://example.test/maps" },
+        { text: "Local archive" },
+      ]),
+    );
+    expect(requested).not.toContain(tilesetMetadata.schema);
+  });
+  await observe(
+    { path: tilesetMetadata.url, pickMetadata: true },
+    async (page) => {
+      const state = await snapshot(page, markers);
+      expectMarker(sample(state, "building"), red, markers.building);
+      expect(sample(state, "building").pick).toHaveProperty("feature", {
+        id: 1,
+        properties: {
+          name: "courthouse",
+          floors: 12,
+          visible: true,
+          parcels: [9, 12],
+          height: 20,
+          use: "housing",
+          region: "historic",
+        },
+      });
+      expect(
+        requested.filter((path) => path === tilesetMetadata.schema),
+      ).toHaveLength(1);
+    },
+  );
+});
+
+it.each(["mesh", "point"] as const)(
+  "returns JSON and binary legacy properties for the visible %s",
+  async (kind) => {
+    await observe(
+      { path: legacyMetadata[kind], pickMetadata: true },
+      async (page) => {
+        const markers = { building: legacyMetadata.marker };
+        const state =
+          kind === "point"
+            ? await pointSnapshot(page, markers, 1)
+            : await snapshot(page, markers);
+        expect(sample(state, "building").rgb).toEqual(red);
+        expect(sample(state, "building").pick).toMatchObject({
+          status: "hit",
+          feature: { id: 1, properties: { family: "warehouse", address: 37 } },
+        });
+      },
+    );
+  },
+);

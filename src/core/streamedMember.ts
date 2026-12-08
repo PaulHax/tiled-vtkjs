@@ -1,3 +1,4 @@
+import type { PickedFeature } from "./featureMetadata";
 import type { ScenePoint } from "./frames";
 import type { SceneCamera } from "./sceneCamera";
 
@@ -30,6 +31,7 @@ export type MemberPickResult =
        */
       readonly scenePoint: ScenePoint;
       readonly distancePx: number;
+      readonly feature?: PickedFeature;
     }
   | { readonly status: "miss" };
 

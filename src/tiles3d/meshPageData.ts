@@ -108,8 +108,14 @@ const pickData = ({
   uvs,
   material,
   colors,
+  features,
 }: DecodedMeshPrimitive): SubmittedMeshPrimitive => {
-  const geometry = { positions, indices, ...(origin ? { origin } : {}) };
+  const geometry = {
+    positions,
+    indices,
+    ...(origin ? { origin } : {}),
+    ...(features ? { features } : {}),
+  };
   if (material.raw.alphaMode !== "MASK") return geometry;
   const source = material.baseColorTexture;
   const mask = {

@@ -1,4 +1,5 @@
 import type { DecodedPrimitive, DecodedTileContent } from "./types";
+import { featureBuffers } from "../featureMetadata";
 
 export type ContentBuffers = {
   readonly geometry: ReadonlySet<ArrayBuffer>;
@@ -16,6 +17,8 @@ export const collectContentBuffers = (
   const textures = new Set<ArrayBuffer>();
   for (const primitive of primitives) {
     if (primitive.kind === "points") {
+      for (const buffer of featureBuffers(primitive.features))
+        geometry.add(buffer);
       for (const array of [
         primitive.positions,
         primitive.rgb,
@@ -48,6 +51,8 @@ export const collectContentBuffers = (
     ]) {
       if (array?.buffer instanceof ArrayBuffer) geometry.add(array.buffer);
     }
+    for (const buffer of featureBuffers(primitive.features))
+      geometry.add(buffer);
     const texture = primitive.material.baseColorTexture;
     if (texture?.kind === "rgba") {
       if (texture.rgba.buffer instanceof ArrayBuffer) {
@@ -82,8 +87,9 @@ export const buildTransferList = (
       ...geometry,
       ...textures,
       ...(content.meshPages?.pick.primitives.flatMap(
-        ({ positions, indices, uvs, alphaMask }) =>
+        ({ positions, indices, uvs, alphaMask, features }) =>
           [
+            ...featureBuffers(features),
             positions.buffer,
             indices?.buffer,
             uvs?.buffer,

@@ -1,3 +1,5 @@
+import { pickVertexFeature, type GeometryFeatureIds } from "../featureMetadata";
+import type { PickedFeature } from "../../core/featureMetadata";
 import type { SceneCamera } from "../../core/sceneCamera";
 import { occlusionFromPick } from "../../core/streamedMember";
 import { pickPointInTiles } from "../../core/pointPicking";
@@ -16,8 +18,7 @@ import type {
   DecodeWorkerPoolHandle,
 } from "../decode";
 import { pickSubmittedTriangles } from "../meshPicking";
-import type { MeshTilePages } from "../meshPageData";
-import { SPLAT_TUPLE_FLOATS, type SplatTilePages } from "../splatPageData";
+import { SPLAT_TUPLE_FLOATS } from "../splatPageData";
 import {
   createTilesetStream,
   type TilesetDrawSet,
@@ -62,6 +63,7 @@ export type PagedTilesetOptions = Pick<
   TilesetStreamOptions,
   | "endpoint"
   | "revision"
+  | "pickMetadata"
   | "tilesetToScene"
   | "wasm"
   | "geometricErrorScale"
@@ -200,19 +202,21 @@ export const addPagedTileset = (
     },
   };
   let latest: TilesetDrawSet = member.drawSet();
-  const creditTiles = options.requestProvider
-    ? new WeakMap<MeshTilePages | SplatTilePages, TilesetPageTile>()
-    : undefined;
+  const creditTiles = new WeakMap<object, TilesetPageTile>();
   const registration = host.addMember(
     member,
     layer,
     (drawSet) => {
       latest = drawSet;
-      if (creditTiles) {
-        for (const tile of [...drawSet.wanted, ...drawSet.displayed]) {
-          if (tile.mesh) creditTiles.set(tile.mesh, tile);
-          if (tile.splat) creditTiles.set(tile.splat, tile);
-        }
+      for (const tile of [...drawSet.wanted, ...drawSet.displayed]) {
+        if (
+          !tile.attributions?.length &&
+          options.requestProvider !== "google-maps"
+        )
+          continue;
+        if (tile.mesh) creditTiles.set(tile.mesh, tile);
+        if (tile.splat) creditTiles.set(tile.splat, tile);
+        for (const point of tile.points ?? []) creditTiles.set(point, tile);
       }
       mesh.setTiles(meshPages(drawSet.wanted), meshPages(drawSet.displayed));
       splat.setTiles(splatPages(drawSet.wanted), splatPages(drawSet.displayed));
@@ -224,17 +228,27 @@ export const addPagedTileset = (
     const surface = pickSubmittedTriangles(camera, x, y, candidates);
     const gaussian = splat.pick(camera, x, y);
     const drawnPoints = points.presented();
-    const point = drawnPoints.length
-      ? pickPointInTiles(
-          camera,
-          x,
-          y,
-          drawnPoints.map(({ tile, count }) => ({
-            origin: tile.data.origin,
-            positions: tile.data.positions,
-            pointCount: count,
-          })),
-        )
+    const visiblePoints = drawnPoints.map(({ tile, count }) => ({
+      origin: tile.data.origin,
+      positions: tile.data.positions,
+      pointCount: count,
+      sourcePointIndices: tile.data.sourcePointIndices,
+      features: (tile.data as { features?: readonly GeometryFeatureIds[] })
+        .features,
+    }));
+    let feature: PickedFeature | undefined;
+    const support = options.pickMetadata
+      ? (
+          tile: import("../../core/pointPicking").PickTile & {
+            features?: readonly GeometryFeatureIds[];
+          },
+          index: number,
+        ) => {
+          feature = pickVertexFeature(tile.features, index);
+        }
+      : undefined;
+    const point = visiblePoints.length
+      ? pickPointInTiles(camera, x, y, visiblePoints, support)
       : null;
     const meshOrSplat =
       gaussian?.status === "hit" &&
@@ -243,7 +257,7 @@ export const addPagedTileset = (
         : surface;
     return point?.status === "hit" &&
       (meshOrSplat?.status !== "hit" || point.rayDepth < meshOrSplat.rayDepth)
-      ? point
+      ? { ...point, ...(feature ? { feature } : {}) }
       : meshOrSplat;
   };
 
@@ -253,19 +267,31 @@ export const addPagedTileset = (
         latest.displayed.flatMap((tile) => tile.ignoredExtensions ?? []),
       ),
     ].sort();
+  const drawnCredits = () => {
+    const drawn = new Set<TilesetPageTile>();
+    for (const geometry of [
+      ...mesh.drawnTiles(),
+      ...splat.drawnTiles(),
+      ...points.presented().map(({ tile }) => tile),
+    ]) {
+      const tile = creditTiles.get(geometry);
+      if (tile) drawn.add(tile);
+    }
+    return [...drawn];
+  };
   return {
     ...registration,
     engine: member.engine,
     ignoredExtensions,
+    attributionCredits: () =>
+      options.requestProvider === "google-maps"
+        ? []
+        : drawnCredits().flatMap((tile) => tile.attributions ?? []),
     googleCredits() {
-      if (!creditTiles) return;
-      const drawn = new Set<TilesetPageTile>();
-      for (const geometry of [...mesh.drawnTiles(), ...splat.drawnTiles()]) {
-        const tile = creditTiles.get(geometry);
-        if (tile) drawn.add(tile);
-      }
-      return drawn.size
-        ? [...drawn].map((tile) => tile.copyright ?? [])
+      if (options.requestProvider !== "google-maps") return;
+      const drawn = drawnCredits();
+      return drawn.length
+        ? drawn.map((tile) => tile.copyright ?? [])
         : undefined;
     },
     sceneBounds: member.sceneBounds,

@@ -1,3 +1,6 @@
+import { featureBuffers } from "../featureMetadata";
+import type { Attribution } from "../../core/attribution";
+import { copyrightNames } from "../tilesetAttribution";
 import type { Vec3 } from "../../core/geometry";
 import { tileBytes, type PointTileData } from "../../core/pointTileData";
 import {
@@ -57,6 +60,7 @@ export type TilesetPageTile = {
   readonly splat?: SplatTilePages;
   readonly ignoredExtensions?: readonly string[];
   readonly copyright?: readonly string[];
+  readonly attributions?: readonly Attribution[];
   readonly bytes: number;
 };
 
@@ -90,6 +94,7 @@ export type TilesetSubtreeRecord = {
 type StageOptions = {
   readonly member?: string;
   readonly revision: string;
+  readonly pickMetadata?: boolean;
   readonly workers: DecodeWorkerPoolHandle;
   readonly tilesetToScene: readonly number[];
   readonly geometricErrorScale?: GeometricErrorScale;
@@ -170,6 +175,7 @@ export const createTilesetStages = (options: StageOptions) => {
     contentUrl: url,
     requestPolicy: options.policy(),
     revision: options.revision,
+    pickMetadata: options.pickMetadata,
     accumulatedTransform: placement,
     tilesetToScene: model,
     textureCapabilities: options.textureCapabilities?.() ?? {
@@ -407,22 +413,37 @@ export const createTilesetStages = (options: StageOptions) => {
                   0,
                 );
                 const ignoredExtensions = result.ignoredExtensions;
-                const copyright = [
-                  ...new Set(
-                    [
-                      ...(document.packet.asset.copyright?.split(";") ?? []),
-                      ...(result.copyright?.split(";") ?? []),
+                const google = options.policy().provider === "google-maps";
+                const contentCopyright = copyrightNames(result.copyright);
+                const copyright = google
+                  ? [
+                      ...new Set([
+                        ...copyrightNames(document.packet.asset.copyright),
+                        ...contentCopyright,
+                      ]),
                     ]
-                      .map((credit) => credit.trim())
-                      .filter(Boolean),
-                  ),
-                ];
+                  : [];
+                const attributions = google
+                  ? undefined
+                  : contentCopyright.length
+                    ? [
+                        ...(document.attributions ?? []),
+                        ...contentCopyright.map((text) => ({ text })),
+                      ]
+                    : document.attributions;
                 const bytes =
                   pointTiles.reduce(
-                    (total, tile) => total + tileBytes(tile.data),
+                    (total, tile) =>
+                      total +
+                      tileBytes(tile.data) +
+                      featureBuffers(tile.data.features).reduce(
+                        (size, buffer) => size + buffer.byteLength,
+                        0,
+                      ),
                     0,
                   ) +
-                  copyright.reduce(
+                  (result.metadataObjectBytes ?? 0) +
+                  (google ? copyright : contentCopyright).reduce(
                     (total, name) => total + name.length * 2,
                     0,
                   ) +
@@ -450,6 +471,7 @@ export const createTilesetStages = (options: StageOptions) => {
                       bytes,
                       ignoredExtensions,
                       copyright,
+                      attributions,
                       ...(pointTiles.length ? { points: pointTiles } : {}),
                     },
                   },

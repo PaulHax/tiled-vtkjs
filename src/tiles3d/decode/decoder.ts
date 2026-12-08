@@ -23,6 +23,8 @@ import { MAX_TILESET_CONTENT_BYTES } from "../tilesetLimits";
 import {
   TilesetUnsupportedError,
   TilesetValidationError,
+  parseTilesetDocument,
+  readTilesetDocumentBytes,
 } from "../tilesetSource";
 import { translatedMatrix, IDENTITY, type Mat4 } from "../../core/mat4";
 import type { Vec3 } from "../../core/geometry";
@@ -36,6 +38,9 @@ import {
 import { capabilityTarget, loadersBasisFormat } from "./capabilities";
 import { repairMeshoptFallbackOffsets } from "./meshoptFallback";
 import { collectContentBuffers } from "./transfer";
+import { readLegacyFeatureIds, readMeshFeatures } from "./meshFeatures";
+import { readStructuralMetadata } from "./metadataTables";
+import type { FeatureTable, GeometryFeatureIds } from "../featureMetadata";
 import { ResourcePolicyError } from "../../core/memoryResources";
 import {
   decodeGaussian,
@@ -107,6 +112,10 @@ type BasisRuntimeProviderResult = {
 
 export type DecodeTileOptions = {
   readonly featureRtcCenter?: Vec3;
+  readonly legacyBatch?: {
+    readonly table: FeatureTable;
+    readonly bytes: number;
+  };
   /** Claim additional overlapping workspace/output before managed allocations. */
   reserveMemory?: (bytes: number) => Promise<void>;
   modules?: Record<string, unknown>;
@@ -296,6 +305,7 @@ type PendingMeshPrimitive = {
   rtc: RtcPrimitiveResult;
   colors?: Float32Array;
   materialIndex?: number;
+  features?: readonly GeometryFeatureIds[];
 };
 
 type PendingPrimitive =
@@ -1213,6 +1223,7 @@ const pointPrimitive = (
   sceneTransform: Mat4,
   world: Mat4,
   path: string,
+  features?: readonly GeometryFeatureIds[],
 ): DecodedPointPrimitive => {
   if (material?.pbrMetallicRoughness?.baseColorTexture) {
     throw new TilesetUnsupportedError("textured glTF POINTS", path);
@@ -1275,7 +1286,22 @@ const pointPrimitive = (
   }
   return {
     kind: "points",
-    ...orderTileForProgressiveDrawing({ ...rtc, pointCount, rgb }, path),
+    ...orderTileForProgressiveDrawing(
+      {
+        ...rtc,
+        pointCount,
+        rgb,
+        ...(features
+          ? {
+              sourcePointIndices: indices
+                ? Uint32Array.from(indices)
+                : Uint32Array.from({ length: pointCount }, (_, index) => index),
+            }
+          : {}),
+      },
+      path,
+    ),
+    ...(features ? { features } : {}),
   };
 };
 
@@ -1285,6 +1311,8 @@ const applySceneRtc = async (
   sceneTransform: Mat4,
   tileUri: string,
   tilePath: string,
+  metadataTables?: readonly FeatureTable[],
+  legacyBatch?: FeatureTable,
 ): Promise<PendingPrimitive[]> => {
   const scene = requireIndex(
     gltf.json.scenes,
@@ -1560,6 +1588,49 @@ const applySceneRtc = async (
           primitive.material === undefined
             ? undefined
             : requireIndex(gltf.json.materials, primitive.material, "material");
+        const vertexCount = positions.length / 3;
+        const featureDeclaration =
+          authoredPrimitive?.extensions?.EXT_mesh_features;
+        const gltfFeatures =
+          metadataTables && featureDeclaration !== undefined
+            ? readMeshFeatures(
+                featureDeclaration,
+                vertexCount,
+                metadataTables,
+                (semantic) => {
+                  const reference = primitive.attributes[semantic];
+                  const path = "extensions.EXT_mesh_features." + semantic;
+                  if (reference === undefined)
+                    throw new TilesetValidationError(
+                      path,
+                      "missing feature id accessor",
+                    );
+                  const authoredIndex = authoredAttributes?.[semantic];
+                  const accessor =
+                    typeof authoredIndex === "number"
+                      ? authored.accessors?.[authoredIndex]
+                      : undefined;
+                  if (accessor?.normalized || accessor?.type !== "SCALAR")
+                    throw new TilesetValidationError(
+                      path,
+                      "expected a non-normalized SCALAR accessor",
+                    );
+                  if (accessor.componentType === 5126)
+                    return accessorFloats(reference, "SCALAR", gltf)!;
+                  return accessorIndices(reference, gltf)!;
+                },
+              )
+            : undefined;
+        const legacyIds =
+          legacyBatch && primitive.attributes._BATCHID !== undefined
+            ? readLegacyFeatureIds(
+                accessorFloats(primitive.attributes._BATCHID, "SCALAR", gltf)!,
+                vertexCount,
+                legacyBatch,
+                tilePath + ".gltf._BATCHID",
+              )
+            : undefined;
+        const features = gltfFeatures ?? (legacyIds ? [legacyIds] : undefined);
         if (mode === 0) {
           const path =
             tilePath +
@@ -1586,6 +1657,7 @@ const applySceneRtc = async (
               sceneTransform,
               world,
               path,
+              features,
             ),
           );
           continue;
@@ -1609,7 +1681,6 @@ const applySceneRtc = async (
           );
         }
         let indices = accessorIndices(primitive.indices, gltf);
-        const vertexCount = positions.length / 3;
         if (
           indices?.some(
             (index) => !Number.isSafeInteger(index) || index >= vertexCount,
@@ -1629,6 +1700,7 @@ const applySceneRtc = async (
         pending.push({
           kind: "mesh",
           ...(colors ? { colors } : {}),
+          ...(features ? { features } : {}),
           rtc: flattenPrimitiveToRtc(
             {
               positions,
@@ -2506,12 +2578,67 @@ const decodeTileContentInner = async (
   const authoredRtc = gltfRtcCenter(originalJson, source);
   if (authoredRtc) placement = translatedMatrix(placement, authoredRtc);
   const sceneTransform = multiplyMat4(placement, gltfUpAxisTransform(request));
+  const structural = request.pickMetadata
+    ? originalJson.extensions?.EXT_structural_metadata
+    : undefined;
+  let metadata: ReturnType<typeof readStructuralMetadata> | undefined;
+  if (structural !== undefined) {
+    const schemaUri =
+      structural && typeof structural === "object"
+        ? Reflect.get(structural, "schemaUri")
+        : undefined;
+    let schema: unknown;
+    if (schemaUri !== undefined) {
+      const path = "extensions.EXT_structural_metadata.schemaUri";
+      if (typeof schemaUri !== "string" || !schemaUri)
+        throw new TilesetValidationError(path, "expected a schema URI");
+      const url = dependencyUrl(request, schemaUri);
+      const bytes = options.fetchDependency
+        ? await options.fetchDependency(url)
+        : await retryTileRequest("glTF metadata schema", async (signal) =>
+            readTilesetDocumentBytes(
+              await fetchDependencyResponse(request, url, signal),
+              signal,
+            ),
+          );
+      schema = parseTilesetDocument(bytes);
+    }
+    metadata = readStructuralMetadata(structural, schema, (index) => {
+      const view = requireIndex(
+        parsed.json.bufferViews,
+        index,
+        "metadata bufferView",
+      );
+      const buffer = requireIndex(
+        parsed.buffers,
+        view.buffer,
+        "metadata buffer",
+      );
+      const offset = view.byteOffset ?? 0;
+      const start = buffer.byteOffset + offset;
+      if (
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        !Number.isSafeInteger(view.byteLength) ||
+        view.byteLength < 0 ||
+        offset + view.byteLength > buffer.byteLength ||
+        start + view.byteLength > buffer.arrayBuffer.byteLength
+      )
+        throw new TilesetValidationError(
+          "extensions.EXT_structural_metadata",
+          "buffer view exceeds its buffer",
+        );
+      return new Uint8Array(buffer.arrayBuffer, start, view.byteLength);
+    });
+  }
   const pending = await applySceneRtc(
     parsed,
     originalJson,
     sceneTransform,
     source,
     request.stageTilesetContent?.path ?? source,
+    request.pickMetadata ? (metadata?.tables ?? []) : undefined,
+    options.legacyBatch?.table,
   );
   const origin = commonOrigin(pending);
   const context: DecodeContext = {
@@ -2525,11 +2652,12 @@ const decodeTileContentInner = async (
   const results = await Promise.allSettled(
     pending.map(async (primitive) => {
       if (primitive.kind !== "mesh") return primitive;
-      const { rtc, materialIndex, colors } = primitive;
+      const { rtc, materialIndex, colors, features } = primitive;
       return {
         kind: "mesh" as const,
         ...(colors ? { colors } : {}),
         positions: rebasePositions(rtc, origin),
+        ...(features ? { features } : {}),
         ...(rtc.normals ? { normals: rtc.normals } : {}),
         ...(rtc.uvs ? { uvs: rtc.uvs } : {}),
         ...(rtc.indices ? { indices: rtc.indices } : {}),
@@ -2546,6 +2674,12 @@ const decodeTileContentInner = async (
     primitives,
     origin,
     byteEstimate: actualBytes(primitives),
+    ...(metadata?.bytes || options.legacyBatch?.bytes
+      ? {
+          metadataObjectBytes:
+            (metadata?.bytes ?? 0) + (options.legacyBatch?.bytes ?? 0),
+        }
+      : {}),
     ...(ignoredExtensions.length ? { ignoredExtensions } : {}),
     ...(typeof copyright === "string" && copyright.length <= 4096
       ? { copyright }

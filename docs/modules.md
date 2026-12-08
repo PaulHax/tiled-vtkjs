@@ -83,8 +83,7 @@ and samples content from the tileset's origin. It uses Range requests when
 the content shares the worker's origin and bounds the streamed prefix when
 the origins differ. The report lists asset version, sampled formats,
 refinement and subdivision modes, glTF extensions, and unsupported
-features by document path. It reports filename restrictions separately
-from the content type identified by its bytes. Check `truncated` for incomplete
+features by document path. The worker identifies each sampled content by its bytes. Check `truncated` for incomplete
 coverage. A malformed document or content header rejects with a
 `TilesetValidationError` carrying its path and reason. Pass an `AbortSignal` to
 cancel inspection.
@@ -109,6 +108,16 @@ request also inherits missing query fields from its owning document. Request
 rules can add or replace headers and query fields for an exact origin.
 Redirects are refused and requests omit ambient credentials. A mounted
 member can replace its request rules without opening the tileset again.
+
+### Read features on pick
+
+Set `pickMetadata: true` in the `tileset3d` source options. Mesh and point
+hits can carry `feature: { id, properties }`. Vertex feature IDs and glTF property
+tables use the same result as legacy batch tables. A picked 64-bit integer
+outside the safe JavaScript range is returned as a decimal string. The
+scene reports authored credits for drawn content independently of this
+setting. Use `extras.attribution` for text or `{ text, url }` credits in a
+tileset document.
 
 ### Load a Cesium ion asset
 

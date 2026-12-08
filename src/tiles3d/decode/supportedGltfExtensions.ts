@@ -7,6 +7,8 @@ export const REQUIRED_EXTENSION_ALLOWLIST: ReadonlySet<string> = new Set([
   "CESIUM_RTC",
   "KHR_mesh_quantization",
   "EXT_meshopt_compression",
+  "EXT_mesh_features",
+  "EXT_structural_metadata",
   "KHR_gaussian_splatting",
   SPZ_EXTENSION,
 ]);

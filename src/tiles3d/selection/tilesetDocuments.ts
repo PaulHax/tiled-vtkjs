@@ -1,3 +1,5 @@
+import type { Attribution } from "../../core/attribution";
+import { copyrightNames } from "../tilesetAttribution";
 import type { ParsedSubtree } from "../subtree";
 import {
   packedTileReference,
@@ -20,6 +22,7 @@ export type DocumentOrigin = {
   readonly url: string;
   readonly depth: number;
   readonly ancestors: ReadonlySet<string>;
+  readonly attributions?: readonly Attribution[];
 };
 
 export type TilesetDocument = DocumentOrigin & {
@@ -33,7 +36,13 @@ export type DocumentSubtree = TileContentRequest & {
 };
 
 export const packedDocumentBytes = (packet: PackedTileset): number =>
-  packet.nodes.buffer.byteLength;
+  packet.nodes.buffer.byteLength +
+  (packet.asset.copyright?.length ?? 0) * 2 +
+  (packet.asset.attributions?.reduce(
+    (total, { text, url }) =>
+      total + (text.length + (url?.length ?? 0)) * 2 + 32,
+    0,
+  ) ?? 0);
 
 const sourceIdentity = (url: string): string => {
   const document = new URL(url);
@@ -64,6 +73,7 @@ export const externalOrigin = (
     url,
     depth: parent.depth + 1,
     ancestors: new Set([...parent.ancestors, identity]),
+    attributions: parent.attributions,
   };
 };
 
@@ -140,7 +150,22 @@ export const createTilesetDocuments = () => {
         );
     },
     add(key: string, packet: PackedTileset, origin: DocumentOrigin) {
-      const document = { ...origin, packet, root: unpackTilesetRoot(packet) };
+      const authored = packet.asset.attributions;
+      const copyright = copyrightNames(packet.asset.copyright);
+      const attributions =
+        authored?.length || copyright.length
+          ? [
+              ...(origin.attributions ?? []),
+              ...(authored ?? []),
+              ...copyright.map((text) => ({ text })),
+            ]
+          : origin.attributions;
+      const document = {
+        ...origin,
+        attributions,
+        packet,
+        root: unpackTilesetRoot(packet),
+      };
       documents.set(key, document);
       packedOwners.set(packet, document);
       openedTiles += packet.tileCount;

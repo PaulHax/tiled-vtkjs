@@ -164,10 +164,11 @@ See the [Gaussian content profile](./docs/gaussian-splats.md) and the
 
 ### Supported 3D Tiles profile
 
-The tileset source implements the following 3D Tiles 1.1 profile.
+The tileset source supports 3D Tiles 1.0 and 1.1 with the following content.
 
-- `ADD` and `REPLACE` refinement, affine transforms, and glTF or GLB
-  contents;
+- `ADD` and `REPLACE` refinement, affine transforms, external tilesets, multiple contents, and byte-identified glTF or GLB content.
+- Modern 28-byte `b3dm` with embedded GLB 2.0, including feature-table RTC and `CESIUM_RTC`. Composite `cmpt` tiles can nest supported geometry. The reader reports typed errors for 20-byte and 24-byte `b3dm` headers and GLB 1.0.
+- `pnts` with float or quantized positions, supported RGB encodings, RTC, and Draco. The shared point renderer supports opaque points.
 - explicit trees, including contentless structural ancestors. Traversal uses
   each authored tile's box, sphere, or region bounds and can cull each
   content against its authored bounds;
@@ -205,6 +206,7 @@ use a stabilized scene origin to preserve precision at large coordinates.
 Call `member.pick(scene.navigation.camera(), x, y)` on a mounted mesh, splat,
 or point dataset. The coordinates are CSS pixels within the canvas. A hit
 includes a point on the cursor ray in scene coordinates and its ray depth.
+Set `pickMetadata: true` on `tileset3d` to add `feature` with the feature ID and property object on mesh and point hits.
 Meshes respect the alpha mask for CPU-readable textures. Point picking
 uses the drawn point prefixes and chooses the nearest hit in the smallest
 screen-space radius with a sample.
