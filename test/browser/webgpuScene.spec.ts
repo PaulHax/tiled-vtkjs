@@ -619,7 +619,7 @@ describe("WebGPU streamed meshes", () => {
       });
       const query = new URLSearchParams({
         scenario: "mesh",
-        meshEndpoint: "/fixtures/tiles3d-implicit",
+        meshEndpoint: "/fixtures/tiles3d-implicit/tileset.json",
         meshLon: "-67.5",
         meshLat: "-21",
         meshAltitude: "6000000",

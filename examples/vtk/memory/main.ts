@@ -103,8 +103,7 @@ const members: {
   id: string;
   asset: string;
   member:
-    | ReturnType<typeof addPagedPointCloud>
-    | ReturnType<typeof addPagedTileset>;
+    ReturnType<typeof addPagedPointCloud> | ReturnType<typeof addPagedTileset>;
   registration: StreamedWorkRegistration;
   view: number;
 }[] = [];
@@ -150,7 +149,10 @@ const add = (asset: string, view = 0): string => {
           ownerHost.view,
           {
             id,
-            endpoint: new URL(`/memory-fixtures/${asset}`, location.href).href,
+            endpoint: new URL(
+              `/memory-fixtures/${asset}/tileset.json`,
+              location.href,
+            ).href,
             revision: asset,
             tilesetToScene: IDENTITY,
             wasm: assets.wasm,

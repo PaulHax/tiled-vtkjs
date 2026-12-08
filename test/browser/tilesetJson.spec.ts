@@ -16,6 +16,7 @@ import {
   deepExternal,
   external,
   externalCycle,
+  extensionlessRoot,
   flatBounds,
   roundedRegion,
   failedAdditive,
@@ -319,6 +320,14 @@ it.each(["missing", "transparent"] as const)(
     );
   },
 );
+
+it("requests an extensionless root at the supplied URL", async () => {
+  await observe({ path: extensionlessRoot.url }, async (page) => {
+    const rendered = await snapshot(page, { marker: extensionlessRoot.marker });
+    expect(requested[0]).toBe(extensionlessRoot.url);
+    expectMarker(sample(rendered, "marker"), green, extensionlessRoot.marker);
+  });
+});
 
 it("draws and picks a tile whose region rounds past the angle limits", async () => {
   await observe({ path: roundedRegion.url }, async (page) => {

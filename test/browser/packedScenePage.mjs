@@ -245,7 +245,7 @@ const requests = [];
 const requestedChildren = new Set();
 const childGate = Promise.withResolvers();
 const meshConfig = {
-  url: `${location.origin}/tiles`,
+  url: `${location.origin}/tiles/tileset.json`,
   revision: "packed-fixture",
   tilesetToScene: identity,
   maximumScreenSpaceErrorPx: 1_000_000,
@@ -337,7 +337,7 @@ const runBudgetHistory = async (otherFirst) => {
   scene.add(
     tileset3d({
       ...meshConfig,
-      url: location.origin + "/other",
+      url: location.origin + "/other/tileset.json",
       fetchTileset: async () => ({
         ok: true,
         status: 200,

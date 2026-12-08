@@ -83,7 +83,7 @@ afterEach(() => vi.unstubAllGlobals());
 describe("3DBAG resolution", () => {
   it("preserves the 3DBAG index document references", async () => {
     const requested = stubFetch();
-    const source = await loadTileset({ endpoint: ENDPOINT });
+    const source = await loadTileset({ endpoint: `${ENDPOINT}/tileset.json` });
     expect(source.root.children[0]?.children[0]?.contents[0]?.uri).toBe(
       "tileset-5-64-192.json",
     );
@@ -93,7 +93,7 @@ describe("3DBAG resolution", () => {
   it("splices in externals within the radius and drops the rest", async () => {
     const requested = stubFetch();
     const source = await loadTileset({
-      endpoint: ENDPOINT,
+      endpoint: `${ENDPOINT}/tileset.json`,
       fetch: createBag3dTilesetFetch({
         endpoint: ENDPOINT,
         center: NEAR,
@@ -118,7 +118,7 @@ describe("3DBAG resolution", () => {
   it("keeps the refinement chain the external documents carry", async () => {
     stubFetch();
     const source = await loadTileset({
-      endpoint: ENDPOINT,
+      endpoint: `${ENDPOINT}/tileset.json`,
       fetch: createBag3dTilesetFetch({
         endpoint: ENDPOINT,
         center: NEAR,
@@ -135,7 +135,7 @@ describe("3DBAG resolution", () => {
     stubFetch();
     const loaded: number[] = [];
     await loadTileset({
-      endpoint: ENDPOINT,
+      endpoint: `${ENDPOINT}/tileset.json`,
       fetch: createBag3dTilesetFetch({
         endpoint: ENDPOINT,
         center: NEAR,

@@ -149,7 +149,7 @@ describe("loadTileset", () => {
   it("fetches and validates the explicit hierarchy with stable IDs and authored URIs", async () => {
     const fetcher = vi.fn().mockResolvedValue(response(document()));
     const source = await loadTileset({
-      endpoint: "/tileset/asset/revision/",
+      endpoint: "/tileset/asset/revision/tileset.json",
       fetch: fetcher,
     });
 
@@ -205,7 +205,7 @@ describe("loadTileset", () => {
 
   it("retains the producer quadtree descriptor and authored URI templates", async () => {
     const source = await loadTileset({
-      endpoint: "/tiles/revision",
+      endpoint: "/tiles/revision/tileset.json",
       fetch: vi.fn().mockResolvedValue(response(implicitDocument())),
     });
 
@@ -232,7 +232,7 @@ describe("loadTileset", () => {
 
     await expect(
       loadTileset({
-        endpoint: "/tiles/revision",
+        endpoint: "/tiles/revision/tileset.json",
         fetch: vi.fn().mockResolvedValue(response(body)),
       }),
     ).rejects.toMatchObject({

@@ -175,7 +175,7 @@ const layer = createSplatPageLayer({
   onError: (error) => errors.push(String(error)),
 });
 const member = createTilesetStream({
-  endpoint: new URL("/gaussian-city", location.href).href,
+  endpoint: new URL("/gaussian-city/tileset.json", location.href).href,
   revision: "city",
   tilesetToScene: ecefPlacement,
   workers,
