@@ -95,12 +95,12 @@ export const createMeshPageLayer = (options: Options) => {
   const row = (
     tile: MeshTilePages,
     range: TileMeshRange,
-    { material, vertexColors }: MeshPagePrimitive,
+    { material, vertexColors, origin }: MeshPagePrimitive,
     fade: number,
   ) => {
     const { raw, baseColorFactor } = material;
     storage!.row(range, {
-      origin: tile.origin,
+      origin: origin ?? tile.origin,
       rgba: vertexColors
         ? [1, 1, 1, 1]
         : [

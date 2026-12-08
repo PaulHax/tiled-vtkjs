@@ -30,6 +30,7 @@ export type SubmittedMeshPrimitive = Pick<
   DecodedMeshPrimitive,
   "positions" | "indices" | "uvs"
 > & {
+  readonly origin?: Vec3;
   readonly alphaMask?: {
     readonly factorAlpha: number;
     readonly cutoff: number;
@@ -222,6 +223,7 @@ export const pickSubmittedTriangles = (
     if (!projectedBoundsContain(view, cssX, cssY, tile.bounds, drawnMatrix))
       continue;
     for (const primitive of tile.primitives) {
+      const origin = primitive.origin ?? tile.origin;
       const availableVertices = Math.floor(primitive.positions.length / 3);
       const triangles = triangleCount(primitive);
       for (let triangle = 0; triangle < triangles; triangle += 1) {
@@ -238,9 +240,9 @@ export const pickSubmittedTriangles = (
         ) {
           continue;
         }
-        const a = localPoint(tile.origin, primitive.positions, ia);
-        const b = localPoint(tile.origin, primitive.positions, ib);
-        const c = localPoint(tile.origin, primitive.positions, ic);
+        const a = localPoint(origin, primitive.positions, ia);
+        const b = localPoint(origin, primitive.positions, ib);
+        const c = localPoint(origin, primitive.positions, ic);
         const hit = triangleHit(
           ray.origin,
           ray.direction,

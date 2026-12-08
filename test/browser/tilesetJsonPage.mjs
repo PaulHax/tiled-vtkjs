@@ -1,5 +1,9 @@
 import { decodeAssets } from "tiled-vtkjs/assets";
-import { TilesetUnsupportedError } from "tiled-vtkjs/tiles3d";
+import {
+  inspectTileset,
+  TilesetUnsupportedError,
+  TilesetValidationError,
+} from "tiled-vtkjs/tiles3d";
 import {
   createStreamingScene,
   sceneFrameAt,
@@ -136,6 +140,23 @@ const reportedFailure = async () => {
   };
 };
 
+const legacyFailure = async () => {
+  const value = await failures.promise;
+  const image = await scene.host.readColorPixels();
+  const pixel =
+    (Math.floor(image.height / 2) * image.width + Math.floor(image.width / 2)) *
+    4;
+  return {
+    typed:
+      value instanceof TilesetUnsupportedError ||
+      value instanceof TilesetValidationError,
+    name: value.name,
+    path: value.path,
+    reason: value.reason ?? value.feature ?? value.message,
+    center: [...image.data.subarray(pixel, pixel + 3)],
+  };
+};
+
 window.tilesetJsonFixture = {
   open,
   move,
@@ -143,4 +164,10 @@ window.tilesetJsonFixture = {
   setCacheBytes,
   failure,
   reportedFailure,
+  legacyFailure,
+  inspect: (path) =>
+    inspectTileset({
+      url: new URL(path, location.href),
+      workerUrl: new URL("/tiles3d-decode.js", location.href),
+    }),
 };

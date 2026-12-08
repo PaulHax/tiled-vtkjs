@@ -4,6 +4,7 @@ export const REQUIRED_EXTENSION_ALLOWLIST: ReadonlySet<string> = new Set([
   "KHR_draco_mesh_compression",
   "KHR_texture_basisu",
   "KHR_materials_unlit",
+  "CESIUM_RTC",
   "KHR_mesh_quantization",
   "EXT_meshopt_compression",
   "KHR_gaussian_splatting",

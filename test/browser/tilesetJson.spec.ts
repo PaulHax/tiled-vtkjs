@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Browser, Page } from "playwright";
+import type { TilesetInspection } from "tiled-vtkjs/tiles3d";
 import { build } from "vite";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
@@ -17,6 +18,8 @@ import {
   externalCycle,
   groupedReplacement,
   groupedReplacementFixtures,
+  legacyContent,
+  legacyTileFixtures,
   multiple,
   tilesetBoundaryFixtures,
   tilesetJsonFixtures,
@@ -46,6 +49,14 @@ type FixturePage = {
   snapshot(markers: Record<string, Point>, held?: number): Promise<Snapshot>;
   setCacheBytes(bytes: number): void;
   failure(): Promise<never>;
+  inspect(path: string): Promise<TilesetInspection>;
+  legacyFailure(): Promise<{
+    typed: boolean;
+    name: string;
+    path?: string;
+    reason: string;
+    center: number[];
+  }>;
   reportedFailure(): Promise<{
     typed: boolean;
     name: string;
@@ -76,6 +87,7 @@ const yellow = [255, 255, 0];
 const fullCut = ["root", "root/0", "root/0/0", "root/1/0"];
 const fixtures = new Map([
   ...tilesetJsonFixtures(),
+  ...legacyTileFixtures(),
   ...tilesetBoundaryFixtures(),
   ...broadReplacementFixtures(),
   ...groupedReplacementFixtures(),
@@ -476,5 +488,74 @@ it("requests leaves only in the visible contentless replacement group", async ()
     expect([...requested].sort()).toEqual(
       [url, ...first.paths, ...panned.paths].sort(),
     );
+  });
+});
+
+it("draws and picks b3dm with binary RTC_CENTER and authored CESIUM_RTC before the up-axis transform", async () => {
+  await observe({ path: legacyContent.rtc }, async (page) => {
+    const state = await snapshot(page, { marker: legacyContent.rtcHit });
+    expectMarker(sample(state, "marker"), red, legacyContent.rtcHit);
+    expect(state.drawn).toEqual(["root"]);
+  });
+});
+
+it("preserves independent origins for nested composite meshes as the camera moves", async () => {
+  await observe({ path: legacyContent.composite }, async (page) => {
+    const near = await snapshot(page, { marker: legacyContent.near });
+    expectMarker(sample(near, "marker"), red, legacyContent.near);
+    expect(near.drawn).toEqual(["root"]);
+
+    await move(page, [legacyContent.far[0], 4]);
+    const far = await snapshot(page, { marker: legacyContent.far });
+    expectMarker(sample(far, "marker"), blue, legacyContent.far);
+    expect(far.drawn).toEqual(["root"]);
+    expect(requested).toEqual([
+      legacyContent.composite,
+      "/formats/composite/tile",
+    ]);
+  });
+});
+
+it.each(legacyContent.malformed)(
+  "refuses $name at its source path",
+  async (fixture) => {
+    await observe({ path: fixture.url }, async (page) => {
+      const error = await page.evaluate(() =>
+        tilesetJsonFixture.legacyFailure(),
+      );
+      expect(error).toMatchObject({
+        typed: true,
+        name: fixture.error,
+        path: fixture.path,
+        center: black,
+      });
+      expect(error.reason).toMatch(fixture.reason);
+    });
+  },
+);
+
+it.each([
+  { url: legacyContent.rtc, kind: "b3dm", rtc: true },
+  { url: legacyContent.composite, kind: "cmpt", rtc: false },
+])(
+  "reports embedded glTF extensions inside $kind",
+  async ({ url, kind, rtc }) => {
+    await observe({ path: url }, async (page) => {
+      const report = await page.evaluate(
+        (path) => tilesetJsonFixture.inspect(path),
+        url,
+      );
+      expect(report.sampledContents.map(({ type }) => type)).toEqual([kind]);
+      expect(report.gltfExtensionsRequired).toEqual(["KHR_materials_unlit"]);
+      if (rtc) expect(report.gltfExtensionsUsed).toContain("CESIUM_RTC");
+      expect(report.unsupported).toEqual([]);
+    });
+  },
+);
+
+it("draws four-byte padded producer b3dm", async () => {
+  await observe({ path: legacyContent.fourByte }, async (page) => {
+    const state = await snapshot(page, { marker: legacyContent.near });
+    expectMarker(sample(state, "marker"), green, legacyContent.near);
   });
 });

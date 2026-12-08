@@ -10,8 +10,13 @@ import {
 import { parseTilesetDocument, TilesetValidationError } from "../tilesetSource";
 import { TileDecodeError } from "./types";
 
+export type StagedTileGeometry = {
+  readonly kind: "gltf" | "b3dm" | "cmpt";
+  readonly content: ArrayBuffer;
+};
+
 type StagedContent =
-  | { readonly kind: "gltf"; readonly content: ArrayBuffer }
+  | StagedTileGeometry
   | { readonly kind: "tileset"; readonly document: unknown };
 
 /** Identify oversized tileset JSON without decoding or parsing the document. */
@@ -170,6 +175,7 @@ export const stageTilesetContent = async (
     }
     return { kind: "gltf", content };
   }
+  if (type === "b3dm" || type === "cmpt") return { kind: type, content };
   if (type !== undefined) {
     throw new TileDecodeError(
       path,

@@ -18,7 +18,8 @@ import { BasisLoader } from "@loaders.gl/textures";
 import { loadLibrary } from "@loaders.gl/worker-utils";
 import { read as readKtx2 } from "ktx-parse";
 
-import { IDENTITY, type Mat4 } from "../../core/mat4";
+import { translatedMatrix, IDENTITY, type Mat4 } from "../../core/mat4";
+import type { Vec3 } from "../../core/geometry";
 import {
   flattenPrimitiveToRtc,
   multiplyMat4,
@@ -97,6 +98,7 @@ type BasisRuntimeProviderResult = {
 };
 
 export type DecodeTileOptions = {
+  readonly featureRtcCenter?: Vec3;
   /** Claim additional overlapping workspace/output before managed allocations. */
   reserveMemory?: (bytes: number) => Promise<void>;
   modules?: Record<string, unknown>;
@@ -238,6 +240,7 @@ type GltfSampler = {
 
 type GltfJson = {
   asset?: { copyright?: unknown };
+  extensions?: Record<string, unknown>;
   scene?: number;
   scenes?: GltfScene[];
   nodes?: GltfNode[];
@@ -324,6 +327,24 @@ const gltfUpAxisTransform = (request: DecodeTileRequest): readonly number[] => {
     default:
       return Y_UP_TO_Z_UP;
   }
+};
+
+const gltfRtcCenter = (gltf: GltfJson, path: string): Vec3 | undefined => {
+  const rtc = gltf.extensions?.CESIUM_RTC;
+  if (rtc === undefined) return undefined;
+  const center =
+    rtc && typeof rtc === "object" && "center" in rtc ? rtc.center : undefined;
+  if (
+    !Array.isArray(center) ||
+    center.length !== 3 ||
+    center.some((value) => !Number.isFinite(value))
+  )
+    throw new TileDecodeError(
+      path,
+      "decode",
+      "CESIUM_RTC.center requires three finite coordinates",
+    );
+  return [center[0], center[1], center[2]] as Vec3;
 };
 
 const fetchDependencyResponse = async (
@@ -2328,10 +2349,15 @@ const decodeTileContentInner = async (
     }
   }
 
-  const sceneTransform = multiplyMat4(
-    multiplyMat4(request.tilesetToScene, request.accumulatedTransform),
-    gltfUpAxisTransform(request),
+  let placement = multiplyMat4(
+    request.tilesetToScene,
+    request.accumulatedTransform,
   );
+  if (options.featureRtcCenter)
+    placement = translatedMatrix(placement, options.featureRtcCenter);
+  const authoredRtc = gltfRtcCenter(originalJson, source);
+  if (authoredRtc) placement = translatedMatrix(placement, authoredRtc);
+  const sceneTransform = multiplyMat4(placement, gltfUpAxisTransform(request));
   const pending = await applySceneRtc(
     parsed,
     originalJson,

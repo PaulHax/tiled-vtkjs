@@ -175,6 +175,8 @@ export type DecodedMaterial = {
 
 export type DecodedMeshPrimitive = {
   kind: "mesh";
+  /** An independent RTC origin for meshes carried together in a composite. */
+  origin?: Vec3;
   positions: Float32Array;
   normals?: Float32Array;
   colors?: Float32Array;
@@ -232,7 +234,7 @@ export type DecodedTileContent = {
   splatPages?: SplatTilePages;
   splatColors?: readonly SplatColorUpdate[];
   primitives: DecodedPrimitive[];
-  /** Float64 scene-local origin retained as JavaScript numbers. */
+  /** Default Float64 scene-local origin for meshes without their own origin. */
   origin: [number, number, number];
   byteEstimate: {
     geometry: number;

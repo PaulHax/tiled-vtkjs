@@ -10,6 +10,7 @@ import type {
 export const MESH_VERTEX_STRIDE = 28;
 
 export type MeshPagePrimitive = {
+  readonly origin?: Vec3;
   readonly vertices: Uint8Array<ArrayBuffer>;
   readonly indices: Uint32Array<ArrayBuffer>;
   readonly material: DecodedMaterial;
@@ -96,17 +97,19 @@ const pack = (mesh: DecodedMeshPrimitive): MeshPagePrimitive => {
     indices,
     material: mesh.material,
     vertexColors: !!mesh.colors,
+    ...(mesh.origin ? { origin: mesh.origin } : {}),
   };
 };
 
 const pickData = ({
+  origin,
   positions,
   indices,
   uvs,
   material,
   colors,
 }: DecodedMeshPrimitive): SubmittedMeshPrimitive => {
-  const geometry = { positions, indices };
+  const geometry = { positions, indices, ...(origin ? { origin } : {}) };
   if (material.raw.alphaMode !== "MASK") return geometry;
   const source = material.baseColorTexture;
   const mask = {
