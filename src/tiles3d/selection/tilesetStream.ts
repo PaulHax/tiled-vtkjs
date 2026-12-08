@@ -678,7 +678,12 @@ export const createTilesetStream = (
         for (let parent = entry.parent; parent; parent = parent.parent) {
           if (parent.node.refine !== "add" || drawn.has(parent.key)) continue;
           const parentTile = tree.tileOf(parent.key);
-          if (parentTile && geometrySlots(parentTile).length) {
+          if (
+            parentTile &&
+            geometrySlots(parentTile).some(
+              ({ key }) => contents.state(key) !== "failed",
+            )
+          ) {
             missingAncestor = true;
             break;
           }

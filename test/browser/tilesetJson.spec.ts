@@ -17,6 +17,7 @@ import {
   external,
   externalCycle,
   flatBounds,
+  failedAdditive,
   groupedReplacement,
   groupedReplacementFixtures,
   legacyContent,
@@ -45,6 +46,7 @@ type FixtureOpen = {
   errorPx?: number;
   copc?: boolean;
   pickMetadata?: boolean;
+  keepRenderingAfterContentError?: boolean;
 };
 type Pick = { status: "hit"; scenePoint: Point } | { status: "miss" } | null;
 type Sample = { pick: Pick; rgb: number[] };
@@ -56,6 +58,7 @@ type Snapshot = {
   cacheBytes: number;
   memoryLimited: boolean;
   drawnPoints: number;
+  errorCount: number;
 };
 type FixturePage = {
   open(options: FixtureOpen): Promise<void>;
@@ -290,6 +293,31 @@ function expectMarker(value: Sample, rgb: number[], marker?: Point) {
     expect(coordinate).toBeCloseTo(marker[axis]!, 4),
   );
 }
+
+it.each(["missing", "transparent"] as const)(
+  "draws additive descendants after a permanently %s ancestor fails",
+  async (fixture) => {
+    await observe(
+      {
+        path: failedAdditive[fixture],
+        keepRenderingAfterContentError: true,
+      },
+      async (page) => {
+        const failure = await page.evaluate(() =>
+          tilesetJsonFixture.reportedFailure(),
+        );
+        expect(failure.name).toBe(
+          fixture === "missing"
+            ? "TileResponseError"
+            : "TilesetUnsupportedError",
+        );
+        const state = await snapshot(page, { child: failedAdditive.marker });
+        expect(state.errorCount).toBe(1);
+        expectMarker(sample(state, "child"), green, failedAdditive.marker);
+      },
+    );
+  },
+);
 
 it("draws and picks a tile with a flat bounding box", async () => {
   await observe({ path: flatBounds.url }, async (page) => {
