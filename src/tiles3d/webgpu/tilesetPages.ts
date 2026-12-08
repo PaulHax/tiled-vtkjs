@@ -6,7 +6,8 @@ import type {
   DecodeWorkerPoolHandle,
 } from "../decode";
 import { pickSubmittedTriangles } from "../meshPicking";
-import { SPLAT_TUPLE_FLOATS } from "../splatPageData";
+import type { MeshTilePages } from "../meshPageData";
+import { SPLAT_TUPLE_FLOATS, type SplatTilePages } from "../splatPageData";
 import {
   createTilesetStream,
   type TilesetDrawSet,
@@ -78,7 +79,8 @@ export type PagedTilesetStats = ReturnType<
 
 export const addPagedTileset = (
   host: SceneHost,
-  options: PagedTilesetOptions,
+  options: PagedTilesetOptions &
+    Pick<TilesetStreamOptions, "preparedRoot" | "requestProvider">,
   workers: DecodeWorkerPoolHandle,
   splatQuality?: SplatQuality,
 ) => {
@@ -153,11 +155,20 @@ export const addPagedTileset = (
     },
   };
   let latest: TilesetDrawSet = member.drawSet();
+  const creditTiles = options.requestProvider
+    ? new WeakMap<MeshTilePages | SplatTilePages, TilesetPageTile>()
+    : undefined;
   const registration = host.addMember(
     member,
     layer,
     (drawSet) => {
       latest = drawSet;
+      if (creditTiles) {
+        for (const tile of [...drawSet.wanted, ...drawSet.displayed]) {
+          if (tile.mesh) creditTiles.set(tile.mesh, tile);
+          if (tile.splat) creditTiles.set(tile.splat, tile);
+        }
+      }
       mesh.setTiles(meshPages(drawSet.wanted), meshPages(drawSet.displayed));
       splat.setTiles(splatPages(drawSet.wanted), splatPages(drawSet.displayed));
     },
@@ -183,6 +194,17 @@ export const addPagedTileset = (
     ...registration,
     engine: member.engine,
     ignoredExtensions,
+    googleCredits() {
+      if (!creditTiles) return;
+      const drawn = new Set<TilesetPageTile>();
+      for (const geometry of [...mesh.drawnTiles(), ...splat.drawnTiles()]) {
+        const tile = creditTiles.get(geometry);
+        if (tile) drawn.add(tile);
+      }
+      return drawn.size
+        ? [...drawn].map((tile) => tile.copyright ?? [])
+        : undefined;
+    },
     sceneBounds: member.sceneBounds,
     setRequestRules: member.setRequestRules,
     setScreenSpaceErrorPx(value: number) {

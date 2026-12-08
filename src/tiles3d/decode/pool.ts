@@ -1,4 +1,5 @@
 import { TileAttemptsExhausted } from "../../core/retryPolicy";
+import { GoogleTileSessionExpiredError } from "../googleTileTransport";
 import type {
   DecodeJob,
   DecodeTileRequest,
@@ -396,6 +397,10 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
       } else {
         this.#failedJobs += 1;
         const payload = message.error;
+        if (payload?.name === "GoogleTileSessionExpiredError") {
+          this.#reject(active, new GoogleTileSessionExpiredError());
+          return;
+        }
         if (payload?.exhausted) {
           this.#reject(
             active,

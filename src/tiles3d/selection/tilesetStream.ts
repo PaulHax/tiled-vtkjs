@@ -76,6 +76,8 @@ export type TilesetDrawSet = {
 
 export type TilesetStreamOptions = TilesetRequestOptions & {
   readonly endpoint: string;
+  readonly preparedRoot?: PreparedTileset;
+  readonly requestProvider?: "google-maps";
   readonly member?: string;
   readonly revision: string;
   readonly tilesetToScene: readonly number[];
@@ -129,7 +131,11 @@ export const createTilesetStream = (
 } => {
   const { resources, tilesetToScene } = options;
   const manifest = tilesetDocumentUrl(options.endpoint);
-  let policy = createTilesetRequestPolicy(manifest, options);
+  let policy = createTilesetRequestPolicy(
+    manifest,
+    options,
+    options.requestProvider,
+  );
   const documents = createTilesetDocuments();
   const buildTree = createTilesetTreeBuilder();
   const slotsByTile = new WeakMap<TilesetTile, readonly Slot[]>();
@@ -355,7 +361,26 @@ export const createTilesetStream = (
     },
   });
 
+  const installRoot = (packet: PreparedTileset) => {
+    documents.add(rootKey, packet, documentRootOrigin(manifest));
+    resources.cache.add(
+      rootKey,
+      packedDocumentBytes(packet),
+      0,
+      resources.frame,
+      () => {
+        documents.drop(rootKey);
+        rebuild();
+      },
+      options.member,
+    );
+    rebuild();
+  };
   const startRoot = () => {
+    if (options.preparedRoot) {
+      installRoot(options.preparedRoot);
+      return;
+    }
     const loading = loadStages(
       resources.requests,
       stages.root(rootKey, manifest),
@@ -367,19 +392,7 @@ export const createTilesetStream = (
       (packet) => {
         if (disposed || source !== loading) return;
         source = undefined;
-        documents.add(rootKey, packet, documentRootOrigin(manifest));
-        resources.cache.add(
-          rootKey,
-          packedDocumentBytes(packet),
-          0,
-          resources.frame,
-          () => {
-            documents.drop(rootKey);
-            rebuild();
-          },
-          options.member,
-        );
-        rebuild();
+        installRoot(packet);
       },
       (error: unknown) => {
         if (disposed || source !== loading) return;

@@ -139,6 +139,39 @@ When the asset token expires, ask the API for a fresh endpoint response.
 Call `member.setRequestRules(makeRules(next.accessToken))` when the endpoint
 URL is the same. If the URL changes, open the new URL with the new rules.
 
+### Load Google Photorealistic 3D Tiles
+
+Create a Google session in application state and pass it to each view using
+the same Map Tiles API key. Keep the session when a view closes or resets
+its camera. Dispose it when the application stops using Google Maps or
+changes keys.
+
+```ts
+import {
+  createGooglePhotorealisticSession,
+  googlePhotorealisticTiles,
+} from "tiled-vtkjs/scene";
+
+const googleSession = createGooglePhotorealisticSession();
+const google = scene.add(
+  googlePhotorealisticTiles({ session: googleSession, apiKey }),
+);
+await google.ready;
+const rootRequests = googleSession.stats().rootRequests;
+```
+
+The scene displays the Google Maps mark and the credits for its drawn
+Google tiles. The same credits appear in the scene attribution list.
+Tile requests use browser HTTP caching as directed by Google. Browser
+requests send an origin-only referrer for website-restricted keys.
+[Map Tiles API policies](https://developers.google.com/maps/documentation/tile/policies)
+[Google Maps API security guidance](https://developers.google.com/maps/api-security-best-practices)
+
+The opt-in live check uses `GOOGLE_MAPS_API_KEY`. Run
+`node test/reference-viewers/google-photorealistic-live.mjs` after
+building the library. It opens an attributed interactive view and reports
+the number of root requests, capped at two.
+
 ## Memory policy
 
 Set retained tile storage with the scene's memory option.

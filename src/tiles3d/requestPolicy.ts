@@ -13,6 +13,7 @@ export type TilesetRequestOptions = {
 
 export type TilesetRequestPolicy = {
   readonly rootOrigin: string;
+  readonly provider?: "google-maps";
   readonly rootDirectory: string;
   readonly allowedOrigins: readonly string[];
   readonly restrictContentToRoot: boolean;
@@ -120,6 +121,7 @@ const ruleSnapshot = (
 export const createTilesetRequestPolicy = (
   rootDocumentUrl: string,
   options: TilesetRequestOptions = {},
+  provider?: TilesetRequestPolicy["provider"],
 ): TilesetRequestPolicy => {
   const root = httpUrl(rootDocumentUrl, "endpoint");
   const allowedOrigins = Object.freeze([
@@ -132,6 +134,7 @@ export const createTilesetRequestPolicy = (
   ]);
   return Object.freeze({
     rootOrigin: root.origin,
+    provider,
     rootDirectory: new URL(".", root).pathname,
     allowedOrigins,
     restrictContentToRoot: options.restrictContentToRoot ?? false,
@@ -242,7 +245,8 @@ export const tilesetRequest = (
       method: "GET",
       credentials: "omit",
       redirect: "error",
-      referrerPolicy: "no-referrer",
+      referrerPolicy:
+        policy.provider === "google-maps" ? "origin" : "no-referrer",
       headers: rule?.headers,
       signal,
     },

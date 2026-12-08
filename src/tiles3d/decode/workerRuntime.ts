@@ -114,14 +114,15 @@ const prepareDocument = async (
 ): Promise<DecodedTileContent> => {
   const source = parseTileset(document, prepare);
   await reserveMemory?.(source.tileById.size * 2048);
-  const placed = source.root.implicitTiling
-    ? undefined
-    : placeTileset(
-        source.root,
-        source.tileById.size,
-        request.tilesetToScene,
-        prepare.geometricErrorScale,
-      );
+  const placed =
+    prepare.place === false || source.root.implicitTiling
+      ? undefined
+      : placeTileset(
+          source.root,
+          source.tileById.size,
+          request.tilesetToScene,
+          prepare.geometricErrorScale,
+        );
   return {
     primitives: [],
     origin: [0, 0, 0],

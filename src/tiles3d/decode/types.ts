@@ -218,12 +218,14 @@ export type PreparedTileset = PackedTileset;
 
 export type PrepareTilesetRequest = ParseTilesetOptions & {
   readonly geometricErrorScale: GeometricErrorScale;
+  readonly place?: false;
   readonly document?: unknown;
 };
 
 export type DecodedTileContent = {
   inspection?: TilesetInspection;
   ignoredExtensions?: readonly string[];
+  copyright?: string;
   tileset?: PreparedTileset;
   subtree?: ParsedSubtree;
   meshPages?: MeshTilePages;
