@@ -65,11 +65,16 @@ export const readMeshFeatures = (
   });
 };
 
+// Constrain FLOAT Draco roundoff to a small fraction of an id. Discrete
+// integer accessors and uncompressed payloads always use exact validation.
+const DRACO_BATCH_ID_ROUNDOFF = 1 / 1024;
+
 export const readLegacyFeatureIds = (
   values: ArrayLike<number>,
   vertices: number,
   table: FeatureTable,
   path: string,
+  dracoFloat = false,
 ): GeometryFeatureIds => {
   if (values.length !== vertices)
     throw new TilesetValidationError(
@@ -77,12 +82,19 @@ export const readLegacyFeatureIds = (
       "feature ids must match the geometry count",
     );
   const ids = Uint32Array.from(values, (value) => {
-    if (!Number.isSafeInteger(value) || value < 0 || value >= table.count)
+    const id = dracoFloat ? Math.round(value) : value;
+    if (
+      !Number.isSafeInteger(id) ||
+      value < 0 ||
+      id >= table.count ||
+      Math.abs(value - id) > DRACO_BATCH_ID_ROUNDOFF
+    ) {
       throw new TilesetValidationError(
         path,
-        "feature id lies outside its batch table",
+        "feature id lies outside its batch table or is not a discrete integer",
       );
-    return value;
+    }
+    return id;
   });
   return { ids, count: table.count, table };
 };

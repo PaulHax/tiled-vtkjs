@@ -1305,6 +1305,64 @@ const pointPrimitive = (
   };
 };
 
+const readLegacyMeshFeature = (
+  gltf: ParsedGltf,
+  authored: GltfJson,
+  primitive: GltfPrimitive,
+  declaration: GltfPrimitive | undefined,
+  vertices: number,
+  table: FeatureTable,
+  path: string,
+): GeometryFeatureIds | undefined => {
+  const draco = declaration?.extensions?.KHR_draco_mesh_compression as
+    | { attributes?: Record<string, unknown> }
+    | undefined;
+  const dracoId = draco?.attributes?._BATCHID;
+  const reference = primitive.attributes._BATCHID;
+  if (dracoId === undefined) {
+    if (reference === undefined) return undefined;
+    return readLegacyFeatureIds(
+      accessorFloats(reference, "SCALAR", gltf)!,
+      vertices,
+      table,
+      path,
+    );
+  }
+  if (
+    typeof dracoId !== "number" ||
+    !Number.isSafeInteger(dracoId) ||
+    dracoId < 0 ||
+    dracoId > 0xffff_ffff
+  ) {
+    throw new TilesetValidationError(path, "invalid Draco batch attribute id");
+  }
+  const authoredIndex = declaration?.attributes._BATCHID;
+  const accessor =
+    typeof authoredIndex === "number"
+      ? authored.accessors?.[authoredIndex]
+      : undefined;
+  if (!accessor || accessor.type !== "SCALAR" || accessor.normalized) {
+    throw new TilesetValidationError(
+      path,
+      "expected a non-normalized Draco SCALAR accessor",
+    );
+  }
+  // loaders.gl names unnamed Draco attributes by unique id. The extension
+  // maps that id to the glTF semantic independently for each primitive.
+  const batchAttribute =
+    primitive.attributes["CUSTOM_ATTRIBUTE_" + dracoId] ?? reference;
+  if (batchAttribute === undefined) {
+    throw new TilesetValidationError(path, "missing Draco batch attribute");
+  }
+  return readLegacyFeatureIds(
+    accessorFloats(batchAttribute, "SCALAR", gltf)!,
+    vertices,
+    table,
+    path,
+    accessor.componentType === 5126,
+  );
+};
+
 const applySceneRtc = async (
   gltf: ParsedGltf,
   authored: GltfJson,
@@ -1621,15 +1679,17 @@ const applySceneRtc = async (
                 },
               )
             : undefined;
-        const legacyIds =
-          legacyBatch && primitive.attributes._BATCHID !== undefined
-            ? readLegacyFeatureIds(
-                accessorFloats(primitive.attributes._BATCHID, "SCALAR", gltf)!,
-                vertexCount,
-                legacyBatch,
-                tilePath + ".gltf._BATCHID",
-              )
-            : undefined;
+        const legacyIds = legacyBatch
+          ? readLegacyMeshFeature(
+              gltf,
+              authored,
+              primitive,
+              authoredPrimitive,
+              vertexCount,
+              legacyBatch,
+              tilePath + ".gltf._BATCHID",
+            )
+          : undefined;
         const features = gltfFeatures ?? (legacyIds ? [legacyIds] : undefined);
         if (mode === 0) {
           const path =

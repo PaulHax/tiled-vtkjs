@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+
 import type { JsonFixture } from "./tilesetJson";
 
 const schema = {
@@ -217,6 +219,20 @@ const wrapped = (
   ]);
 };
 
+function binaryGlb(document: object, meshBody: Buffer): Buffer {
+  const meshJson = section(document, 28, 8);
+  const glbHeader = Buffer.alloc(20);
+  const binHeader = Buffer.alloc(8);
+  glbHeader.write("glTF");
+  glbHeader.writeUInt32LE(2, 4);
+  glbHeader.writeUInt32LE(28 + meshJson.length + meshBody.length, 8);
+  glbHeader.writeUInt32LE(meshJson.length, 12);
+  glbHeader.write("JSON", 16);
+  binHeader.writeUInt32LE(meshBody.length, 0);
+  binHeader.write("BIN", 4);
+  return Buffer.concat([glbHeader, meshJson, binHeader, meshBody]);
+}
+
 export const legacyMetadata = {
   mesh: "/metadata-b3dm/tileset.json",
   point: "/metadata-pnts/tileset.json",
@@ -270,17 +286,7 @@ export const legacyMetadataFixtures = (): Map<string, JsonFixture> => {
       { bufferView: 1, componentType: 5121, count: 3, type: "SCALAR" },
     ],
   };
-  const meshJson = section(doc, 0, 8);
-  const glbHeader = Buffer.alloc(20);
-  const binHeader = Buffer.alloc(8);
-  glbHeader.write("glTF");
-  glbHeader.writeUInt32LE(2, 4);
-  glbHeader.writeUInt32LE(28 + meshJson.length + meshBody.length, 8);
-  glbHeader.writeUInt32LE(meshJson.length, 12);
-  glbHeader.write("JSON", 16);
-  binHeader.writeUInt32LE(meshBody.length, 0);
-  binHeader.write("BIN", 4);
-  const glb = Buffer.concat([glbHeader, meshJson, binHeader, meshBody]);
+  const glb = binaryGlb(doc, meshBody);
   const b3dm = wrapped(
     "b3dm",
     { BATCH_LENGTH: 2 },
@@ -331,3 +337,175 @@ export const legacyMetadataFixtures = (): Map<string, JsonFixture> => {
   }
   return entries;
 };
+
+export const dracoBatchMetadata = {
+  url: "/metadata-draco/tileset.json",
+  ambiguous: "/metadata-draco/ambiguous.json",
+  markers: {
+    west: [-2, 0, 0],
+    center: [0, 0, 0],
+    east: [2, 0, 0],
+  },
+  names: ["offices", "warehouse", "apartments"],
+} as const;
+
+type DracoByteArray = { GetValue(index: number): number };
+type DracoMeshEncoder = {
+  Mesh: new () => object;
+  MeshBuilder: new () => {
+    AddFacesToMesh(mesh: object, faces: number, indices: Uint32Array): boolean;
+    AddFloatAttributeToMesh(
+      mesh: object,
+      type: number,
+      vertices: number,
+      components: number,
+      values: Float32Array,
+    ): number;
+  };
+  Encoder: new () => {
+    SetAttributeQuantization(type: number, bits: number): void;
+    EncodeMeshToDracoBuffer(mesh: object, output: DracoByteArray): number;
+  };
+  DracoInt8Array: new () => DracoByteArray;
+  POSITION: number;
+  GENERIC: number;
+  destroy(value: object): void;
+};
+
+function encodeBatchTile(draco: DracoMeshEncoder, middleId: number): Buffer {
+  const builder = new draco.MeshBuilder();
+  const mesh = new draco.Mesh();
+  const encoder = new draco.Encoder();
+  const output = new draco.DracoInt8Array();
+  try {
+    builder.AddFacesToMesh(mesh, 3, Uint32Array.of(0, 1, 2, 3, 4, 5, 6, 7, 8));
+    const position = builder.AddFloatAttributeToMesh(
+      mesh,
+      draco.POSITION,
+      9,
+      3,
+      Float32Array.from(
+        [-2, 0, 2].flatMap((x) => [
+          x - 0.75,
+          0,
+          -0.75,
+          x + 0.75,
+          0,
+          -0.75,
+          x,
+          0,
+          0.75,
+        ]),
+      ),
+    );
+    const batch = builder.AddFloatAttributeToMesh(
+      mesh,
+      draco.GENERIC,
+      9,
+      1,
+      Float32Array.of(0, 0, 0, middleId, middleId, middleId, 2, 2, 2),
+    );
+    // Twelve bits over [0, 2] cannot represent 1 exactly.
+    encoder.SetAttributeQuantization(draco.GENERIC, 12);
+    const length = encoder.EncodeMeshToDracoBuffer(mesh, output);
+    if (length <= 0 || position < 0 || batch < 0)
+      throw new Error("Could not encode Draco batch metadata fixture");
+    const bytes = Buffer.alloc(atLeast(length, 8));
+    for (let index = 0; index < length; index++)
+      bytes[index] = output.GetValue(index);
+    const doc = {
+      asset: { version: "2.0" },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ mesh: 0 }],
+      meshes: [
+        {
+          primitives: [
+            {
+              indices: 2,
+              attributes: { POSITION: 0, _BATCHID: 1 },
+              extensions: {
+                KHR_draco_mesh_compression: {
+                  bufferView: 0,
+                  attributes: { POSITION: position, _BATCHID: batch },
+                },
+              },
+              material: 0,
+            },
+          ],
+        },
+      ],
+      materials: [
+        {
+          doubleSided: true,
+          pbrMetallicRoughness: { baseColorFactor: [1, 0, 0, 1] },
+          extensions: { KHR_materials_unlit: {} },
+        },
+      ],
+      extensionsUsed: ["KHR_draco_mesh_compression", "KHR_materials_unlit"],
+      extensionsRequired: ["KHR_draco_mesh_compression"],
+      buffers: [{ byteLength: bytes.length }],
+      bufferViews: [{ buffer: 0, byteLength: length }],
+      accessors: [
+        {
+          type: "VEC3",
+          componentType: 5126,
+          count: 9,
+          min: [-2.75, 0, -0.75],
+          max: [2.75, 0, 0.75],
+        },
+        { type: "SCALAR", componentType: 5126, count: 9 },
+        { type: "SCALAR", componentType: 5123, count: 9 },
+      ],
+    };
+    return wrapped(
+      "b3dm",
+      { BATCH_LENGTH: 3 },
+      Buffer.alloc(0),
+      { name: dracoBatchMetadata.names },
+      Buffer.alloc(0),
+      binaryGlb(doc, bytes),
+    );
+  } finally {
+    for (const resource of [output, encoder, mesh, builder])
+      draco.destroy(resource);
+  }
+}
+
+export async function dracoBatchMetadataFixtures(): Promise<
+  Map<string, JsonFixture>
+> {
+  const require = createRequire(import.meta.url);
+  const { createEncoderModule } = require("draco3dgltf") as {
+    createEncoderModule(): Promise<DracoMeshEncoder>;
+  };
+  const draco = await createEncoderModule();
+  return new Map<string, JsonFixture>([
+    [dracoBatchMetadata.url, manifest("batch.b3dm")],
+    [dracoBatchMetadata.ambiguous, manifest("ambiguous.b3dm")],
+    [
+      "/metadata-draco/batch.b3dm",
+      { kind: "binary", body: encodeBatchTile(draco, 1) },
+    ],
+    [
+      "/metadata-draco/ambiguous.b3dm",
+      { kind: "binary", body: encodeBatchTile(draco, 0.5) },
+    ],
+  ]);
+}
+
+function manifest(uri: string): JsonFixture {
+  return {
+    kind: "json",
+    body: JSON.stringify({
+      asset: { version: "1.0" },
+      geometricError: 0,
+      root: {
+        refine: "REPLACE",
+        boundingVolume: { sphere: [0, 0, 0, 3] },
+        geometricError: 0,
+        content: { uri },
+      },
+    }),
+  };
+}

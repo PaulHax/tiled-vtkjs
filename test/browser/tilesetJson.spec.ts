@@ -26,6 +26,8 @@ import {
 } from "../fixtures/tilesetJson";
 import { pointMarkers, pointTilesFixtures } from "../fixtures/pointTiles";
 import {
+  dracoBatchMetadata,
+  dracoBatchMetadataFixtures,
   legacyMetadata,
   legacyMetadataFixtures,
   metadataFixtures,
@@ -155,7 +157,10 @@ beforeAll(async () => {
       ],
     },
   });
-  for (const [path, fixture] of await pointTilesFixtures())
+  for (const [path, fixture] of [
+    ...(await pointTilesFixtures()),
+    ...(await dracoBatchMetadataFixtures()),
+  ])
     fixtures.set(path, fixture);
   const dracoLibraries = new Map<string, Buffer>();
   for (const file of ["draco_wasm_wrapper.js", "draco_decoder.wasm"]) {
@@ -823,3 +828,47 @@ it.each(["mesh", "point"] as const)(
     );
   },
 );
+
+it("picks the authored batch names from Draco-compressed b3dm", async () => {
+  const { url, markers, names } = dracoBatchMetadata;
+  for (const pickMetadata of [false, true]) {
+    await observe({ path: url, pickMetadata }, async (page) => {
+      const state = await snapshot(page, markers);
+      for (const [id, [key, marker]] of Object.entries(markers).entries()) {
+        const value = sample(state, key);
+        expectMarker(value, red, marker);
+        if (pickMetadata)
+          expect(value.pick).toHaveProperty("feature", {
+            id,
+            properties: { name: names[id] },
+          });
+        else expect(value.pick).not.toHaveProperty("feature");
+      }
+    });
+  }
+});
+
+it("refuses an ambiguous Draco-compressed b3dm batch identifier", async () => {
+  await observe(
+    { path: dracoBatchMetadata.ambiguous, pickMetadata: true },
+    async (page) => {
+      const outcome = await page.evaluate((markers) => {
+        const rejected = tilesetJsonFixture
+          .reportedFailure()
+          .then((error) => ({ error }));
+        const rendered = tilesetJsonFixture.snapshot(markers).then(
+          () => ({ painted: true }),
+          () => rejected,
+        );
+        return Promise.race([rejected, rendered]);
+      }, dracoBatchMetadata.markers);
+      expect(outcome).toMatchObject({
+        error: {
+          typed: true,
+          name: "TilesetValidationError",
+          path: "root.content.uri.gltf._BATCHID",
+        },
+      });
+    },
+  );
+});
