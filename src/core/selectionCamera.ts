@@ -22,7 +22,7 @@ export const copySelectionCamera = (camera: SceneCamera): SceneCamera => ({
 });
 
 const equalCoordinates = (a: readonly number[], b: readonly number[]) =>
-  a.every((value, i) => value === b[i]);
+  a.length === b.length && a.every((value, i) => value === b[i]);
 
 export const sameSelectionCamera = (
   a: SceneCamera,
@@ -40,7 +40,8 @@ export const sameSelectionCamera = (
     ap.fy === bp.fy &&
     ap.cx === bp.cx &&
     ap.cy === bp.cy &&
-    equalCoordinates(ap.viewport, bp.viewport)
+    equalCoordinates(ap.viewport, bp.viewport) &&
+    equalCoordinates(ap.warp?.rows ?? [], bp.warp?.rows ?? [])
   );
 };
 
@@ -60,18 +61,16 @@ export const prepareSelectionCamera = (
 ): PreparedSelectionCamera => {
   const {
     viewport: [left, top, width, height],
-    fx,
-    fy,
-    cx,
-    cy,
   } = camera.projection;
   const center = rayThroughCssPixel(camera, left + width / 2, top + height / 2);
   const [dx, dy, dz] = center.direction;
   const [ox, oy, oz] = center.origin;
   const right = cameraRight(camera);
-  const centerPlane = (axis: Vec3, slope: number): Plane => {
+  const forwardDepth = dot(center.direction, camera.forward);
+  const centerPlane = (axis: Vec3): Plane => {
     if (camera.far !== undefined)
       return { normal: axis, d: -dot(axis, center.origin) };
+    const slope = dot(center.direction, axis) / forwardDepth;
     const normal = axis.map(
       (value, i) => value - slope * camera.forward[i]!,
     ) as unknown as Vec3;
@@ -80,10 +79,7 @@ export const prepareSelectionCamera = (
   return {
     position: camera.eye,
     planes: cullingPlanes(camera),
-    centerPlanes: [
-      centerPlane(right, (width / 2 - cx) / fx),
-      centerPlane(camera.up, (cy - height / 2) / fy),
-    ],
+    centerPlanes: [centerPlane(right), centerPlane(camera.up)],
     screenSpaceError: (length, distance) =>
       projectedErrorCssPx(camera, length, distance),
     centerRayOffset(point) {

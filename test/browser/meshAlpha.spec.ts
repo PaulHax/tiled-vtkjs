@@ -121,6 +121,32 @@ describe("vtk glTF alpha realization", () => {
     }
   });
 
+  it("aligns a projective camera warp across rendered pixels and mesh picks", async () => {
+    const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
+    try {
+      await page.goto(server.origin + "/fixture/index.html?mode=WARP");
+      await page.locator("html[data-ready='true']").waitFor();
+      const screenshot = await page.locator("canvas").screenshot();
+      const { data, info } = await sharp(screenshot)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      expect(patchMedian(data, info.width, 55, 24)).toEqual([0, 0, 255]);
+      expect(patchMedian(data, info.width, 78, 24)).toEqual([255, 0, 0]);
+      const warp = JSON.parse(
+        (await page.locator("html").getAttribute("data-warp")) ?? "null",
+      );
+      expect(warp.pixel[0]).toBeCloseTo(73.44578);
+      expect(warp.pixel[1]).toEqual(24);
+      expect(warp.pick.status).toBe("hit");
+      expect(warp.pick.scenePoint[0]).toBeCloseTo(0.3);
+      expect(warp.pick.scenePoint[1]).toBeCloseTo(0);
+      expect(warp.pick.scenePoint[2]).toBeCloseTo(0);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(["MASK", "OPAQUE", "BLEND"] as const)(
     "renders %s with its authored pass and fragment semantics",
     async (alphaMode) => {

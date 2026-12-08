@@ -40,15 +40,34 @@ type Intrinsics = {
   readonly cy: number;
 };
 
+/** Row-major homography applied to the calibrated image in NDC. */
+export type ImageWarp = readonly [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
+
 type CameraProjection = Intrinsics & {
   /** Focal lengths and principal point are in CSS pixels within this rect. */
   readonly viewport: ImageViewport;
+  readonly warp?: {
+    readonly rows: ImageWarp;
+    readonly inverse: ImageWarp;
+    readonly errorScale: number;
+  };
 };
 
 export type CameraCalibration = Intrinsics & {
   /** Native image size for the supplied calibration, in image pixels. */
   readonly imageSizePx: readonly [number, number];
   readonly viewportCssPx: ImageViewport;
+  readonly ndcWarp?: ImageWarp;
 };
 
 export const DEFAULT_NEAR = 0.001;
@@ -78,6 +97,66 @@ export type LookAtOptions = {
     readonly parallelScale: number;
     readonly far: number;
   };
+};
+
+const warpPoint = (h: ImageWarp, x: number, y: number): Vec3 => [
+  h[0] * x + h[1] * y + h[2],
+  h[3] * x + h[4] * y + h[5],
+  h[6] * x + h[7] * y + h[8],
+];
+
+const prepareWarp = (
+  input: ImageWarp,
+  aspect: number,
+): NonNullable<CameraProjection["warp"]> => {
+  const [a, b, c, d, e, f, g, h, i] = input;
+  const adjugate: ImageWarp = [
+    e * i - f * h,
+    c * h - b * i,
+    b * f - c * e,
+    f * g - d * i,
+    a * i - c * g,
+    c * d - a * f,
+    d * h - e * g,
+    b * g - a * h,
+    a * e - b * d,
+  ];
+  const determinant = a * adjugate[0] + b * adjugate[3] + c * adjugate[6];
+  if (
+    !input.every(Number.isFinite) ||
+    determinant === 0 ||
+    !Number.isFinite(determinant)
+  ) {
+    throw new RangeError("invalid calibrated image warp");
+  }
+  const inverse = adjugate.map(
+    (value) => value / determinant,
+  ) as unknown as ImageWarp;
+  const sign = Math.sign(inverse[8]);
+  if (sign * determinant <= 0)
+    throw new RangeError("calibrated image warp reverses orientation");
+  const rows = input.map((value) => value * sign) as unknown as ImageWarp;
+  const unwarp = inverse.map((value) => value * sign) as unknown as ImageWarp;
+  const denominators = ([-1, 1] as const).flatMap((x) =>
+    ([-1, 1] as const).map((y) => {
+      const depth = warpPoint(unwarp, x, y)[2];
+      if (!(depth > 0) || !Number.isFinite(depth)) {
+        throw new RangeError("calibrated image warp crosses the horizon");
+      }
+      return depth;
+    }),
+  );
+  // Bound the image Jacobian over the visible rect in pixel coordinates.
+  const maxDepth = Math.max(...denominators);
+  const errorScale =
+    maxDepth *
+    Math.hypot(
+      Math.abs(rows[0]) + Math.abs(rows[6]),
+      (Math.abs(rows[1]) + Math.abs(rows[7])) * aspect,
+      (Math.abs(rows[3]) + Math.abs(rows[6])) / aspect,
+      Math.abs(rows[4]) + Math.abs(rows[7]),
+    );
+  return { rows, inverse: unwarp, errorScale };
 };
 
 const cameraProjection = (options: LookAtOptions): CameraProjection => {
@@ -120,7 +199,19 @@ const cameraProjection = (options: LookAtOptions): CameraProjection => {
   }
   const sx = width / imageWidth;
   const sy = height / imageHeight;
-  return { viewport, fx: fx * sx, fy: fy * sy, cx: cx * sx, cy: cy * sy };
+  if (calibration.ndcWarp && options.orthographic) {
+    throw new RangeError("calibrated image warp requires a perspective camera");
+  }
+  return {
+    viewport,
+    fx: fx * sx,
+    fy: fy * sy,
+    cx: cx * sx,
+    cy: cy * sy,
+    ...(calibration.ndcWarp
+      ? { warp: prepareWarp(calibration.ndcWarp, width / height) }
+      : {}),
+  };
 };
 
 export const lookAt = (
@@ -169,6 +260,33 @@ export const usableSceneCamera = (camera: SceneCamera): boolean => {
 export const cameraRight = (camera: SceneCamera): Vec3 =>
   cross(camera.forward, camera.up);
 
+const warpedBasis = (
+  camera: SceneCamera,
+  rows: ImageWarp,
+): readonly [Vec3, Vec3, Vec3] => {
+  const {
+    viewport: [, , width, height],
+    fx,
+    fy,
+    cx,
+    cy,
+  } = camera.projection;
+  const x = add(
+    scale(cameraRight(camera), (2 * fx) / width),
+    scale(camera.forward, (2 * cx) / width - 1),
+  );
+  const y = add(
+    scale(camera.up, (2 * fy) / height),
+    scale(camera.forward, 1 - (2 * cy) / height),
+  );
+  const row = (index: number): Vec3 =>
+    add(
+      add(scale(x, rows[index]!), scale(y, rows[index + 1]!)),
+      scale(camera.forward, rows[index + 2]!),
+    );
+  return [row(0), row(3), row(6)];
+};
+
 /** Four side planes and the near plane. There is no far plane. */
 export const cullingPlanes = (camera: SceneCamera): Plane[] => {
   const {
@@ -183,6 +301,21 @@ export const cullingPlanes = (camera: SceneCamera): Plane[] => {
     const n = normalize(normal);
     return { normal: n, d: -dot(n, camera.eye) };
   };
+  const warp = camera.projection.warp;
+  if (warp) {
+    const [x, y, w] = warpedBasis(camera, warp.rows);
+    const depth = normalize(w);
+    return [
+      plane(add(w, x)),
+      plane(sub(w, x)),
+      plane(add(w, y)),
+      plane(sub(w, y)),
+      {
+        normal: depth,
+        d: -dot(depth, camera.eye) - camera.near / Math.hypot(...w),
+      },
+    ];
+  }
   const nearPlane = {
     normal: camera.forward,
     d: -dot(camera.forward, camera.eye) - camera.near,
@@ -218,12 +351,22 @@ export const rayThroughCssPixel = (
   cssY: number,
 ): Ray => {
   const {
-    viewport: [left, top],
+    viewport: [left, top, width, height],
     fx,
     fy,
     cx,
     cy,
+    warp,
   } = camera.projection;
+  if (warp) {
+    const [x, y, w] = warpPoint(
+      warp.inverse,
+      (2 * (cssX - left)) / width - 1,
+      1 - (2 * (cssY - top)) / height,
+    );
+    cssX = left + ((x / w + 1) * width) / 2;
+    cssY = top + ((1 - y / w) * height) / 2;
+  }
   const x = (cssX - left - cx) / fx;
   const y = (top + cy - cssY) / fy;
   if (camera.far !== undefined)
@@ -256,8 +399,11 @@ export const containsScenePixel = (
   );
 };
 
-export const rayNearDepth = (camera: SceneCamera, ray: Ray) =>
-  camera.near / dot(ray.direction, camera.forward);
+export const rayNearDepth = (camera: SceneCamera, ray: Ray) => {
+  const warp = camera.projection.warp;
+  const forward = warp ? warpedBasis(camera, warp.rows)[2] : camera.forward;
+  return camera.near / dot(ray.direction, forward);
+};
 
 /** CSS pixel position of a scene point, or null behind the eye. */
 export const projectToCssPx = (
@@ -265,6 +411,17 @@ export const projectToCssPx = (
   p: Vec3,
 ): readonly [number, number] | null => {
   const v = sub(p, camera.eye);
+  const warp = camera.projection.warp;
+  if (warp) {
+    const [x, y, w] = warpedBasis(camera, warp.rows);
+    const depth = dot(v, w);
+    if (!(depth > 0)) return null;
+    const [left, top, width, height] = camera.projection.viewport;
+    return [
+      left + ((1 + dot(v, x) / depth) * width) / 2,
+      top + ((1 - dot(v, y) / depth) * height) / 2,
+    ];
+  }
   const depth = dot(v, camera.forward);
   if (!(depth > 0)) return null;
   const {
@@ -316,7 +473,9 @@ export const projectedErrorCssPx = (
   error: number,
   distance: number,
 ): number =>
-  (error * Math.max(camera.projection.fx, camera.projection.fy)) /
+  (error *
+    Math.max(camera.projection.fx, camera.projection.fy) *
+    (camera.projection.warp?.errorScale ?? 1)) /
   (camera.far === undefined ? Math.max(distance, camera.near) : 1);
 
 /**
@@ -377,7 +536,7 @@ export const projectionMatrix = (camera: SceneCamera): Float32Array => {
       1,
     );
   }
-  return Float32Array.of(
+  const projection = Float32Array.of(
     (2 * fx) / width,
     0,
     0,
@@ -395,6 +554,19 @@ export const projectionMatrix = (camera: SceneCamera): Float32Array => {
     camera.near,
     0,
   );
+  const warp = camera.projection.warp;
+  if (warp) {
+    for (let col = 0; col < 16; col += 4) {
+      const x = projection[col]!,
+        y = projection[col + 1]!,
+        w = projection[col + 3]!;
+      const h = warp.rows;
+      projection[col] = h[0] * x + h[1] * y + h[2] * w;
+      projection[col + 1] = h[3] * x + h[4] * y + h[5] * w;
+      projection[col + 3] = h[6] * x + h[7] * y + h[8] * w;
+    }
+  }
+  return projection;
 };
 
 /** `origin - eye`, computed in doubles and rounded once to f32. */
