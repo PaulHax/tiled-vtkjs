@@ -155,8 +155,19 @@ const transformed = (
   );
 };
 
+const completeValues = (
+  length: number,
+  read: (index: number) => FeatureProperty | undefined,
+): FeatureProperty[] | undefined => {
+  const values = Array.from({ length }, (_, index) => read(index));
+  return values.every((value) => value !== undefined) ? values : undefined;
+};
+
 const textDecoder = new TextDecoder();
-const elementValue = (column: ColumnValue, index: number): FeatureProperty => {
+const elementValue = (
+  column: ColumnValue,
+  index: number,
+): FeatureProperty | undefined => {
   if (column.kind === "boolean")
     return ((column.bytes[index >> 3]! >> (index & 7)) & 1) !== 0;
   if (column.kind === "string") {
@@ -170,11 +181,11 @@ const elementValue = (column: ColumnValue, index: number): FeatureProperty => {
       element * metadataComponents[column.component],
       column.component,
     );
-    if (column.enumNames) return column.enumNames[String(value)] ?? null;
+    if (column.enumNames) return column.enumNames[String(value)];
     return typeof value === "bigint" ? jsonInteger(value) : value;
   };
   if (column.width === 1) return read(index);
-  return Array.from({ length: column.width }, (_, component) =>
+  return completeValues(column.width, (component) =>
     read(index * column.width + component),
   );
 };
@@ -201,9 +212,10 @@ const propertyAt = (
   const raw =
     array === undefined
       ? elementValue(column.value, start)
-      : Array.from({ length: end - start }, (_, i) =>
+      : completeValues(end - start, (i) =>
           elementValue(column.value, start + i),
         );
+  if (raw === undefined) return;
   const transform = column.transform;
   if (!transform) return raw;
   if (transform.noData !== undefined && sameValue(raw, transform.noData))

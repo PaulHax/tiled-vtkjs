@@ -908,6 +908,12 @@ it("adds feature properties to the same painted pick only when requested", async
     async (page) => {
       const state = await snapshot(page, markers);
       expectMarker(sample(state, "building"), red, markers.building);
+      expect(sample(state, "building").pick).not.toHaveProperty(
+        "feature.properties.unlistedUse",
+      );
+      expect(sample(state, "building").pick).not.toHaveProperty(
+        "feature.properties.potentialUses",
+      );
       expect(sample(state, "building").pick).toHaveProperty("feature", {
         id: 1,
         properties: {
