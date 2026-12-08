@@ -64,6 +64,35 @@ its requests and releases its cache entries. Releasing the scene disposes the
 workers, the frame loop and the renderer. Hiding a member withdraws its demand
 and keeps reusable tiles in the shared cache while there is room.
 
+### Inspect a tileset
+
+Use `inspectTileset` from `tiled-vtkjs/tiles3d` to check what a tileset
+requires before adding it to a scene.
+
+```js
+import { inspectTileset } from "tiled-vtkjs/tiles3d";
+
+const report = await inspectTileset({
+  url: "https://example.com/tiles/tileset.json",
+  workerUrl: new URL("/assets/tiles3dDecodeWorker.classic.js", location.href),
+});
+```
+
+The URL identifies the root document. The decode worker reads that document
+and samples content from the tileset's origin. It uses Range requests when
+the content shares the worker's origin and bounds the streamed prefix when
+the origins differ. The report lists asset version, sampled formats,
+refinement and subdivision modes, glTF extensions, and unsupported
+features by document path. It reports filename restrictions separately
+from the content type identified by its bytes. Check `truncated` for incomplete
+coverage. A malformed document or content header rejects with a
+`TilesetValidationError` carrying its path and reason. Pass an `AbortSignal` to
+cancel inspection.
+
+Once a tileset is rendering, read `ignoredExtensions` from the scene or
+member `stats()` to see which optional glTF extensions were ignored in
+the currently selected content.
+
 ## Memory policy
 
 Set retained tile storage with the scene's memory option.

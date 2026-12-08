@@ -7,7 +7,13 @@ import {
 } from "../meshPageData";
 import { packSplatPages, relightSplatPages } from "../splatPageData";
 import { placeTileset } from "../selection/tilesetTree";
-import { parseTileset } from "../tilesetSource";
+import { inspectTilesetInWorker } from "../inspectTilesetWorker";
+import {
+  parseTileset,
+  parseTilesetDocument,
+  TilesetUnsupportedError,
+  TilesetValidationError,
+} from "../tilesetSource";
 import type { DecodedGaussianPrimitive, DecodedTileContent } from "./types";
 import { decodeTileContent } from "./decoder";
 import {
@@ -59,15 +65,32 @@ const errorMessage = (
               ? { property: error.property, value: error.value }
               : {}),
           }
-        : {
-            name: error instanceof Error ? error.name : "Error",
-            message: error instanceof Error ? error.message : String(error),
-            ...(error instanceof TileAttemptsExhausted
-              ? {
-                  exhausted: { attempts: error.attempts, detail: error.detail },
-                }
-              : {}),
-          },
+        : error instanceof TilesetValidationError
+          ? {
+              name: error.name,
+              message: error.message,
+              path: error.path,
+              reason: error.reason,
+            }
+          : error instanceof TilesetUnsupportedError
+            ? {
+                name: error.name,
+                message: error.message,
+                path: error.path,
+                feature: error.feature,
+              }
+            : {
+                name: error instanceof Error ? error.name : "Error",
+                message: error instanceof Error ? error.message : String(error),
+                ...(error instanceof TileAttemptsExhausted
+                  ? {
+                      exhausted: {
+                        attempts: error.attempts,
+                        detail: error.detail,
+                      },
+                    }
+                  : {}),
+              },
 });
 
 export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
@@ -112,6 +135,23 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
       return;
     }
     const message = value as DecodeWorkerRequestMessage;
+    const inspect = message.request.inspectTileset;
+    if (inspect) {
+      void inspectTilesetInWorker(inspect.url)
+        .then((inspection) => {
+          const result: DecodedTileContent = {
+            inspection,
+            primitives: [],
+            origin: [0, 0, 0],
+            byteEstimate: { geometry: 0, textures: 0 },
+          };
+          scope.postMessage({ kind: "complete", jobId: message.jobId, result });
+        })
+        .catch((error: unknown) =>
+          scope.postMessage(errorMessage(message, error)),
+        );
+      return;
+    }
     let claimedBytes = message.request.content.byteLength * 2;
     const reserveMemory = message.managedMemory
       ? async (bytes: number): Promise<void> => {
@@ -148,7 +188,7 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
         ? Promise.resolve().then(() => {
             const source = parseTileset(
               prepareTileset.document === undefined
-                ? JSON.parse(new TextDecoder().decode(message.request.content))
+                ? parseTilesetDocument(message.request.content)
                 : prepareTileset.document,
               prepareTileset.endpoint,
             );

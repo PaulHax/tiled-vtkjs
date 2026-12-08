@@ -1,4 +1,11 @@
 export {
+  inspectTileset,
+  type InspectTilesetOptions,
+  type TilesetContentKind,
+  type TilesetInspection,
+} from "./inspectTileset";
+
+export {
   TilesetFetchError,
   TilesetProfileError,
   TilesetUnsupportedError,

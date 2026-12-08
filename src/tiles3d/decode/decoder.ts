@@ -46,6 +46,10 @@ import type {
   SerializableSampler,
 } from "./types";
 import {
+  REQUIRED_EXTENSION_ALLOWLIST,
+  SUPPORTED_OPTIONAL_GLTF_EXTENSIONS,
+} from "./supportedGltfExtensions";
+import {
   TileDecodeError,
   TileUnsupportedExtensionError,
   TileUnsupportedGaussianProfileError,
@@ -155,25 +159,6 @@ type GltfMaterial = {
     KHR_materials_unlit?: Record<string, never>;
   };
 };
-
-/**
- * Required extensions this decoder can actually honour.
- *
- * The gate exists so an asset that needs something unimplemented fails by
- * name instead of drawing something wrong. `EXT_meshopt_compression` is on the
- * list because loaders.gl decompresses it and this decoder repairs the one
- * authoring mistake that decoding in place turns into silent corruption; see
- * `meshoptFallback.ts`.
- */
-const REQUIRED_EXTENSION_ALLOWLIST = new Set([
-  "KHR_draco_mesh_compression",
-  "KHR_texture_basisu",
-  "KHR_materials_unlit",
-  "KHR_mesh_quantization",
-  "EXT_meshopt_compression",
-  "KHR_gaussian_splatting",
-  SPZ_EXTENSION,
-]);
 
 const validateRequiredExtensions = (json: GltfJson, tileUri: string): void => {
   if (json.extensionsRequired === undefined) return;
@@ -2097,6 +2082,27 @@ const decodeTileContentInner = async (
   // bytes handed to the parser describe the same buffer layout.
   const content = repairMeshoptFallbackOffsets(request.content);
   const originalJson = contentJson(content);
+  validateRequiredExtensions(originalJson, request.contentUrl);
+  const usedExtensions = originalJson.extensionsUsed ?? [];
+  if (
+    !Array.isArray(usedExtensions) ||
+    usedExtensions.some(
+      (extension) => typeof extension !== "string" || extension.length === 0,
+    )
+  ) {
+    throw new TileDecodeError(
+      request.contentUrl,
+      "profile",
+      "extensionsUsed must contain non-empty strings",
+    );
+  }
+  const ignoredExtensions = [
+    ...new Set(
+      usedExtensions.filter(
+        (extension) => !SUPPORTED_OPTIONAL_GLTF_EXTENSIONS.has(extension),
+      ),
+    ),
+  ].sort();
   await options.reserveMemory?.(0);
   const colorSpaces = request.gaussianColorSpaces;
   let peakScratchBytes = 0;
@@ -2161,7 +2167,6 @@ const decodeTileContentInner = async (
     );
     await options.reserveMemory(geometry);
   }
-  validateRequiredExtensions(originalJson, request.contentUrl);
   const allowedDependencies = dependencyAllowlist(request, originalJson);
   const needsDraco = hasExtension(originalJson, "KHR_draco_mesh_compression");
   const needsBasis = hasExtension(originalJson, "KHR_texture_basisu");
@@ -2287,6 +2292,7 @@ const decodeTileContentInner = async (
     primitives,
     origin,
     byteEstimate: actualBytes(primitives),
+    ...(ignoredExtensions.length ? { ignoredExtensions } : {}),
     diagnostics: {
       totalDecodeMs: Math.max(0, now() - decodeStarted),
       ...diagnostics,

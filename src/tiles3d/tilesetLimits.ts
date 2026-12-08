@@ -1,0 +1,4 @@
+export const MAX_TILESET_DOCUMENT_BYTES = 8 * 1024 * 1024;
+export const MAX_TILESET_TILES = 100_000;
+export const MAX_TILESET_TREE_DEPTH = 64;
+export const MAX_TILESET_CHILDREN = 4_096;
