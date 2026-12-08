@@ -15,6 +15,7 @@ import type { SceneHost } from "../../webgpu/sceneHost";
 import { childKeys, keyFromString, keyToString, ROOT_KEY } from "../octree";
 import { pickPointInTiles } from "../../core/pointPicking";
 import {
+  autoDiameterCssPx,
   normalizePresentation,
   type NormalizedPresentation,
   type PointPresentation,
@@ -405,16 +406,12 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         const css =
           presentation.mode === "fixed"
             ? presentation.diameterCssPx
-            : Math.max(
-                presentation.minDiameterCssPx,
-                Math.min(
-                  presentation.maxDiameterCssPx,
-                  presentation.userScale *
-                    projectedErrorCssPx(
-                      camera,
-                      entry.node.geometricError,
-                      entry.distance,
-                    ),
+            : autoDiameterCssPx(
+                presentation,
+                projectedErrorCssPx(
+                  camera,
+                  entry.node.geometricError,
+                  entry.distance,
                 ),
               );
         draw.push({ tile, count, diameterCssPx: css, worldSize: 0 });
