@@ -88,7 +88,10 @@ describe("vtk glTF alpha realization", () => {
         const hit = await page.evaluate((options) => {
           const apply = (
             window as unknown as {
-              meshAppearance(value: typeof options): { status: string } | null;
+              meshAppearance(value: typeof options): {
+                hit: { status: string } | null;
+                opaque: { status: string; rayDepth?: number } | null;
+              };
             }
           ).meshAppearance;
           return apply(options);
@@ -98,23 +101,28 @@ describe("vtk glTF alpha realization", () => {
           .ensureAlpha()
           .raw()
           .toBuffer({ resolveWithObject: true });
-        return { color: patchMedian(data, info.width, 72, 24), hit };
+        return { color: patchMedian(data, info.width, 72, 24), ...hit };
       };
       const opaque = await draw({ overlayOrder: 1 });
       expect(opaque.color[0]).toBeGreaterThan(220);
       expect(opaque.color[2]).toBeLessThan(30);
+      expect(opaque.opaque?.status).toBe("hit");
       const partial = await draw({ opacity: 0.5, overlayOrder: 1 });
       expect(partial.color[0]).toBeGreaterThan(80);
       expect(partial.color[2]).toBeGreaterThan(80);
+      expect(partial.hit?.status).toBe("hit");
+      expect(partial.opaque).toEqual({ status: "clear" });
       const shade = await draw({ textureBlend: 0, overlayOrder: 1 });
       expect(shade.color[0]).toBeGreaterThan(120);
       expect(shade.color[0]).toBeCloseTo(shade.color[2]);
       const hidden = await draw({ opacity: 0, overlayOrder: 1 });
       expect(hidden.color[2]).toBeGreaterThan(220);
       expect(hidden.hit?.status).not.toBe("hit");
+      expect(hidden.opaque).toEqual({ status: "clear" });
       const restored = await draw({ overlayOrder: 1 });
       expect(restored.color).toEqual(opaque.color);
       expect(restored.hit?.status).toBe("hit");
+      expect(restored.opaque).toEqual(opaque.opaque);
       expect(errors).toEqual([]);
     } finally {
       await page.close();
@@ -238,6 +246,20 @@ describe("vtk glTF alpha realization", () => {
 
         expect(browserErrors).toEqual([]);
         expect(adapterErrors).toEqual([]);
+
+        const depths = JSON.parse(
+          (await page.locator("html").getAttribute("data-opaque-depth")) ??
+            "null",
+        );
+        const frontDepth = Math.hypot(3, 1);
+        const backDepth = frontDepth * (3.2 / 3);
+        for (const hit of depths) expect(hit.status).toBe("hit");
+        expect(depths[0].rayDepth).toBeCloseTo(
+          alphaMode === "OPAQUE" ? frontDepth : backDepth,
+        );
+        expect(depths[1].rayDepth).toBeCloseTo(
+          alphaMode === "BLEND" ? backDepth : frontDepth,
+        );
 
         if (alphaMode === "MASK") {
           expect(left[2]).toBeGreaterThan(220);
