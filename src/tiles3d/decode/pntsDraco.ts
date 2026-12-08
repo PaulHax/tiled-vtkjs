@@ -102,6 +102,85 @@ const loadDraco = (urls: NonNullable<DecodeWasmUrls["draco"]>) => {
   return runtime;
 };
 
+const DRACO_HEADER_BYTES = 11;
+const DRACO_METADATA_FLAG = 0x8000;
+const DRACO_METADATA_MAX_DEPTH = 1000;
+
+const validateDracoPointCount = (
+  bytes: Uint8Array,
+  expected: number,
+  path: string,
+): void => {
+  const invalid = () =>
+    new TilesetValidationError(path, "invalid Draco point cloud header");
+  if (
+    bytes.byteLength < DRACO_HEADER_BYTES + 4 ||
+    bytes[0] !== 0x44 ||
+    bytes[1] !== 0x52 ||
+    bytes[2] !== 0x41 ||
+    bytes[3] !== 0x43 ||
+    bytes[4] !== 0x4f ||
+    bytes[7] !== 0 ||
+    (bytes[8] !== 0 && bytes[8] !== 1)
+  )
+    throw invalid();
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = (view.getUint8(5) << 8) | view.getUint8(6);
+  let offset = DRACO_HEADER_BYTES;
+  // Draco 1.3 and later place geometry metadata before the point count.
+  // Skip it without allocating metadata objects.
+  if (version >= 0x0103 && view.getUint16(9, true) & DRACO_METADATA_FLAG) {
+    const limit = bytes.byteLength - 4;
+    const readByte = () => {
+      if (offset >= limit) throw invalid();
+      return view.getUint8(offset++);
+    };
+    const readVarint = () => {
+      let result = 0;
+      for (let shift = 0; shift <= 28; shift += 7) {
+        const byte = readByte();
+        if (shift === 28 && byte > 15) throw invalid();
+        result += (byte & 127) * 2 ** shift;
+        if (byte < 128) return result;
+      }
+      throw invalid();
+    };
+    const skip = (length: number) => {
+      if (length > limit - offset) throw invalid();
+      offset += length;
+    };
+    const skipMetadata = (depth: number) => {
+      if (depth > DRACO_METADATA_MAX_DEPTH) throw invalid();
+      const entries = readVarint();
+      for (let index = 0; index < entries; index += 1) {
+        skip(readByte());
+        const length = readVarint();
+        if (length === 0) throw invalid();
+        skip(length);
+      }
+      const children = readVarint();
+      for (let index = 0; index < children; index += 1) {
+        skip(readByte());
+        skipMetadata(depth + 1);
+      }
+    };
+    const attributes = readVarint();
+    for (let index = 0; index < attributes; index += 1) {
+      readVarint();
+      skipMetadata(0);
+    }
+    skipMetadata(0);
+  }
+
+  if (view.getInt32(offset, true) !== expected) {
+    throw new TilesetValidationError(
+      path,
+      "Draco and PNTS point counts differ",
+    );
+  }
+};
+
 export const pntsDracoDecoder =
   (
     urls: DecodeWasmUrls["draco"],
@@ -109,6 +188,7 @@ export const pntsDracoDecoder =
   async (bytes, properties, count, path) => {
     if (!urls)
       throw new TilesetUnsupportedError("PNTS Draco decoder URLs", path);
+    validateDracoPointCount(bytes, count, path);
     const { module } = await loadDraco(urls).catch(() => {
       throw new TilesetValidationError(
         path,

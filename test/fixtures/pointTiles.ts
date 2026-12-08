@@ -103,6 +103,12 @@ const quantized = () => {
 type DracoEncodedArray = { GetValue(index: number): number };
 type DracoEncoderModule = {
   PointCloudBuilder: new () => {
+    AddMetadata(cloud: object, metadata: object): boolean;
+    SetMetadataForAttribute(
+      cloud: object,
+      id: number,
+      metadata: object,
+    ): boolean;
     AddFloatAttribute(
       cloud: object,
       type: number,
@@ -119,6 +125,10 @@ type DracoEncoderModule = {
     ): number;
   };
   PointCloud: new () => object;
+  Metadata: new () => object;
+  MetadataBuilder: new () => {
+    AddStringEntry(metadata: object, name: string, value: string): boolean;
+  };
   Encoder: new () => {
     EncodePointCloudToDracoBuffer(
       cloud: object,
@@ -132,7 +142,7 @@ type DracoEncoderModule = {
   destroy(value: object): void;
 };
 
-const encodedPoint = async () => {
+const encodedPoint = async (actualPoints = 1, withMetadata = false) => {
   const require = createRequire(import.meta.url);
   const { createEncoderModule } = require("draco3dgltf") as {
     createEncoderModule(): Promise<DracoEncoderModule>;
@@ -142,21 +152,30 @@ const encodedPoint = async () => {
   const cloud = new draco.PointCloud();
   const encoder = new draco.Encoder();
   const storage = new draco.DracoInt8Array();
+  const metadataBuilder = new draco.MetadataBuilder();
+  const geometryMetadata = new draco.Metadata();
+  const attributeMetadata = new draco.Metadata();
   try {
     const position = builder.AddFloatAttribute(
       cloud,
       draco.POSITION,
-      1,
+      actualPoints,
       3,
-      Float32Array.of(1, 0, 0),
+      Float32Array.of(1, 0, 0, 1.2, 0, 0).subarray(0, actualPoints * 3),
     );
     const color = builder.AddUInt8Attribute(
       cloud,
       draco.COLOR,
-      1,
+      actualPoints,
       3,
-      Uint8Array.of(255, 255, 0),
+      Uint8Array.of(255, 255, 0, 255, 255, 0).subarray(0, actualPoints * 3),
     );
+    if (withMetadata) {
+      metadataBuilder.AddStringEntry(geometryMetadata, "source", "fixture");
+      metadataBuilder.AddStringEntry(attributeMetadata, "channel", "color");
+      builder.AddMetadata(cloud, geometryMetadata);
+      builder.SetMetadataForAttribute(cloud, color, attributeMetadata);
+    }
     const count = encoder.EncodePointCloudToDracoBuffer(cloud, false, storage);
     if (count <= 0) throw new Error("Could not encode Draco point fixture");
     return pnts(
@@ -177,7 +196,15 @@ const encodedPoint = async () => {
       ),
     );
   } finally {
-    for (const value of [storage, encoder, cloud, builder])
+    for (const value of [
+      attributeMetadata,
+      geometryMetadata,
+      metadataBuilder,
+      storage,
+      encoder,
+      cloud,
+      builder,
+    ])
       draco.destroy(value);
   }
 };
@@ -325,7 +352,12 @@ export const pointTilesFixtures = async (): Promise<
         ),
       ),
     ],
-    ["/point-layout/draco.pnts", binary(await encodedPoint())],
+    ["/point-layout/draco.pnts", binary(await encodedPoint(1, true))],
+    [
+      "/point-count/tileset.json",
+      tileset(contentTile("mismatched.pnts", draco)),
+    ],
+    ["/point-count/mismatched.pnts", binary(await encodedPoint(2))],
     ["/point-layout/meshopt.glb", binary(await pointGlb())],
     [
       "/point-add/tileset.json",
