@@ -2371,10 +2371,16 @@ describe("WebGPU XYZ imagery", () => {
   });
 
   it("loads closer imagery during wheel navigation and restores the globe overview", async () => {
-    const page = await open(
-      "scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=2&surfaceError=10000000&texelSize=8&navigation=1",
-    );
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const detail = [20, 199, 233] as const;
+    const frames = await captureWebGpuFramePixels(page, [{ x: 420, y: 340 }]);
     try {
+      await page.goto(
+        server.origin +
+          "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=30000000&rasterZoom=1&geometryZoom=2&surfaceError=10000000&texelSize=8&navigation=1",
+      );
       await page.getByText("Imagery z0", { exact: true }).waitFor();
       const overview = await pixels(page);
       expect(rgb(overview, 340, 260)).toEqual([233, 168, 20]);
@@ -2382,10 +2388,12 @@ describe("WebGPU XYZ imagery", () => {
       await page.mouse.move(320, 240);
       await page.mouse.wheel(0, -1700);
       await page.getByText("Imagery z1", { exact: true }).waitFor();
-      expect(rgb(await pixels(page), 420, 340)).toEqual([20, 199, 233]);
+      await frames.waitFor([detail]);
+      expect(rgb(await pixels(page), 420, 340)).toEqual(detail);
 
       await page.mouse.wheel(0, 2600);
       await page.getByText("Imagery z0", { exact: true }).waitFor();
+      await waitForSurface(page);
       const returned = await pixels(page);
       expect(rgb(returned, 340, 260)).toEqual(rgb(overview, 340, 260));
       expect(isBackground(rgb(returned, 20, 20))).toBe(true);
