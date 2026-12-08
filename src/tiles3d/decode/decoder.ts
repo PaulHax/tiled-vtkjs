@@ -18,10 +18,17 @@ import { BasisLoader } from "@loaders.gl/textures";
 import { loadLibrary } from "@loaders.gl/worker-utils";
 import { read as readKtx2 } from "ktx-parse";
 
+import { orderTileForProgressiveDrawing } from "../../core/pointProgressiveOrder";
+import { MAX_TILESET_CONTENT_BYTES } from "../tilesetLimits";
+import {
+  TilesetUnsupportedError,
+  TilesetValidationError,
+} from "../tilesetSource";
 import { translatedMatrix, IDENTITY, type Mat4 } from "../../core/mat4";
 import type { Vec3 } from "../../core/geometry";
 import {
   flattenPrimitiveToRtc,
+  flattenPointsToRtc,
   multiplyMat4,
   Y_UP_TO_Z_UP,
   type RtcPrimitiveResult,
@@ -48,6 +55,7 @@ import type {
   DecodeTileRequest,
   DecodedMaterial,
   DecodedGaussianPrimitive,
+  DecodedPointPrimitive,
   DecodedPrimitive,
   DecodedTexture,
   DecodedTileContent,
@@ -290,7 +298,10 @@ type PendingMeshPrimitive = {
   materialIndex?: number;
 };
 
-type PendingPrimitive = PendingMeshPrimitive | DecodedGaussianPrimitive;
+type PendingPrimitive =
+  | PendingMeshPrimitive
+  | DecodedGaussianPrimitive
+  | DecodedPointPrimitive;
 
 const GLB_MAGIC = 0x46546c67;
 const GLB_JSON_CHUNK = 0x4e4f534a;
@@ -1186,11 +1197,94 @@ const vertexColors = (
   return colors;
 };
 
+const pointColorByte = (linear: number): number =>
+  Math.round(
+    255 *
+      (linear <= 0.0031308
+        ? linear * 12.92
+        : 1.055 * linear ** (1 / 2.4) - 0.055),
+  );
+
+const pointPrimitive = (
+  gltf: ParsedGltf,
+  primitive: GltfPrimitive,
+  positions: Float32Array,
+  material: GltfMaterial | undefined,
+  sceneTransform: Mat4,
+  world: Mat4,
+  path: string,
+): DecodedPointPrimitive => {
+  if (material?.pbrMetallicRoughness?.baseColorTexture) {
+    throw new TilesetUnsupportedError("textured glTF POINTS", path);
+  }
+  const base = material?.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1, 1];
+  if (
+    base.length !== 4 ||
+    base.some((value) => !Number.isFinite(value) || value < 0 || value > 1)
+  ) {
+    throw new TilesetValidationError(
+      path,
+      "glTF POINTS baseColorFactor must contain four values in [0,1]",
+    );
+  }
+  const indices = accessorIndices(primitive.indices, gltf);
+  const vertexCount = positions.length / 3;
+  const pointCount = indices?.length ?? vertexCount;
+  if (pointCount === 0 || pointCount * 15 > MAX_TILESET_CONTENT_BYTES) {
+    throw new TilesetValidationError(
+      path,
+      "glTF POINTS count lies outside the tile byte limit",
+    );
+  }
+  const colors = vertexColors(primitive.attributes.COLOR_0, gltf, vertexCount);
+  const usesAlpha =
+    material?.alphaMode === "MASK" || material?.alphaMode === "BLEND";
+  if (
+    usesAlpha &&
+    material?.alphaMode === "MASK" &&
+    (material.alphaCutoff ?? 0.5) > 1
+  ) {
+    throw new TilesetUnsupportedError("prepared point alpha", path);
+  }
+  const selected = indices ? new Float32Array(pointCount * 3) : positions;
+  const rgb = new Uint8Array(pointCount * 3);
+  for (let index = 0; index < pointCount; index += 1) {
+    const vertex = indices?.[index] ?? index;
+    if (!Number.isSafeInteger(vertex) || vertex >= vertexCount || vertex < 0) {
+      throw new TilesetValidationError(
+        path,
+        "glTF POINTS index lies outside its POSITION accessor",
+      );
+    }
+    if (usesAlpha && (colors?.[vertex * 4 + 3] ?? 1) * base[3]! !== 1) {
+      throw new TilesetUnsupportedError("prepared point alpha", path);
+    }
+    for (let axis = 0; axis < 3; axis += 1) {
+      if (indices) selected[index * 3 + axis] = positions[vertex * 3 + axis]!;
+      rgb[index * 3 + axis] = pointColorByte(
+        (colors?.[vertex * 4 + axis] ?? 1) * base[axis]!,
+      );
+    }
+  }
+  const rtc = flattenPointsToRtc(selected, sceneTransform, world);
+  if (rtc.positions.some((value) => !Number.isFinite(value))) {
+    throw new TilesetValidationError(
+      path,
+      "glTF POINTS range exceeds the renderer coordinate precision",
+    );
+  }
+  return {
+    kind: "points",
+    ...orderTileForProgressiveDrawing({ ...rtc, pointCount, rgb }, path),
+  };
+};
+
 const applySceneRtc = async (
   gltf: ParsedGltf,
   authored: GltfJson,
   sceneTransform: Mat4,
   tileUri: string,
+  tilePath: string,
 ): Promise<PendingPrimitive[]> => {
   const scene = requireIndex(
     gltf.json.scenes,
@@ -1433,9 +1527,10 @@ const applySceneRtc = async (
           );
           continue;
         }
-        if (![4, 5].includes(primitive.mode ?? 4)) {
+        const mode = primitive.mode ?? 4;
+        if (![0, 4, 5].includes(mode)) {
           throw new Error(
-            "only glTF TRIANGLES and TRIANGLE_STRIP primitives are supported",
+            "only glTF POINTS, TRIANGLES and TRIANGLE_STRIP primitives are supported",
           );
         }
         const authoredAttributes =
@@ -1465,6 +1560,36 @@ const applySceneRtc = async (
           primitive.material === undefined
             ? undefined
             : requireIndex(gltf.json.materials, primitive.material, "material");
+        if (mode === 0) {
+          const path =
+            tilePath +
+            ".gltf.meshes[" +
+            node.mesh +
+            "].primitives[" +
+            primitiveIndex +
+            "]";
+          if (
+            node.skin !== undefined ||
+            authoredPrimitive?.targets !== undefined
+          ) {
+            throw new TilesetUnsupportedError(
+              "skinned or morphed glTF POINTS",
+              path,
+            );
+          }
+          pending.push(
+            pointPrimitive(
+              gltf,
+              primitive,
+              positions,
+              material,
+              sceneTransform,
+              world,
+              path,
+            ),
+          );
+          continue;
+        }
         const textureInfo = material?.pbrMetallicRoughness?.baseColorTexture;
         const texCoord = textureInfo?.texCoord ?? 0;
         if (!Number.isInteger(texCoord) || texCoord < 0) {
@@ -1535,6 +1660,7 @@ const commonOrigin = (
   const minimum: [number, number, number] = [Infinity, Infinity, Infinity];
   const maximum: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   for (const primitive of primitives) {
+    if (primitive.kind === "points") continue;
     const rtc = primitive.kind === "mesh" ? primitive.rtc : undefined;
     const transform =
       primitive.kind === "gaussian" ? primitive.modelToScene : undefined;
@@ -1553,6 +1679,7 @@ const commonOrigin = (
       }
     }
   }
+  if (minimum[0] === Infinity) return [0, 0, 0];
   return [
     minimum[0] + (maximum[0] - minimum[0]) / 2,
     minimum[1] + (maximum[1] - minimum[1]) / 2,
@@ -2075,6 +2202,27 @@ const estimatePrimitiveMemory = (
       scratchBytes: 0,
     };
   }
+  if (primitive.mode === 0) {
+    const position = primitive.attributes.POSITION;
+    const pointCount =
+      typeof position === "number"
+        ? requireIndex(json.accessors, position, "POINTS POSITION").count
+        : 0;
+    const submittedCount =
+      typeof primitive.indices === "number"
+        ? requireIndex(json.accessors, primitive.indices, "POINTS index").count
+        : pointCount;
+    if (
+      submittedCount * 15 > MAX_TILESET_CONTENT_BYTES ||
+      pointCount * 15 > MAX_TILESET_CONTENT_BYTES
+    ) {
+      throw new Error("glTF POINTS count exceeds the tile byte limit");
+    }
+    return {
+      retainedBytes: 128 + pointCount * 56 + submittedCount * 52,
+      scratchBytes: 0,
+    };
+  }
   // Accessor expansion, transformed Float64 positions, RTC rebasing, colors and
   // strip triangulation allocate independently for every node using a mesh.
   let bytes = 128;
@@ -2363,6 +2511,7 @@ const decodeTileContentInner = async (
     originalJson,
     sceneTransform,
     source,
+    request.stageTilesetContent?.path ?? source,
   );
   const origin = commonOrigin(pending);
   const context: DecodeContext = {
@@ -2375,7 +2524,7 @@ const decodeTileContentInner = async (
   };
   const results = await Promise.allSettled(
     pending.map(async (primitive) => {
-      if (primitive.kind === "gaussian") return primitive;
+      if (primitive.kind !== "mesh") return primitive;
       const { rtc, materialIndex, colors } = primitive;
       return {
         kind: "mesh" as const,
@@ -2419,7 +2568,9 @@ export const decodeTileContent = async (
       error instanceof TileDecodeError ||
       error instanceof GoogleTileSessionExpiredError ||
       error instanceof TileAttemptsExhausted ||
-      error instanceof ResourcePolicyError
+      error instanceof ResourcePolicyError ||
+      error instanceof TilesetUnsupportedError ||
+      error instanceof TilesetValidationError
     )
       throw error;
     if (error instanceof TilesetRequestError) {

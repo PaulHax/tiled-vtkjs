@@ -3,6 +3,7 @@
  * diameter sized from the projected spacing the selection leaves on screen.
  */
 
+import { DEFAULT_POINT_DIAMETER_CSS_PX } from "../core/pointTileData";
 import { finitePositive } from "../core/numeric";
 
 export type FixedPointPresentation = {
@@ -28,13 +29,13 @@ export type NormalizedPresentation =
 
 const DEFAULT_PRESENTATION: FixedPointPresentation = {
   mode: "fixed",
-  diameterCssPx: 2,
+  diameterCssPx: DEFAULT_POINT_DIAMETER_CSS_PX,
 };
 const DEFAULT_AUTO_MIN_DIAMETER_CSS_PX = 1.5;
 const DEFAULT_AUTO_MAX_DIAMETER_CSS_PX = 4;
 
 /** What Auto draws before a selection has measured any spacing. */
-export const INITIAL_AUTO_DIAMETER_CSS_PX = 2;
+export const INITIAL_AUTO_DIAMETER_CSS_PX = DEFAULT_POINT_DIAMETER_CSS_PX;
 
 type PresentationCheck =
   | { readonly presentation: NormalizedPresentation }

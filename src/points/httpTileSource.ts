@@ -12,7 +12,7 @@ import { readTileTransport, TileResponseError } from "../core/tileResponse";
  */
 
 import { keyFromString, keyToString, type VoxelKey } from "./octree";
-import { orderTileForProgressiveDrawing } from "./progressiveOrder";
+import { orderTileForProgressiveDrawing } from "../core/pointProgressiveOrder";
 import { readMemoryResponse } from "../core/memoryResponse";
 import {
   type LoadOptions,

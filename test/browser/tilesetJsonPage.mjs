@@ -6,6 +6,7 @@ import {
 } from "tiled-vtkjs/tiles3d";
 import {
   createStreamingScene,
+  copcPointCloud,
   sceneFrameAt,
   tileset3d,
 } from "tiled-vtkjs/scene";
@@ -31,6 +32,7 @@ async function open({
   camera = [0, 4],
   placement = identity,
   errorPx = 16,
+  copc,
 }) {
   failures = Promise.withResolvers();
   drawnHistory = [];
@@ -44,7 +46,10 @@ async function open({
     container: document.querySelector("main"),
     frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
     initialCamera: view(camera),
-    assets: decodeAssets({ tilesetWorker: worker }),
+    assets: decodeAssets({
+      base: location.origin + "/",
+      tilesetWorker: worker,
+    }),
     background: [0, 0, 0],
     onError,
   });
@@ -56,6 +61,35 @@ async function open({
       onError,
     }),
   ).ready;
+  if (copc) {
+    const origin = [0, 0.8, 0];
+    await scene.add(
+      copcPointCloud({
+        source: {
+          metadata: { pointCount: 1 },
+          async nodes(key) {
+            return [
+              {
+                key,
+                pointCount: 1,
+                bounds: { min: [-0.1, 0.7, -0.1], max: [0.1, 0.9, 0.1] },
+                spacing: 0.01,
+                children: [],
+              },
+            ];
+          },
+          async loadTile() {
+            return {
+              positions: new Float32Array([0, 0, 0]),
+              rgb: new Uint8Array([0, 255, 255]),
+              origin,
+              pointCount: 1,
+            };
+          },
+        },
+      }),
+    ).ready;
+  }
   scene.onFrame(() => {
     const ids = [...tiles.stats().renderer.drawnTileIds].sort();
     const key = ids.join();
@@ -65,7 +99,7 @@ async function open({
   });
 }
 
-function settled(held) {
+function settled(held, expectedPoints, markerColors) {
   if (error) return Promise.reject(error);
   return new Promise((resolve, reject) => {
     const finish = scene.onFrame((camera, report) => {
@@ -73,15 +107,41 @@ function settled(held) {
       if (
         state.sourceState !== "ready" ||
         state.pending > held ||
-        state.renderer.drawnTiles !== state.selectedTiles ||
+        (expectedPoints === undefined
+          ? state.renderer.drawnTiles !== state.selectedTiles
+          : state.renderer.drawnPoints !== expectedPoints) ||
         scene.stats().requests.pending > held ||
         report.uploadsPending ||
         report.uploadJobs !== 0
       ) {
         return;
       }
+      if (markerColors) {
+        const samples = markerColors.map(([point, color]) => ({
+          pixel: projectToCssPx(camera, point),
+          color,
+        }));
+        finish();
+        void scene.host.readColorPixels().then((image) => {
+          const painted = samples.every(({ pixel, color }) => {
+            if (!pixel) return false;
+            const index =
+              (Math.floor(pixel[1]) * image.width + Math.floor(pixel[0])) * 4;
+            return color.every(
+              (value, channel) => image.data[index + channel] === value,
+            );
+          });
+          if (painted) resolve({ camera, image });
+          else
+            void settled(held, expectedPoints, markerColors).then(
+              resolve,
+              reject,
+            );
+        }, reject);
+        return;
+      }
       finish();
-      resolve(camera);
+      resolve({ camera });
     });
     void failures.promise.then((failure) => {
       finish();
@@ -93,9 +153,10 @@ function settled(held) {
 
 const move = (camera) => scene.navigation.setCamera(view(camera));
 
-async function snapshot(markers, held = 0) {
-  const camera = await settled(held);
-  const image = await scene.host.readColorPixels();
+async function snapshot(markers, held = 0, expectedPoints, markerColors) {
+  const frame = await settled(held, expectedPoints, markerColors);
+  const { camera } = frame;
+  const image = frame.image ?? (await scene.host.readColorPixels());
   const samples = Object.fromEntries(
     Object.entries(markers).map(([name, point]) => {
       const pixel = projectToCssPx(camera, point);
@@ -117,6 +178,7 @@ async function snapshot(markers, held = 0) {
     drawn: [...tiles.stats().renderer.drawnTileIds].sort(),
     cacheBytes: scene.stats().cacheBytes,
     memoryLimited: tiles.stats().memoryLimited,
+    drawnPoints: tiles.stats().renderer.drawnPoints,
   };
 }
 
@@ -126,6 +188,11 @@ function setCacheBytes(cacheBytes) {
   scene.setBudgets({ ...budgets, cacheBytes });
 }
 
+const setPointBudget = (points) => {
+  const budgets = scene.host.budgets();
+  scene.setBudgets({ ...budgets, budgets: { ...budgets.budgets, points } });
+};
+
 const failure = async () => {
   throw await failures.promise;
 };
@@ -133,10 +200,15 @@ const failure = async () => {
 const reportedFailure = async () => {
   const value = await failures.promise;
   return {
-    typed: value instanceof TilesetUnsupportedError,
+    typed:
+      value instanceof TilesetUnsupportedError ||
+      value instanceof TilesetValidationError,
     name: value.name,
     feature: value.feature,
     path: value.path,
+    ...(value instanceof TilesetValidationError
+      ? { reason: value.reason }
+      : {}),
   };
 };
 
@@ -162,6 +234,7 @@ window.tilesetJsonFixture = {
   move,
   snapshot,
   setCacheBytes,
+  setPointBudget,
   failure,
   reportedFailure,
   legacyFailure,

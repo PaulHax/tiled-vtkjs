@@ -87,6 +87,7 @@ export type TilesetStreamOptions = TilesetRequestOptions & {
   readonly wasm?: DecodeTileRequest["wasm"];
   readonly maximumErrorCssPx?: number;
   readonly budget: BudgetGroup;
+  readonly maximumPoints?: () => number;
   readonly selection?: TilesetSelection;
   readonly resources: ResourcePipeline;
   readonly isReady: (data: TilesetPageTile) => boolean;
@@ -143,10 +144,11 @@ export const createTilesetStream = (
   const pendingSlots = new Map<string, Slot>();
   const costs = new Map<
     string,
-    Pick<TilesetSlotRecord, "bytes" | "splats" | "triangles">
+    Pick<TilesetSlotRecord, "bytes" | "splats" | "triangles" | "points">
   >();
   const unauthorized = new Set<string>();
   const stages = createTilesetStages({
+    member: options.member,
     ...options,
     eye: () => camera?.eye,
     policy: () => policy,
@@ -262,7 +264,7 @@ export const createTilesetStream = (
 
   const tileCost = (
     tile: TilesetTile,
-    field: "splats" | "triangles" | "bytes",
+    field: "splats" | "triangles" | "points" | "bytes",
   ) =>
     geometrySlots(tile).reduce(
       (sum, { key }) => sum + (costs.get(key)?.[field] ?? 0),
@@ -328,11 +330,12 @@ export const createTilesetStream = (
         ? documents.validate(external.packet, external.path)
         : undefined;
     },
-    onPublish({ bytes, splats, triangles, external, page }, key) {
+    onPublish({ bytes, splats, triangles, points, external, page }, key) {
       costs.set(key, {
         bytes: bytes + (page ? options.rendererBytes(page) : 0),
         splats,
         triangles,
+        points,
       });
       if (external) {
         documents.add(key, external.packet, external.origin);
@@ -581,7 +584,16 @@ export const createTilesetStream = (
         memoryLimited = false;
         // Admit a prefix independent of cache history. Learn one unknown tile
         // cost at a time, starting with coarse visible coverage.
+        let pointsLeft = options.maximumPoints?.() ?? Infinity;
         for (const entry of candidates) {
+          const tile = tree.tileOf(entry.key)!;
+          const points = tileCost(tile, "points");
+          const onlyPoints =
+            points > 0 &&
+            tileCost(tile, "splats") === 0 &&
+            tileCost(tile, "triangles") === 0 &&
+            entry.node.costKnown;
+          if (onlyPoints && pointsLeft <= 0) continue;
           const bytes = entry.node.bytes;
           if (bytes > capacity) {
             memoryLimited = true;
@@ -589,6 +601,7 @@ export const createTilesetStream = (
           }
           admitted.add(entry.key);
           capacity -= bytes;
+          pointsLeft -= points;
           if (!entry.node.costKnown) break;
         }
       }

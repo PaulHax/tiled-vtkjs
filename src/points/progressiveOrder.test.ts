@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { orderTileForProgressiveDrawing } from "./progressiveOrder";
+import { orderTileForProgressiveDrawing } from "../core/pointProgressiveOrder";
 import type { TileData } from "./tileSource";
 
 const gridTile = (): TileData => {

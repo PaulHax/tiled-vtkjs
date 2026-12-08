@@ -1,5 +1,15 @@
 import type { SceneCamera } from "../../core/sceneCamera";
 import { occlusionFromPick } from "../../core/streamedMember";
+import { pickPointInTiles } from "../../core/pointPicking";
+import { DEFAULT_POINT_DIAMETER_CSS_PX } from "../../core/pointTileData";
+import {
+  pointPageBytes,
+  type PointPageDraw,
+} from "../../webgpu/pointPageLayer";
+import {
+  DEFAULT_POINT_BUDGET,
+  registerPointSource,
+} from "../../webgpu/sharedPointLayer";
 import type { SceneHost } from "../../webgpu/sceneHost";
 import type {
   CompressedTextureFormat,
@@ -72,6 +82,8 @@ const meshPages = (tiles: readonly TilesetPageTile[]) =>
   tiles.flatMap(({ mesh }) => (mesh ? [mesh] : []));
 const splatPages = (tiles: readonly TilesetPageTile[]) =>
   tiles.flatMap(({ splat }) => (splat ? [splat] : []));
+const pointPages = (tiles: readonly TilesetPageTile[]) =>
+  tiles.flatMap(({ points }) => points ?? []);
 
 export type PagedTilesetStats = ReturnType<
   ReturnType<typeof addPagedTileset>["stats"]
@@ -108,6 +120,31 @@ export const addPagedTileset = (
     onError,
     splatQuality,
   );
+  let planned: TilesetDrawSet | undefined;
+  let pointPlan: {
+    readonly load: ReturnType<typeof pointPages>;
+    readonly draw: readonly PointPageDraw[];
+  };
+  const points = registerPointSource(host, {
+    drawSet() {
+      const next = member.drawSet();
+      if (next !== planned) {
+        planned = next;
+        pointPlan = {
+          load: pointPages(next.wanted),
+          draw: pointPages(next.displayed).map((tile) => ({
+            tile,
+            count: tile.data.pointCount,
+            diameterCssPx: DEFAULT_POINT_DIAMETER_CSS_PX,
+            worldSize: 0,
+          })),
+        };
+      }
+      return pointPlan;
+    },
+    onReady: () => member.changed(),
+    onError,
+  });
   const textureCapabilities = () => {
     const features = host.device()?.features;
     const compressedFormats: CompressedTextureFormat[] = [];
@@ -129,17 +166,24 @@ export const addPagedTileset = (
     textureCapabilities,
     selection,
     budget,
+    maximumPoints: () => host.budgets()?.budgets.points ?? DEFAULT_POINT_BUDGET,
     workers,
     onError,
     isReady: (tile) =>
       (!tile.mesh || mesh.ready(tile.mesh)) &&
-      (!tile.splat || splat.ready(tile.splat)),
-    rendererBytes: ({ mesh, splat }) =>
+      (!tile.splat || splat.ready(tile.splat)) &&
+      (!tile.points || tile.points.every(points.ready)),
+    rendererBytes: ({ mesh, splat, points }) =>
       (mesh ? meshTileBytes(mesh) : 0) +
-      (splat ? splat.pages.length * SPLAT_RENDERER_PAGE_BYTES : 0),
-    retainContent({ mesh: meshTile, splat: splatTile }) {
+      (splat ? splat.pages.length * SPLAT_RENDERER_PAGE_BYTES : 0) +
+      (points?.reduce(
+        (bytes, tile) => bytes + pointPageBytes(tile.data.pointCount),
+        0,
+      ) ?? 0),
+    retainContent({ mesh: meshTile, splat: splatTile, points: pointTiles }) {
       if (meshTile) mesh.retain(meshTile);
       if (splatTile) splat.retain(splatTile);
+      pointTiles?.forEach(points.retain);
     },
     applyColors: splat.applyColors,
   });
@@ -152,6 +196,7 @@ export const addPagedTileset = (
     dispose() {
       mesh.dispose();
       splat.release();
+      points.release();
     },
   };
   let latest: TilesetDrawSet = member.drawSet();
@@ -178,10 +223,28 @@ export const addPagedTileset = (
     const candidates = mesh.drawnTiles().map(({ pick }) => pick);
     const surface = pickSubmittedTriangles(camera, x, y, candidates);
     const gaussian = splat.pick(camera, x, y);
-    return gaussian?.status === "hit" &&
+    const drawnPoints = points.presented();
+    const point = drawnPoints.length
+      ? pickPointInTiles(
+          camera,
+          x,
+          y,
+          drawnPoints.map(({ tile, count }) => ({
+            origin: tile.data.origin,
+            positions: tile.data.positions,
+            pointCount: count,
+          })),
+        )
+      : null;
+    const meshOrSplat =
+      gaussian?.status === "hit" &&
       (surface?.status !== "hit" || gaussian.rayDepth < surface.rayDepth)
-      ? gaussian
-      : surface;
+        ? gaussian
+        : surface;
+    return point?.status === "hit" &&
+      (meshOrSplat?.status !== "hit" || point.rayDepth < meshOrSplat.rayDepth)
+      ? point
+      : meshOrSplat;
   };
 
   const ignoredExtensions = () =>
@@ -217,8 +280,12 @@ export const addPagedTileset = (
     stats() {
       const meshes = mesh.drawnTiles();
       const splats = splat.drawnTiles();
+      const pointDraws = points.presented();
       const drawnTileIds = [
-        ...new Set([...meshes, ...splats].map(({ id }) => id)),
+        ...new Set([
+          ...[...meshes, ...splats].map(({ id }) => id),
+          ...pointDraws.map(({ tile }) => tile.id ?? tile.key),
+        ]),
       ];
       return {
         kind: "tiles3d" as const,
@@ -258,7 +325,11 @@ export const addPagedTileset = (
               ),
             0,
           ),
-          residentBytes: layer.residentBytes(),
+          drawnPoints: pointDraws.reduce(
+            (total, { count }) => total + count,
+            0,
+          ),
+          residentBytes: layer.residentBytes() + points.residentBytes(),
         },
       };
     },

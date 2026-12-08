@@ -1,4 +1,4 @@
-import type { TileData } from "./tileSource";
+import type { PointTileData } from "./pointTileData";
 
 /** FNV-1a keeps the same tile on the same deterministic permutation. */
 const seedFrom = (key: string): number => {
@@ -76,9 +76,9 @@ const swapTriplet = (
  * node is under 1.6% and well below the 5% floor a view ever asks for.
  */
 export const orderTileForProgressiveDrawing = (
-  tile: TileData,
+  tile: PointTileData,
   key: string,
-): TileData => {
+): PointTileData => {
   const random = randomFrom(seedFrom(key));
   if (tile.pointCount <= BLOCK_POINTS) {
     for (let right = tile.pointCount - 1; right > 0; right -= 1) {
@@ -86,6 +86,12 @@ export const orderTileForProgressiveDrawing = (
       if (left === right) continue;
       swapTriplet(tile.positions, left, right);
       if (tile.rgb !== undefined) swapTriplet(tile.rgb, left, right);
+      const indices = tile.sourcePointIndices;
+      if (indices) {
+        const held = indices[left]!;
+        indices[left] = indices[right]!;
+        indices[right] = held;
+      }
     }
     return tile;
   }
@@ -111,6 +117,9 @@ export const orderTileForProgressiveDrawing = (
   const positions = new Float32Array(tile.positions.length);
   const rgb =
     tile.rgb === undefined ? undefined : new Uint8Array(tile.rgb.length);
+  const sourcePointIndices = tile.sourcePointIndices
+    ? new Uint32Array(tile.pointCount)
+    : undefined;
   let outputValue = 0;
   const copyPoints = (firstPoint: number, points: number): void => {
     if (points <= 0) return;
@@ -118,6 +127,10 @@ export const orderTileForProgressiveDrawing = (
     const endValue = firstValue + points * 3;
     positions.set(tile.positions.subarray(firstValue, endValue), outputValue);
     rgb?.set(tile.rgb!.subarray(firstValue, endValue), outputValue);
+    sourcePointIndices?.set(
+      tile.sourcePointIndices!.subarray(firstPoint, firstPoint + points),
+      outputValue / 3,
+    );
     outputValue += points * 3;
   };
 
@@ -151,5 +164,5 @@ export const orderTileForProgressiveDrawing = (
     lastFrom = lastEnd;
   }
 
-  return { ...tile, positions, rgb };
+  return { ...tile, positions, rgb, sourcePointIndices };
 };

@@ -11,7 +11,7 @@
  * so the module works in any renderer, worker, or test without a GL context.
  */
 
-import type { Mat16 } from "../core/mat4";
+import type { Mat16 } from "./mat4";
 import {
   cameraRight,
   containsScenePixel,
@@ -20,10 +20,10 @@ import {
   usableSceneCamera,
   type Ray,
   type SceneCamera,
-} from "../core/sceneCamera";
-import { finitePositive } from "../core/numeric";
-import { scenePoint, type ScenePoint } from "../core/frames";
-import type { Bounds, Vec3 } from "../core/geometry";
+} from "./sceneCamera";
+import { finitePositive } from "./numeric";
+import { scenePoint, type ScenePoint } from "./frames";
+import type { Bounds, Vec3 } from "./geometry";
 
 /** Mirrors `DEFAULT_PICK_PIXEL_RADIUS` in telesculptor-web `ray_depth.py`. */
 export const DEFAULT_PICK_PIXEL_RADIUS = 10;
@@ -60,6 +60,7 @@ export type PickTile = {
   /** Tile-local xyz triplets, `3 * pointCount` floats. */
   readonly positions: Float32Array;
   readonly pointCount: number;
+  readonly sourcePointIndices?: Uint32Array;
   /**
    * Conservative world-space bounds for the prefilter. Absent bounds keep the
    * tile unconditionally pickable — "candidate", never "skip".
@@ -139,9 +140,12 @@ const tileIsPickCandidate = (
  * is fixed for the query. Distances stay squared until a winner is known, as
  * `_PICK_RADII_SQ` does.
  */
+type PointSupport = (tile: PickTile, sourcePointIndex: number) => void;
+
 export const sweepPickPoints = (
   query: PickQuery,
   tiles: readonly PickTile[],
+  onSupport?: PointSupport,
 ): PointPickResult => {
   const {
     ray,
@@ -179,6 +183,10 @@ export const sweepPickPoints = (
    */
   const bestDepth = new Float64Array(bucketCount).fill(Number.NaN);
   const bestDistanceSq = new Float64Array(bucketCount);
+  const supportTiles = onSupport
+    ? Array.from({ length: bucketCount }, (): PickTile | undefined => undefined)
+    : undefined;
+  const supportIndices = onSupport ? new Uint32Array(bucketCount) : undefined;
   for (const tile of tiles) {
     const [originX, originY, originZ] = query.projectionOrigin
       ? subtract(tile.origin, query.projectionOrigin)
@@ -217,6 +225,10 @@ export const sweepPickPoints = (
         if (!(depth >= bestDepth[bucket]!)) {
           bestDepth[bucket] = depth;
           bestDistanceSq[bucket] = distanceSq;
+          if (supportTiles && supportIndices) {
+            supportTiles[bucket] = tile;
+            supportIndices[bucket] = index;
+          }
         }
       }
     }
@@ -224,6 +236,11 @@ export const sweepPickPoints = (
   for (let bucket = 0; bucket < bucketCount; bucket += 1) {
     const depth = bestDepth[bucket]!;
     if (Number.isNaN(depth)) continue;
+    if (supportTiles && supportIndices) {
+      const tile = supportTiles[bucket]!;
+      const index = supportIndices[bucket]!;
+      onSupport?.(tile, tile.sourcePointIndices?.[index] ?? index);
+    }
     return {
       status: "hit",
       rayDepth: depth,
@@ -291,6 +308,7 @@ export const pickPointInTiles = (
   cssX: number,
   cssY: number,
   tiles: readonly PickTile[],
+  onSupport?: PointSupport,
 ): PointPickResult | null => {
   if (!usableSceneCamera(camera) || !containsScenePixel(camera, cssX, cssY))
     return null;
@@ -299,5 +317,6 @@ export const pickPointInTiles = (
     tiles.filter((tile) =>
       tileIsPickCandidate(camera, cssX, cssY, tile.bounds),
     ),
+    onSupport,
   );
 };

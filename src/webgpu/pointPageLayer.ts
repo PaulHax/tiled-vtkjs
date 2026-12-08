@@ -6,9 +6,9 @@ import vtkWebGPUPointPageStorage, {
   TUPLE_BYTES,
 } from "@kitware/vtk.js/Rendering/WebGPU/PointPageStorage";
 
-import type { FrameContext, RenderLayer } from "../../core/renderLayer";
-import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
-import type { TileData } from "../tileSource";
+import type { FrameContext, RenderLayer } from "../core/renderLayer";
+import type { ResourcePipeline } from "../core/stream/resourcePipeline";
+import type { PointTileData } from "../core/pointTileData";
 
 const pageTuples = 4096;
 const pageBytes = pageTuples * TUPLE_BYTES;
@@ -25,10 +25,11 @@ export const pointPageByteLimit = ({ limits }: GPUDevice) =>
 export const pointGpuTupleBytes = TUPLE_BYTES;
 
 export type PointPageTile = {
+  readonly id?: string;
   readonly key: string;
   readonly depth: number;
   readonly member: string;
-  readonly data: TileData;
+  readonly data: PointTileData;
 };
 
 export type PointPageDraw = {
@@ -53,7 +54,7 @@ type Options = {
   };
   readonly device: () => vtkWebGPUDevice | null;
   readonly resources: ResourcePipeline;
-  readonly onReady: () => void;
+  readonly onReady: (tile: PointPageTile) => void;
   readonly onError?: (error: unknown, tile: PointPageTile) => void;
 };
 
@@ -220,7 +221,7 @@ export const createPointPageLayer = (options: Options) => {
           else {
             entry.cancel = undefined;
             entry.ready = true;
-            options.onReady();
+            options.onReady(tile);
             resources.invalidate();
           }
         },
@@ -319,6 +320,13 @@ export const createPointPageLayer = (options: Options) => {
       if (appearance.size) resources.invalidate();
     },
     residentBytes: () => storage?.getByteLength() ?? 0,
+    residentBytesFor(source: (tile: PointPageTile) => boolean) {
+      let bytes = 0;
+      for (const [tile, entry] of records) {
+        if (source(tile)) bytes += entry.pages.length * pageBytes;
+      }
+      return bytes;
+    },
     releaseGraphicsResources: reset,
     dispose() {
       reset();
@@ -334,6 +342,7 @@ export const createPointPageLayer = (options: Options) => {
     ready(tile: PointPageTile): boolean;
     retain(tile: PointPageTile): void;
     presented(): readonly PointPageDraw[];
+    residentBytesFor(source: (tile: PointPageTile) => boolean): number;
   };
   return layer;
 };

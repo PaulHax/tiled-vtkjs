@@ -1,3 +1,8 @@
+import { orderTileForProgressiveDrawing } from "../../core/pointProgressiveOrder";
+import { tileBytes } from "../../core/pointTileData";
+import { multiplyMat4 } from "../rtc";
+import { decodePnts } from "./pnts";
+import { pntsDracoDecoder } from "./pntsDraco";
 import { binaryTileType } from "../inspectionContent";
 import { TilesetUnsupportedError } from "../tilesetSource";
 import { decodeTileContent, type DecodeTileOptions } from "./decoder";
@@ -33,6 +38,29 @@ const decodeBatched = async (
   );
 };
 
+const decodePointTile = async (
+  request: DecodeTileRequest,
+  tile: TileByteSpan,
+  options: DecodeTileOptions,
+): Promise<DecodedTileContent> => {
+  const data = await decodePnts(
+    tile.bytes,
+    multiplyMat4(request.tilesetToScene, request.accumulatedTransform),
+    tile.path,
+    {
+      reserveMemory: options.reserveMemory,
+      decodeDraco: pntsDracoDecoder(request.wasm?.draco),
+    },
+  );
+  return {
+    primitives: [
+      { kind: "points", ...orderTileForProgressiveDrawing(data, tile.path) },
+    ],
+    origin: [0, 0, 0],
+    byteEstimate: { geometry: tileBytes(data), textures: 0 },
+  };
+};
+
 const TIMING_SAMPLE_LIMIT = 64;
 
 const combineComposite = async (
@@ -57,12 +85,14 @@ const combineComposite = async (
 
   for (const leaf of compositeLeaves(tile)) {
     const type = binaryTileType(leaf.bytes);
-    if (type !== "b3dm")
+    if (type !== "b3dm" && type !== "pnts")
       throw new TilesetUnsupportedError(
         "cmpt inner " + (type ?? "unknown content"),
         leaf.path,
       );
-    const content = await decodeBatched(request, leaf, options);
+    const content = await (type === "pnts"
+      ? decodePointTile(request, leaf, options)
+      : decodeBatched(request, leaf, options));
     for (const primitive of content.primitives) {
       result.primitives.push(
         primitive.kind === "mesh"
@@ -102,6 +132,7 @@ export const decodeStagedGeometry = (
   if (staged.kind === "gltf")
     return decodeTileContent({ ...request, content: staged.content }, options);
   const tile = { bytes: new Uint8Array(staged.content), path };
+  if (staged.kind === "pnts") return decodePointTile(request, tile, options);
   return staged.kind === "b3dm"
     ? decodeBatched(request, tile, options)
     : combineComposite(request, tile, options);

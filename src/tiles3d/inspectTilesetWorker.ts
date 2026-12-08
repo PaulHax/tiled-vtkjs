@@ -6,6 +6,7 @@ import {
 import {
   batchedTableOffsets,
   BATCHED_HEADER_BYTES,
+  PNTS_HEADER_BYTES,
   binaryTileType,
   glbHeader,
   jsonObjectStart,
@@ -242,6 +243,10 @@ const sampleComposite = (
   const gltfs: NonNullable<ContentSample["gltfs"]>[number][] = [];
   for (const leaf of compositeLeaves({ bytes: prefix.bytes, path })) {
     const type = binaryTileType(leaf.bytes);
+    if (type === "pnts") {
+      sampleBinary(type, { bytes: leaf.bytes, complete: true }, leaf.path, add);
+      continue;
+    }
     if (type !== "b3dm") {
       add("cmpt inner " + (type ?? "unknown content"), leaf.path);
       continue;
@@ -270,9 +275,11 @@ const sampleBinary = (
         ? 16
         : type === "b3dm" && !complete
           ? BATCHED_HEADER_BYTES
-          : type === "gzip"
-            ? 10
-            : 12;
+          : type === "pnts"
+            ? PNTS_HEADER_BYTES
+            : type === "gzip"
+              ? 10
+              : 12;
   if (bytes.length < minimum) {
     if (complete)
       throw new TilesetValidationError(path, `truncated ${type} header`);
@@ -292,7 +299,7 @@ const sampleBinary = (
     }
   }
   if (type === "gzip") return { type, incomplete: true };
-  if (type === "b3dm" || type === "cmpt") {
+  if (type === "b3dm" || type === "cmpt" || type === "pnts") {
     const version = new DataView(
       bytes.buffer,
       bytes.byteOffset,
@@ -305,7 +312,7 @@ const sampleBinary = (
   }
   if (type === "b3dm") return sampleBatched(prefix, path, add);
   if (type === "cmpt") return sampleComposite(prefix, path, add);
-  add(type, path);
+  if (type !== "pnts") add(type, path);
   return { type };
 };
 

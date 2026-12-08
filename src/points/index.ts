@@ -14,14 +14,14 @@ export type {
   LoadOptions,
 } from "./tileSource";
 
-export { orderTileForProgressiveDrawing } from "./progressiveOrder";
+export { orderTileForProgressiveDrawing } from "../core/pointProgressiveOrder";
 
 export {
   DEFAULT_PICK_PIXEL_RADIUS,
   DEFAULT_PICK_PIXEL_RADIUS_MULTIPLIERS,
   PICK_RADII_CSS_PX,
   type PointPickResult,
-} from "./picking";
+} from "../core/pointPicking";
 
 export type {
   AutoPointPresentation,

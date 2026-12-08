@@ -1,4 +1,5 @@
 import type { Vec3 } from "../../core/geometry";
+import { tileBytes, type PointTileData } from "../../core/pointTileData";
 import {
   readMemoryResponse,
   type BufferedResponse,
@@ -41,7 +42,16 @@ import {
   type TilesetDocument,
 } from "./tilesetDocuments";
 
+export type TilesetPointTile = {
+  readonly key: string;
+  readonly id: string;
+  readonly depth: number;
+  readonly member: string;
+  readonly data: PointTileData;
+};
+
 export type TilesetPageTile = {
+  readonly points?: readonly TilesetPointTile[];
   readonly mesh?: MeshTilePages;
   readonly splat?: SplatTilePages;
   readonly ignoredExtensions?: readonly string[];
@@ -61,6 +71,7 @@ export type TilesetSlotRecord = {
   readonly bytes: number;
   readonly triangles: number;
   readonly splats: number;
+  readonly points: number;
   readonly page?: TilesetPageTile;
   readonly external?: {
     readonly packet: PreparedTileset;
@@ -76,6 +87,7 @@ export type TilesetSubtreeRecord = {
 };
 
 type StageOptions = {
+  readonly member?: string;
   readonly revision: string;
   readonly workers: DecodeWorkerPoolHandle;
   readonly tilesetToScene: readonly number[];
@@ -341,6 +353,7 @@ export const createTilesetStages = (options: StageOptions) => {
                       bytes: packedDocumentBytes(result.tileset),
                       triangles: 0,
                       splats: 0,
+                      points: 0,
                       external: {
                         packet: result.tileset,
                         origin: externalOrigin(document, url, reference.path),
@@ -352,7 +365,21 @@ export const createTilesetStages = (options: StageOptions) => {
                   ? result.splatPages
                   : undefined;
                 const mesh = result.meshPages;
-                if (!splat && !mesh)
+                const pointTiles = result.primitives.flatMap(
+                  (primitive, index) =>
+                    primitive.kind === "points"
+                      ? [
+                          {
+                            id,
+                            depth,
+                            member: options.member ?? "",
+                            key: id + "/@point" + index,
+                            data: primitive,
+                          },
+                        ]
+                      : [],
+                );
+                if (!splat && !mesh && !pointTiles.length)
                   throw new TilesetValidationError(
                     reference.path,
                     "tile contains no supported geometry",
@@ -368,6 +395,10 @@ export const createTilesetStages = (options: StageOptions) => {
                       total + page.tuples.length / SPLAT_TUPLE_FLOATS,
                     0,
                   ) ?? 0;
+                const points = pointTiles.reduce(
+                  (total, tile) => total + tile.data.pointCount,
+                  0,
+                );
                 const ignoredExtensions = result.ignoredExtensions;
                 const copyright = [
                   ...new Set(
@@ -380,6 +411,10 @@ export const createTilesetStages = (options: StageOptions) => {
                   ),
                 ];
                 const bytes =
+                  pointTiles.reduce(
+                    (total, tile) => total + tileBytes(tile.data),
+                    0,
+                  ) +
                   copyright.reduce(
                     (total, name) => total + name.length * 2,
                     0,
@@ -400,8 +435,16 @@ export const createTilesetStages = (options: StageOptions) => {
                   value: {
                     triangles,
                     splats,
+                    points,
                     bytes,
-                    page: { mesh, splat, bytes, ignoredExtensions, copyright },
+                    page: {
+                      mesh,
+                      splat,
+                      bytes,
+                      ignoredExtensions,
+                      copyright,
+                      ...(pointTiles.length ? { points: pointTiles } : {}),
+                    },
                   },
                 };
               },

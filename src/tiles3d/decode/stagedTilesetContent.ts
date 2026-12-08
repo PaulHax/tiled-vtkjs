@@ -11,7 +11,7 @@ import { parseTilesetDocument, TilesetValidationError } from "../tilesetSource";
 import { TileDecodeError } from "./types";
 
 export type StagedTileGeometry = {
-  readonly kind: "gltf" | "b3dm" | "cmpt";
+  readonly kind: "gltf" | "b3dm" | "cmpt" | "pnts";
   readonly content: ArrayBuffer;
 };
 
@@ -175,7 +175,8 @@ export const stageTilesetContent = async (
     }
     return { kind: "gltf", content };
   }
-  if (type === "b3dm" || type === "cmpt") return { kind: type, content };
+  if (type === "b3dm" || type === "cmpt" || type === "pnts")
+    return { kind: type, content };
   if (type !== undefined) {
     throw new TileDecodeError(
       path,
