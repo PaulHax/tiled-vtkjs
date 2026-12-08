@@ -394,7 +394,10 @@ export const replayInput = async (
    * fractionally scaled display replays at 1/dpr of its recorded strength and
    * the dolly it drives compounds that shortfall over the whole path.
    */
-  const wheelScale = await page.evaluate(() => window.devicePixelRatio);
+  const { wheelScale, wallClock } = await page.evaluate(() => ({
+    wheelScale: window.devicePixelRatio,
+    wallClock: performance.timeOrigin + performance.now(),
+  }));
   const notches = wheelNotches(recording.events);
 
   let latenessSum = 0;
@@ -444,8 +447,12 @@ export const replayInput = async (
     latenessMax = Math.max(latenessMax, lateness);
     if (lateness > 16) lateEvents += 1;
 
+    // The input timestamp controls release velocity and wheel easing. It
+    // represents the recorded source event even if delivery was coalesced.
+    const timestamp = (wallClock + (event.sourceAtMs ?? event.atMs)) / 1000;
     if (isPointer(event)) {
       const sent = issue({
+        timestamp,
         type: CDP_TYPE[event.type],
         x: pointX(event.x),
         y: pointY(event.y),
@@ -468,6 +475,7 @@ export const replayInput = async (
       for (let turn = 0; turn < turns; turn += 1) {
         issue({
           type: "mouseWheel",
+          timestamp,
           x: pointX(event.x),
           y: pointY(event.y),
           button: "none",
