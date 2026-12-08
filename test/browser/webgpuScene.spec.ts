@@ -1584,6 +1584,7 @@ describe("WebGPU decoded terrain", () => {
       await page.mouse.wheel(0, 1200);
       await requested;
       await page.getByText(/Altitude [6-8][0-9]{4}\./).waitFor();
+      // Both anchors must be painted in the settled wide view before reversing.
       await settled(page);
       await waitForSurface(page);
       await waitForDetailed([detail, detail, undefined]);
