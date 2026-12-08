@@ -72,6 +72,7 @@ export type SurfaceLayerOptions = {
   readonly capMode?: "stretch" | "flat";
   readonly rasterLayers?: readonly RasterPageOptions[];
   readonly projectedImages?: ProjectedViews;
+  readonly terrainCoverage?: () => GPUTexture | undefined;
   readonly capColor?: Rgba;
   readonly residentReferenceHeight?: (
     longitude: number,
@@ -584,6 +585,7 @@ export const createSurfaceLayer = (
       if (!projected) projections.release();
       mapper.setDrawState({
         projected,
+        terrainCoverage: options.terrainCoverage,
         patches: buffers.records,
         positions: buffers.positions,
         uvs: buffers.uvs,

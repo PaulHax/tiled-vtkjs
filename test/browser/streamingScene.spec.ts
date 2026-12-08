@@ -6,10 +6,11 @@ import sharp from "sharp";
 import { build } from "vite";
 import { expect, it } from "vitest";
 
+import { terrainCoverageFixture } from "../fixtures/tilesetJson";
 import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer } from "./server";
 
-it.each(["plain", "region", "projection"])(
+it.each(["plain", "region", "projection", "coverage"])(
   "renders the scene and applies the %s fixture",
   async (fixture) => {
     const region = fixture === "region";
@@ -36,7 +37,10 @@ it.each(["plain", "region", "projection"])(
 <button data-project>Project</button><button data-update>Update</button><button data-release>Release</button>
 <script type="module" src="fixture.js"></script>`,
       );
-      const server = await startStaticServer({ "/fixture": directory });
+      const server = await startStaticServer({
+        "/fixture": directory,
+        "/library": resolve("dist"),
+      });
       let closeGpu: (() => Promise<void>) | undefined;
       let browser: Browser | undefined;
       try {
@@ -94,6 +98,21 @@ it.each(["plain", "region", "projection"])(
           if (z > 0 && x < 2 ** (z - 1)) outside.push(segments.join("/"));
           return route.fulfill({ body: elevation, contentType: "image/png" });
         });
+        if (fixture === "coverage") {
+          const tiles = terrainCoverageFixture();
+          await page.route("**/replacement/**", (route) => {
+            const key = new URL(route.request().url()).pathname
+              .split("/")
+              .at(-1)!;
+            const tile = tiles.get(key);
+            if (!tile) return route.fulfill({ status: 404 });
+            return route.fulfill({
+              body: tile.body,
+              contentType:
+                tile.kind === "json" ? "application/json" : "model/gltf-binary",
+            });
+          });
+        }
         await page.goto(
           `${server.origin}/fixture/index.html${fixture === "plain" ? "" : "?" + fixture + "=1"}`,
         );
@@ -114,6 +133,28 @@ it.each(["plain", "region", "projection"])(
           .raw()
           .toBuffer();
         expect([...color]).toEqual([32, 220, 96]);
+        if (fixture === "coverage") {
+          for (const [name, stage, left, covered] of [
+            ["Project", "plain", 34, [32, 220, 96]],
+            ["Update", "covered", 34, [255, 0, 0]],
+            ["Look west", "panned", 15, [255, 0, 0]],
+            ["Release", "removed", 15, [32, 220, 96]],
+          ] as const) {
+            await page.getByRole("button", { name, exact: true }).click();
+            await page
+              .locator("body[data-replacement='" + stage + "']")
+              .waitFor({ state: "attached" });
+            const image = await page.locator("canvas").screenshot();
+            const pixel = (x: number) =>
+              sharp(image)
+                .extract({ left: x, top: 64, width: 1, height: 1 })
+                .removeAlpha()
+                .raw()
+                .toBuffer();
+            expect([...(await pixel(left))]).toEqual(covered);
+            expect([...(await pixel(95))]).toEqual([32, 220, 96]);
+          }
+        }
         if (fixture === "projection") {
           for (const [index, name, expected] of [
             [1, "Project", [239, 47, 50]],

@@ -19,6 +19,7 @@ import { MAX_RASTER_PAGES, RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
  */
 export type SurfaceDrawState = {
   readonly projected?: ProjectionDraws;
+  readonly terrainCoverage?: () => GPUTexture | undefined;
   readonly patches: GPUBuffer;
   readonly positions: GPUBuffer;
   readonly uvs: GPUBuffer;
@@ -114,6 +115,7 @@ const fragmentShader = `
     //VTK::Surface::Raster
   }
   //VTK::ProjectedImage::Blend
+  //VTK::Surface::TerrainCoverage
   //VTK::RenderEncoder::Impl
   return output;
 }
@@ -163,8 +165,30 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const geometryBindings = [patches, positions, uvs, indices, clipping];
   const rasterBindings = new Map<number, WeakMap<GPUTexture, object>>();
   let rasterSampler: object | undefined;
+  let masks = new WeakMap<GPUTexture, object>();
   const time = { getMTime: () => 0 };
   const visibility = GPUShaderStage.FRAGMENT;
+  const coverageBinding = (texture: GPUTexture) => {
+    const cached = masks.get(texture);
+    if (cached) return cached;
+    const view = texture.createView();
+    const binding = {
+      getBindGroupLayoutEntry: () => ({
+        visibility,
+        texture: { sampleType: "float" },
+      }),
+      getBindGroupEntry: () => ({ resource: view }),
+      getBindGroupTime: () => time,
+      getShaderCode: (index: number, group: number) =>
+        "@binding(" +
+        index +
+        ") @group(" +
+        group +
+        ") var terrainCoverage: texture_2d<f32>;",
+    };
+    masks.set(texture, binding);
+    return binding;
+  };
   const getSampler = () => {
     if (rasterSampler) return rasterSampler;
     const sampler = model.device.getHandle().createSampler({
@@ -226,6 +250,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
       publicAPI.releaseGraphicsResources();
       rasterSampler = undefined;
       rasterBindings.clear();
+      masks = new WeakMap();
       projectedBindings.reset();
     }
     model.WebGPUActor = parent;
@@ -291,6 +316,16 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
     }
   }
 `,
+          ).result,
+        );
+      }
+      if (model.hasCoverage) {
+        fragment.addBuiltinInput("vec4f", "@builtin(position) Position");
+        fragment.setCode(
+          vtkWebGPUShaderCache.substitute(
+            fragment.getCode(),
+            "//VTK::Surface::TerrainCoverage",
+            "if (textureLoad(terrainCoverage, vec2i(input.Position.xy), 0).r > 0.0) { discard; }",
           ).result,
         );
       }
@@ -360,7 +395,9 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
       "tiled-surface:" +
       model.rasterTextures.length +
       ":" +
-      model.projectedCount;
+      model.projectedCount +
+      ":" +
+      model.hasCoverage;
   };
 
   publicAPI.opaquePass = (prepass: boolean) => {
@@ -370,7 +407,20 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     }
     if (model.WebGPURenderer.getSelector()) return;
     model.rasterTextures = state.rasterTextures;
-    model.projectedCount = state.projected?.textures.length ?? 0;
+    const mask = state.terrainCoverage?.();
+    const handle = model.device.getHandle() as GPUDevice;
+    const slots = handle.limits.maxSampledTexturesPerShaderStage;
+    const rasterCount = state.rasterTextures.reduce(
+      (n, textures) => n + textures.length,
+      0,
+    );
+    const maskFits = !!mask && slots > rasterCount;
+    model.hasCoverage = maskFits;
+    const textures = state.projected?.textures.slice(
+      0,
+      Math.max(0, slots - rasterCount - Number(maskFits)),
+    );
+    model.projectedCount = textures?.length ?? 0;
     model.additionalBindables = state.rasterTextures.length
       ? [
           ...geometryBindings,
@@ -382,10 +432,18 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
           ),
         ]
       : geometryBindings;
-    if (state.projected)
+    if (state.projected && textures?.length)
       model.additionalBindables = [
         ...model.additionalBindables,
-        ...projectedBindings.bind(model.device.getHandle(), state.projected),
+        ...projectedBindings.bind(handle, {
+          buffer: state.projected.buffer,
+          textures,
+        }),
+      ];
+    if (maskFits)
+      model.additionalBindables = [
+        ...model.additionalBindables,
+        coverageBinding(mask),
       ];
     bind(clipping, state.clipping);
     bind(indices, state.indices);

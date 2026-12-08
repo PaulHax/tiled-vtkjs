@@ -6,6 +6,8 @@ import {
   createProjectionDraws,
   type ProjectedViews,
 } from "../../webgpu/projectedImages";
+import type { createTerrainCoverage } from "../../webgpu/terrainCoverage";
+import { createMeshTerrainCoverage } from "./meshTerrainCoverage";
 import { newTileMeshActor, newTileMeshMapper } from "./tileMeshMapper";
 import {
   createTileMeshStorage,
@@ -30,6 +32,7 @@ type Options = {
   };
   readonly appearance?: MeshAppearance;
   readonly projectedImages?: ProjectedViews;
+  readonly terrainCoverage?: ReturnType<typeof createTerrainCoverage>;
   readonly onReady: () => void;
   readonly onError?: (error: unknown) => void;
 };
@@ -109,6 +112,14 @@ export const createMeshPageLayer = (options: Options) => {
     resources.invalidate();
   };
   if (options.appearance) setAppearance(options.appearance);
+  const coverage =
+    options.terrainCoverage && createMeshTerrainCoverage(() => storage);
+  const detachCoverage =
+    coverage &&
+    options.terrainCoverage?.add(
+      coverage.draw,
+      () => opacity > 0 && visible.size > 0,
+    );
 
   const drop = (tile: MeshTilePages, record: Tile) => {
     record.cancel?.();
@@ -129,6 +140,7 @@ export const createMeshPageLayer = (options: Options) => {
     mapper.setStorage(null);
     mapper.setProjected(undefined);
     projectionDraws.release();
+    coverage?.release();
     for (const [tile, record] of tiles) drop(tile, record);
     storage?.dispose();
     images?.dispose();
@@ -334,6 +346,7 @@ export const createMeshPageLayer = (options: Options) => {
       projectionDraws.bytes(),
     releaseGraphicsResources: reset,
     dispose() {
+      detachCoverage?.();
       reset();
       options.renderer.removeActor(actor);
       actor.delete();
