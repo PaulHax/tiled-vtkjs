@@ -2,13 +2,12 @@
  * Pure, renderer-independent point picking over a set of submitted tiles.
  *
  * Semantics mirror `scene/ray_depth.py` in telesculptor-web: a cloud vertex
- * only chooses a *support depth* — the returned point lies on the cursor ray
- * at that depth, never snapped to the vertex itself. Candidate points are
- * gathered into escalating css-pixel buckets around the cursor; the smallest
- * non-empty bucket wins, and within it the minimum-depth (frontmost) point.
+ * supplies a *support depth* for the returned point on the cursor ray.
+ * Candidate points are gathered into increasingly wide CSS pixel buckets.
+ * The frontmost point in the smallest occupied bucket supplies the depth.
  *
- * No vtk.js imports — callers hand in plain camera views and tile payloads,
- * so the module works in any renderer, worker, or test without a GL context.
+ * Plain camera views and tile payloads allow picking in renderers, workers
+ * and tests without a GL context.
  */
 
 import type { Mat16 } from "./mat4";
@@ -63,7 +62,7 @@ export type PickTile = {
   readonly sourcePointIndices?: Uint32Array;
   /**
    * Conservative world-space bounds for the prefilter. Absent bounds keep the
-   * tile unconditionally pickable — "candidate", never "skip".
+   * tile in the candidate set.
    */
   readonly bounds?: Bounds;
 };
@@ -73,7 +72,7 @@ export type PointPickResult =
       readonly status: "hit";
       /** Positive distance from the ray origin along its normalized direction. */
       readonly rayDepth: number;
-      /** The cursor ray evaluated at the support depth — not the vertex. */
+      /** The point on the cursor ray at the support depth. */
       readonly scenePoint: ScenePoint;
       /** Css-pixel distance from the cursor to the supporting vertex. */
       readonly distancePx: number;
@@ -99,8 +98,8 @@ export type PickQuery = {
  * Bounds prefilter: project the 8 corners, form a 2D screen AABB, expand it
  * by the largest pick radius, and test the cursor against it. Any corner with
  * unusable/behind-camera homogeneous coordinates makes the tile a candidate
- * unconditionally, as do missing bounds — conservative bounds only cost extra
- * sweep work, while a wrong skip is an unpickable visible tile.
+ * unconditionally, as do missing bounds. A conservative check keeps visible
+ * tiles pickable at the cost of extra sweep work.
  */
 const subtract = (a: Vec3, b: Vec3): Vec3 => [
   a[0] - b[0],
@@ -134,11 +133,9 @@ const tileIsPickCandidate = (
  * css distance from the cursor; the smallest non-empty bucket then answers
  * with its minimum-depth point, mirroring `ray_depth.py`.
  *
- * This loop projects directly because it runs once per drawn point, the whole
- * draw budget, on every move of a drag — where the shared helper would allocate
- * an argument array and a result object per point and re-test a viewport that
- * is fixed for the query. Distances stay squared until a winner is known, as
- * `_PICK_RADII_SQ` does.
+ * This loop projects every drawn point during a drag. Inline projection avoids
+ * per-point allocations and repeated checks of the fixed viewport. Distances
+ * stay squared until a winner is known, as in `_PICK_RADII_SQ`.
  */
 type PointSupport = (tile: PickTile, sourcePointIndex: number) => void;
 
