@@ -13,6 +13,8 @@ export type ProjectedImageOptions = {
   /** Column-major scene-world to image clip coordinates. */
   readonly worldToClip: ArrayLike<number>;
   readonly opacity?: number;
+  /** Higher values paint over lower values. */
+  readonly order?: number;
 };
 
 export type ProjectedImage = {
@@ -28,7 +30,12 @@ type View = {
 };
 
 type Entry = {
-  options: { source: Source; worldToClip: Float64Array; opacity: number };
+  options: {
+    source: Source;
+    worldToClip: Float64Array;
+    opacity: number;
+    order: number;
+  };
   visible: boolean;
   dirty: boolean;
   texture?: GPUTexture;
@@ -47,6 +54,7 @@ const optionsFor = ({
   source,
   worldToClip,
   opacity = 1,
+  order = 0,
 }: ProjectedImageOptions) => {
   const matrix = Float64Array.from(worldToClip);
   if (matrix.length !== 16 || !matrix.every(Number.isFinite))
@@ -57,7 +65,9 @@ const optionsFor = ({
     throw new RangeError(
       "Projected image opacity must be between zero and one",
     );
-  return { source, worldToClip: matrix, opacity };
+  if (!Number.isFinite(order))
+    throw new RangeError("Projected image order must be finite");
+  return { source, worldToClip: matrix, opacity, order };
 };
 
 export function createProjectedImages(
@@ -88,42 +98,44 @@ export function createProjectedImages(
         gpu = next;
       }
       if (!gpu) return;
-      views = [...entries].flatMap((entry) => {
-        if (!entry.visible || !entry.options.opacity) return [];
-        const { source, worldToClip, opacity } = entry.options;
-        if (entry.dirty) {
-          const [width, height] = dimensions(source);
-          if (!width || !height) return [];
-          const prior = entry.texture;
-          if (prior?.width !== width || prior.height !== height) {
-            forget(entry);
-            entry.texture = gpu!.createTexture({
-              label: "projected image",
-              size: [width, height],
-              format: "rgba8unorm",
-              usage:
-                GPUTextureUsage.COPY_DST |
-                GPUTextureUsage.RENDER_ATTACHMENT |
-                GPUTextureUsage.TEXTURE_BINDING,
-            });
+      views = [...entries]
+        .sort((a, b) => a.options.order - b.options.order)
+        .flatMap((entry) => {
+          if (!entry.visible || !entry.options.opacity) return [];
+          const { source, worldToClip, opacity } = entry.options;
+          if (entry.dirty) {
+            const [width, height] = dimensions(source);
+            if (!width || !height) return [];
+            const prior = entry.texture;
+            if (prior?.width !== width || prior.height !== height) {
+              forget(entry);
+              entry.texture = gpu!.createTexture({
+                label: "projected image",
+                size: [width, height],
+                format: "rgba8unorm",
+                usage:
+                  GPUTextureUsage.COPY_DST |
+                  GPUTextureUsage.RENDER_ATTACHMENT |
+                  GPUTextureUsage.TEXTURE_BINDING,
+              });
+            }
+            try {
+              gpu!.queue.copyExternalImageToTexture(
+                { source },
+                { texture: entry.texture! },
+                [width, height],
+              );
+              entry.dirty = false;
+            } catch (error: unknown) {
+              forget(entry);
+              entry.dirty = false;
+              onError?.(error);
+            }
           }
-          try {
-            gpu!.queue.copyExternalImageToTexture(
-              { source },
-              { texture: entry.texture! },
-              [width, height],
-            );
-            entry.dirty = false;
-          } catch (error: unknown) {
-            forget(entry);
-            entry.dirty = false;
-            onError?.(error);
-          }
-        }
-        return entry.texture
-          ? [{ texture: entry.texture, worldToClip, opacity }]
-          : [];
-      });
+          return entry.texture
+            ? [{ texture: entry.texture, worldToClip, opacity }]
+            : [];
+        });
     },
     commit() {},
     residentBytes: () =>
