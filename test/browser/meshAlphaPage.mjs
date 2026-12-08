@@ -1,3 +1,4 @@
+import { createProjectedImages } from "../../src/webgpu/projectedImages";
 import { createSceneHost } from "../../src/webgpu/sceneHost";
 import { lookAt, projectToCssPx } from "../../src/core/sceneCamera";
 import { occlusionFromPick } from "../../src/core/streamedMember";
@@ -14,7 +15,8 @@ if (
   mode !== "UNLIT" &&
   mode !== "VERTEX_MASK" &&
   mode !== "APPEARANCE" &&
-  mode !== "WARP"
+  mode !== "WARP" &&
+  mode !== "PROJECTED"
 ) {
   throw new Error(`unsupported alpha mode ${mode}`);
 }
@@ -41,6 +43,23 @@ const camera = lookAt([0, 0, 3], [0, 0, 0], [0, 1, 0], {
 await host.ready();
 host.setCamera(camera);
 const adapterErrors = [];
+const projector = createProjectedImages(
+  host.device,
+  () => {},
+  (error) => adapterErrors.push(String(error)),
+);
+if (mode === "PROJECTED") {
+  host.addLayer(projector.layer);
+  const source = document.createElement("canvas");
+  source.width = source.height = 1;
+  const paint = source.getContext("2d");
+  paint.fillStyle = "#b1ef32";
+  paint.fillRect(0, 0, 1, 1);
+  projector.add({
+    source,
+    worldToClip: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0, 1],
+  });
+}
 const sampler = {
   magFilter: 9728,
   minFilter: 9728,
@@ -168,7 +187,7 @@ const foreground = {
               primitive(
                 0,
                 [1, 1, 1, 1],
-                mode === "APPEARANCE" ? "OPAQUE" : mode,
+                mode === "APPEARANCE" || mode === "PROJECTED" ? "OPAQUE" : mode,
                 texture,
                 true,
               ),
@@ -184,8 +203,9 @@ const tiles = [background, foreground].map(({ primitives, origin }, i) =>
     depth: 0,
   }),
 );
-const mountLayer = (wanted) => {
+const mountLayer = (wanted, projectedImages) => {
   const member = createMeshPageLayer({
+    projectedImages,
     device: host.device,
     renderer: host.renderer,
     resources: host.resources,
@@ -201,7 +221,10 @@ const mountLayer = (wanted) => {
   return member;
 };
 const appearance = mode === "APPEARANCE";
-const layer = mountLayer(appearance ? tiles.slice(0, 1) : tiles);
+const layer = mountLayer(
+  appearance ? tiles.slice(0, 1) : tiles,
+  projector.views,
+);
 const foregroundLayer = appearance ? mountLayer(tiles.slice(1)) : layer;
 const render = () =>
   host.render({ timestamp: performance.now(), intervalMs: null });

@@ -147,6 +147,23 @@ describe("vtk glTF alpha realization", () => {
     }
   });
 
+  it("projects an image onto the covered portion of a mesh", async () => {
+    const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
+    try {
+      await page.goto(server.origin + "/fixture/index.html?mode=PROJECTED");
+      await page.locator("html[data-ready='true']").waitFor();
+      const image = await page.locator("canvas").screenshot();
+      const { data, info } = await sharp(image)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      expect(patchMedian(data, info.width, 24, 24)).toEqual([255, 0, 0]);
+      expect(patchMedian(data, info.width, 72, 24)).toEqual([177, 239, 50]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(["MASK", "OPAQUE", "BLEND"] as const)(
     "renders %s with its authored pass and fragment semantics",
     async (alphaMode) => {

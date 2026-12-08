@@ -9,9 +9,10 @@ import { expect, it } from "vitest";
 import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer } from "./server";
 
-it.each([false, true])(
-  "renders imagery and ignores elevation outside declared coverage (%s)",
-  async (region) => {
+it.each(["plain", "region", "projection"])(
+  "renders the scene and applies the %s fixture",
+  async (fixture) => {
+    const region = fixture === "region";
     const directory = await mkdtemp(resolve(tmpdir(), "streaming-scene-"));
     try {
       await build({
@@ -32,6 +33,7 @@ it.each([false, true])(
         `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <style>html,body{margin:0}main,canvas{width:128px;height:128px}</style>
 <main><canvas></canvas></main><output></output><button>Hide imagery</button><button data-west>Look west</button>
+<button data-project>Project</button><button data-update>Update</button><button data-release>Release</button>
 <script type="module" src="fixture.js"></script>`,
       );
       const server = await startStaticServer({ "/fixture": directory });
@@ -93,7 +95,7 @@ it.each([false, true])(
           return route.fulfill({ body: elevation, contentType: "image/png" });
         });
         await page.goto(
-          `${server.origin}/fixture/index.html${region ? "?region=1" : ""}`,
+          `${server.origin}/fixture/index.html${fixture === "plain" ? "" : "?" + fixture + "=1"}`,
         );
         await page
           .locator("body:is([data-ready],[data-error])")
@@ -112,6 +114,25 @@ it.each([false, true])(
           .raw()
           .toBuffer();
         expect([...color]).toEqual([32, 220, 96]);
+        if (fixture === "projection") {
+          for (const [index, name, expected] of [
+            [1, "Project", [239, 47, 50]],
+            [2, "Update", [13, 77, 229]],
+            [3, "Release", [32, 220, 96]],
+          ] as const) {
+            await page.getByRole("button", { name, exact: true }).click();
+            await page
+              .locator("body[data-projection='" + index + "']")
+              .waitFor({ state: "attached" });
+            const image = await page.locator("canvas").screenshot();
+            const center = await sharp(image)
+              .extract({ left: 63, top: 63, width: 1, height: 1 })
+              .removeAlpha()
+              .raw()
+              .toBuffer();
+            expect([...center]).toEqual(expected);
+          }
+        }
         if (region) {
           await page.getByRole("button", { name: "Look west" }).click();
           await page

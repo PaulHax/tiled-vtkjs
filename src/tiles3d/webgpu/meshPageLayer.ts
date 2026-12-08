@@ -2,6 +2,10 @@ import type { FrameContext, RenderLayer } from "../../core/renderLayer";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import type { MeshPagePrimitive, MeshTilePages } from "../meshPageData";
 import { createMeshTexturePages, meshTextureBytes } from "./meshTexturePages";
+import {
+  createProjectionDraws,
+  type ProjectedViews,
+} from "../../webgpu/projectedImages";
 import { newTileMeshActor, newTileMeshMapper } from "./tileMeshMapper";
 import {
   createTileMeshStorage,
@@ -25,6 +29,7 @@ type Options = {
     removeActor(actor: unknown): void;
   };
   readonly appearance?: MeshAppearance;
+  readonly projectedImages?: ProjectedViews;
   readonly onReady: () => void;
   readonly onError?: (error: unknown) => void;
 };
@@ -71,6 +76,7 @@ export const createMeshPageLayer = (options: Options) => {
   let displayed: readonly MeshTilePages[] = [];
   let previous: readonly MeshTilePages[] = [];
   const visible = new Set<MeshTilePages>();
+  const projectionDraws = createProjectionDraws();
   const entering = new Map<MeshTilePages, number>();
   const leaving = new Map<MeshTilePages, number>();
   let opacity = 1;
@@ -121,6 +127,8 @@ export const createMeshPageLayer = (options: Options) => {
   const reset = () => {
     actor.setVisibility(false);
     mapper.setStorage(null);
+    mapper.setProjected(undefined);
+    projectionDraws.release();
     for (const [tile, record] of tiles) drop(tile, record);
     storage?.dispose();
     images?.dispose();
@@ -301,9 +309,29 @@ export const createMeshPageLayer = (options: Options) => {
         if (record) resources.cache.markUsed(record.key, resources.frame);
       }
       if (entering.size || leaving.size) resources.invalidate();
+      const active = options.projectedImages?.();
+      const projected =
+        active?.length && opacity > 0 && device
+          ? projectionDraws.submit(
+              device,
+              active,
+              [...visible].flatMap(
+                (tile) =>
+                  tiles.get(tile)?.ranges.map(({ id }, index) => ({
+                    index: id,
+                    origin: tile.primitives[index]!.origin ?? tile.origin,
+                  })) ?? [],
+              ),
+            )
+          : undefined;
+      if (!projected) projectionDraws.release();
+      mapper.setProjected(projected);
       actor.setVisibility(opacity > 0 && visible.size > 0);
     },
-    residentBytes: () => (storage?.bytes() ?? 0) + (images?.bytes() ?? 0),
+    residentBytes: () =>
+      (storage?.bytes() ?? 0) +
+      (images?.bytes() ?? 0) +
+      projectionDraws.bytes(),
     releaseGraphicsResources: reset,
     dispose() {
       reset();

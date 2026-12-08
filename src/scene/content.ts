@@ -28,6 +28,7 @@ import {
   addPagedTileset,
   type PagedTilesetOptions,
 } from "../tiles3d/webgpu/tilesetPages";
+import type { ProjectedViews } from "../webgpu/projectedImages";
 import type { SceneHost } from "../webgpu/sceneHost";
 import {
   createSurfaceLayer,
@@ -50,6 +51,7 @@ export type SceneContentContext = {
   readonly id: string;
   readonly frame: SceneFrame;
   readonly host: SceneHost;
+  readonly projectedImages?: ProjectedViews;
   readonly assets: DecodeAssets;
   readonly tilesetWorkers: () => DecodeWorkerPoolHandle;
   readonly splatQuality?: SplatQuality;
@@ -127,7 +129,7 @@ export const globe = ({
   geometry,
   ...options
 }: GlobeOptions) => ({
-  mount({ frame, host, id, onError }: SceneContentContext) {
+  mount({ frame, host, projectedImages, id, onError }: SceneContentContext) {
     const segments = geometry?.segments ?? terrain?.segments ?? 32;
     const source =
       terrain && createTerrainSurfaceSource(frame, { ...terrain, segments });
@@ -145,6 +147,7 @@ export const globe = ({
       renderer: host.renderer,
       device: host.device,
       resources: host.resources,
+      projectedImages,
       member: id,
       segments,
       capacity: maximumPatches,
@@ -269,6 +272,7 @@ export type TilesetOptions = Partial<
 > & {
   readonly url: string;
   readonly attribution?: Attribution;
+  readonly projectedImages?: boolean;
 };
 
 type PreparedTilesetMount = Pick<
@@ -277,12 +281,18 @@ type PreparedTilesetMount = Pick<
 >;
 
 export const mountTileset = (
-  { url, attribution, ...options }: TilesetOptions,
+  {
+    url,
+    attribution,
+    projectedImages: applyImages,
+    ...options
+  }: TilesetOptions,
   {
     id,
     host,
     frame,
     assets,
+    projectedImages,
     tilesetWorkers,
     splatQuality,
     onError,
@@ -294,6 +304,7 @@ export const mountTileset = (
     {
       ...options,
       ...prepare,
+      projectedImages: applyImages ? projectedImages : undefined,
       id,
       endpoint: url,
       revision: options.revision ?? url,

@@ -36,3 +36,9 @@ export {
   googlePhotorealisticTiles,
   type GooglePhotorealisticTilesOptions,
 } from "./googlePhotorealisticTiles";
+
+export {
+  MAX_PROJECTED_IMAGES,
+  type ProjectedImage,
+  type ProjectedImageOptions,
+} from "../webgpu/projectedImages";

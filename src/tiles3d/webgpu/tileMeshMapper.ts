@@ -17,6 +17,11 @@ import {
   type TileMeshStorage,
 } from "./tileMeshStorage";
 
+import {
+  addProjectionShaders,
+  createProjectionBindings,
+  type ProjectionDraws,
+} from "../../webgpu/projectedImages";
 import type { MeshTexturePage } from "./meshTexturePages";
 
 type VtkAPI = Record<string, any>;
@@ -80,6 +85,7 @@ const extendTileMeshMapper = (
       opacity: 1,
       textureBlend: 1,
       overlayOrder: 0,
+      projected: undefined,
     },
     initialValues,
   );
@@ -92,6 +98,7 @@ const extendTileMeshMapper = (
     "opacity",
     "textureBlend",
     "overlayOrder",
+    "projected",
   ]);
   vtkTileMeshMapper(publicAPI, model);
 };
@@ -105,6 +112,7 @@ const vertexShader = `
 //VTK::Renderer::Dec
 //VTK::Mapper::Dec
 //VTK::TileMesh::Dec
+//VTK::ProjectedImage::Dec
 //VTK::IOStructs::Dec
 
 @vertex fn main(
@@ -128,6 +136,7 @@ const vertexShader = `
   output.imageLayer = r.originLo.w;
   output.material = r.material;
   output.uv = tcoordMC;
+  //VTK::ProjectedImage::Position
   return output;
 }
 `;
@@ -136,6 +145,7 @@ const fragmentShader = `
 //VTK::Renderer::Dec
 //VTK::Mapper::Dec
 //VTK::TileMesh::Dec
+//VTK::ProjectedImage::Dec
 //VTK::RenderEncoder::Dec
 //VTK::IOStructs::Dec
 
@@ -176,6 +186,7 @@ const fragmentShader = `
   }
   computedColor.a *= tileMeshUBO.Appearance.x;
   if (computedColor.a <= 0.0) { discard; }
+  //VTK::ProjectedImage::Blend
   //VTK::RenderEncoder::Impl
   return output;
 }
@@ -195,6 +206,8 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
   model.classHierarchy.push("vtkWebGPUTileMeshMapper");
 
   const ranges = newStorageArray("tileRanges", "TileRange");
+  const projectedBindings = createProjectionBindings();
+  let projection: ProjectionDraws | undefined;
   let rangeTable: GPUBuffer | undefined;
   let centerTime = -1;
   let shadingKey = "";
@@ -250,7 +263,15 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
         group +
         ") var meshTexture: texture_2d_array<f32>;",
     };
-    const bindings = [ranges, model.UBO, sampler, texture];
+    const bindings = [
+      ranges,
+      model.UBO,
+      sampler,
+      texture,
+      ...(projection
+        ? projectedBindings.bind(model.device.getHandle(), projection)
+        : []),
+    ];
     const group = vtkWebGPUBindGroup.newInstance({ label: "mapperBG" });
     group.setBindables(bindings as never);
     const value = { bindings, group };
@@ -278,6 +299,13 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
     "replaceShaderTileMesh",
     (_hash: string, pipeline: VtkAPI) => {
       const vertex = pipeline.getShaderDescription("vertex");
+      const fragment = pipeline.getShaderDescription("fragment");
+      addProjectionShaders(
+        { vertex, fragment },
+        projection?.textures.length ?? 0,
+        "input.rangeId",
+        "local",
+      );
       vertex.addBuiltinInput("u32", "@builtin(instance_index) rangeId");
       vertex.addBuiltinOutput("vec4<f32>", "@builtin(position) Position");
       vertex.addOutput("vec3<f32>", "normalVC");
@@ -351,6 +379,16 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
       bindingsFor = new WeakMap();
       ranges.setBuffer({ getHandle: () => table } as never);
     }
+    const next = model.renderable.getProjected() as ProjectionDraws | undefined;
+    if (
+      projection?.buffer !== next?.buffer ||
+      projection?.textures.length !== next?.textures.length ||
+      projection?.textures.some((texture, i) => texture !== next?.textures[i])
+    ) {
+      projection = next;
+      bindingsFor = new WeakMap();
+      model.pipelineHash = "tile-mesh-v1:" + (projection?.textures.length ?? 0);
+    }
     updateUniform();
     const encoder = model.WebGPURenderer.getRenderEncoder();
     publicAPI.prepareToDraw(encoder);
@@ -364,6 +402,8 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
   publicAPI.releaseGraphicsResources = () => {
     superRelease();
     rangeTable = undefined;
+    projection = undefined;
+    projectedBindings.reset();
     bindingsFor = new WeakMap();
     centerTime = -1;
     shadingKey = "";

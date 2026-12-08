@@ -12,6 +12,7 @@ import {
   DEFAULT_POINT_BUDGET,
   registerPointSource,
 } from "../../webgpu/sharedPointLayer";
+import type { ProjectedViews } from "../../webgpu/projectedImages";
 import type { SceneHost } from "../../webgpu/sceneHost";
 import type {
   CompressedTextureFormat,
@@ -99,7 +100,9 @@ export type PagedTilesetStats = ReturnType<
 export const addPagedTileset = (
   host: SceneHost,
   options: PagedTilesetOptions &
-    Pick<TilesetStreamOptions, "preparedRoot" | "requestProvider">,
+    Pick<TilesetStreamOptions, "preparedRoot" | "requestProvider"> & {
+      projectedImages?: ProjectedViews;
+    },
   workers: DecodeWorkerPoolHandle,
   splatQuality?: SplatQuality,
 ) => {
@@ -118,6 +121,7 @@ export const addPagedTileset = (
     resources: host.resources,
     member: options.id,
     appearance: options.meshAppearance,
+    projectedImages: options.projectedImages,
     onReady: () => member.changed(),
     onError,
   });

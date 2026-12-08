@@ -6,6 +6,11 @@ import vtkWebGPUSimpleMapper from "@kitware/vtk.js/Rendering/WebGPU/SimpleMapper
 import vtkWebGPUUniformBuffer from "@kitware/vtk.js/Rendering/WebGPU/UniformBuffer";
 import { registerOverride } from "@kitware/vtk.js/Rendering/WebGPU/ViewNodeFactory";
 
+import {
+  addProjectionShaders,
+  createProjectionBindings,
+  type ProjectionDraws,
+} from "../../webgpu/projectedImages";
 import { MAX_RASTER_PAGES, RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
 
 /**
@@ -13,6 +18,7 @@ import { MAX_RASTER_PAGES, RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
  * buffers; this mapper only binds them and issues one instanced draw.
  */
 export type SurfaceDrawState = {
+  readonly projected?: ProjectionDraws;
   readonly patches: GPUBuffer;
   readonly positions: GPUBuffer;
   readonly uvs: GPUBuffer;
@@ -40,6 +46,7 @@ const vertexShader = `
 //VTK::Renderer::Dec
 //VTK::Mapper::Dec
 //VTK::Surface::Dec
+//VTK::ProjectedImage::Dec
 //VTK::IOStructs::Dec
 
 @vertex fn main(
@@ -67,6 +74,7 @@ const vertexShader = `
   output.colorB = record.colorB;
   output.params = record.params;
   output.patchIndex = patchIndex;
+  //VTK::ProjectedImage::Position
   return output;
 }
 `;
@@ -76,6 +84,7 @@ const fragmentShader = `
 //VTK::Mapper::Dec
 //VTK::Surface::Dec
 //VTK::Surface::Sample
+//VTK::ProjectedImage::Dec
 //VTK::RenderEncoder::Dec
 //VTK::IOStructs::Dec
 
@@ -104,6 +113,7 @@ const fragmentShader = `
     }
     //VTK::Surface::Raster
   }
+  //VTK::ProjectedImage::Blend
   //VTK::RenderEncoder::Impl
   return output;
 }
@@ -149,6 +159,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const uvs = newStorageArray("surfaceUVs", "vec2f");
   const indices = newStorageArray("surfaceIndices", "u32");
   const clipping = newStorageArray("surfaceFootprints", "vec4f");
+  const projectedBindings = createProjectionBindings();
   const geometryBindings = [patches, positions, uvs, indices, clipping];
   const rasterBindings = new Map<number, WeakMap<GPUTexture, object>>();
   let rasterSampler: object | undefined;
@@ -215,6 +226,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
       publicAPI.releaseGraphicsResources();
       rasterSampler = undefined;
       rasterBindings.clear();
+      projectedBindings.reset();
     }
     model.WebGPUActor = parent;
     model.WebGPURenderer = renderer;
@@ -245,6 +257,12 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         );
       }
       const fragment = pipeline.getShaderDescription("fragment");
+      addProjectionShaders(
+        { vertex, fragment },
+        model.projectedCount,
+        "patchIndex",
+        "local",
+      );
       {
         fragment.setCode(
           vtkWebGPUShaderCache.substitute(
@@ -338,7 +356,11 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
   );
 
   publicAPI.computePipelineHash = () => {
-    model.pipelineHash = "tiled-surface:" + model.rasterTextures.length;
+    model.pipelineHash =
+      "tiled-surface:" +
+      model.rasterTextures.length +
+      ":" +
+      model.projectedCount;
   };
 
   publicAPI.opaquePass = (prepass: boolean) => {
@@ -348,6 +370,7 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     }
     if (model.WebGPURenderer.getSelector()) return;
     model.rasterTextures = state.rasterTextures;
+    model.projectedCount = state.projected?.textures.length ?? 0;
     model.additionalBindables = state.rasterTextures.length
       ? [
           ...geometryBindings,
@@ -359,6 +382,11 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
           ),
         ]
       : geometryBindings;
+    if (state.projected)
+      model.additionalBindables = [
+        ...model.additionalBindables,
+        ...projectedBindings.bind(model.device.getHandle(), state.projected),
+      ];
     bind(clipping, state.clipping);
     bind(indices, state.indices);
     bind(patches, state.patches);
