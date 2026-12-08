@@ -308,12 +308,13 @@ it("refreshes concurrent expiry once and keeps the unrelated member and cameras"
     ];
     let replacement: ReturnType<Provider["hold"]> | undefined;
     try {
-      await Promise.all([
-        open(page, "west", { companion: true, x: -8 }),
-        open(page, "east", { x: 8 }),
-        open(page, "late", { x: 0 }),
-      ]);
-      const expired = await Promise.all(held.map((gate) => gate.received));
+      // The provider binds its gates to content requests in arrival order.
+      await open(page, "west", { companion: true, x: -8 });
+      const west = await held[0]!.received;
+      await open(page, "east", { x: 8 });
+      const east = await held[1]!.received;
+      await open(page, "late", { x: 0 });
+      await held[2]!.received;
       await waitForPick(page, "west", "local");
       const westEye = (await inspect(page, "west")).eye;
       const eastEye = (await inspect(page, "east")).eye;
@@ -322,9 +323,7 @@ it("refreshes concurrent expiry once and keeps the unrelated member and cameras"
       held[0]!.release();
       held[1]!.release();
       await replacement.received;
-      expect(expired.slice(0, 2).map(({ status }) => status)).toEqual([
-        400, 400,
-      ]);
+      expect([west.status, east.status]).toEqual([400, 400]);
       expect(roots(provider)).toHaveLength(2);
       expect(await stats(page)).toEqual({ state: "opening", rootRequests: 2 });
 
