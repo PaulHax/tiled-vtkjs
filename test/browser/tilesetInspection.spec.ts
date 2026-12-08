@@ -14,6 +14,7 @@ import { browserFor, closeBrowsers } from "./browserSession";
 const MAX_PREFIX = 128 * 1024;
 const MAX_DOCUMENT = 8 * 1024 * 1024;
 const OPTIONAL_EXTENSION = "TEST_material_hint";
+const CORS_PREFIX = "/inspect/cors/";
 
 const manifest = (root: object, version = "1.1") =>
   JSON.stringify({ asset: { version }, geometricError: 100, root });
@@ -96,6 +97,7 @@ type Fixture = {
 
 type RequestObservation = {
   path: string;
+  method?: string;
   range?: string;
   sent: number;
 };
@@ -215,7 +217,14 @@ beforeAll(async () => {
       response.writeHead(404).end();
       return;
     }
-    const observation = { path, range: request.headers.range, sent: 0 };
+    if (path.startsWith(CORS_PREFIX))
+      response.setHeader("Access-Control-Allow-Origin", origin);
+    const observation = {
+      path,
+      method: request.method,
+      range: request.headers.range,
+      sent: 0,
+    };
     observations.push(observation);
     rangeResponse(response, fixture, observation);
   });
@@ -366,7 +375,7 @@ it("inspects a server that ignores Range without waiting for its binary tail", a
   });
 });
 
-it("recognizes extensionless GLB content as supported", async () => {
+it("sniffs extensionless GLB bytes but reports the strict content URI profile", async () => {
   const prefix = "/inspect/extensionless/";
   documentFixture(
     prefix + "tileset.json",
@@ -378,70 +387,41 @@ it("recognizes extensionless GLB content as supported", async () => {
   expect(result.error).toBeUndefined();
   expect(result.report.sampledContents).toHaveLength(1);
   expect(result.report.sampledContents[0].type).toBe("glb");
-  expect(result.report.unsupported).toEqual([]);
+  expect(result.report.unsupported).toContainEqual({
+    feature: "content.uri extension",
+    path: "root.content.uri",
+  });
 });
 
 it("inspects valid CORS content with one bounded GET when Content-Range is unavailable", async () => {
-  const prefix = "/inspect/cors/";
-  const model = glb({ optional: true, pad: MAX_PREFIX * 2 });
-  const manifestBody = manifest(
-    tile({ refine: "REPLACE", content: { uri: "model.glb" } }),
+  const modelPath = CORS_PREFIX + "model.glb";
+  documentFixture(
+    CORS_PREFIX + "tileset.json",
+    manifest(tile({ refine: "REPLACE", content: { uri: "model.glb" } })),
   );
-  const reads: (RequestObservation & { method?: string })[] = [];
-  const data = createServer((request, response) => {
-    response.setHeader("Access-Control-Allow-Origin", origin);
-    const path = new URL(request.url ?? "/", "http://localhost").pathname;
-    if (path === prefix + "tileset.json") {
-      response
-        .writeHead(200, { "Content-Type": "application/json" })
-        .end(manifestBody);
-      return;
-    }
-    if (path !== prefix + "model.glb") {
-      response.writeHead(404).end();
-      return;
-    }
-    const observation = {
-      path,
-      method: request.method,
-      range: request.headers.range,
-      sent: 0,
-    };
-    reads.push(observation);
-    rangeResponse(
-      response,
-      {
-        body: model,
-        contentType: "application/octet-stream",
-        mode: observation.range ? undefined : "ignores-range",
-      },
-      observation,
-    );
-  });
-  data.listen(0, "127.0.0.1");
-  await once(data, "listening");
-  try {
-    const address = data.address();
-    if (address === null || typeof address === "string")
-      throw new Error("CORS fixture could not bind a loopback port");
-    const url = "http://127.0.0.1:" + address.port + prefix + "tileset.json";
-    const result = await evaluateFixture("inspect", url);
-    expect(result.error).toBeUndefined();
-    expect(result.report.sampledContents).toHaveLength(1);
-    expect(result.report.sampledContents[0].type).toBe("glb");
-    expect(result.report.gltfExtensionsUsed).toContain(OPTIONAL_EXTENSION);
-    expect(reads).toEqual([
-      {
-        path: prefix + "model.glb",
-        method: "GET",
-        range: undefined,
-        sent: MAX_PREFIX,
-      },
-    ]);
-  } finally {
-    data.closeAllConnections();
-    await new Promise<void>((done) => data.close(() => done()));
-  }
+  contentFixture(
+    modelPath,
+    glb({ optional: true, pad: MAX_PREFIX * 2 }),
+    "ignores-range",
+  );
+
+  // Use a different origin on the existing listener so Windows Chrome is
+  // independent of when a new WSL loopback port starts forwarding.
+  const url = new URL(CORS_PREFIX + "tileset.json", origin);
+  url.hostname = "localhost";
+  const result = await evaluateFixture("inspect", url.href);
+  expect(result.error).toBeUndefined();
+  expect(result.report.sampledContents).toHaveLength(1);
+  expect(result.report.sampledContents[0].type).toBe("glb");
+  expect(result.report.gltfExtensionsUsed).toContain(OPTIONAL_EXTENSION);
+  expect(observations.filter(({ path }) => path === modelPath)).toEqual([
+    {
+      path: modelPath,
+      method: "GET",
+      range: undefined,
+      sent: MAX_PREFIX,
+    },
+  ]);
 });
 
 const expectValidationError = async (path: string) => {
