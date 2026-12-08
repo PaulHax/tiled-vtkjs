@@ -144,6 +144,8 @@ export const createSplatPageLayer = (options: Options) => {
     scaleFactor: 1,
     coordinateShiftAndScaleEnabled: false,
     boundScale: 6,
+    // Keep one shader variant as mixed producer tiles enter and leave.
+    usePowerOpacity: true,
   });
   mapper.setAlphaCutoff(alphaCutoff);
   const actor = vtkActor.newInstance({

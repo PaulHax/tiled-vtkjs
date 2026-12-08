@@ -121,7 +121,7 @@ describe("SPZ Gaussian tile decoding", () => {
 
   it("preserves the producer's nonlinear opacity kernel as an explicit profile", async () => {
     const result = await decodeTileContent(
-      request(await spzGlb({ opacity: true })),
+      request(await spzGlb({ opacity: [0.5, 1.25] })),
     );
     const gaussian = result.primitives[0]!;
     if (gaussian.kind !== "gaussian") throw new Error("expected Gaussian");

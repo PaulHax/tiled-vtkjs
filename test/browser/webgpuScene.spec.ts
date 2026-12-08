@@ -890,6 +890,45 @@ describe("WebGPU streamed points", () => {
   });
 });
 
+const compressSplats = async (
+  positions: Float32Array,
+  colors: Float32Array,
+  rotations: Float32Array,
+  sigma: number,
+  logit: number,
+  opacity?: readonly number[],
+) => {
+  const count = positions.length / 3;
+  const spz = await createSpzModule();
+  const compressedBytes = spz.saveSpzToBuffer(
+    {
+      numPoints: count,
+      shDegree: 0,
+      antialiased: false,
+      extensions: [],
+      positions,
+      scales: new Float32Array(count * 3).fill(Math.log(sigma)),
+      rotations,
+      alphas: new Float32Array(count).fill(logit),
+      colors,
+      sh: new Float32Array(0),
+    },
+    {
+      version: 3,
+      from: spz.CoordinateSystem.UNSPECIFIED,
+      sh1Bits: 8,
+      shRestBits: 8,
+    },
+  );
+  return spzGlb({
+    compressedBytes,
+    opacity,
+    mutate(document) {
+      document.accessors[0].count = count;
+    },
+  });
+};
+
 const routeSplats = async (
   page: Page,
   format: "GLB" | "SPZ",
@@ -907,33 +946,13 @@ const routeSplats = async (
   const sigma = 0.24;
   let content: ArrayBuffer;
   if (format === "SPZ") {
-    const spz = await createSpzModule();
-    const compressedBytes = spz.saveSpzToBuffer(
-      {
-        numPoints: count,
-        shDegree: 0,
-        antialiased: false,
-        extensions: [],
-        positions,
-        scales: new Float32Array(count * 3).fill(Math.log(sigma)),
-        rotations,
-        alphas: new Float32Array(count).fill(Math.log(0.85 / 0.15)),
-        colors,
-        sh: new Float32Array(0),
-      },
-      {
-        version: 3,
-        from: spz.CoordinateSystem.UNSPECIFIED,
-        sh1Bits: 8,
-        shRestBits: 8,
-      },
+    content = await compressSplats(
+      positions,
+      colors,
+      rotations,
+      sigma,
+      Math.log(0.85 / 0.15),
     );
-    content = await spzGlb({
-      compressedBytes,
-      mutate(document) {
-        document.accessors[0].count = count;
-      },
-    });
   } else {
     content = gaussianGlb({
       mutate(json, arrays) {
@@ -984,6 +1003,81 @@ const routeSplats = async (
 };
 
 describe("WebGPU streamed splats", () => {
+  it("draws nonlinear and standard opacity splats together", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const { east, north, up, originEcef } = sceneFrame();
+    const color = Float32Array.from(
+      [230, 16, 110],
+      (channel) => (channel / 255 - 0.5) / 0.2820947918,
+    );
+    const tiles = [
+      { x: -3, uri: "standard.glb", opacity: undefined },
+      { x: 3, uri: "nonlinear.glb", opacity: [1.5] },
+    ];
+    try {
+      for (const tile of tiles) {
+        const body = Buffer.from(
+          await compressSplats(
+            Float32Array.of(tile.x, 15, 0),
+            color,
+            Float32Array.of(0, 0, 0, 1),
+            0.055,
+            Infinity,
+            tile.opacity,
+          ),
+        );
+        await page.route(`**/splat-fixture/${tile.uri}`, (route) =>
+          route.fulfill({ body, contentType: "model/gltf-binary" }),
+        );
+      }
+      await page.route("**/splat-fixture/tileset.json", (route) =>
+        route.fulfill({
+          json: {
+            asset: { version: "1.1" },
+            geometricError: 0,
+            root: {
+              geometricError: 0,
+              refine: "REPLACE",
+              boundingVolume: { sphere: [0, 0, 15, 10] },
+              transform: [...east, 0, ...north, 0, ...up, 0, ...originEcef, 1],
+              children: tiles.map(({ x, uri }) => ({
+                geometricError: 0,
+                boundingVolume: { sphere: [x, 0, 15, 1] },
+                content: { uri },
+              })),
+            },
+          },
+        }),
+      );
+      await page.goto(server.origin + "/webgpu/fixtures.html?scenario=splats");
+      const ready = page.getByText("Splats ready", { exact: true });
+      const error = page.getByRole("alert");
+      await ready.or(error).first().waitFor();
+      if (await error.isVisible())
+        throw new Error(
+          (await error.textContent()) ?? "Splat streaming failed",
+        );
+      const canvas = page.locator("#viewer canvas");
+      for (const x of [130, 330]) {
+        await canvas.click({ position: { x, y: 190 } });
+        expect(await page.locator("#hit").textContent()).toBe("Splat 15.00 m");
+      }
+      const image = await pixels(page);
+      const standard = rgb(image, 130, 190);
+      const nonlinear = rgb(image, 330, 190);
+      expect(
+        nonlinear[0],
+        JSON.stringify({ standard, nonlinear }),
+      ).toBeGreaterThan(225);
+      expect(standard[0]).toBeGreaterThan(90);
+      expect(nonlinear[0] - standard[0]).toBeGreaterThan(8);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("reports a splat cut that exceeds the configured sort capacity", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },

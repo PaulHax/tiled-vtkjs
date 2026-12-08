@@ -25,7 +25,7 @@ beforeAll(async () => {
   );
   await writeFile(
     resolve(directory, "compressed.glb"),
-    new Uint8Array(await spzGlb({ degree: 3, opacity: true })),
+    new Uint8Array(await spzGlb({ degree: 3, opacity: [0.5, 1.25] })),
   );
   await writeFile(
     resolve(directory, "unsupported.glb"),
