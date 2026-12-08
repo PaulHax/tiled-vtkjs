@@ -18,7 +18,7 @@ import {
   type SurfacePatch,
 } from "./surfacePatch";
 import { readTileTransport, TileResponseError } from "../core/tileResponse";
-import type { SurfaceNode } from "./surfaceCut";
+import { rasterCovers, type SurfaceNode } from "./surfaceCut";
 import {
   latitudeToMercatorY,
   tileKey,
@@ -35,7 +35,7 @@ export type ElevationTile = {
 
 export type TerrainSource = Pick<
   RasterSource,
-  "template" | "tileSize" | "maxZoom" | "scheme" | "matrixPrefix"
+  "template" | "tileSize" | "maxZoom" | "scheme" | "matrixPrefix" | "coverage"
 > & {
   readonly attribution?: Attribution;
   readonly encoding: "terrarium" | "terrain-rgb";
@@ -223,6 +223,7 @@ export const createTerrainSurfaceSource = (
     string,
     ReturnType<typeof describeFlatPatch>
   >({ maxBytes: 512 * 1024 });
+  const covers = (tile: TileId) => rasterCovers(source, tile);
   const dataError = (tile: TileId) =>
     finestError *
     2 ** Math.max(0, maxZoom - tile.z) *
@@ -305,8 +306,15 @@ export const createTerrainSurfaceSource = (
     return patch;
   };
 
+  const flat = (
+    tile: TileId,
+    preparation: Parameters<SurfaceGeometrySource["request"]>[1],
+    signal: AbortSignal,
+  ) => preparation.patch({ frame, tile, options: { segments } }, signal);
+
   return {
     async upsample(tile, ancestor, preparation, signal) {
+      if (!covers(tile)) return flat(tile, preparation, signal);
       const count = 2 ** ancestor.tile.z;
       const west = ancestor.tile.x / count;
       const east = (ancestor.tile.x + 1) / count;
@@ -361,9 +369,20 @@ export const createTerrainSurfaceSource = (
       if (saved) return saved;
       let patch = flatMetadata.get(key);
       if (!patch) {
-        patch = describeFlatPatch(frame, tile, segments, dataError(tile));
+        patch = describeFlatPatch(
+          frame,
+          tile,
+          segments,
+          covers(tile) ? dataError(tile) : 0,
+        );
         flatMetadata.set(key, patch, 224);
       }
+      if (!covers(tile))
+        return {
+          tile,
+          ...patch,
+          occludee: boxOccludee(frame, patch.bounds, -patch.errors.chordSag),
+        };
       // Elevation displaces a point along its geodetic normal. Near a tile's
       // center almost all that displacement lies on the box's vertical axis.
       const rect = tileRectangle(tile);
@@ -442,6 +461,14 @@ export const createTerrainSurfaceSource = (
       };
     },
     request(tile, preparation, lookup): LoadStage<SurfacePatch> {
+      if (!covers(tile)) {
+        return {
+          lane: "decode",
+          async run(signal) {
+            return { value: await flat(tile, preparation, signal) };
+          },
+        };
+      }
       const url = rasterTileUrl(source, tile);
       return {
         lane: "network",
