@@ -1,6 +1,12 @@
 import type { FrameContext, RenderLayer } from "../../core/renderLayer";
+import type { SceneCamera } from "../../core/sceneCamera";
+import {
+  occlusionFromPick,
+  type OcclusionResult,
+} from "../../core/streamedMember";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import type { MeshPagePrimitive, MeshTilePages } from "../meshPageData";
+import { pickSubmittedTriangles } from "../meshPicking";
 import { createMeshTexturePages, meshTextureBytes } from "./meshTexturePages";
 import {
   createProjectionDraws,
@@ -261,6 +267,22 @@ export const createMeshPageLayer = (options: Options) => {
     },
     setAppearance,
     drawnTiles: () => (opacity > 0 ? [...visible] : []),
+    opaqueMeshDepth(camera: SceneCamera, x: number, y: number) {
+      const candidates =
+        opacity === 1
+          ? Array.from(visible, ({ pick, primitives }) => ({
+              ...pick,
+              // Packing preserves the primitive order in both arrays.
+              primitives: pick.primitives.filter(
+                (_, index) =>
+                  primitives[index]!.material.raw.alphaMode !== "BLEND",
+              ),
+            }))
+          : [];
+      return occlusionFromPick(
+        pickSubmittedTriangles(camera, x, y, candidates),
+      );
+    },
     prepare() {
       const handle = options.device();
       if (!handle) return;
@@ -360,6 +382,11 @@ export const createMeshPageLayer = (options: Options) => {
     ready(tile: MeshTilePages): boolean;
     retain(tile: MeshTilePages): void;
     drawnTiles(): readonly MeshTilePages[];
+    opaqueMeshDepth(
+      camera: SceneCamera,
+      x: number,
+      y: number,
+    ): OcclusionResult | null;
     setAppearance(appearance: MeshAppearance): void;
   };
 };

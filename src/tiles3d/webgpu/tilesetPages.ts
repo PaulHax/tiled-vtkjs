@@ -314,6 +314,8 @@ export const addPagedTileset = (
       errorTarget = value;
     },
     pick,
+    /** Nearest depth-writing mesh surface, honoring supported MASK holes. */
+    opaqueMeshDepth: mesh.opaqueMeshDepth,
     occlusionDepth: (camera: SceneCamera, x: number, y: number) =>
       occlusionFromPick(pick(camera, x, y)),
     stats() {

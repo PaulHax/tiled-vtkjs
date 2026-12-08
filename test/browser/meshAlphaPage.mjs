@@ -252,13 +252,21 @@ if (mode === "APPEARANCE") {
   window.meshAppearance = (appearance) => {
     foregroundLayer.setAppearance(appearance);
     render();
-    return pickSubmittedTriangles(
-      camera,
-      72,
-      24,
-      foregroundLayer.drawnTiles().map(({ pick }) => pick),
-    );
+    return {
+      hit: pickSubmittedTriangles(
+        camera,
+        72,
+        24,
+        foregroundLayer.drawnTiles().map(({ pick }) => pick),
+      ),
+      opaque: foregroundLayer.opaqueMeshDepth(camera, 72, 24),
+    };
   };
+}
+if (mode === "MASK" || mode === "OPAQUE" || mode === "BLEND") {
+  document.documentElement.dataset.opaqueDepth = JSON.stringify(
+    [24, 72].map((x) => layer.opaqueMeshDepth(camera, x, 24)),
+  );
 }
 if (mode === "VERTEX_MASK") {
   const samples = [24, 72].map((x) =>
