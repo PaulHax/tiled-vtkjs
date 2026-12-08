@@ -15,10 +15,12 @@ export class TileTransportError extends Error {
   }
 }
 
+export const retryTileStatus = (status: number): boolean =>
+  status === 408 || status === 429 || status >= 500;
+
 export const retryTileResponse = (error: unknown): boolean =>
   error instanceof TileTransportError ||
-  (error instanceof TileResponseError &&
-    (error.status === 408 || error.status === 429 || error.status >= 500));
+  (error instanceof TileResponseError && retryTileStatus(error.status));
 
 export const readTileTransport = async <T>(
   description: string,

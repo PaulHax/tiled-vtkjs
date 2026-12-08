@@ -359,6 +359,31 @@ it("refreshes concurrent expiry once and keeps the unrelated member and cameras"
   });
 });
 
+it.each([503, "disconnect"] as const)(
+  "opens a later view after a transient Google root failure (%s)",
+  async (failure) => {
+    await withPage(async (page, provider) => {
+      if (failure === "disconnect") provider.disconnectOnce(ROOT_PATH);
+      else provider.rejectOnce(ROOT_PATH, failure, "Temporarily unavailable");
+      await open(page, "unavailable");
+      const error = await waitForError(page, "unavailable");
+      expect(error).toMatchObject({ name: "GooglePhotorealisticRootError" });
+      expect(error.status).toBe(failure === "disconnect" ? undefined : failure);
+      expectPrivate(error);
+      await close(page, "unavailable");
+      await open(page, "available");
+      expect(
+        await Promise.race([
+          waitForPick(page, "available").then(() => "picked"),
+          waitForError(page, "available"),
+        ]),
+      ).toEqual("picked");
+      expect((await colors(page, "available")).google).toEqual(red);
+      expect(roots(provider)).toHaveLength(2);
+    });
+  },
+);
+
 it("reports a denied root safely and does not charge a second mount", async () => {
   await withPage(async (page, provider) => {
     provider.rejectOnce(ROOT_PATH, 403, "Invalid key " + FIXTURE_KEY);
