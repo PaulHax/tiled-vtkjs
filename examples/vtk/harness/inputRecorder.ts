@@ -40,6 +40,7 @@ export type RecordedPoseSample = RecordedPose & {
 };
 
 type RecordedEventBase = {
+  readonly sourceAtMs?: number;
   readonly atMs: number;
   /**
    * CSS pixels from the viewer's top-left, not the page's. The replay window
@@ -216,6 +217,7 @@ export const createInputRecorder = (options: {
     box: DOMRect,
   ): RecordedEventBase & { readonly atMs: number } => ({
     atMs: now() - startedAtMs,
+    sourceAtMs: Math.max(0, event.timeStamp - startedAtMs),
     x: event.clientX - box.left,
     y: event.clientY - box.top,
     buttons: event.buttons,
