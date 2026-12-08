@@ -149,19 +149,40 @@ const run = async () => {
     presentations.value = String(presented - before);
     document.body.dataset.fallbackCheck = "complete";
   };
+  const overCapacity = new URLSearchParams(window.location.search).has(
+    "overCapacity",
+  );
+  const submitOversizedCut = async () => {
+    const color = [1, 0, 0, 1] as const;
+    const replacement = { ...entry, colorA: color, colorB: color };
+    layer.setEntries([
+      { ...replacement, id: "first replacement" },
+      { ...replacement, id: "second replacement" },
+    ]);
+    loop.invalidate();
+    await drain();
+    status.value = "Submitted oversized cut";
+  };
+  if (overCapacity) load.textContent = "Submit oversized cut";
+
   load.addEventListener(
     "click",
     () => {
       load.disabled = true;
-      void loadFallbacks().catch(reportError);
+      void (overCapacity ? submitOversizedCut() : loadFallbacks()).catch(
+        reportError,
+      );
     },
     { once: true },
   );
 
-  layer.setEntries([entry], [[fine]]);
+  if (overCapacity) {
+    const color = [0.1, 0.3, 0.85, 1] as const;
+    layer.setEntries([{ ...entry, colorA: color, colorB: color }]);
+  } else layer.setEntries([entry], [[fine]]);
   loop.invalidate();
   await drain();
-  status.value = "Fine imagery ready";
+  status.value = overCapacity ? "Ground ready" : "Fine imagery ready";
   document.body.dataset.fineReady = "true";
   load.disabled = false;
 };
