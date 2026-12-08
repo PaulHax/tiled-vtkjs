@@ -169,9 +169,24 @@ export const external = {
   marker: [1.25, 0.1, 0.4] as const,
 };
 
+export const flatBounds = {
+  url: "/formats/flat/tileset.json",
+  marker: origin,
+};
+
 export const tilesetJsonFixtures = (): Map<string, JsonFixture> => {
   const { left, right, distant } = multiple;
   return new Map([
+    [
+      flatBounds.url,
+      document({
+        boundingVolume: { box: [0, 0, 0, 10, 0, 0, 0, 10, 0, 0, 0, 0] },
+        geometricError: 0,
+        refine: "REPLACE",
+        content: { uri: "marker.glb" },
+      }),
+    ],
+    ["/formats/flat/marker.glb", mesh(flatBounds.marker, green)],
     [
       multiple.url,
       document({
