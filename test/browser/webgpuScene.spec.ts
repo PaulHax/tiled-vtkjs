@@ -1294,9 +1294,11 @@ describe("WebGPU mixed site", () => {
       expect(
         Number(altitude?.match(/^Altitude ([0-9.]+) m/)?.[1]),
       ).toBeLessThan(150);
+      const beforeCalibration = await fixtureFrame(page);
       await page.getByRole("button", { name: "Use calibrated camera" }).click();
       await page.getByText("Calibrated camera", { exact: true }).waitFor();
       await ready.waitFor();
+      await waitForFixtureIdle(page, beforeCalibration);
       const atSite = await pixels(page);
       expect(isBackground(rgb(atSite, 230, 70))).toBe(true);
       const [mr, mg, mb] = rgb(atSite, 480, 190);
@@ -2206,7 +2208,7 @@ describe("WebGPU decoded terrain", () => {
       expect(Math.abs(pickedHeight - 50)).toBeLessThan(1);
       await page.mouse.move(VIEWPORT[0] / 2, VIEWPORT[1] / 2);
       await page.mouse.wheel(0, -22500);
-      await status.filter({ hasNotText: "Altitude 100.000 m" }).waitFor();
+      await status.filter({ hasText: "Altitude 50.010 m" }).waitFor();
       expect(await status.textContent()).toContain("Altitude 50.010 m");
       await page.getByText("Terrain z0", { exact: true }).waitFor();
     } finally {
