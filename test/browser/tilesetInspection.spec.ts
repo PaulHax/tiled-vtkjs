@@ -375,7 +375,7 @@ it("inspects a server that ignores Range without waiting for its binary tail", a
   });
 });
 
-it("sniffs extensionless GLB bytes but reports the strict content URI profile", async () => {
+it("recognizes extensionless GLB content as supported", async () => {
   const prefix = "/inspect/extensionless/";
   documentFixture(
     prefix + "tileset.json",
@@ -387,10 +387,7 @@ it("sniffs extensionless GLB bytes but reports the strict content URI profile", 
   expect(result.error).toBeUndefined();
   expect(result.report.sampledContents).toHaveLength(1);
   expect(result.report.sampledContents[0].type).toBe("glb");
-  expect(result.report.unsupported).toContainEqual({
-    feature: "content.uri extension",
-    path: "root.content.uri",
-  });
+  expect(result.report.unsupported).toEqual([]);
 });
 
 it("inspects valid CORS content with one bounded GET when Content-Range is unavailable", async () => {
