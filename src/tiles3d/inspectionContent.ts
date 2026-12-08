@@ -115,6 +115,20 @@ export const glbHeader = (
   return { version, jsonEnd };
 };
 
+export const BATCHED_HEADER_BYTES = 28;
+
+export const batchedTableOffsets = (
+  bytes: Uint8Array,
+): readonly [number, number, number, number, number] | undefined => {
+  if (bytes.length < BATCHED_HEADER_BYTES) return undefined;
+  const view = viewOf(bytes);
+  const featureBinary = BATCHED_HEADER_BYTES + view.getUint32(12, true);
+  const batchJson = featureBinary + view.getUint32(16, true);
+  const batchBinary = batchJson + view.getUint32(20, true);
+  const glb = batchBinary + view.getUint32(24, true);
+  return [BATCHED_HEADER_BYTES, featureBinary, batchJson, batchBinary, glb];
+};
+
 /** Only the GLB JSON chunk is needed, even when a server sends a full body. */
 const prefixTarget = (
   bytes: Uint8Array,
@@ -126,13 +140,29 @@ const prefixTarget = (
     const header = glbHeader(bytes, path, resourceBytes);
     return header && (header.jsonEnd ?? 12);
   }
+  if (type === "b3dm") {
+    const offset = batchedTableOffsets(bytes)?.at(-1);
+    if (offset === undefined) return BATCHED_HEADER_BYTES;
+    if (offset + 12 > viewOf(bytes).getUint32(8, true))
+      return BATCHED_HEADER_BYTES;
+    if (bytes.length < offset + 12) return offset + 12;
+    const glb = bytes.subarray(offset);
+    if (binaryTileType(glb) !== "glb") return offset + 12;
+    const header = glbHeader(glb, path);
+    return offset + (header?.jsonEnd ?? (header ? 12 : 20));
+  }
+  if (type === "cmpt") {
+    if (bytes.length < 16) return 16;
+    const declared = viewOf(bytes).getUint32(8, true);
+    return declared >= 16 && declared <= MAX_INSPECTION_PREFIX ? declared : 16;
+  }
   if (type === "gzip") return 10;
   if (type === "subtree") return 24;
-  if (type !== undefined) return type === "cmpt" ? 16 : 12;
+  if (type !== undefined) return 12;
 };
 
 export type ContentPrefix = {
-  readonly bytes: Uint8Array;
+  readonly bytes: Uint8Array<ArrayBuffer>;
   readonly complete: boolean;
   readonly resourceBytes?: number;
 };

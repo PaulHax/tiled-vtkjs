@@ -37,6 +37,7 @@ function markerGlb(
   color: Color,
   upAxis: "Y" | "Z" = "Y",
   size = 1,
+  options?: { readonly cesiumRtc?: Vec3; readonly alignment?: 4 | 8 },
 ) {
   const triangle: Vec3[] = [
     [x - 0.28 * size, y - 0.23 * size, z],
@@ -63,7 +64,13 @@ function markerGlb(
         extensions: { KHR_materials_unlit: {} },
       },
     ],
-    extensionsUsed: ["KHR_materials_unlit"],
+    ...(options?.cesiumRtc
+      ? { extensions: { CESIUM_RTC: { center: options.cesiumRtc } } }
+      : {}),
+    extensionsUsed: [
+      "KHR_materials_unlit",
+      ...(options?.cesiumRtc ? ["CESIUM_RTC"] : []),
+    ],
     extensionsRequired: ["KHR_materials_unlit"],
     buffers: [{ byteLength: bytes.length }],
     bufferViews: [{ buffer: 0, byteLength: bytes.length, target: 34962 }],
@@ -79,7 +86,9 @@ function markerGlb(
     ],
   };
   const json = Buffer.from(JSON.stringify(gltf));
-  const jsonEnd = 20 + Math.ceil(json.length / 4) * 4;
+  let jsonEnd = 20 + Math.ceil(json.length / 4) * 4;
+  if (options?.alignment === 8 && (jsonEnd + 8 + bytes.length) % 8 !== 0)
+    jsonEnd += 4;
   const output = Buffer.alloc(jsonEnd + 8 + bytes.length, 0x20);
   output.write("glTF", 0, "ascii");
   output.writeUInt32LE(2, 4);
@@ -452,4 +461,239 @@ export const groupedReplacementFixtures = (): Map<string, JsonFixture> => {
     ),
   );
   return fixtures;
+};
+
+const paddedJson = (
+  value: object,
+  bodyStart: number,
+  alignment: 4 | 8,
+): Buffer => {
+  const bytes = Buffer.from(JSON.stringify(value));
+  const length =
+    Math.ceil((bodyStart + bytes.byteLength) / alignment) * alignment -
+    bodyStart;
+  const padded = Buffer.alloc(length, 0x20);
+  bytes.copy(padded);
+  return padded;
+};
+
+export function batchedTile(
+  glb: Buffer,
+  feature: Record<string, unknown> = { BATCH_LENGTH: 0 },
+  featureBinary = Buffer.alloc(0),
+  batch?: Record<string, unknown>,
+  batchBinary = Buffer.alloc(0),
+  alignment: 4 | 8 = 8,
+): Buffer {
+  const featureJson = paddedJson(feature, 28, alignment);
+  const batchJson = batch
+    ? paddedJson(
+        batch,
+        28 + featureJson.length + featureBinary.length,
+        alignment,
+      )
+    : Buffer.alloc(0);
+  const header = Buffer.alloc(28);
+  header.write("b3dm", 0, "ascii");
+  header.writeUInt32LE(1, 4);
+  const sections = [featureJson, featureBinary, batchJson, batchBinary, glb];
+  header.writeUInt32LE(
+    28 + sections.reduce((sum, section) => sum + section.length, 0),
+    8,
+  );
+  for (let index = 0; index < 4; index += 1)
+    header.writeUInt32LE(sections[index]!.length, 12 + index * 4);
+  return Buffer.concat([header, ...sections]);
+}
+
+const compositeTile = (tiles: readonly Buffer[]): Buffer => {
+  const header = Buffer.alloc(16);
+  header.write("cmpt", 0, "ascii");
+  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(
+    16 + tiles.reduce((sum, child) => sum + child.length, 0),
+    8,
+  );
+  header.writeUInt32LE(tiles.length, 12);
+  return Buffer.concat([header, ...tiles]);
+};
+
+const oldBatchedTile = (glb: Buffer, length: 20 | 24): Buffer => {
+  const header = Buffer.alloc(length);
+  header.write("b3dm", 0, "ascii");
+  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(length + glb.length, 8);
+  return Buffer.concat([header, glb]);
+};
+
+const markerTile = (
+  color: Color,
+  center: Vec3 = origin,
+  geometryOffset: Vec3 = origin,
+) =>
+  batchedTile(markerGlb(geometryOffset, color, "Z", 1, { alignment: 8 }), {
+    BATCH_LENGTH: 0,
+    RTC_CENTER: center,
+  });
+
+export const legacyContent = {
+  rtc: "/formats/batched/tileset.json",
+  composite: "/formats/composite/tileset.json",
+  fourByte: "/formats/batched-four-byte/tileset.json",
+  rtcHit: [0.025, 1.1, 0.45] as const,
+  near: [0, 0, 0] as const,
+  far: [16_777_216, 0, 0] as const,
+  malformed: [
+    {
+      name: "truncated batched header",
+      url: "/formats/truncated-batched/tileset.json",
+      reason: /b3dm.*header|header.*b3dm/i,
+      path: "root.content.uri",
+      error: "TilesetValidationError",
+    },
+    {
+      name: "20-byte batched header",
+      url: "/formats/legacy20/tileset.json",
+      reason: /20-byte.*header/i,
+      path: "root.content.uri",
+      error: "TilesetUnsupportedError",
+    },
+    {
+      name: "24-byte batched header",
+      url: "/formats/legacy24/tileset.json",
+      reason: /24-byte.*header/i,
+      path: "root.content.uri",
+      error: "TilesetUnsupportedError",
+    },
+    {
+      name: "version 1 embedded GLB",
+      url: "/formats/embedded-v1/tileset.json",
+      reason: /GLB.*version 1/i,
+      path: "root.content.uri",
+      error: "TilesetUnsupportedError",
+    },
+    {
+      name: "inconsistent batch property binary span",
+      url: "/formats/batch-overflow/tileset.json",
+      reason: /batch table.*binary/i,
+      path: "root.content.uri.batchTable",
+      error: "TilesetValidationError",
+    },
+    {
+      name: "composite child beyond enclosing bytes",
+      url: "/formats/cmpt-overflow/tileset.json",
+      reason: /child.*length|child.*bounds/i,
+      path: "root.content.uri.contents[1]",
+      error: "TilesetValidationError",
+    },
+    {
+      name: "impossible composite child count",
+      url: "/formats/cmpt-count/tileset.json",
+      reason: /child count/i,
+      path: "root.content.uri",
+      error: "TilesetValidationError",
+    },
+  ],
+} as const;
+
+export const legacyTileFixtures = (): ReadonlyMap<string, JsonFixture> => {
+  const out = new Map<string, JsonFixture>();
+  const put = (endpoint: string, body: Buffer, root: object = {}) => {
+    const dir = endpoint.slice(0, endpoint.lastIndexOf("/") + 1);
+    out.set(
+      endpoint,
+      document(
+        {
+          boundingVolume: sphere(origin, 3),
+          geometricError: 0,
+          refine: "REPLACE",
+          content: { uri: "tile" },
+          ...root,
+        },
+        { version: "1.0", gltfUpAxis: "Z" },
+      ),
+    );
+    out.set(dir + "tile", { kind: "binary", body });
+  };
+  const floatCenter = new Float32Array([0.375, 0.375, 0.25]);
+  const featureBinary = Buffer.alloc(16);
+  for (let index = 0; index < floatCenter.length; index += 1)
+    featureBinary.writeFloatLE(floatCenter[index]!, index * 4);
+  put(
+    legacyContent.rtc,
+    batchedTile(
+      markerGlb([0.25, 0.125, 0.25], red, "Y", 1, {
+        cesiumRtc: [0.175, -0.2, 0.1],
+        alignment: 8,
+      }),
+      { BATCH_LENGTH: 0, RTC_CENTER: { byteOffset: 0 } },
+      featureBinary,
+    ),
+    {
+      transform: [
+        0, 1.25, 0, 0, -1.25, 0, 0, 0, 0, 0, 1.25, 0, 0.4, 0.1, -0.3, 1,
+      ],
+    },
+  );
+  out.set(
+    legacyContent.rtc,
+    document(
+      {
+        boundingVolume: sphere(origin, 3),
+        geometricError: 0,
+        refine: "REPLACE",
+        content: { url: "tile" },
+        transform: [
+          0, 1.25, 0, 0, -1.25, 0, 0, 0, 0, 0, 1.25, 0, 0.4, 0.1, -0.3, 1,
+        ],
+      },
+      { version: "1.0" },
+    ),
+  );
+  put(
+    legacyContent.composite,
+    compositeTile([
+      markerTile(red),
+      compositeTile([markerTile(blue, legacyContent.far)]),
+    ]),
+    { boundingVolume: sphere([8_388_608, 0, 0], 8_388_610) },
+  );
+  put(
+    legacyContent.fourByte,
+    batchedTile(
+      markerGlb(origin, green, "Z"),
+      { BATCH_LENGTH: 0, extras: "x" },
+      Buffer.alloc(0),
+      undefined,
+      Buffer.alloc(0),
+      4,
+    ),
+  );
+  const glb = markerGlb(origin, red, "Z", 1, { alignment: 8 });
+  const embeddedV1 = Buffer.from(glb);
+  embeddedV1.writeUInt32LE(1, 4);
+  const truncated = markerTile(red).subarray(0, 16);
+  truncated.writeUInt32LE(truncated.length, 8);
+  const badChild = markerTile(blue);
+  badChild.writeUInt32LE(badChild.length + 8, 8);
+  const badCount = compositeTile([markerTile(red)]);
+  badCount.writeUInt32LE(0xffffffff, 12);
+  const bodies = [
+    truncated,
+    oldBatchedTile(glb, 20),
+    oldBatchedTile(glb, 24),
+    batchedTile(embeddedV1),
+    batchedTile(
+      glb,
+      { BATCH_LENGTH: 1 },
+      Buffer.alloc(0),
+      { height: { byteOffset: 32, componentType: "FLOAT", type: "SCALAR" } },
+      Buffer.alloc(8),
+    ),
+    compositeTile([markerTile(red), badChild]),
+    badCount,
+  ];
+  for (const [index, fixture] of legacyContent.malformed.entries())
+    put(fixture.url, bodies[index]!);
+  return out;
 };

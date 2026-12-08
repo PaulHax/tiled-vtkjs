@@ -25,6 +25,7 @@ import type {
   PrepareTilesetRequest,
 } from "./types";
 import { decodeTileContent } from "./decoder";
+import { decodeStagedGeometry } from "./decodeStagedGeometry";
 import {
   TileDecodeError,
   TileDependencyAuthorizationError,
@@ -261,10 +262,9 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
                       payload.document,
                       reserveMemory,
                     )
-                  : decodeTileContent(
-                      { ...request, content: payload.content },
-                      { reserveMemory },
-                    ),
+                  : decodeStagedGeometry(request, payload, staged.path, {
+                      reserveMemory,
+                    }),
               )
             : decodeTileContent(request, { reserveMemory });
     void run

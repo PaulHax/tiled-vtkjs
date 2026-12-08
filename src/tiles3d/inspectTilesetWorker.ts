@@ -4,6 +4,8 @@ import {
   SUPPORTED_OPTIONAL_GLTF_EXTENSIONS,
 } from "./decode/supportedGltfExtensions";
 import {
+  batchedTableOffsets,
+  BATCHED_HEADER_BYTES,
   binaryTileType,
   glbHeader,
   jsonObjectStart,
@@ -24,8 +26,10 @@ import {
 } from "./requestPolicy";
 import {
   readTilesetDocumentBytes,
+  TilesetUnsupportedError,
   TilesetValidationError,
 } from "./tilesetSource";
+import { compositeLeaves, readBatchedTile } from "./decode/tileContainers";
 
 export type TilesetContentKind =
   | BinaryTileType
@@ -137,7 +141,10 @@ const jsonObject = (
 
 type ContentSample = {
   readonly type: TilesetContentKind;
-  readonly gltf?: DocumentRecord;
+  readonly gltfs?: readonly {
+    readonly path: string;
+    readonly document: DocumentRecord;
+  }[];
   readonly incomplete?: boolean;
 };
 
@@ -163,7 +170,90 @@ const sampleGlb = (
       throw new TilesetValidationError(path, "truncated GLB JSON chunk");
     return { type: "glb", incomplete: true };
   }
-  return { type: "glb", gltf: jsonObject(bytes.subarray(20, end), path, true) };
+  return {
+    type: "glb",
+    gltfs: [
+      { path, document: jsonObject(bytes.subarray(20, end), path, true) },
+    ],
+  };
+};
+
+const sampleBatched = (
+  prefix: ContentPrefix,
+  path: string,
+  add: Finding,
+): ContentSample => {
+  const { bytes, complete } = prefix;
+  if (complete) {
+    try {
+      const { glb } = readBatchedTile({ bytes, path });
+      return {
+        ...sampleGlb(
+          { bytes: glb.bytes, complete: true, resourceBytes: glb.bytes.length },
+          path,
+          add,
+        ),
+        type: "b3dm",
+      };
+    } catch (error) {
+      if (!(error instanceof TilesetUnsupportedError)) throw error;
+      add(error.feature, path);
+      return { type: "b3dm" };
+    }
+  }
+  const offset = batchedTableOffsets(bytes)?.[4];
+  if (offset === undefined || bytes.length < offset + 12)
+    return { type: "b3dm", incomplete: true };
+  const embedded = bytes.subarray(offset);
+  const glb = new DataView(
+    embedded.buffer,
+    embedded.byteOffset,
+    embedded.byteLength,
+  );
+  const size = glb.getUint32(8, true);
+  const enclosing = new DataView(
+    bytes.buffer,
+    bytes.byteOffset,
+    bytes.byteLength,
+  ).getUint32(8, true);
+  if (binaryTileType(embedded) !== "glb" || offset + size > enclosing)
+    throw new TilesetValidationError(path, "invalid b3dm embedded GLB span");
+  return {
+    ...sampleGlb(
+      { bytes: embedded.subarray(0, size), complete: false },
+      path,
+      add,
+    ),
+    type: "b3dm",
+  };
+};
+
+const sampleComposite = (
+  prefix: ContentPrefix,
+  path: string,
+  add: Finding,
+): ContentSample => {
+  const declared = new DataView(
+    prefix.bytes.buffer,
+    prefix.bytes.byteOffset,
+    prefix.bytes.byteLength,
+  ).getUint32(8, true);
+  if (prefix.bytes.length < declared) return { type: "cmpt", incomplete: true };
+  const gltfs: NonNullable<ContentSample["gltfs"]>[number][] = [];
+  for (const leaf of compositeLeaves({ bytes: prefix.bytes, path })) {
+    const type = binaryTileType(leaf.bytes);
+    if (type !== "b3dm") {
+      add("cmpt inner " + (type ?? "unknown content"), leaf.path);
+      continue;
+    }
+    const sample = sampleBatched(
+      { bytes: leaf.bytes, complete: true },
+      leaf.path,
+      add,
+    );
+    if (sample.gltfs) gltfs.push(...sample.gltfs);
+  }
+  return { type: "cmpt", gltfs, incomplete: !prefix.complete };
 };
 
 const sampleBinary = (
@@ -174,7 +264,15 @@ const sampleBinary = (
 ): ContentSample => {
   const { bytes, complete, resourceBytes } = prefix;
   const minimum =
-    type === "subtree" ? 24 : type === "cmpt" ? 16 : type === "gzip" ? 10 : 12;
+    type === "subtree"
+      ? 24
+      : type === "cmpt"
+        ? 16
+        : type === "b3dm" && !complete
+          ? BATCHED_HEADER_BYTES
+          : type === "gzip"
+            ? 10
+            : 12;
   if (bytes.length < minimum) {
     if (complete)
       throw new TilesetValidationError(path, `truncated ${type} header`);
@@ -194,6 +292,19 @@ const sampleBinary = (
     }
   }
   if (type === "gzip") return { type, incomplete: true };
+  if (type === "b3dm" || type === "cmpt") {
+    const version = new DataView(
+      bytes.buffer,
+      bytes.byteOffset,
+      bytes.byteLength,
+    ).getUint32(4, true);
+    if (version !== 1) {
+      add(type + " version other than 1", path);
+      return { type };
+    }
+  }
+  if (type === "b3dm") return sampleBatched(prefix, path, add);
+  if (type === "cmpt") return sampleComposite(prefix, path, add);
   add(type, path);
   return { type };
 };
@@ -219,7 +330,7 @@ const inspectContent = (
       objectAt(document.root, path + ".root");
       return { type: "external-tileset" };
     }
-    return { type: "gltf", gltf: document };
+    return { type: "gltf", gltfs: [{ path, document }] };
   }
   add("unknown content format", path);
   return { type: "unknown" };
@@ -447,24 +558,25 @@ export const inspectTilesetInWorker = async (
     );
     sampledContents.push({ path, type: sample.type });
     truncated ||= sample.incomplete === true;
-    if (!sample.gltf) continue;
-    const gltfVersion = versionOf(sample.gltf.asset, `${path}.asset`);
-    if (gltfVersion !== "2.0")
-      add(`glTF version ${gltfVersion}`, `${path}.asset.version`);
-    collectExtensions(
-      sample.gltf.extensionsRequired,
-      `${path}.extensionsRequired`,
-      required,
-      REQUIRED_EXTENSION_ALLOWLIST,
-      add,
-    );
-    collectExtensions(
-      sample.gltf.extensionsUsed,
-      `${path}.extensionsUsed`,
-      used,
-      SUPPORTED_OPTIONAL_GLTF_EXTENSIONS,
-      add,
-    );
+    for (const { document, path: gltfPath } of sample.gltfs ?? []) {
+      const gltfVersion = versionOf(document.asset, gltfPath + ".asset");
+      if (gltfVersion !== "2.0")
+        add("glTF version " + gltfVersion, gltfPath + ".asset.version");
+      collectExtensions(
+        document.extensionsRequired,
+        gltfPath + ".extensionsRequired",
+        required,
+        REQUIRED_EXTENSION_ALLOWLIST,
+        add,
+      );
+      collectExtensions(
+        document.extensionsUsed,
+        gltfPath + ".extensionsUsed",
+        used,
+        SUPPORTED_OPTIONAL_GLTF_EXTENSIONS,
+        add,
+      );
+    }
   }
   return {
     version,
