@@ -501,7 +501,10 @@ it("draws and picks a tile with an ignored optional extension and refuses the re
     );
     contentFixture(prefix + "/tile.glb", glb({ [mode]: true }));
   }
-  const optional = await evaluateFixture("render", "/render/optional");
+  const optional = await evaluateFixture(
+    "render",
+    "/render/optional/tileset.json",
+  );
   expect(optional.error).toBeUndefined();
   expect(optional.pick).toBe("hit");
   expect(optional.rgb[0]).toBeGreaterThan(180);
@@ -509,7 +512,10 @@ it("draws and picks a tile with an ignored optional extension and refuses the re
   expect(optional.rgb[2]).toBeLessThan(60);
   expect(optional.ignored).toContain(OPTIONAL_EXTENSION);
   expect(optional.sceneIgnored).toEqual(optional.ignored);
-  const required = await evaluateFixture("render", "/render/required");
+  const required = await evaluateFixture(
+    "render",
+    "/render/required/tileset.json",
+  );
   expect(required.error).toMatchObject({
     name: "TileUnsupportedExtensionError",
     extension: OPTIONAL_EXTENSION,
