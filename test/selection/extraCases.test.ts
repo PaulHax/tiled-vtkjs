@@ -353,6 +353,7 @@ describe("one engine, other kinds", () => {
       ["budget-hysteresis-0.25", { hysteresis: 0.25, merge: 1 }],
       ["merge-0.6", { hysteresis: 0, merge: 0.6 }],
     ] as const) {
+      if (!out && name !== "no-hysteresis") continue;
       const cuts = new Set<string>();
       let capUse = 0;
       for (const history of histories) {
