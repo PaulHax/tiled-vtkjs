@@ -175,6 +175,7 @@ const coloredPixels = async (page: Page) => {
     orange: 0,
     cyan: 0,
     blue: 0,
+    luxembourgBlue: 0,
     uncoveredGlobePixels: 0,
     southernPixels: 0,
     backgroundCorners: 0,
@@ -184,6 +185,7 @@ const coloredPixels = async (page: Page) => {
       g = image[i + 1]!,
       b = image[i + 2]!;
     if (r === 41 && g === 155 && b === 53) counts.aerialGreen++;
+    if (r === 34 && g === 75 && b === 205) counts.luxembourgBlue++;
     if (g > 110 && g > 1.8 * r && g > 1.8 * b) counts.green++;
     if (r > 135 && g > 50 && r > 1.3 * g && g > 1.6 * b) counts.orange++;
     if (g > 105 && b > 105 && b > r * 1.4 && g > r * 1.4) counts.cyan++;
@@ -516,12 +518,10 @@ describe("the WebGPU demo with a basemap", () => {
       await imageryCredit(page)
         .getByRole("link", { name: "Luxembourg aerial imagery", exact: true })
         .waitFor();
-      const oldCoverage = await waitForPaintedColors(
+      await waitForPaintedColors(
         page,
-        ({ blue }) => blue > 200,
+        ({ luxembourgBlue }) => luxembourgBlue > 200,
       );
-      expect(oldCoverage.blue).toBeGreaterThan(200);
-      panning = true;
       const requested = page.waitForRequest(
         (request) => new URL(request.url()).hostname === "wmts1.geoportail.lu",
       );
@@ -530,6 +530,7 @@ describe("the WebGPU demo with a basemap", () => {
       const y = bounds.y + bounds.height * 0.55;
       await page.mouse.move(bounds.x + bounds.width * 0.67, y);
       await page.mouse.down();
+      panning = true;
       try {
         await page.mouse.move(bounds.x + bounds.width * 0.1, y, { steps: 8 });
         await requested;
@@ -858,14 +859,14 @@ describe("the WebGPU demo with a basemap", () => {
       await imageryCredit(page)
         .getByRole("link", { name: "GUGiK orthophotomap", exact: true })
         .waitFor();
-      await waitForBasemap(page);
       await page.getByRole("link", { name: "CC BY 4.0" }).waitFor();
-      const rendered = async () => {
-        const { green, cyan, blue } = await coloredPixels(page);
-        return green > 20_000 && cyan > 200 && blue > 5_000;
-      };
-      await waitForSceneFrame(page);
-      expect(await rendered()).toBe(true);
+      const rendered = ({
+        green,
+        cyan,
+        blue,
+      }: Awaited<ReturnType<typeof coloredPixels>>) =>
+        green > 20_000 && cyan > 200 && blue > 5_000;
+      await waitForPaintedColors(page, rendered);
       await page.locator("#viewer canvas").hover();
       const beforeZoom = await paintedFrame(page);
       await page.mouse.wheel(0, 5_500);
@@ -879,8 +880,7 @@ describe("the WebGPU demo with a basemap", () => {
       const beforeReset = await paintedFrame(page);
       await page.getByRole("button", { name: "Reset view" }).click();
       await waitForSceneFrame(page, beforeReset, false);
-      await waitForBasemap(page);
-      expect(await rendered()).toBe(true);
+      await waitForPaintedColors(page, rendered);
     } finally {
       await page.close();
     }
