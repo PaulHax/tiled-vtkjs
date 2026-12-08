@@ -359,7 +359,8 @@ export const createTilesetStream = (
     const loading = loadStages(
       resources.requests,
       stages.root(rootKey, manifest),
-      () => (active ? 2 : -1),
+      // Keep bounds available for framing hidden datasets.
+      () => 2,
     );
     source = loading;
     void loading.result.then(
