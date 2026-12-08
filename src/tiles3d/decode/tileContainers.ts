@@ -251,25 +251,25 @@ export const readBatchedTile = (tile: TileByteSpan): BatchedTile => {
       "invalid b3dm header, table lengths, or embedded GLB",
     );
   }
-  if (
-    bytes.byteLength % 4 !== 0 ||
-    offsets.slice(1).some((offset) => offset % 4 !== 0)
-  )
-    throw new TilesetValidationError(
-      path,
-      "unaligned b3dm table or embedded GLB",
-    );
   const [featureStart, featureEnd, batchStart, batchEnd, binaryEnd] = offsets;
-  const feature = boundedTable(
-    bytes.subarray(featureStart, featureEnd),
-    path + ".featureTable",
-  );
+  const feature =
+    featureStart === featureEnd
+      ? {}
+      : boundedTable(
+          bytes.subarray(featureStart, featureEnd),
+          path + ".featureTable",
+        );
   const featureBinary = bytes.subarray(featureEnd, batchStart);
-  const batchLength = batchCount(
-    feature.BATCH_LENGTH,
-    featureBinary,
-    path + ".featureTable.BATCH_LENGTH",
-  );
+  const batchLength =
+    Object.keys(feature).length === 0 &&
+    featureBinary.byteLength === 0 &&
+    batchStart === binaryEnd
+      ? 0
+      : batchCount(
+          feature.BATCH_LENGTH,
+          featureBinary,
+          path + ".featureTable.BATCH_LENGTH",
+        );
   const rtcCenter = featureCenter(
     feature.RTC_CENTER,
     featureBinary,
@@ -350,11 +350,7 @@ export function* compositeLeaves(
           "truncated composite child header",
         );
       const length = view.getUint32(offset + 8, true);
-      if (
-        length < COMMON_HEADER_BYTES ||
-        length > bytes.byteLength - offset ||
-        length % 8 !== 0
-      ) {
+      if (length < COMMON_HEADER_BYTES || length > bytes.byteLength - offset) {
         throw new TilesetValidationError(
           childPath,
           "invalid composite child length",

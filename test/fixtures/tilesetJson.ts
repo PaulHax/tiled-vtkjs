@@ -533,7 +533,7 @@ export const groupedReplacementFixtures = (): Map<string, JsonFixture> => {
 const paddedJson = (
   value: object,
   bodyStart: number,
-  alignment: 4 | 8,
+  alignment: 1 | 4 | 8,
 ): Buffer => {
   const bytes = Buffer.from(JSON.stringify(value));
   const length =
@@ -546,13 +546,15 @@ const paddedJson = (
 
 export function batchedTile(
   glb: Buffer,
-  feature: Record<string, unknown> = { BATCH_LENGTH: 0 },
+  feature: Record<string, unknown> | Buffer = { BATCH_LENGTH: 0 },
   featureBinary = Buffer.alloc(0),
   batch?: Record<string, unknown>,
   batchBinary = Buffer.alloc(0),
-  alignment: 4 | 8 = 8,
+  alignment: 1 | 4 | 8 = 8,
 ): Buffer {
-  const featureJson = paddedJson(feature, 28, alignment);
+  const featureJson = Buffer.isBuffer(feature)
+    ? feature
+    : paddedJson(feature, 28, alignment);
   const batchJson = batch
     ? paddedJson(
         batch,
@@ -607,6 +609,11 @@ export const legacyContent = {
   rtc: "/formats/batched/tileset.json",
   composite: "/formats/composite/tileset.json",
   fourByte: "/formats/batched-four-byte/tileset.json",
+  unpadded: "/formats/batched-unpadded/tileset.json",
+  noFeatureBytes: "/formats/batched-no-feature-bytes/tileset.json",
+  emptyFeature: "/formats/batched-empty-feature/tileset.json",
+  unpaddedComposite: "/formats/composite-unpadded/tileset.json",
+  unpaddedSibling: [0.8, 0, 0] as const,
   rtcHit: [0.025, 1.1, 0.45] as const,
   near: [0, 0, 0] as const,
   far: [16_777_216, 0, 0] as const,
@@ -735,6 +742,25 @@ export const legacyTileFixtures = (): ReadonlyMap<string, JsonFixture> => {
       Buffer.alloc(0),
       4,
     ),
+  );
+  const greenGlb = markerGlb(origin, green, "Z");
+  const unpadded = batchedTile(
+    greenGlb,
+    { BATCH_LENGTH: 0 },
+    Buffer.alloc(0),
+    undefined,
+    Buffer.alloc(0),
+    1,
+  );
+  put(legacyContent.unpadded, unpadded);
+  put(legacyContent.noFeatureBytes, batchedTile(greenGlb, Buffer.alloc(0)));
+  put(legacyContent.emptyFeature, batchedTile(greenGlb, {}));
+  put(
+    legacyContent.unpaddedComposite,
+    compositeTile([
+      unpadded,
+      markerTile(blue, origin, legacyContent.unpaddedSibling),
+    ]),
   );
   const glb = markerGlb(origin, red, "Z", 1, { alignment: 8 });
   const embeddedV1 = Buffer.from(glb);
