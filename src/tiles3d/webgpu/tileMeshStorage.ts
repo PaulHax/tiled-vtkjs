@@ -36,7 +36,6 @@ type RangeRow = {
   readonly unlit?: boolean;
   readonly opaque?: boolean;
   readonly doubleSided?: boolean;
-  readonly translucent?: boolean;
 };
 
 type MeshRange = {
@@ -164,6 +163,21 @@ export const createTileMeshStorage = (device: GPUDevice) => {
     range.draws = undefined;
   };
 
+  const show = (range: MeshRange) => {
+    if (range.drawIndex >= 0) return;
+    let draws = range.slab.translucent;
+    if (!range.translucent) {
+      const page = range.image?.page ?? emptyPage;
+      const opaque = range.slab.opaque;
+      const batch = opaque.get(page);
+      draws = batch ?? [];
+      if (!batch) opaque.set(page, draws);
+    }
+    range.drawIndex = draws.length;
+    range.draws = draws;
+    draws.push(range);
+  };
+
   return {
     table: () => table,
     slabs: () => slabs,
@@ -234,7 +248,6 @@ export const createTileMeshStorage = (device: GPUDevice) => {
         unlit = false,
         opaque = true,
         doubleSided = true,
-        translucent = false,
       }: RangeRow,
     ) {
       for (let axis = 0; axis < 3; axis += 1) {
@@ -248,26 +261,19 @@ export const createTileMeshStorage = (device: GPUDevice) => {
       row[25] = Number(unlit);
       row[26] = Number(opaque);
       row[27] = Number(doubleSided);
-      range.translucent = translucent;
       row.set(rgba, 8);
       for (let r = 0; r < 3; r += 1)
         for (let c = 0; c < 3; c += 1)
           row[12 + 4 * r + c] = rotation?.[3 * r + c] ?? Number(r === c);
       device.queue.writeBuffer(table, range.id * rowBytes, row);
     },
-    show(range: MeshRange) {
-      if (range.drawIndex >= 0) return;
-      let draws = range.slab.translucent;
-      if (!range.translucent) {
-        const page = range.image?.page ?? emptyPage;
-        const opaque = range.slab.opaque;
-        const batch = opaque.get(page);
-        draws = batch ?? [];
-        if (!batch) opaque.set(page, draws);
-      }
-      range.drawIndex = draws.length;
-      range.draws = draws;
-      draws.push(range);
+    show,
+    setTranslucent(range: MeshRange, translucent: boolean) {
+      if (range.translucent === translucent) return;
+      const drawn = range.drawIndex >= 0;
+      if (drawn) hide(range);
+      range.translucent = translucent;
+      if (drawn) show(range);
     },
     hide,
     release(range: MeshRange) {

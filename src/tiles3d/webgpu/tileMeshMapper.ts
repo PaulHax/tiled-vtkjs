@@ -72,11 +72,27 @@ const extendTileMeshMapper = (
 ) => {
   Object.assign(
     model,
-    { storage: null, shading: "lit", ambient: 0, diffuse: 1 },
+    {
+      storage: null,
+      shading: "lit",
+      ambient: 0,
+      diffuse: 1,
+      opacity: 1,
+      textureBlend: 1,
+      overlayOrder: 0,
+    },
     initialValues,
   );
   vtkMapper.extend(publicAPI, model, initialValues);
-  macro.setGet(publicAPI, model, ["storage", "shading", "ambient", "diffuse"]);
+  macro.setGet(publicAPI, model, [
+    "storage",
+    "shading",
+    "ambient",
+    "diffuse",
+    "opacity",
+    "textureBlend",
+    "overlayOrder",
+  ]);
   vtkTileMeshMapper(publicAPI, model);
 };
 
@@ -103,6 +119,8 @@ const vertexShader = `
   let offsetLo = r.originLo.xyz - tileMeshUBO.CenterLo.xyz;
   let positionSC = local + (offsetHi + offsetLo);
   output.Position = rendererUBO.SCPCMatrix * vec4f(positionSC, 1.0);
+  // Reversed Z: raise a layer's depth to break ties without moving geometry.
+  output.Position.z = min(output.Position.w, output.Position.z + tileMeshUBO.Appearance.z * output.Position.w);
   let n = vec3f(dot(r.rot0.xyz, normalMC.xyz), dot(r.rot1.xyz, normalMC.xyz), dot(r.rot2.xyz, normalMC.xyz));
   output.normalVC = (rendererUBO.WCVCNormals * vec4f(n, 0.0)).xyz;
   output.color = r.color * rgbaMC;
@@ -151,6 +169,13 @@ const fragmentShader = `
     let k = tileMeshUBO.Shading.x + tileMeshUBO.Shading.y * max(0.0, nz);
     computedColor = vec4f(computedColor.rgb * k, computedColor.a);
   }
+  if (tileMeshUBO.Appearance.y < 1.0) {
+    let n = normalize(input.normalVC);
+    let shade = 0.25 + 0.65 * abs(dot(n, normalize(vec3f(0.3, 0.5, 1.0))));
+    computedColor = vec4f(mix(vec3f(shade), computedColor.rgb, tileMeshUBO.Appearance.y), computedColor.a);
+  }
+  computedColor.a *= tileMeshUBO.Appearance.x;
+  if (computedColor.a <= 0.0) { discard; }
   //VTK::RenderEncoder::Impl
   return output;
 }
@@ -176,6 +201,7 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
   const centerHi = new Float32Array(4);
   const centerLo = new Float32Array(4);
   const shading = new Float32Array(4);
+  const appearance = new Float32Array(4);
 
   model.vertexInput.addBuffer(
     slabLayout,
@@ -280,7 +306,14 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
   const updateUniform = () => {
     const time = model.WebGPURenderer.getStabilizedTime();
     const renderable = model.renderable;
-    const key = `${renderable.getShading()}:${renderable.getAmbient()}:${renderable.getDiffuse()}`;
+    const key = [
+      renderable.getShading(),
+      renderable.getAmbient(),
+      renderable.getDiffuse(),
+      renderable.getOpacity(),
+      renderable.getTextureBlend(),
+      renderable.getOverlayOrder(),
+    ].join(":");
     if (time === centerTime && key === shadingKey) return;
     if (time !== centerTime) {
       const c = model.WebGPURenderer.getStabilizedCenterByReference();
@@ -297,6 +330,10 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
       shading[1] = renderable.getDiffuse();
       shading[2] = renderable.getShading() === "lit" ? 0 : 1;
       model.UBO.setArray("Shading", shading);
+      appearance[0] = renderable.getOpacity();
+      appearance[1] = renderable.getTextureBlend();
+      appearance[2] = renderable.getOverlayOrder() * 0.000001;
+      model.UBO.setArray("Appearance", appearance);
       shadingKey = key;
     }
     model.UBO.sendIfNeeded(model.device);
@@ -388,6 +425,7 @@ const extendWebGPUTileMeshMapper = (
   model.UBO.addEntry("CenterHi", "vec4<f32>");
   model.UBO.addEntry("CenterLo", "vec4<f32>");
   model.UBO.addEntry("Shading", "vec4<f32>");
+  model.UBO.addEntry("Appearance", "vec4<f32>");
   vtkWebGPUTileMeshMapper(publicAPI, model);
 };
 
