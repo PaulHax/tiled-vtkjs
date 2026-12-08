@@ -7,13 +7,25 @@ import {
 } from "../../test/fixtures/subtreeFixture";
 import {
   parseSubtree,
-  quadtreeMortonIndex,
   subtreeAvailable,
-  subtreeTileIndex,
+  subtreeMetadataBox,
+  loadSubtree,
+  MAX_SUBTREE_BYTES,
 } from "./subtree";
+import { mortonIndex, subtreeTileIndex } from "./implicitCoordinates";
 import { parseTileset } from "./tilesetSource";
 
-describe("binary subtree reader", () => {
+const producerOptions = {
+  scheme: "QUADTREE",
+  levels: 2,
+  contentCount: 1,
+  schema: SUBTREE_METADATA_SCHEMA,
+} as const;
+
+const jsonBytes = (document: unknown) =>
+  new TextEncoder().encode(JSON.stringify(document)).buffer;
+
+describe("binary subtree metadata", () => {
   it("consumes the checked-in producer wire fixture and tileset-level schema", () => {
     const directory = new URL(
       "../../test/fixtures/tiles3d-implicit/",
@@ -28,14 +40,16 @@ describe("binary subtree reader", () => {
       bytes.byteOffset,
       bytes.byteOffset + bytes.byteLength,
     );
-    const parsed = parseSubtree(
-      content,
-      source.root.implicitTiling!.subtreeLevels,
-      source.root.implicitTiling!.metadataSchema,
-    );
+    const descriptor = source.root.implicitTiling!;
+    const parsed = parseSubtree(content, {
+      scheme: descriptor.subdivisionScheme,
+      levels: descriptor.subtreeLevels,
+      contentCount: descriptor.contentTemplates.length,
+      schema: descriptor.metadataSchema,
+    });
 
     expect(parsed.tileAvailability.availableCount).toBeGreaterThan(4);
-    expect(parsed.tileBoundingBoxes[0]?.center.every(Number.isFinite)).toBe(
+    expect(subtreeMetadataBox(parsed, 0)?.center.every(Number.isFinite)).toBe(
       true,
     );
   });
@@ -49,8 +63,7 @@ describe("binary subtree reader", () => {
           (_value, index) => index === 9,
         ),
       }),
-      2,
-      SUBTREE_METADATA_SCHEMA,
+      producerOptions,
     );
 
     expect(
@@ -58,22 +71,21 @@ describe("binary subtree reader", () => {
         subtreeAvailable(parsed.tileAvailability, index),
       ),
     ).toEqual([true, true, false, true, false]);
-    expect(subtreeAvailable(parsed.contentAvailability, 3)).toBe(true);
+    expect(subtreeAvailable(parsed.contentAvailability[0]!, 3)).toBe(true);
     expect(subtreeAvailable(parsed.childSubtreeAvailability, 9)).toBe(true);
-    expect(parsed.tileBoundingBoxes.map((box) => box?.center[0])).toEqual([
-      0,
-      1,
-      undefined,
-      3,
-      undefined,
-    ]);
+    expect(
+      Array.from(
+        { length: 5 },
+        (_, index) => subtreeMetadataBox(parsed, index)?.center[0],
+      ),
+    ).toEqual([0, 1, undefined, 3, undefined]);
   });
 
   it("pins quadtree x-low/y-high Morton and level offsets", () => {
-    expect(quadtreeMortonIndex(2, 1, 2)).toBe(9);
-    expect(subtreeTileIndex(0, 0, 0)).toBe(0);
-    expect(subtreeTileIndex(1, 1, 0)).toBe(2);
-    expect(subtreeTileIndex(2, 1, 2)).toBe(14);
+    expect(mortonIndex("QUADTREE", { level: 2, x: 1, y: 2 })).toBe(9);
+    expect(subtreeTileIndex("QUADTREE", { level: 0, x: 0, y: 0 })).toBe(0);
+    expect(subtreeTileIndex("QUADTREE", { level: 1, x: 1, y: 0 })).toBe(2);
+    expect(subtreeTileIndex("QUADTREE", { level: 2, x: 1, y: 2 })).toBe(14);
   });
 
   it("rejects content for unavailable tiles", () => {
@@ -83,37 +95,20 @@ describe("binary subtree reader", () => {
           tileAvailability: [true, false, true, true, true],
           contentAvailability: [true, true, false, false, false],
         }),
-        2,
-        SUBTREE_METADATA_SCHEMA,
+        producerOptions,
       ),
-    ).toThrow(/content 1 is available for an unavailable tile/);
+    ).toThrow(/content is available for an unavailable tile/);
   });
 
-  it.each([
-    [
-      "missing bound semantic",
-      (schema: any) => {
-        schema.classes.tile.properties.bounds.semantic = "OTHER";
-      },
-      /TILE_BOUNDING_BOX/,
-    ],
-    [
-      "variable bound array",
-      (schema: any) => {
-        delete schema.classes.tile.properties.bounds.count;
-      },
-      /fixed array of 12/,
-    ],
-  ])(
-    "rejects malformed producer schema: %s",
-    (_name, mutateSchema, message) => {
-      const schema = structuredClone(SUBTREE_METADATA_SCHEMA);
-      mutateSchema(schema);
-      expect(() => parseSubtree(makeSubtreeFixture(), 2, schema)).toThrow(
-        message,
-      );
-    },
-  );
+  it("rejects a producer metadata box with a variable array length", () => {
+    const schema = structuredClone(SUBTREE_METADATA_SCHEMA);
+    const bounds: Partial<typeof schema.classes.tile.properties.bounds> =
+      schema.classes.tile.properties.bounds;
+    delete bounds.count;
+    expect(() =>
+      parseSubtree(makeSubtreeFixture(), { ...producerOptions, schema }),
+    ).toThrow(/fixed array of 12/);
+  });
 
   it("rejects a property-table row count that differs from availability", () => {
     const bytes = makeSubtreeFixture({
@@ -121,7 +116,7 @@ describe("binary subtree reader", () => {
         json.propertyTables[0].count -= 1;
       },
     });
-    expect(() => parseSubtree(bytes, 2, SUBTREE_METADATA_SCHEMA)).toThrow(
+    expect(() => parseSubtree(bytes, producerOptions)).toThrow(
       /available-tile rows/,
     );
   });
@@ -129,8 +124,123 @@ describe("binary subtree reader", () => {
   it("rejects invalid binary framing with a typed validation path", () => {
     const bytes = makeSubtreeFixture();
     new DataView(bytes).setUint32(4, 2, true);
-    expect(() => parseSubtree(bytes, 2, SUBTREE_METADATA_SCHEMA)).toThrow(
+    expect(() => parseSubtree(bytes, producerOptions)).toThrow(
       /subtree\.version/,
     );
+  });
+});
+
+describe("general subtree availability", () => {
+  const options = { scheme: "OCTREE", levels: 2, contentCount: 2 } as const;
+  const fixture = {
+    buffers: [{ uri: "availability", byteLength: 10 }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 2 },
+      { buffer: 0, byteOffset: 8, byteLength: 2 },
+    ],
+    tileAvailability: { bitstream: 0, availableCount: 3 },
+    contentAvailability: [{ constant: 0 }, { bitstream: 1, availableCount: 1 }],
+    childSubtreeAvailability: { constant: 0 },
+  };
+
+  it("loads separate external buffers for octree content streams", async () => {
+    const encoded = jsonBytes(fixture);
+    const result = await loadSubtree(
+      encoded,
+      options,
+      async (uri, length, path) => {
+        expect({ uri, length, path }).toEqual({
+          uri: "availability",
+          length: 10,
+          path: "subtree.buffers[0].uri",
+        });
+        return Uint8Array.of(3, 1, 0, 0, 0, 0, 0, 0, 0, 1).buffer;
+      },
+    );
+    expect(result.byteLength).toBe(encoded.byteLength + 10);
+    expect(subtreeAvailable(result.tileAvailability, 8)).toBe(true);
+    expect(subtreeAvailable(result.tileAvailability, 4)).toBe(false);
+    expect(subtreeAvailable(result.contentAvailability[0]!, 8)).toBe(false);
+    expect(subtreeAvailable(result.contentAvailability[1]!, 8)).toBe(true);
+  });
+
+  it("keeps large constant availability exact without allocating by tile count", () => {
+    const encoded = jsonBytes({
+      tileAvailability: { constant: 1 },
+      childSubtreeAvailability: { constant: 1 },
+    });
+    const result = parseSubtree(encoded, {
+      scheme: "OCTREE",
+      levels: 17,
+      contentCount: 0,
+    });
+    expect(result.byteLength).toBe(encoded.byteLength);
+    const address = {
+      level: 17,
+      x: 2 ** 17 - 1,
+      y: 2 ** 17 - 1,
+      z: 2 ** 17 - 1,
+    };
+    expect(mortonIndex("OCTREE", address)).toBe(2 ** 51 - 1);
+    expect(subtreeAvailable(result.childSubtreeAvailability, 2 ** 51 - 1)).toBe(
+      true,
+    );
+    expect(subtreeAvailable(result.childSubtreeAvailability, 2 ** 51)).toBe(
+      false,
+    );
+  });
+
+  it("rejects availability bits beyond the declared index range", async () => {
+    await expect(
+      loadSubtree(
+        jsonBytes(fixture),
+        options,
+        async () => Uint8Array.of(3, 3, 0, 0, 0, 0, 0, 0, 0, 1).buffer,
+      ),
+    ).rejects.toMatchObject({
+      name: "TilesetValidationError",
+      path: "subtree.tileAvailability.bitstream",
+    });
+  });
+
+  it("rejects oversized or malformed external buffer declarations", async () => {
+    const reader = async () => {
+      throw new Error("unexpected read");
+    };
+    await expect(
+      loadSubtree(
+        jsonBytes({
+          ...fixture,
+          buffers: [{ ...fixture.buffers[0], byteLength: MAX_SUBTREE_BYTES }],
+        }),
+        options,
+        reader,
+      ),
+    ).rejects.toMatchObject({
+      name: "TilesetValidationError",
+      path: "subtree.buffers[0].byteLength",
+    });
+    await expect(
+      loadSubtree(jsonBytes(fixture), options, async () => new ArrayBuffer(1)),
+    ).rejects.toMatchObject({
+      name: "TilesetValidationError",
+      path: "subtree.buffers[0].byteLength",
+    });
+    await expect(
+      loadSubtree(
+        jsonBytes({
+          ...fixture,
+          bufferViews: [
+            { ...fixture.bufferViews[0], byteLength: 11 },
+            fixture.bufferViews[1],
+          ],
+        }),
+        options,
+        async () => new ArrayBuffer(10),
+      ),
+    ).rejects.toMatchObject({
+      name: "TilesetValidationError",
+      path: "subtree.bufferViews[0]",
+    });
   });
 });

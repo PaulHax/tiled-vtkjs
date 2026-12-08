@@ -301,9 +301,8 @@ export const createTilesetStream = (
               if (child && volume) graftVolumes.set(child, volume);
               return child ? [child] : [];
             });
-            return children.length
-              ? [...tile.children, ...children]
-              : tile.children;
+            const own = documents.children(tile);
+            return children.length ? [...own, ...children] : own;
           },
         })
       : undefined;

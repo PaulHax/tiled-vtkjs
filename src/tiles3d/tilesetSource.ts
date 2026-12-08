@@ -1,4 +1,4 @@
-/** Renderer-neutral reader for explicit tilesets and the supported implicit profile. */
+/** Renderer-neutral reader for explicit tilesets and implicit tiling. */
 
 import {
   IDENTITY,
@@ -12,6 +12,13 @@ import {
 } from "../core/memoryResponse";
 import type { MemoryWork } from "../core/memoryResources";
 
+import {
+  implicitRootAddress,
+  MAX_IMPLICIT_AVAILABLE_LEVELS,
+  maxSubtreeLevels,
+  type ImplicitSubdivisionScheme,
+  type ImplicitTileAddress,
+} from "./implicitCoordinates";
 import { regionBounds } from "./regionBounds";
 import {
   createTilesetRequestPolicy,
@@ -132,26 +139,20 @@ export type TilesetTile = {
   readonly contents: readonly TileContentReference[];
   readonly viewerRequestVolume?: TilesetBoundingVolume;
   readonly children: readonly TilesetTile[];
-  /** Present only on the document root of an implicit quadtree. */
+  /** Present on authored implicit roots, wherever they occur in a document. */
   readonly implicitTiling?: TilesetImplicitTiling;
   /** Present on lazily materialized implicit tiles. */
   readonly implicitAddress?: ImplicitTileAddress;
 };
 
-export type ImplicitTileAddress = {
-  readonly level: number;
-  readonly x: number;
-  readonly y: number;
-};
-
 export type TilesetImplicitTiling = {
-  readonly subdivisionScheme: "QUADTREE";
+  readonly subdivisionScheme: ImplicitSubdivisionScheme;
   readonly subtreeLevels: number;
   readonly availableLevels: number;
   readonly subtreeUriTemplate: string;
-  readonly contentUriTemplate: string;
-  /** Tileset-level schema used by subtree property tables. */
-  readonly metadataSchema: Readonly<Record<string, unknown>>;
+  readonly subtreePath: string;
+  readonly contentTemplates: readonly TileContentReference[];
+  readonly metadataSchema?: Readonly<Record<string, unknown>>;
 };
 
 export type TilesetSource = {
@@ -572,59 +573,39 @@ const tileContents = (
 const implicitTemplate = (
   value: unknown,
   path: string,
-  extension: ".subtree" | ".glb" | ".gltf",
+  scheme: ImplicitSubdivisionScheme,
 ): string => {
-  if (typeof value !== "string" || value.length === 0) {
+  if (typeof value !== "string" || value.trim().length === 0)
     throw new TilesetValidationError(path, "expected a non-empty string");
-  }
-  const placeholders = value.match(/\{[^}]*\}/gu) ?? [];
-  for (const name of ["level", "x", "y"] as const) {
-    if (
-      placeholders.filter((candidate) => candidate === `{${name}}`).length !== 1
-    ) {
-      throw new TilesetValidationError(
-        path,
-        `expected exactly one {${name}} placeholder`,
-      );
-    }
-  }
-  if (
-    placeholders.length !== 3 ||
-    value.replace(/\{(?:level|x|y)\}/gu, "").includes("{") ||
-    value.replace(/\{(?:level|x|y)\}/gu, "").includes("}")
-  ) {
-    throw new TilesetValidationError(path, "unsupported template placeholder");
-  }
-  const substituted = substituteImplicitTemplate(value, {
-    level: 0,
-    x: 0,
-    y: 0,
-  });
-  if (!substituted.toLowerCase().endsWith(extension)) {
-    throw new TilesetValidationError(path, `expected a ${extension} path`);
-  }
-  try {
-    resolveTilesetContentUri("implicit", substituted);
-  } catch (error) {
+  const slots =
+    scheme === "QUADTREE" ? ["level", "x", "y"] : ["level", "x", "y", "z"];
+  const placeholders: readonly string[] = value.match(/\{[^}]*\}/gu) ?? [];
+  if (slots.some((name) => !placeholders.includes(`{${name}}`)))
     throw new TilesetValidationError(
       path,
-      "template must be a relative same-root path",
-      {
-        cause: error,
-      },
+      `expected template variables ${slots.join(", ")}`,
     );
+  const stripped = value.replace(/\{(?:level|x|y|z)\}/gu, "");
+  if (
+    placeholders.some((name) => !slots.includes(name.slice(1, -1))) ||
+    stripped.includes("{") ||
+    stripped.includes("}")
+  ) {
+    throw new TilesetValidationError(path, "unsupported template placeholder");
   }
   return value;
 };
 
 export const substituteImplicitTemplate = (
   template: string,
-  address: ImplicitTileAddress,
-): string =>
-  template
-    .replace("{level}", String(address.level))
-    .replace("{x}", String(address.x))
-    .replace("{y}", String(address.y));
+  { level, x, y, z }: ImplicitTileAddress,
+): string => {
+  const address = { level, x, y, z };
+  return template.replace(
+    /\{(level|x|y|z)\}/gu,
+    (_, key: keyof typeof address) => String(address[key]),
+  );
+};
 
 type ParseContext = {
   readonly asset: TilesetAsset;
@@ -632,133 +613,95 @@ type ParseContext = {
   readonly tileById: Map<string, TilesetTile>;
 };
 
-/**
- * The implicit root. Everything about it is validated here rather than in
- * `parseTile`, which only routes to it: an implicit root shares nothing with an
- * explicit tile beyond its bounding volume and transform.
- */
 const parseImplicitRootTile = (
   raw: Record<string, unknown>,
   path: string,
   id: string,
   parentTransform: readonly number[],
   inheritedRefine: TilesetRefinement | undefined,
-  depth: number,
   context: ParseContext,
 ): TilesetTile => {
-  if (depth !== 0) {
+  const tilingPath = `${path}.implicitTiling`;
+  if (context.asset.version !== "1.1")
     throw new TilesetValidationError(
-      `${path}.implicitTiling`,
-      "implicit tiling is only allowed on the root",
+      tilingPath,
+      "implicit tiling requires 3D Tiles 1.1",
     );
-  }
-  if ("contents" in raw) {
-    throw new TilesetUnsupportedError("contents", `${path}.contents`);
-  }
-  const refine = tileRefine(raw.refine, inheritedRefine, path + ".refine");
-  if (refine !== "replace") {
-    throw new TilesetValidationError(`${path}.refine`, 'expected "REPLACE"');
-  }
-  if (raw.children !== undefined) {
+  if (raw.children !== undefined)
     throw new TilesetValidationError(
       `${path}.children`,
       "explicit children are not allowed on an implicit root",
     );
-  }
-  if (raw.content === undefined) {
+  if (raw.metadata !== undefined)
     throw new TilesetValidationError(
-      `${path}.content`,
-      "implicit roots require one content URI template",
+      `${path}.metadata`,
+      "implicit tile metadata must be declared in its subtree",
     );
-  }
-  const content = objectAt(raw.content, `${path}.content`);
-  if ("url" in content) {
-    throw new TilesetUnsupportedError("content.url", `${path}.content.url`);
-  }
-  const contentPath = `${path}.content.uri`;
-  const contentValue = content.uri;
-  const contentExtension =
-    typeof contentValue === "string" &&
-    contentValue.toLowerCase().endsWith(".gltf")
-      ? ".gltf"
-      : ".glb";
-  const contentTemplate = implicitTemplate(
-    contentValue,
-    contentPath,
-    contentExtension,
-  );
-  const implicit = objectAt(raw.implicitTiling, `${path}.implicitTiling`);
-  if (implicit.subdivisionScheme === "OCTREE") {
-    throw new TilesetUnsupportedError(
-      "implicitTiling.OCTREE",
-      path + ".implicitTiling.subdivisionScheme",
-    );
-  }
-  if (implicit.subdivisionScheme !== "QUADTREE") {
+
+  const implicit = objectAt(raw.implicitTiling, tilingPath);
+  const scheme = implicit.subdivisionScheme;
+  if (scheme !== "QUADTREE" && scheme !== "OCTREE")
     throw new TilesetValidationError(
-      path + ".implicitTiling.subdivisionScheme",
+      `${tilingPath}.subdivisionScheme`,
       'expected "QUADTREE" or "OCTREE"',
     );
-  }
   const subtreeLevels = integerAtLeast(
     implicit.subtreeLevels,
     1,
-    `${path}.implicitTiling.subtreeLevels`,
+    `${tilingPath}.subtreeLevels`,
   );
-  if (subtreeLevels !== 4) {
+  const maximumSubtreeLevels = maxSubtreeLevels(scheme);
+  if (subtreeLevels > maximumSubtreeLevels)
     throw new TilesetValidationError(
-      `${path}.implicitTiling.subtreeLevels`,
-      "expected 4 for the supported producer profile",
+      `${tilingPath}.subtreeLevels`,
+      `expected at most ${maximumSubtreeLevels} for exact availability indexes`,
     );
-  }
   const availableLevels = integerAtLeast(
     implicit.availableLevels,
     1,
-    `${path}.implicitTiling.availableLevels`,
+    `${tilingPath}.availableLevels`,
   );
-  // Tile IDs use 32-bit bitwise quadrant extraction. Levels 0..30 keep
-  // coordinates nonnegative and exactly representable throughout traversal.
-  if (availableLevels > 31) {
+  if (availableLevels > MAX_IMPLICIT_AVAILABLE_LEVELS)
     throw new TilesetValidationError(
-      `${path}.implicitTiling.availableLevels`,
-      "expected at most 31 for the supported producer profile",
+      `${tilingPath}.availableLevels`,
+      `expected at most ${MAX_IMPLICIT_AVAILABLE_LEVELS} for exact tile coordinates`,
     );
-  }
-  const subtrees = objectAt(
-    implicit.subtrees,
-    `${path}.implicitTiling.subtrees`,
-  );
-  if ("url" in subtrees) {
+  const subtrees = objectAt(implicit.subtrees, `${tilingPath}.subtrees`);
+  const subtreePath = `${tilingPath}.subtrees.uri`;
+  if ("url" in subtrees)
     throw new TilesetUnsupportedError(
       "implicitTiling.subtrees.url",
-      `${path}.implicitTiling.subtrees.url`,
+      `${tilingPath}.subtrees.url`,
     );
-  }
-  const subtreeTemplate = implicitTemplate(
-    subtrees.uri,
-    `${path}.implicitTiling.subtrees.uri`,
-    ".subtree",
-  );
+  const contents = tileContents(raw, path, context.asset.version);
+  const contentTemplates = contents.map((content) => {
+    if (content.boundingVolume !== undefined)
+      throw new TilesetValidationError(
+        content.path,
+        "implicit content bounds must be declared in its subtree",
+      );
+    return Object.freeze({
+      uri: implicitTemplate(content.uri, content.path, scheme),
+      path: content.path,
+    });
+  });
+  const bounds = boundingVolume(raw.boundingVolume, `${path}.boundingVolume`);
+  if ("radius" in bounds)
+    throw new TilesetValidationError(
+      `${path}.boundingVolume`,
+      "implicit bounding volume must be a box or a region",
+    );
   const transform = affineMatrix(raw.transform, `${path}.transform`);
-  const worldTransform = placedTransform(
-    parentTransform,
-    transform,
-    path + ".transform",
-  );
   const descriptor: TilesetImplicitTiling = Object.freeze({
-    subdivisionScheme: "QUADTREE",
+    subdivisionScheme: scheme,
     subtreeLevels,
     availableLevels,
-    subtreeUriTemplate: subtreeTemplate,
-    contentUriTemplate: contentTemplate,
-    metadataSchema:
-      context.metadataSchema ??
-      (() => {
-        throw new TilesetValidationError(
-          "schema",
-          "implicit tilesets require an inline metadata schema",
-        );
-      })(),
+    subtreePath,
+    subtreeUriTemplate: implicitTemplate(subtrees.uri, subtreePath, scheme),
+    contentTemplates: Object.freeze(contentTemplates),
+    ...(context.metadataSchema
+      ? { metadataSchema: context.metadataSchema }
+      : {}),
   });
   const parsed: TilesetTile = Object.freeze({
     id,
@@ -766,13 +709,14 @@ const parseImplicitRootTile = (
       raw.geometricError,
       `${path}.geometricError`,
     ),
-    boundingVolume: boundingVolume(
-      raw.boundingVolume,
-      `${path}.boundingVolume`,
-    ),
+    boundingVolume: bounds,
     transform,
-    worldTransform,
-    refine,
+    worldTransform: placedTransform(
+      parentTransform,
+      transform,
+      `${path}.transform`,
+    ),
+    refine: tileRefine(raw.refine, inheritedRefine, `${path}.refine`),
     contents: Object.freeze([]),
     ...(raw.viewerRequestVolume === undefined
       ? {}
@@ -784,7 +728,7 @@ const parseImplicitRootTile = (
         }),
     children: Object.freeze([]),
     implicitTiling: descriptor,
-    implicitAddress: Object.freeze({ level: 0, x: 0, y: 0 }),
+    implicitAddress: Object.freeze(implicitRootAddress(scheme)),
   });
   context.tileById.set(id, parsed);
   return parsed;
@@ -819,7 +763,6 @@ const parseTile = (
       id,
       parentTransform,
       inheritedRefine,
-      depth,
       context,
     );
   }

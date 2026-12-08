@@ -203,7 +203,7 @@ describe("loadTileset", () => {
     ]);
   });
 
-  it("parses an implicit quadtree root and retains strict URI templates", async () => {
+  it("retains the producer quadtree descriptor and authored URI templates", async () => {
     const source = await loadTileset({
       endpoint: "/tiles/revision",
       fetch: vi.fn().mockResolvedValue(response(implicitDocument())),
@@ -219,14 +219,16 @@ describe("loadTileset", () => {
         subtreeLevels: 4,
         availableLevels: 12,
         subtreeUriTemplate: "subtrees/{level}/{x}/{y}.subtree",
-        contentUriTemplate: "content/{level}/{x}/{y}.glb",
+        contentTemplates: [
+          { uri: "content/{level}/{x}/{y}.glb", path: "root.content.uri" },
+        ],
       },
     });
   });
 
-  it("rejects implicit depths beyond the supported 32-bit address profile", async () => {
+  it("rejects implicit coordinates beyond the exact integer range", async () => {
     const body = implicitDocument();
-    body.root.implicitTiling.availableLevels = 32;
+    body.root.implicitTiling.availableLevels = 55;
 
     await expect(
       loadTileset({
@@ -241,60 +243,44 @@ describe("loadTileset", () => {
 
   it.each([
     [
-      "octree",
-      (body: any) => {
+      "missing z placeholder",
+      (body: ReturnType<typeof implicitDocument>) => {
         body.root.implicitTiling.subdivisionScheme = "OCTREE";
       },
-      "TilesetUnsupportedError",
-      "implicitTiling.OCTREE",
+      "root.content.uri",
     ],
     [
       "missing y placeholder",
-      (body: any) => {
+      (body: ReturnType<typeof implicitDocument>) => {
         body.root.content.uri = "content/{level}/{x}/0.glb";
       },
-      "TilesetValidationError",
-      undefined,
+      "root.content.uri",
     ],
     [
-      "duplicate x placeholder",
-      (body: any) => {
+      "unknown placeholder",
+      (body: ReturnType<typeof implicitDocument>) => {
         body.root.implicitTiling.subtrees.uri =
-          "subtrees/{level}/{x}/{x}/{y}.subtree";
+          "subtrees/{level}/{x}/{temporary}/{y}";
       },
-      "TilesetValidationError",
-      undefined,
+      "root.implicitTiling.subtrees.uri",
     ],
     [
-      "absolute template",
-      (body: any) => {
-        body.root.content.uri = "https://bad.test/{level}/{x}/{y}.glb";
+      "inexact subtree availability depth",
+      (body: ReturnType<typeof implicitDocument>) => {
+        body.root.implicitTiling.subtreeLevels = 27;
       },
-      "TilesetValidationError",
-      undefined,
+      "root.implicitTiling.subtreeLevels",
     ],
-    [
-      "unsupported subtree depth",
-      (body: any) => {
-        body.root.implicitTiling.subtreeLevels = 5;
-      },
-      "TilesetValidationError",
-      undefined,
-    ],
-  ])(
-    "rejects malformed implicit profile: %s",
-    async (_name, mutate, name, feature) => {
-      const body = implicitDocument();
-      mutate(body);
-      const expected = feature ? { name, feature } : { name };
-      await expect(
-        loadTileset({
-          endpoint: "/tiles",
-          fetch: vi.fn().mockResolvedValue(response(body)),
-        }),
-      ).rejects.toMatchObject(expected);
-    },
-  );
+  ])("rejects malformed implicit tiling: %s", async (_name, mutate, path) => {
+    const body = implicitDocument();
+    mutate(body);
+    await expect(
+      loadTileset({
+        endpoint: "/tiles",
+        fetch: vi.fn().mockResolvedValue(response(body)),
+      }),
+    ).rejects.toMatchObject({ name: "TilesetValidationError", path });
+  });
 
   it("reports transport, status, and malformed JSON as typed fetch errors", async () => {
     const networkFailure = loadTileset({

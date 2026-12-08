@@ -166,16 +166,22 @@ See the [Gaussian content profile](./docs/gaussian-splats.md) and the
 
 The tileset source implements the following 3D Tiles 1.1 profile.
 
-- `REPLACE` refinement, affine transforms, box, sphere, and region bounding volumes,
-  and one glTF/GLB content per tile;
+- `ADD` and `REPLACE` refinement, affine transforms, and glTF or GLB
+  contents;
 - explicit trees, including contentless structural ancestors. Traversal uses
-  each authored tile's `boundingVolume`. Optional per-content bounds are ignored.
-- implicit `QUADTREE` roots with four subtree levels, 1 to 31 available levels, relative same-root URI
-  templates containing exactly one `{level}`, `{x}`, and `{y}` placeholder;
-- binary subtree version 1 with inline availability bitstreams and one
-  tileset-schema property table supplying a required 12-component
-  `TILE_BOUNDING_BOX` for every available tile. Metadata bounds override
-  subdivision-derived bounds; missing or malformed bounds are errors;
+  each authored tile's box, sphere, or region bounds and can cull each
+  content against its authored bounds;
+- implicit `QUADTREE` and `OCTREE` in any explicit tile, with box or
+  region bounds and zero or more content URI templates. Octree templates
+  include `{z}` alongside `{level}`, `{x}`, and `{y}`. Templates can use
+  extensionless paths;
+- up to 54 available levels, with up to 26 quadtree or 17 octree levels per
+  subtree so coordinate and availability indices remain exact;
+- JSON and binary version 1 subtrees with constant or bitstream
+  availability, including buffers fetched from the subtree document's URI
+  base through the same request policy. Separate availability streams
+  control each content. Tileset metadata with a valid 12-component
+  `TILE_BOUNDING_BOX` overrides the subdivision-derived box.
 - glTF required extensions `KHR_draco_mesh_compression`, `KHR_texture_basisu`,
   `KHR_materials_unlit`, `KHR_mesh_quantization`, and `EXT_meshopt_compression`. Other required extensions
   fail as `TileUnsupportedExtensionError` with tile URI and decode stage.
@@ -185,11 +191,10 @@ The tileset source implements the following 3D Tiles 1.1 profile.
 Implicit subtrees share the scene cache. Until an unknown subtree is loaded,
 the selector retains drawable ancestors for visible replacement groups.
 
-Unsupported `OCTREE`, ADD refinement, multiple contents,
-external subtree buffers or schemas, unsafe/absolute template paths, legacy
-content containers, and malformed metadata produce named
-`TilesetUnsupportedError` or `TilesetValidationError` values rather than a
-partially interpreted scene.
+Implicit tiling requires box or region bounds. Tile metadata bounds
+require an inline tileset schema. Malformed subtree bounds, buffers and
+availability produce typed errors, as do an implicit content URI that
+resolves to an external tileset or levels beyond the exact index range.
 
 ### Scene coordinates and picking
 

@@ -116,12 +116,22 @@ export const buildTransferList = (
       ...(content.tileset ? [content.tileset.nodes.buffer] : []),
       ...(content.subtree
         ? [
-            content.subtree.tileAvailability,
-            content.subtree.contentAvailability,
-            content.subtree.childSubtreeAvailability,
-          ].flatMap(({ bits }) =>
-            typeof bits === "boolean" ? [] : [bits.buffer],
-          )
+            ...[
+              content.subtree.tileAvailability,
+              ...content.subtree.contentAvailability,
+              content.subtree.childSubtreeAvailability,
+            ].flatMap(({ bits }) =>
+              typeof bits === "boolean" ? [] : [bits.buffer],
+            ),
+            ...(content.subtree.metadataBounds
+              ? [
+                  content.subtree.metadataBounds.rows.buffer,
+                  ...(content.subtree.metadataBounds.indexes
+                    ? [content.subtree.metadataBounds.indexes.buffer]
+                    : []),
+                ]
+              : []),
+          ]
         : []),
     ]),
   ];

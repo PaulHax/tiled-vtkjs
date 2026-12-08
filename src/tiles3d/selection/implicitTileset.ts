@@ -1,208 +1,216 @@
 import { IDENTITY } from "../../core/mat4";
-import type { TileContentRequest } from "../tilesetSource";
 import {
-  quadtreeMortonIndex,
+  addressDigit,
+  branchFactor,
+  childAddress,
+  implicitRootAddress,
+  subtreeLevelOffset,
+  type ImplicitTileAddress,
+} from "../implicitCoordinates";
+import { regionBounds } from "../regionBounds";
+import {
   subtreeAvailable,
-  subtreeTileIndex,
+  subtreeMetadataBox,
   type ParsedSubtree,
 } from "../subtree";
 import {
   substituteImplicitTemplate,
-  type ImplicitTileAddress,
-  type TileContentReference,
+  type TileContentRequest,
   type TilesetBoundingVolume,
+  type TilesetBox,
   type TilesetImplicitTiling,
+  type TilesetRegion,
   type TilesetTile,
 } from "../tilesetSource";
 
-export type MaterializedHierarchy = {
-  readonly root: TilesetTile;
-  readonly tileById: ReadonlyMap<string, TilesetTile>;
-  readonly subtreeRequestByTileId: ReadonlyMap<string, TileContentRequest>;
-  readonly unknownRequestByTileId: ReadonlyMap<string, TileContentRequest>;
-};
-
 export const implicitTileId = (
   address: ImplicitTileAddress,
-  rootId = "root",
+  rootId: string,
 ): string => {
-  if (address.level === 0) return rootId;
   const parts = [rootId];
-  for (let bit = address.level - 1; bit >= 0; bit -= 1) {
-    parts.push(String(((address.x >> bit) & 1) + 2 * ((address.y >> bit) & 1)));
-  }
+  for (let bit = address.level - 1; bit >= 0; bit--)
+    parts.push(String(addressDigit(address, bit)));
   return parts.join("/");
 };
 
-const childAddress = (
-  parent: ImplicitTileAddress,
-  quadrant: number,
-): ImplicitTileAddress =>
-  Object.freeze({
-    level: parent.level + 1,
-    x: parent.x * 2 + (quadrant & 1),
-    y: parent.y * 2 + ((quadrant >> 1) & 1),
-  });
-
-const implicitRequest = (
-  descriptor: TilesetImplicitTiling,
+export const implicitBounds = (
+  root: TilesetBox | TilesetRegion,
   address: ImplicitTileAddress,
-  rootId: string,
-): TileContentRequest =>
-  Object.freeze({
-    id: `${rootId}/@subtree/${address.level}/${address.x}/${address.y}`,
-    url: substituteImplicitTemplate(descriptor.subtreeUriTemplate, address),
-  });
+): TilesetBox | TilesetRegion => {
+  if (address.level === 0) return root;
+  const cells = 2 ** address.level;
+  const { x, y, z } = address;
+  if ("region" in root) {
+    const [west, south, east, north, low, high] = root.region;
+    const eastEnd = east < west ? east + 2 * Math.PI : east;
+    const longitude = (eastEnd - west) / cells;
+    const latitude = (north - south) / cells;
+    const height = (high - low) / cells;
+    const wrap = (lon: number): number =>
+      lon > Math.PI ? lon - 2 * Math.PI : lon;
+    const region = [
+      wrap(west + x * longitude),
+      south + y * latitude,
+      wrap(west + (x + 1) * longitude),
+      south + (y + 1) * latitude,
+      z === undefined ? low : low + z * height,
+      z === undefined ? high : low + (z + 1) * height,
+    ] as const;
+    return { region, bounds: regionBounds(region) };
+  }
 
-const implicitContent = (
-  descriptor: TilesetImplicitTiling,
-  address: ImplicitTileAddress,
-): TileContentReference =>
-  Object.freeze({
-    uri: substituteImplicitTemplate(descriptor.contentUriTemplate, address),
-    path: "root.content.uri",
-  });
-
-export const explicitHierarchy = (root: TilesetTile): MaterializedHierarchy => {
-  const tileById = new Map<string, TilesetTile>();
-  const collect = (tile: TilesetTile): void => {
-    tileById.set(tile.id, tile);
-    for (const child of tile.children) collect(child);
-  };
-  collect(root);
+  const offset = [
+    2 * (x / cells) - 1 + 1 / cells,
+    2 * (y / cells) - 1 + 1 / cells,
+    z === undefined ? 0 : 2 * (z / cells) - 1 + 1 / cells,
+  ];
+  const { center, halfAxes } = root;
+  const component = (axis: number): number =>
+    center[axis]! +
+    halfAxes[axis]! * offset[0]! +
+    halfAxes[axis + 3]! * offset[1]! +
+    halfAxes[axis + 6]! * offset[2]!;
   return {
-    root,
-    tileById,
-    subtreeRequestByTileId: new Map(),
-    unknownRequestByTileId: new Map(),
+    center: [component(0), component(1), component(2)],
+    halfAxes: [
+      halfAxes[0] / cells,
+      halfAxes[1] / cells,
+      halfAxes[2] / cells,
+      halfAxes[3] / cells,
+      halfAxes[4] / cells,
+      halfAxes[5] / cells,
+      halfAxes[6] / (z === undefined ? 1 : cells),
+      halfAxes[7] / (z === undefined ? 1 : cells),
+      halfAxes[8] / (z === undefined ? 1 : cells),
+    ],
   };
 };
 
-export const implicitHierarchy = (
-  documentRoot: TilesetTile,
-  subtrees: ReadonlyMap<string, ParsedSubtree> | undefined,
-  unavailable?: (id: string) => boolean,
-): MaterializedHierarchy => {
-  const descriptor = documentRoot.implicitTiling!;
-  const tileById = new Map<string, TilesetTile>();
-  const subtreeRequestByTileId = new Map<string, TileContentRequest>();
-  const unknownRequestByTileId = new Map<string, TileContentRequest>();
+type TileSubtree = {
+  readonly request: TileContentRequest;
+  readonly state: "pending" | "unavailable" | "resident";
+};
 
-  const proxy = (
+export const materializeImplicitRoot = (
+  root: TilesetTile,
+  descriptor: TilesetImplicitTiling,
+  subtrees: ReadonlyMap<string, ParsedSubtree>,
+  unavailable: (id: string) => boolean,
+  observe: (tile: TilesetTile, subtree: TileSubtree) => void,
+): TilesetTile => {
+  const scheme = descriptor.subdivisionScheme;
+  const arity = branchFactor(scheme);
+  const zero = implicitRootAddress(scheme);
+  const rootBounds = root.boundingVolume;
+  if ("radius" in rootBounds)
+    throw new RangeError("implicit roots require a box or region");
+
+  const buildSubtree = (
     address: ImplicitTileAddress,
-    boundingVolume: TilesetBoundingVolume,
-    pending: boolean,
+    fallbackBounds: TilesetBoundingVolume,
   ): TilesetTile => {
-    const id = implicitTileId(address, documentRoot.id);
-    if (pending)
-      unknownRequestByTileId.set(
-        id,
-        implicitRequest(descriptor, address, documentRoot.id),
-      );
-    const tile = Object.freeze({
+    const suffix = address.z === undefined ? "" : "/" + address.z;
+    const request = {
+      id:
+        root.id +
+        "/@subtree/" +
+        address.level +
+        "/" +
+        address.x +
+        "/" +
+        address.y +
+        suffix,
+      url: substituteImplicitTemplate(descriptor.subtreeUriTemplate, address),
+    };
+    const parsed = subtrees.get(request.id);
+    const state = parsed
+      ? "resident"
+      : unavailable(request.id)
+        ? "unavailable"
+        : "pending";
+    const subtree = { request, state } as const;
+    return buildTile(
+      address,
+      0,
+      0,
+      implicitTileId(address, root.id),
+      subtree,
+      parsed,
+      fallbackBounds,
+    );
+  };
+
+  const buildTile = (
+    address: ImplicitTileAddress,
+    localLevel: number,
+    morton: number,
+    id: string,
+    subtree: TileSubtree,
+    parsed: ParsedSubtree | undefined,
+    fallbackBounds: TilesetBoundingVolume,
+  ): TilesetTile => {
+    const index = subtreeLevelOffset(scheme, localLevel) + morton;
+    const metadata = parsed && subtreeMetadataBox(parsed, index);
+    const boundingVolume = metadata ?? fallbackBounds;
+    let children: readonly TilesetTile[] | undefined;
+    const tile: TilesetTile = {
       id,
-      geometricError: documentRoot.geometricError / 2 ** address.level,
+      geometricError: root.geometricError / 2 ** address.level,
       boundingVolume,
-      transform: address.level === 0 ? documentRoot.transform : IDENTITY,
-      worldTransform: documentRoot.worldTransform,
-      refine: documentRoot.refine,
-      contents: Object.freeze([]),
-      viewerRequestVolume:
-        address.level === 0 ? documentRoot.viewerRequestVolume : undefined,
-      children: Object.freeze([]),
+      transform: address.level === 0 ? root.transform : IDENTITY,
+      worldTransform: root.worldTransform,
+      refine: root.refine,
+      contents: parsed
+        ? descriptor.contentTemplates.flatMap(({ uri, path }, stream) =>
+            subtreeAvailable(parsed.contentAvailability[stream]!, index)
+              ? [{ uri: substituteImplicitTemplate(uri, address), path }]
+              : [],
+          )
+        : [],
+      ...(address.level === 0 && root.viewerRequestVolume
+        ? { viewerRequestVolume: root.viewerRequestVolume }
+        : {}),
       implicitAddress: address,
-    });
-    tileById.set(id, tile);
+      get children() {
+        if (children) return children;
+        const found: TilesetTile[] = [];
+        if (parsed && address.level + 1 < descriptor.availableLevels) {
+          const nextLevel = localLevel + 1;
+          const crossesSubtree = nextLevel === descriptor.subtreeLevels;
+          const levelOffset = subtreeLevelOffset(scheme, nextLevel);
+          for (let digit = 0; digit < arity; digit++) {
+            const nextMorton = morton * arity + digit;
+            const available = crossesSubtree
+              ? subtreeAvailable(parsed.childSubtreeAvailability, nextMorton)
+              : subtreeAvailable(
+                  parsed.tileAvailability,
+                  levelOffset + nextMorton,
+                );
+            if (!available) continue;
+            const next = childAddress(address, digit);
+            const bounds = implicitBounds(rootBounds, next);
+            // The producer's tighter metadata boxes may extend beyond the uniform grid.
+            found.push(
+              crossesSubtree
+                ? buildSubtree(next, metadata ?? bounds)
+                : buildTile(
+                    next,
+                    nextLevel,
+                    nextMorton,
+                    id + "/" + digit,
+                    subtree,
+                    parsed,
+                    bounds,
+                  ),
+            );
+          }
+        }
+        return (children = found);
+      },
+    };
+    observe(tile, subtree);
     return tile;
   };
 
-  const buildSubtree = (
-    subtreeRoot: ImplicitTileAddress,
-    fallbackBounds: TilesetBoundingVolume,
-  ): TilesetTile => {
-    const request = implicitRequest(descriptor, subtreeRoot, documentRoot.id);
-    const parsed = subtrees?.get(request.id);
-    if (!parsed)
-      return proxy(subtreeRoot, fallbackBounds, !unavailable?.(request.id));
-
-    const buildTile = (
-      localLevel: number,
-      localX: number,
-      localY: number,
-      address: ImplicitTileAddress,
-    ): TilesetTile => {
-      const tileIndex = subtreeTileIndex(localLevel, localX, localY);
-      // parseSubtree gives every available tile its metadata bounds.
-      const bounds = parsed.tileBoundingBoxes[tileIndex]!;
-      const children: TilesetTile[] = [];
-      if (address.level + 1 < descriptor.availableLevels) {
-        if (localLevel + 1 < descriptor.subtreeLevels) {
-          for (let quadrant = 0; quadrant < 4; quadrant += 1) {
-            const childLocalX = localX * 2 + (quadrant & 1);
-            const childLocalY = localY * 2 + ((quadrant >> 1) & 1);
-            const childIndex = subtreeTileIndex(
-              localLevel + 1,
-              childLocalX,
-              childLocalY,
-            );
-            if (!subtreeAvailable(parsed.tileAvailability, childIndex))
-              continue;
-            children.push(
-              buildTile(
-                localLevel + 1,
-                childLocalX,
-                childLocalY,
-                childAddress(address, quadrant),
-              ),
-            );
-          }
-        } else {
-          for (let quadrant = 0; quadrant < 4; quadrant += 1) {
-            const childLocalX = localX * 2 + (quadrant & 1);
-            const childLocalY = localY * 2 + ((quadrant >> 1) & 1);
-            const childIndex = quadtreeMortonIndex(
-              descriptor.subtreeLevels,
-              childLocalX,
-              childLocalY,
-            );
-            if (!subtreeAvailable(parsed.childSubtreeAvailability, childIndex))
-              continue;
-            const nextAddress = childAddress(address, quadrant);
-            children.push(buildSubtree(nextAddress, bounds));
-          }
-        }
-      }
-      const content = subtreeAvailable(parsed.contentAvailability, tileIndex)
-        ? implicitContent(descriptor, address)
-        : undefined;
-      const id = implicitTileId(address, documentRoot.id);
-      const tile: TilesetTile = Object.freeze({
-        id,
-        geometricError: documentRoot.geometricError / 2 ** address.level,
-        boundingVolume: bounds,
-        transform: address.level === 0 ? documentRoot.transform : IDENTITY,
-        worldTransform: documentRoot.worldTransform,
-        refine: documentRoot.refine,
-        contents: Object.freeze(content ? [content] : []),
-        viewerRequestVolume:
-          address.level === 0 ? documentRoot.viewerRequestVolume : undefined,
-        children: Object.freeze(children),
-        implicitAddress: address,
-        ...(address.level === 0 ? { implicitTiling: descriptor } : {}),
-      });
-      subtreeRequestByTileId.set(id, request);
-      tileById.set(id, tile);
-      return tile;
-    };
-
-    return buildTile(0, 0, 0, subtreeRoot);
-  };
-
-  const rootAddress = Object.freeze({ level: 0, x: 0, y: 0 });
-  return {
-    root: buildSubtree(rootAddress, documentRoot.boundingVolume),
-    tileById,
-    subtreeRequestByTileId,
-    unknownRequestByTileId,
-  };
+  return buildSubtree(zero, rootBounds);
 };

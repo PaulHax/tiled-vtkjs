@@ -1,4 +1,4 @@
-import { subtreeTileCount } from "../../src/tiles3d/subtree";
+import { subtreeLevelOffset } from "../../src/tiles3d/implicitCoordinates";
 
 type JsonObject = Record<string, any>;
 
@@ -45,7 +45,7 @@ export const makeSubtreeFixture = (
   options: SubtreeFixtureOptions = {},
 ): ArrayBuffer => {
   const subtreeLevels = options.subtreeLevels ?? 2;
-  const tileCount = subtreeTileCount(subtreeLevels);
+  const tileCount = subtreeLevelOffset("QUADTREE", subtreeLevels);
   const tileAvailability =
     options.tileAvailability ?? Array.from({ length: tileCount }, () => true);
   const contentAvailability =
@@ -66,8 +66,8 @@ export const makeSubtreeFixture = (
   const bufferViews: { buffer: 0; byteOffset: number; byteLength: number }[] =
     [];
   let binaryLength = 0;
-  const add = (bytes: Uint8Array, alignment = 1): number => {
-    const offset = Math.ceil(binaryLength / alignment) * alignment;
+  const add = (bytes: Uint8Array): number => {
+    const offset = align8(binaryLength);
     if (offset > binaryLength)
       chunks.push(new Uint8Array(offset - binaryLength));
     const index = bufferViews.length;
@@ -107,7 +107,7 @@ export const makeSubtreeFixture = (
       boundView.setFloat64((row * 12 + component) * 8, value, true),
     );
   });
-  const boundsView = add(boundBytes, 8);
+  const boundsView = add(boundBytes);
   const paddedBinaryLength = align8(binaryLength);
   if (paddedBinaryLength > binaryLength) {
     chunks.push(new Uint8Array(paddedBinaryLength - binaryLength));

@@ -14,10 +14,7 @@ import {
   MAX_EXTERNAL_TILESET_DEPTH,
   MAX_OPEN_TILESET_TILES,
 } from "../tilesetLimits";
-import {
-  implicitHierarchy,
-  type MaterializedHierarchy,
-} from "./implicitTileset";
+import { materializeImplicitRoot } from "./implicitTileset";
 
 export type DocumentOrigin = {
   readonly url: string;
@@ -28,7 +25,6 @@ export type DocumentOrigin = {
 export type TilesetDocument = DocumentOrigin & {
   readonly packet: PackedTileset;
   readonly root: TilesetTile;
-  hierarchy?: MaterializedHierarchy;
 };
 
 export type DocumentSubtree = TileContentRequest & {
@@ -74,20 +70,67 @@ export const externalOrigin = (
 export const createTilesetDocuments = () => {
   const documents = new Map<string, TilesetDocument>();
   const packedOwners = new WeakMap<PackedTileset, TilesetDocument>();
-  let implicitOwners = new WeakMap<TilesetTile, TilesetDocument>();
+  let implicitTiles = new WeakMap<
+    TilesetTile,
+    {
+      readonly owner: TilesetDocument;
+      readonly pending?: TileContentRequest;
+      readonly resident?: TileContentRequest;
+    }
+  >();
+  let implicitRoots = new WeakMap<TilesetTile, TilesetTile>();
+  let subtrees: ReadonlyMap<string, ParsedSubtree> = new Map();
+  let unavailable = (_id: string): boolean => false;
   let subtreeRequests = new Map<string, DocumentSubtree>();
   let openedTiles = 0;
 
   const owner = (tile: TilesetTile) => {
     const packed = packedTileReference(tile);
-    return packed ? packedOwners.get(packed.packet) : implicitOwners.get(tile);
+    return packed
+      ? packedOwners.get(packed.packet)
+      : implicitTiles.get(tile)?.owner;
+  };
+
+  const materialize = (
+    tile: TilesetTile,
+    document: TilesetDocument,
+  ): TilesetTile => {
+    const descriptor = tile.implicitTiling;
+    if (!descriptor) return tile;
+    const known = implicitRoots.get(tile);
+    if (known) return known;
+    const root = materializeImplicitRoot(
+      tile,
+      descriptor,
+      subtrees,
+      unavailable,
+      (child, { request, state }) => {
+        const pending = state === "pending" ? request : undefined;
+        const resident = state === "resident" ? request : undefined;
+        implicitTiles.set(child, { owner: document, pending, resident });
+        if (pending)
+          subtreeRequests.set(pending.id, { ...pending, document, descriptor });
+      },
+    );
+    implicitRoots.set(tile, root);
+    return root;
   };
 
   return {
     owner,
     root: (key: string) => {
       const document = documents.get(key);
-      return document?.hierarchy?.root ?? document?.root;
+      return document && materialize(document.root, document);
+    },
+    children(tile: TilesetTile): readonly TilesetTile[] {
+      const children = tile.children;
+      const document = owner(tile);
+      if (
+        !document?.packet.implicitRoots ||
+        !children.some((child) => child.implicitTiling)
+      )
+        return children;
+      return children.map((child) => materialize(child, document));
     },
     validate(packet: PackedTileset, path: string) {
       if (openedTiles + packet.tileCount > MAX_OPEN_TILESET_TILES)
@@ -110,30 +153,17 @@ export const createTilesetDocuments = () => {
       openedTiles -= document.packet.tileCount;
     },
     rebuild(
-      subtrees: ReadonlyMap<string, ParsedSubtree>,
-      unavailable: (id: string) => boolean,
+      resident: ReadonlyMap<string, ParsedSubtree>,
+      isUnavailable: (id: string) => boolean,
     ) {
-      implicitOwners = new WeakMap();
+      subtrees = resident;
+      unavailable = isUnavailable;
+      implicitTiles = new WeakMap();
+      implicitRoots = new WeakMap();
       subtreeRequests = new Map();
-      for (const document of documents.values()) {
-        const descriptor = document.root.implicitTiling;
-        if (!descriptor) continue;
-        const hierarchy = implicitHierarchy(
-          document.root,
-          subtrees,
-          unavailable,
-        );
-        document.hierarchy = hierarchy;
-        for (const tile of hierarchy.tileById.values())
-          implicitOwners.set(tile, document);
-        for (const request of hierarchy.unknownRequestByTileId.values())
-          subtreeRequests.set(request.id, { ...request, document, descriptor });
-      }
     },
-    pendingSubtree: (tile: TilesetTile) =>
-      owner(tile)?.hierarchy?.unknownRequestByTileId.get(tile.id),
-    residentSubtree: (tile: TilesetTile) =>
-      owner(tile)?.hierarchy?.subtreeRequestByTileId.get(tile.id),
+    pendingSubtree: (tile: TilesetTile) => implicitTiles.get(tile)?.pending,
+    residentSubtree: (tile: TilesetTile) => implicitTiles.get(tile)?.resident,
     subtreeRequest: (key: string) => subtreeRequests.get(key),
   };
 };
