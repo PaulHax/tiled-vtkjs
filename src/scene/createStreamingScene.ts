@@ -3,6 +3,7 @@ import { decodeAssets, type DecodeAssets } from "../assets/index";
 import type { Attribution } from "../core/attribution";
 import type { DeviceBudgets } from "../core/deviceBudgets";
 import { geodeticFromDegrees } from "../core/ellipsoid";
+import { createProjectedImages } from "../webgpu/projectedImages";
 import { lookAt, type SceneCamera } from "../core/sceneCamera";
 import {
   createSceneFrame,
@@ -117,6 +118,12 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
     throw error;
   }
 
+  const projectors = createProjectedImages(
+    host.device,
+    invalidate,
+    options.onError,
+  );
+  host.addLayer(projectors.layer);
   const viewport = () =>
     [
       Math.max(1, (options.canvas ?? container).clientWidth),
@@ -207,6 +214,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
 
   return {
     host,
+    addProjectedImage: projectors.add,
     add<Value>(
       content: SceneContent<Value>,
       id = "member-" + nextId++,
@@ -232,6 +240,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
           return content.mount({
             id,
             host,
+            projectedImages: projectors.views,
             frame: options.frame,
             assets,
             splatQuality: options.splatQuality,

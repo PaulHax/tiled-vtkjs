@@ -77,6 +77,42 @@ try {
       if (height < 20_000) document.body.dataset.west = "true";
     });
   }
+  let projection;
+  let generation = 0;
+  const projectorCamera = (north) =>
+    lookAt([0, north, 120], [0, 0, 0], [0, 1, 0], {
+      viewportCssPx: [128, 128],
+    });
+  const project = (color, moveCamera) => {
+    const source = document.createElement("canvas");
+    source.width = source.height = 2;
+    const paint = source.getContext("2d");
+    paint.fillStyle = color;
+    paint.fillRect(0, 0, 2, 2);
+    const next = {
+      source,
+      worldToClip: [0.025, 0, 0, 0, 0, 0.025, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    };
+    if (projection) projection.update(next);
+    else projection = scene.addProjectedImage(next);
+    if (moveCamera) scene.navigation.setCamera(projectorCamera(30));
+    generation++;
+    scene.invalidate();
+  };
+  scene.onFrame(() => {
+    document.body.dataset.projection = String(generation);
+  });
+  if (new URL(location.href).searchParams.has("projection")) {
+    scene.navigation.setCamera(projectorCamera(0));
+    document.querySelector("[data-project]").onclick = () =>
+      project("#ef2f32", false);
+    document.querySelector("[data-update]").onclick = () =>
+      project("#0d4de5", true);
+    document.querySelector("[data-release]").onclick = () => {
+      projection.release();
+      generation++;
+    };
+  }
   document.body.dataset.ready =
     canvas === document.querySelector("canvas") ? "true" : "false";
 } catch (error) {

@@ -2,6 +2,10 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import type { Attribution } from "../../core/attribution";
 import type { Vec3 } from "../../core/geometry";
 import { boxIntersectsPlanes } from "../../core/orientedBox";
+import {
+  createProjectionDraws,
+  type ProjectedViews,
+} from "../../webgpu/projectedImages";
 import type { RasterImage } from "../rasterImagery";
 import type { FrameContext, RenderLayer } from "../../core/renderLayer";
 import { cullingPlanes, viewRotationMatrix } from "../../core/sceneCamera";
@@ -67,6 +71,7 @@ export type SurfaceLayerOptions = {
   readonly capacity: number;
   readonly capMode?: "stretch" | "flat";
   readonly rasterLayers?: readonly RasterPageOptions[];
+  readonly projectedImages?: ProjectedViews;
   readonly capColor?: Rgba;
   readonly residentReferenceHeight?: (
     longitude: number,
@@ -191,7 +196,9 @@ export const createSurfaceLayer = (
         buffers.indices.size +
         buffers.clipping.size
       : 0;
-  const bytes = () => geometryBytes() + (raster?.bytes() ?? 0);
+  const projections = createProjectionDraws();
+  const bytes = () =>
+    geometryBytes() + (raster?.bytes() ?? 0) + projections.bytes();
 
   const release = () => {
     createBuffers?.();
@@ -207,6 +214,7 @@ export const createSurfaceLayer = (
       buffers.indices.destroy();
       buffers.clipping.destroy();
     }
+    projections.release();
     raster?.dispose();
     raster = undefined;
     buffers = undefined;
@@ -556,7 +564,26 @@ export const createSurfaceLayer = (
       presented = { ...context, entries: visible };
       const eyeHigh = camera.eye.map(Math.fround);
       const eyeLow = camera.eye.map((value, i) => value - eyeHigh[i]!);
+      const rasterTextures = raster.layers.map((layer) => layer.textures());
+      const textureSlots = Math.max(
+        0,
+        buffers.device.limits.maxSampledTexturesPerShaderStage -
+          rasterTextures.reduce((count, pages) => count + pages.length, 0),
+      );
+      const images = options.projectedImages?.();
+      const projected = images?.length
+        ? projections.submit(
+            buffers.device,
+            images.slice(0, textureSlots),
+            visible.map(({ patch }) => ({
+              index: resident.get(patch)!.slot,
+              origin: patch.origin,
+            })),
+          )
+        : undefined;
+      if (!projected) projections.release();
       mapper.setDrawState({
+        projected,
         patches: buffers.records,
         positions: buffers.positions,
         uvs: buffers.uvs,
@@ -565,7 +592,7 @@ export const createSurfaceLayer = (
         instanceCount: nextDraw.length,
         segments: options.segments,
         viewRotation: viewRotationMatrix(camera),
-        rasterTextures: raster.layers.map((layer) => layer.textures()),
+        rasterTextures,
         capMode: options.capMode ?? "flat",
         capColor: options.capColor ?? white,
         eyeHigh,
