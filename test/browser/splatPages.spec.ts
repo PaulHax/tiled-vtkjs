@@ -215,7 +215,8 @@ it("keeps visible splats through page growth, removal and device recreation", as
             page.waitForResponse("**/pyramid/left.glb"),
             page.goto(
               server.origin +
-                "/fixture/index.html?tileset=/pyramid/tileset.json",
+                "/fixture/index.html?tileset=" +
+                encodeURIComponent("/pyramid/tileset.json"),
             ),
           ]);
           await expectColors([210, 30, 20, 210, 30, 20]);
