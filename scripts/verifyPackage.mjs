@@ -379,7 +379,13 @@ const checkBrowser = async (
                   request: {
                     content,
                     contentUrl,
-                    dependencyRootUrl: `${origin}/codec-fixture/`,
+                    requestPolicy: {
+                      rootOrigin: origin,
+                      rootDirectory: "/codec-fixture/",
+                      allowedOrigins: [origin],
+                      restrictContentToRoot: true,
+                      requestRules: {},
+                    },
                     revision: "packed-codecs",
                     accumulatedTransform: [
                       1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,

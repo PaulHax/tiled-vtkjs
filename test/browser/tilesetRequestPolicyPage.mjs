@@ -17,7 +17,7 @@ const publicError = (error) => ({
   stack: error.stack,
   cause: error.cause?.message,
 });
-const mount = async (options) => {
+const mount = async ({ jsonOnlyDocument, ...options }) => {
   const result = Promise.withResolvers();
   const errors = [];
   const onError = (error) => {
@@ -38,6 +38,15 @@ const mount = async (options) => {
   const handle = scene.add(
     tileset3d({
       ...options,
+      ...(jsonOnlyDocument === undefined
+        ? {}
+        : {
+            fetchTileset: async () => ({
+              ok: true,
+              status: 200,
+              json: async () => jsonOnlyDocument,
+            }),
+          }),
       tilesetToScene: identity,
       onError,
     }),

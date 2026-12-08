@@ -23,14 +23,7 @@ import {
   type ImplicitTileAddress,
 } from "./implicitCoordinates";
 import { regionBounds } from "./regionBounds";
-import {
-  createTilesetRequestPolicy,
-  fetchTilesetRequest,
-  TilesetRequestError,
-  tilesetDocumentUrl,
-  type TilesetRequestOptions,
-  type TilesetTransportInit,
-} from "./requestPolicy";
+import type { TilesetTransportInit } from "./requestPolicy";
 import {
   MAX_TILESET_CHILDREN,
   MAX_TILESET_DOCUMENT_BYTES,
@@ -57,11 +50,10 @@ export type TileContentRequest = {
   readonly url: string;
 };
 
-export type TilesetFetchResponse = Partial<BufferedResponse> & {
+export type TilesetFetchResponse = BufferedResponse & {
   readonly ok: boolean;
   readonly status: number;
   readonly statusText: string;
-  json(): Promise<unknown>;
 };
 
 export type TilesetFetch = (
@@ -166,13 +158,6 @@ export type TilesetSource = {
   readonly tileById: ReadonlyMap<string, TilesetTile>;
 };
 
-export type LoadTilesetOptions = TilesetRequestOptions & {
-  readonly endpoint: string;
-  readonly fetch?: TilesetFetch;
-  readonly signal?: AbortSignal;
-  readonly memory?: MemoryWork;
-};
-
 /** Base class for errors which identify a constrained-profile path. */
 export class TilesetProfileError extends Error {
   readonly path: string;
@@ -234,17 +219,6 @@ export const parseTilesetDocument = (content: ArrayBuffer): unknown => {
     throw new TilesetValidationError("tileset", "response is not valid JSON");
   }
 };
-
-/** Network, HTTP-status, or JSON transport failure. */
-export class TilesetFetchError extends Error {
-  constructor(
-    message: string,
-    readonly status?: number,
-  ) {
-    super("failed to fetch 3D Tiles source: " + message);
-    this.name = "TilesetFetchError";
-  }
-}
 
 const objectAt = (value: unknown, path: string): Record<string, unknown> => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -333,111 +307,6 @@ const affineMatrix = (value: unknown, path: string): readonly number[] => {
     throw new TilesetValidationError(path, "transform must be invertible");
   }
   return Object.freeze(matrix);
-};
-
-const normalizeEndpoint = (endpoint: string): string => {
-  if (typeof endpoint !== "string" || endpoint.length === 0) {
-    throw new TilesetValidationError("endpoint", "expected a non-empty string");
-  }
-  if (endpoint.includes("?") || endpoint.includes("#")) {
-    throw new TilesetValidationError(
-      "endpoint",
-      "query and fragment are not allowed",
-    );
-  }
-  const normalized = endpoint.replace(/\/+$/, "");
-  if (normalized.length === 0) {
-    throw new TilesetValidationError(
-      "endpoint",
-      "root endpoint is not allowed",
-    );
-  }
-  return normalized;
-};
-
-const decodeRepeatedly = (uri: string): string[] => {
-  const values = [uri];
-  for (let count = 0; count < 4; count += 1) {
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(values.at(-1)!);
-    } catch (error) {
-      throw new TilesetValidationError("uri", "malformed percent escape", {
-        cause: error,
-      });
-    }
-    if (decoded === values.at(-1)) break;
-    values.push(decoded);
-  }
-  return values;
-};
-
-/**
- * Resolve a content URI without granting URL semantics to the reference.
- * Only relative, same-root POSIX paths survive; endpoint identity is retained.
- */
-export const resolveTilesetContentUri = (
-  endpoint: string,
-  uri: string,
-): string => {
-  const base = normalizeEndpoint(endpoint);
-  if (typeof uri !== "string" || uri.length === 0) {
-    throw new TilesetValidationError("uri", "expected a non-empty string");
-  }
-  if (
-    /^[A-Za-z][A-Za-z\d+.-]*:/.test(uri) ||
-    uri.startsWith("/") ||
-    uri.includes("\\") ||
-    uri.includes("?") ||
-    uri.includes("#")
-  ) {
-    throw new TilesetValidationError(
-      "uri",
-      "expected a relative same-root path",
-    );
-  }
-
-  const decodedForms = decodeRepeatedly(uri);
-  for (const decoded of decodedForms) {
-    if (
-      /^[A-Za-z][A-Za-z\d+.-]*:/.test(decoded) ||
-      decoded.includes("\\") ||
-      decoded.startsWith("/") ||
-      decoded.includes("?") ||
-      decoded.includes("#")
-    ) {
-      throw new TilesetValidationError(
-        "uri",
-        "encoded absolute path is not allowed",
-      );
-    }
-    if (decoded.split("/").some((segment) => segment === "..")) {
-      throw new TilesetValidationError("uri", "path escapes the tileset root");
-    }
-  }
-
-  // Percent-encoded separators change path topology and are rejected even if
-  // the decoded result happens to normalize inside the root.
-  if (decodedForms.some((decoded) => /%(?:2f|5c)/i.test(decoded))) {
-    throw new TilesetValidationError(
-      "uri",
-      "encoded path separators are not allowed",
-    );
-  }
-
-  const normalizedSegments = uri
-    .split("/")
-    .filter((segment) => segment !== ".");
-  if (
-    normalizedSegments.length === 0 ||
-    normalizedSegments.some((segment) => segment.length === 0)
-  ) {
-    throw new TilesetValidationError(
-      "uri",
-      "empty path segment is not allowed",
-    );
-  }
-  return `${base}/${normalizedSegments.join("/")}`;
 };
 
 const boundingVolume = (
@@ -925,51 +794,4 @@ export const parseTileset = (
     context,
   );
   return Object.freeze({ asset, root, tileById: context.tileById });
-};
-
-export const loadTileset = async (
-  options: LoadTilesetOptions,
-): Promise<TilesetSource> => {
-  const url = tilesetDocumentUrl(options.endpoint);
-  const policy = createTilesetRequestPolicy(url, options);
-  let response: TilesetFetchResponse;
-  try {
-    response = await fetchTilesetRequest<TilesetFetchResponse>(
-      policy,
-      url,
-      options.fetch ?? globalThis.fetch,
-      options.signal,
-    );
-  } catch (error) {
-    if (!(error instanceof TilesetRequestError) || error.kind !== "network")
-      throw error;
-    throw new TilesetFetchError("network request failed");
-  }
-  if (!response.ok) {
-    if (response.body) await response.body.cancel().catch(() => {});
-    throw new TilesetFetchError("HTTP " + response.status, response.status);
-  }
-
-  let document: unknown;
-  try {
-    document = response.arrayBuffer
-      ? parseTilesetDocument(
-          await readTilesetDocumentBytes(
-            response as BufferedResponse,
-            options.signal,
-            options.memory,
-          ),
-        )
-      : await response.json();
-  } catch (error) {
-    if (error instanceof TilesetValidationError) throw error;
-    if (options.signal?.aborted)
-      throw new DOMException("3D Tiles request aborted", "AbortError");
-    throw new TilesetFetchError("response is not valid JSON");
-  }
-  const parsed = parseTileset(document, { documentUrl: url });
-  options.memory?.resize(
-    Math.max(options.memory.bytes(), parsed.tileById.size * 2048),
-  );
-  return parsed;
 };

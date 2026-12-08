@@ -368,17 +368,25 @@ const gltfRtcCenter = (gltf: GltfJson, path: string): Vec3 | undefined => {
   return [center[0], center[1], center[2]] as Vec3;
 };
 
+const dependencyPolicy = (request: DecodeTileRequest) => {
+  if (!request.requestPolicy)
+    throw new TilesetRequestError(
+      "rules",
+      decodeSource(request),
+      "external glTF dependencies require a tileset request policy",
+    );
+  return request.requestPolicy;
+};
+
 const fetchDependencyResponse = async (
   request: DecodeTileRequest,
   url: string,
   signal: AbortSignal,
 ): Promise<Response> => {
-  const policy = request.requestPolicy;
+  const policy = dependencyPolicy(request);
   let response: Response;
   try {
-    response = policy
-      ? await fetchTilesetRequest(policy, url, undefined, signal)
-      : await fetch(url, { signal });
+    response = await fetchTilesetRequest(policy, url, undefined, signal);
   } catch (error) {
     if (error instanceof TilesetRequestError && error.kind === "network") {
       throw new TileTransportError("glTF dependency request failed");
@@ -386,19 +394,16 @@ const fetchDependencyResponse = async (
     throw error;
   }
   if (!response.ok) {
-    if (policy?.provider === "google-maps")
+    if (policy.provider === "google-maps")
       await checkGoogleTileSession(url, response, signal);
     void response.body?.cancel().catch(() => {});
-    if (policy && (response.status === 401 || response.status === 403)) {
+    if (response.status === 401 || response.status === 403) {
       throw new TileDependencyAuthorizationError(
         decodeSource(request),
         response.status,
       );
     }
-    throw new TileResponseError(
-      policy ? "glTF dependency" : url,
-      response.status,
-    );
+    throw new TileResponseError("glTF dependency", response.status);
   }
   return response;
 };
@@ -582,95 +587,13 @@ const wasmModules = (
 export const dependencyUrl = (
   request: DecodeTileRequest,
   value: string,
-): string => {
-  if (request.requestPolicy) {
-    return resolveTilesetRequestUrl(
-      request.requestPolicy,
-      value,
-      request.contentUrl,
-      decodeSource(request),
-    );
-  }
-  if (!request.dependencyRootUrl || !value) {
-    throw new Error(
-      `external glTF dependency URI is not same-root relative: ${value}`,
-    );
-  }
-  const forms = [value];
-  for (;;) {
-    const current = forms.at(-1)!;
-    if (/%(?![\dA-Fa-f]{2})/u.test(current)) {
-      throw new Error(
-        `external glTF dependency URI contains a malformed percent escape: ${value}`,
-      );
-    }
-    const decoded = decodeURIComponent(current);
-    if (decoded.includes("\0")) {
-      throw new Error(
-        `external glTF dependency URI contains a NUL byte: ${value}`,
-      );
-    }
-    if (decoded === current) break;
-    forms.push(decoded);
-  }
-  for (const form of forms) {
-    let parsed: URL;
-    try {
-      parsed = new URL(form, "https://relative.invalid/");
-    } catch {
-      throw new Error(
-        `external glTF dependency URI is not same-root relative: ${value}`,
-      );
-    }
-    if (
-      /^[a-z][a-z\d+.-]*:/iu.test(form) ||
-      form.startsWith("//") ||
-      form.startsWith("/") ||
-      form.includes("\\") ||
-      parsed.search ||
-      parsed.hash
-    ) {
-      throw new Error(
-        `external glTF dependency URI is not same-root relative: ${value}`,
-      );
-    }
-  }
-  if (forms.some((form) => /%(?:2f|5c)/iu.test(form))) {
-    throw new Error(
-      `external glTF dependency URI contains an encoded path separator: ${value}`,
-    );
-  }
-  const canonical = forms.at(-1)!;
-  const parts = canonical.split("/");
-  if (parts.some((part) => part === "..")) {
-    throw new Error(
-      `external glTF dependency URI contains invalid path segments: ${value}`,
-    );
-  }
-  const root = new URL(request.dependencyRootUrl);
-  const base = new URL(request.contentUrl);
-  const normalized = parts
-    .filter((part) => part !== "" && part !== ".")
-    .join("/");
-  if (!normalized) {
-    throw new Error(
-      `external glTF dependency URI contains invalid path segments: ${value}`,
-    );
-  }
-  const resolved = new URL(normalized, base);
-  const rootPath = root.pathname.endsWith("/")
-    ? root.pathname
-    : `${root.pathname}/`;
-  if (
-    resolved.origin !== root.origin ||
-    !resolved.pathname.startsWith(rootPath)
-  ) {
-    throw new Error(
-      `external glTF dependency escapes its registered root: ${value}`,
-    );
-  }
-  return resolved.href;
-};
+): string =>
+  resolveTilesetRequestUrl(
+    dependencyPolicy(request),
+    value,
+    request.contentUrl,
+    decodeSource(request),
+  );
 
 const dependencyRequestForms = (
   contentUrl: string,

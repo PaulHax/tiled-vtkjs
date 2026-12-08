@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { loadTileset } from "../../../src/tiles3d/tilesetSource";
+import {
+  parseTileset,
+  parseTilesetDocument,
+} from "../../../src/tiles3d/tilesetSource";
 import { createBag3dTilesetFetch } from "./bag3d";
 
 const ENDPOINT = "https://data.3dbag.nl/v20250903/cesium3dtiles/lod22";
@@ -73,33 +76,37 @@ const stubFetch = (): string[] => {
   vi.stubGlobal("fetch", async (url: string) => {
     requested.push(url);
     const body = url.endsWith("tileset.json") ? INDEX : EXTERNAL;
-    return { ok: true, status: 200, statusText: "OK", json: async () => body };
+    return Response.json(body);
   });
   return requested;
+};
+
+const rootUrl = `${ENDPOINT}/tileset.json`;
+const readBag = async (onExternalLoaded?: (count: number) => void) => {
+  const response = await createBag3dTilesetFetch({
+    endpoint: ENDPOINT,
+    center: NEAR,
+    radiusMeters: 1500,
+    onExternalLoaded,
+  })(rootUrl, {});
+  return parseTileset(parseTilesetDocument(await response.arrayBuffer()), {
+    documentUrl: rootUrl,
+  });
 };
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("3DBAG resolution", () => {
   it("preserves the 3DBAG index document references", async () => {
-    const requested = stubFetch();
-    const source = await loadTileset({ endpoint: `${ENDPOINT}/tileset.json` });
+    const source = parseTileset(INDEX, { documentUrl: rootUrl });
     expect(source.root.children[0]?.children[0]?.contents[0]?.uri).toBe(
       "tileset-5-64-192.json",
     );
-    expect(requested).toEqual([`${ENDPOINT}/tileset.json`]);
   });
 
   it("splices in externals within the radius and drops the rest", async () => {
     const requested = stubFetch();
-    const source = await loadTileset({
-      endpoint: `${ENDPOINT}/tileset.json`,
-      fetch: createBag3dTilesetFetch({
-        endpoint: ENDPOINT,
-        center: NEAR,
-        radiusMeters: 1500,
-      }),
-    });
+    const source = await readBag();
 
     // Only the near external was fetched; the far one never became a request.
     expect(requested.filter((url) => url.endsWith(".json"))).toEqual([
@@ -117,14 +124,7 @@ describe("3DBAG resolution", () => {
 
   it("keeps the refinement chain the external documents carry", async () => {
     stubFetch();
-    const source = await loadTileset({
-      endpoint: `${ENDPOINT}/tileset.json`,
-      fetch: createBag3dTilesetFetch({
-        endpoint: ENDPOINT,
-        center: NEAR,
-        radiusMeters: 1500,
-      }),
-    });
+    const source = await readBag();
     const errors = [...source.tileById.values()].map(
       (tile) => tile.geometricError,
     );
@@ -134,15 +134,7 @@ describe("3DBAG resolution", () => {
   it("reports each external as it lands", async () => {
     stubFetch();
     const loaded: number[] = [];
-    await loadTileset({
-      endpoint: `${ENDPOINT}/tileset.json`,
-      fetch: createBag3dTilesetFetch({
-        endpoint: ENDPOINT,
-        center: NEAR,
-        radiusMeters: 1500,
-        onExternalLoaded: (count) => loaded.push(count),
-      }),
-    });
+    await readBag((count) => loaded.push(count));
     expect(loaded).toEqual([1]);
   });
 });

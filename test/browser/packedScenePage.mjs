@@ -249,18 +249,14 @@ const meshConfig = {
   revision: "packed-fixture",
   tilesetToScene: identity,
   maximumScreenSpaceErrorPx: 1_000_000,
-  fetchTileset: async () => ({
-    ok: true,
-    status: 200,
-    statusText: "OK",
-    json: async () => ({
+  fetchTileset: async () =>
+    Response.json({
       asset: { version: "1.1" },
       geometricError: 8,
       root: frustumEntry
         ? frustumRoot
         : tile("root.glb", 8, [tile("left.glb", 0), rightChild]),
     }),
-  }),
   fetchContent: async (url, { signal }) => {
     const file = new URL(url).pathname.split("/").at(-1);
     requests.push(file);
@@ -338,10 +334,8 @@ const runBudgetHistory = async (otherFirst) => {
     tileset3d({
       ...meshConfig,
       url: location.origin + "/other/tileset.json",
-      fetchTileset: async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({
+      fetchTileset: async () =>
+        Response.json({
           asset: { version: "1.1" },
           geometricError: 0,
           root: {
@@ -351,7 +345,6 @@ const runBudgetHistory = async (otherFirst) => {
             },
           },
         }),
-      }),
       fetchContent: async () => {
         requested.resolve();
         await admitted.promise;

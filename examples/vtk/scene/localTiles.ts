@@ -50,42 +50,19 @@ export const createLocalTilesSource = (
       : undefined;
   };
 
-  const fetchTileset: TilesetFetch = async (url) => {
+  const fetchFile = async (url: string) => {
     const file = fileFor(url);
     return file
-      ? {
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          json: async () => JSON.parse(await file.text()) as unknown,
-        }
-      : {
-          ok: false,
+      ? new Response(file, { headers: { "Content-Length": String(file.size) } })
+      : new Response(undefined, {
           status: 404,
           statusText: "Local file not found",
-          json: async () => null,
-        };
-  };
-  const fetchContent: TilesetContentFetch = async (url) => {
-    const file = fileFor(url);
-    return file
-      ? {
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          arrayBuffer: () => file.arrayBuffer(),
-        }
-      : {
-          ok: false,
-          status: 404,
-          statusText: "Local file not found",
-          arrayBuffer: async () => new ArrayBuffer(0),
-        };
+        });
   };
   return {
     endpoint,
     label: selected[0]!.webkitRelativePath.split("/")[0] || "Local 3D Tiles",
-    fetchTileset,
-    fetchContent,
+    fetchTileset: fetchFile,
+    fetchContent: fetchFile,
   };
 };

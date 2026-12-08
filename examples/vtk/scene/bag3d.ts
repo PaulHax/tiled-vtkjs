@@ -1,22 +1,23 @@
 /**
  * Host-side reader for the published 3DBAG tileset.
  *
- * 3DBAG is 3D Tiles 1.1 with `box` bounds, `REPLACE` refinement and `.glb`
- * content — the profile `loadTileset` accepts — except that its index defers
- * the finer levels to 474 external `tileset-*.json` documents, and external
- * tilesets are outside that profile. Resolving them is a host's job, not the
- * parser's, so this runs on the `fetchTileset` seam: it fetches the index,
- * drops every tile outside the place being shown, splices the surviving
- * externals into their parents, and hands back one explicit document. The
- * library is unchanged and unaware.
+ * The source prunes the national index to the area being shown and
+ * inlines the surviving external documents under their parent tiles.
  *
  * Pruning is what keeps that affordable. The whole country inlines to 13k
  * tiles behind 474 requests; one city needs a handful.
  */
 
-import type {
-  TilesetFetch,
-  TilesetFetchResponse,
+import {
+  createTilesetRequestPolicy,
+  resolveTilesetRequestUrl,
+  tilesetRequest,
+  type TilesetTransportInit,
+} from "../../../src/tiles3d/requestPolicy";
+import {
+  parseTilesetDocument,
+  readTilesetDocumentBytes,
+  type TilesetFetch,
 } from "../../../src/tiles3d/tilesetSource";
 
 type RawTile = {
@@ -40,7 +41,7 @@ export type Bag3dTilesetOptions = {
   readonly onExternalLoaded?: (loaded: number) => void;
 };
 
-const isExternalTileset = (uri: string | undefined): boolean =>
+const isExternalTileset = (uri: string | undefined): uri is string =>
   uri !== undefined && uri.toLowerCase().endsWith(".json");
 
 /**
@@ -68,16 +69,16 @@ const withinRadius = (
 
 const fetchJson = async (
   url: string,
-  signal?: AbortSignal,
-): Promise<unknown> => {
-  const response = await fetch(url, signal ? { signal } : {});
-  if (!response.ok) {
-    throw new Error(
-      `${url} responded ${response.status} ${response.statusText}`,
-    );
-  }
-  return response.json();
+  init: TilesetTransportInit,
+): Promise<RawTileset> => {
+  const response = await fetch(url, init);
+  if (!response.ok) throw new Error(`3DBAG index: HTTP ${response.status}`);
+  return parseTilesetDocument(
+    await readTilesetDocumentBytes(response, init.signal),
+  ) as RawTileset;
 };
+
+type ReadExternal = (uri: string) => Promise<RawTileset>;
 
 /**
  * A pruned tile keeps its own content and whichever children survive. An
@@ -88,14 +89,11 @@ const resolveTile = async (
   tile: RawTile,
   options: Bag3dTilesetOptions,
   state: { loaded: number },
-  signal: AbortSignal | undefined,
+  readExternal: ReadExternal,
 ): Promise<RawTile> => {
   const uri = tile.content?.uri;
   if (isExternalTileset(uri)) {
-    const document = (await fetchJson(
-      `${options.endpoint}/${uri}`,
-      signal,
-    )) as RawTileset;
+    const document = await readExternal(uri);
     state.loaded += 1;
     options.onExternalLoaded?.(state.loaded);
     const { content: _external, ...withoutContent } = tile;
@@ -109,17 +107,17 @@ const resolveTile = async (
       { ...withoutContent, children },
       options,
       state,
-      signal,
+      readExternal,
     );
   }
-  return resolveChildren(tile, options, state, signal);
+  return resolveChildren(tile, options, state, readExternal);
 };
 
 const resolveChildren = async (
   tile: RawTile,
   options: Bag3dTilesetOptions,
   state: { loaded: number },
-  signal: AbortSignal | undefined,
+  readExternal: ReadExternal,
 ): Promise<RawTile> => {
   const children = tile.children ?? [];
   if (children.length === 0) return tile;
@@ -127,7 +125,7 @@ const resolveChildren = async (
     withinRadius(child, options.center, options.radiusMeters),
   );
   const resolved = await Promise.all(
-    kept.map((child) => resolveTile(child, options, state, signal)),
+    kept.map((child) => resolveTile(child, options, state, readExternal)),
   );
   return { ...tile, children: resolved };
 };
@@ -140,19 +138,22 @@ const resolveChildren = async (
 export const createBag3dTilesetFetch = (
   options: Bag3dTilesetOptions,
 ): TilesetFetch => {
-  return async (url, init): Promise<TilesetFetchResponse> => {
+  return async (url, init) => {
     const state = { loaded: 0 };
-    const index = (await fetchJson(url, init.signal)) as RawTileset;
+    const rootUrl = new URL("tileset.json", options.endpoint + "/").href;
+    const policy = createTilesetRequestPolicy(rootUrl, {
+      restrictContentToRoot: true,
+    });
+    const readExternal: ReadExternal = (uri) => {
+      const href = resolveTilesetRequestUrl(policy, uri, url, "3DBAG index");
+      const request = tilesetRequest(policy, href, init.signal);
+      return fetchJson(request.url, { ...request.init, headers: init.headers });
+    };
+    const index = await fetchJson(url, init);
     const root = index.root;
     const resolved = root
-      ? await resolveTile(root, options, state, init.signal)
+      ? await resolveTile(root, options, state, readExternal)
       : undefined;
-    const document = resolved ? { ...index, root: resolved } : index;
-    return {
-      ok: true,
-      status: 200,
-      statusText: "OK",
-      json: async () => document,
-    };
+    return Response.json(resolved ? { ...index, root: resolved } : index);
   };
 };

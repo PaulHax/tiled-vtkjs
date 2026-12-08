@@ -97,7 +97,13 @@ describe("classic 3D Tiles decode worker", () => {
                     request: {
                       content,
                       contentUrl: `${origin}/fixture/content/${file}`,
-                      dependencyRootUrl: `${origin}/fixture/`,
+                      requestPolicy: {
+                        rootOrigin: origin,
+                        rootDirectory: "/fixture/",
+                        allowedOrigins: [origin],
+                        restrictContentToRoot: true,
+                        requestRules: {},
+                      },
                       revision: "browser-fixture",
                       accumulatedTransform: [
                         1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
