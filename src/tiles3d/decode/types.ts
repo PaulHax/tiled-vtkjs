@@ -1,3 +1,4 @@
+import type { TilesetInspection } from "../inspectTilesetWorker";
 import type { ParsedSubtree } from "../subtree";
 import type { MeshTilePages } from "../meshPageData";
 import type { PlacedTileset } from "../selection/tilesetTree";
@@ -203,6 +204,8 @@ export type PreparedTileset = {
 };
 
 export type DecodedTileContent = {
+  inspection?: TilesetInspection;
+  ignoredExtensions?: readonly string[];
   tileset?: PreparedTileset;
   subtree?: ParsedSubtree;
   meshPages?: MeshTilePages;
@@ -240,6 +243,7 @@ export type BasisTargetTimingStats = {
 };
 
 export type DecodeTileRequest = {
+  inspectTileset?: { readonly url: string };
   prepareSubtree?: { readonly levels: number; readonly schema: unknown };
   prepareTileset?: {
     readonly endpoint: string;

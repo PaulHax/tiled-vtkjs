@@ -3,6 +3,7 @@ import type { Vec3, Bounds } from "../../core/geometry";
 import type { SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
 import { readTileTransport, TileResponseError } from "../../core/tileResponse";
+import type { BufferedResponse } from "../../core/memoryResponse";
 import { loadStages, type LoadStage } from "../../core/stream/loadStages";
 import type { RequestTicket } from "../../core/stream/requestQueue";
 import {
@@ -31,6 +32,7 @@ import type { MeshTilePages } from "../meshPageData";
 import { buildTransferList } from "../decode/transfer";
 import type { ParsedSubtree } from "../subtree";
 import {
+  readTilesetDocumentBytes,
   type GeometricErrorScale,
   type TilesetContentFetch,
   type TilesetFetch,
@@ -46,6 +48,7 @@ import { createTilesetTreeBuilder, type TilesetTree } from "./tilesetTree";
 export type TilesetPageTile = {
   readonly mesh?: MeshTilePages;
   readonly splat?: SplatTilePages;
+  readonly ignoredExtensions?: readonly string[];
   readonly bytes: number;
 };
 
@@ -265,18 +268,30 @@ export const createTilesetStream = (
                       0,
                     ) ?? 0,
                   );
+                  const ignoredExtensions = result.ignoredExtensions;
+                  const diagnosticBytes =
+                    ignoredExtensions?.reduce(
+                      (bytes, name) => bytes + name.length * 2,
+                      0,
+                    ) ?? 0;
                   return {
                     value: {
                       mesh,
                       splat,
-                      bytes: buildTransferList({
-                        primitives:
-                          splat?.appearance.sources.map(
-                            ({ primitive }) => primitive,
-                          ) ?? [],
-                        meshPages: mesh,
-                        splatPages: splat,
-                      }).reduce((size, buffer) => size + buffer.byteLength, 0),
+                      ignoredExtensions,
+                      bytes:
+                        diagnosticBytes +
+                        buildTransferList({
+                          primitives:
+                            splat?.appearance.sources.map(
+                              ({ primitive }) => primitive,
+                            ) ?? [],
+                          meshPages: mesh,
+                          splatPages: splat,
+                        }).reduce(
+                          (size, buffer) => size + buffer.byteLength,
+                          0,
+                        ),
                     },
                   };
                 } finally {
@@ -369,7 +384,12 @@ export const createTilesetStream = (
           throw new TileResponseError("3D tileset", response.status);
         const body = await readTileTransport(manifest, async () =>
           response.arrayBuffer
-            ? { content: await response.arrayBuffer() }
+            ? {
+                content: await readTilesetDocumentBytes(
+                  response as BufferedResponse,
+                  signal,
+                ),
+              }
             : { content: new ArrayBuffer(0), document: await response.json() },
         );
         return {

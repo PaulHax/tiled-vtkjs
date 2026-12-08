@@ -6,23 +6,35 @@ export type BufferedResponse = {
   arrayBuffer(): Promise<ArrayBuffer>;
 };
 
+type ResponseLimit = {
+  readonly maximumBytes: number;
+  readonly error: () => Error;
+};
+
 /** Charge overlapping streamed chunks and their contiguous destination before concatenation. */
 export const readMemoryResponse = async (
   response: BufferedResponse,
   work?: MemoryWork,
   signal?: AbortSignal,
+  limit?: ResponseLimit,
 ): Promise<ArrayBuffer> => {
+  const checkLimit = (length: number) => {
+    if (limit && length > limit.maximumBytes) throw limit.error();
+  };
   const stated = Number(response.headers?.get("content-length"));
   try {
     signal?.throwIfAborted();
-    if (work && Number.isFinite(stated) && stated > 0)
-      work.resize(Math.max(work.bytes(), stated * 2));
+    if (Number.isFinite(stated) && stated > 0) {
+      checkLimit(stated);
+      work?.resize(Math.max(work.bytes(), stated * 2));
+    }
   } catch (error) {
     await response.body?.cancel().catch(() => {});
     throw error;
   }
-  if (!work || !response.body) {
+  if ((!work && !limit) || !response.body) {
     const bytes = await response.arrayBuffer();
+    checkLimit(bytes.byteLength);
     work?.resize(Math.max(work.bytes(), bytes.byteLength * 2));
     return bytes;
   }
@@ -35,7 +47,8 @@ export const readMemoryResponse = async (
       const next = await reader.read();
       if (next.done) break;
       length += next.value.byteLength;
-      work.resize(Math.max(work.bytes(), length * 2));
+      checkLimit(length);
+      work?.resize(Math.max(work.bytes(), length * 2));
       chunks.push(next.value);
     }
     const output = new Uint8Array(length);

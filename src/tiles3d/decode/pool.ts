@@ -17,6 +17,11 @@ import {
   type TileDecodeStage,
 } from "./types";
 
+import {
+  TilesetUnsupportedError,
+  TilesetValidationError,
+} from "../tilesetSource";
+
 type DecodeWorkerRequestMessage = {
   kind: "decode";
   jobId: number;
@@ -60,6 +65,8 @@ type DecodeWorkerErrorMessage = {
     readonly stage?: TileDecodeStage;
     readonly reason?: string;
     readonly extension?: string;
+    readonly path?: string;
+    readonly feature?: string;
     readonly domain?: MemoryDomain;
     readonly requestedBytes?: number;
     readonly limitBytes?: number;
@@ -396,6 +403,28 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
             ),
           );
           return;
+        }
+        if (typeof payload?.path === "string") {
+          if (
+            payload.name === "TilesetValidationError" &&
+            typeof payload.reason === "string"
+          ) {
+            this.#reject(
+              active,
+              new TilesetValidationError(payload.path, payload.reason),
+            );
+            return;
+          }
+          if (
+            payload.name === "TilesetUnsupportedError" &&
+            typeof payload.feature === "string"
+          ) {
+            this.#reject(
+              active,
+              new TilesetUnsupportedError(payload.feature, payload.path),
+            );
+            return;
+          }
         }
         const decodeError =
           payload?.name === "ResourcePolicyError" &&

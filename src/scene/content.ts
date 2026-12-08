@@ -40,6 +40,7 @@ export type MountedContent<Value> = StreamedWorkRegistration & {
   readonly surface?: SurfaceLayer;
   readonly engine?: SelectionEngine;
   readonly attributions?: () => readonly Attribution[];
+  readonly ignoredExtensions?: () => readonly string[];
   readonly setPointBudget?: (points: number) => void;
   readonly resetCameraHistory?: () => void;
 };
@@ -302,6 +303,7 @@ export const tileset3d = ({
       release: member.release,
       engine: member.engine,
       value: member,
+      ignoredExtensions: member.ignoredExtensions,
       attributions: () =>
         attribution && member.stats().renderer.drawnTiles ? [attribution] : [],
     };

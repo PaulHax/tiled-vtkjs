@@ -16,6 +16,12 @@ import {
 import type { MemoryWork } from "../core/memoryResources";
 
 import { regionBounds } from "./regionBounds";
+import {
+  MAX_TILESET_CHILDREN,
+  MAX_TILESET_DOCUMENT_BYTES,
+  MAX_TILESET_TILES,
+  MAX_TILESET_TREE_DEPTH,
+} from "./tilesetLimits";
 
 export type GeometricErrorScale = "maximum" | "horizontal";
 
@@ -169,11 +175,43 @@ export class TilesetUnsupportedError extends TilesetProfileError {
 
 /** The document or URI violates the accepted profile. */
 export class TilesetValidationError extends TilesetProfileError {
-  constructor(path: string, reason: string, options?: ErrorOptions) {
+  constructor(
+    path: string,
+    readonly reason: string,
+    options?: ErrorOptions,
+  ) {
     super(`invalid 3D Tiles value at ${path}: ${reason}`, path, options);
     this.name = "TilesetValidationError";
   }
 }
+
+const documentLimitError = () =>
+  new TilesetValidationError(
+    "tileset",
+    `document exceeds the ${MAX_TILESET_DOCUMENT_BYTES}-byte limit`,
+  );
+
+export const readTilesetDocumentBytes = (
+  response: BufferedResponse,
+  signal?: AbortSignal,
+  work?: MemoryWork,
+): Promise<ArrayBuffer> =>
+  readMemoryResponse(response, work, signal, {
+    maximumBytes: MAX_TILESET_DOCUMENT_BYTES,
+    error: documentLimitError,
+  });
+
+export const parseTilesetDocument = (content: ArrayBuffer): unknown => {
+  if (content.byteLength > MAX_TILESET_DOCUMENT_BYTES)
+    throw documentLimitError();
+  try {
+    return JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(content),
+    );
+  } catch {
+    throw new TilesetValidationError("tileset", "response is not valid JSON");
+  }
+};
 
 /** Network, HTTP-status, or JSON transport failure. */
 export class TilesetFetchError extends Error {
@@ -668,8 +706,21 @@ const parseTile = (
   id: string,
   parentTransform: readonly number[],
   inheritedRefine: "REPLACE" | undefined,
+  depth: number,
   context: ParseContext,
 ): TilesetTile => {
+  if (depth > MAX_TILESET_TREE_DEPTH) {
+    throw new TilesetValidationError(
+      path,
+      `tile depth exceeds ${MAX_TILESET_TREE_DEPTH}`,
+    );
+  }
+  if (context.tileById.size >= MAX_TILESET_TILES) {
+    throw new TilesetValidationError(
+      path,
+      `document exceeds ${MAX_TILESET_TILES} tiles`,
+    );
+  }
   const raw = objectAt(value, path);
   if ("implicitTiling" in raw) {
     return parseImplicitRootTile(
@@ -711,6 +762,12 @@ const parseTile = (
     throw new TilesetValidationError(`${path}.children`, "expected an array");
   }
   const childrenRaw = (raw.children ?? []) as unknown[];
+  if (childrenRaw.length > MAX_TILESET_CHILDREN) {
+    throw new TilesetValidationError(
+      `${path}.children`,
+      `tile exceeds ${MAX_TILESET_CHILDREN} children`,
+    );
+  }
   const children: TilesetTile[] = [];
   const parsed: TilesetTile = {
     id,
@@ -738,6 +795,7 @@ const parseTile = (
         `${id}/${index}`,
         worldTransform,
         refine,
+        depth + 1,
         context,
       ),
     );
@@ -773,6 +831,7 @@ export const parseTileset = (
     "root",
     IDENTITY,
     undefined,
+    0,
     context,
   );
   return Object.freeze({ root, tileById: context.tileById });
@@ -808,19 +867,17 @@ export const loadTileset = async (
 
   let document: unknown;
   try {
-    document =
-      options.memory && response.arrayBuffer
-        ? JSON.parse(
-            new TextDecoder().decode(
-              await readMemoryResponse(
-                response as BufferedResponse,
-                options.memory,
-                options.signal,
-              ),
-            ),
-          )
-        : await response.json();
+    document = response.arrayBuffer
+      ? parseTilesetDocument(
+          await readTilesetDocumentBytes(
+            response as BufferedResponse,
+            options.signal,
+            options.memory,
+          ),
+        )
+      : await response.json();
   } catch (error) {
+    if (error instanceof TilesetValidationError) throw error;
     throw new TilesetFetchError(url, "response is not valid JSON", undefined, {
       cause: error,
     });

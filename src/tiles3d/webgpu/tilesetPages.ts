@@ -167,9 +167,16 @@ export const addPagedTileset = (
       : surface;
   };
 
+  const ignoredExtensions = () =>
+    [
+      ...new Set(
+        latest.displayed.flatMap((tile) => tile.ignoredExtensions ?? []),
+      ),
+    ].sort();
   return {
     ...registration,
     engine: member.engine,
+    ignoredExtensions,
     sceneBounds: member.sceneBounds,
     setScreenSpaceErrorPx(value: number) {
       member.setErrorTarget(value);
@@ -198,6 +205,7 @@ export const addPagedTileset = (
         pending: member.workInputs().work.operations,
         errorCount,
         lastError,
+        ignoredExtensions: ignoredExtensions(),
         renderer: {
           drawnTiles: drawnTileIds.length,
           drawnTileIds,
