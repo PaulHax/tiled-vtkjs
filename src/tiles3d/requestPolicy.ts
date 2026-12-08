@@ -63,9 +63,6 @@ export const tilesetDocumentUrl = (endpoint: string): string => {
     "endpoint",
     new URL(globalThis.location?.href ?? "http://localhost/"),
   );
-  if (!/\.json$/iu.test(url.pathname)) {
-    url.pathname = url.pathname.replace(/\/+$/u, "") + "/tileset.json";
-  }
   return url.href;
 };
 

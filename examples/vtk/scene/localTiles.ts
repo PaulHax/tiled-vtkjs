@@ -41,7 +41,7 @@ export const createLocalTilesSource = (
     if (name.startsWith(root)) rooted.set(name.slice(root.length), file);
   }
   const token = crypto.randomUUID();
-  const endpoint = `https://local-tiles.invalid/${token}`;
+  const endpoint = `https://local-tiles.invalid/${token}/${tilesetName.slice(root.length)}`;
   const fileFor = (url: string): File | undefined => {
     const prefix = `/${token}/`;
     const path = decodeURIComponent(new URL(url).pathname);

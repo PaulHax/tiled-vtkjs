@@ -134,7 +134,7 @@ export const createFreemanSource = () => {
   };
   return {
     label: FREEMAN_LABEL,
-    endpoint,
+    endpoint: FREEMAN_URL,
     // Local ENU at the source's published root origin, not a relocation.
     tilesetToScene: createEcefToEnuTransform(
       16.7868877262,

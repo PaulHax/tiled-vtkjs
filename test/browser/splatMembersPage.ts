@@ -34,7 +34,10 @@ const run = async () => {
   ] as const;
   const handles = (reversed ? ["b", "a"] : ["a", "b"]).map((name) =>
     scene.add(
-      tileset3d({ url: location.origin + "/overlap/" + name, tilesetToScene }),
+      tileset3d({
+        url: location.origin + "/overlap/" + name + "/tileset.json",
+        tilesetToScene,
+      }),
     ),
   );
   const members = await Promise.all(handles.map(({ ready }) => ready));

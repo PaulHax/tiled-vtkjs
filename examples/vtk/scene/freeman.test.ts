@@ -54,18 +54,18 @@ it("expands external roots without losing placement and fetches their original c
   const response = await source.fetchTileset("unused", {});
   const document = await response.json();
   const parsed = parseTileset(document, {
-    documentUrl: source.endpoint + "/tileset.json",
+    documentUrl: source.endpoint,
   });
   expect(parsed.tileById.size).toBe(2);
   expect(document).toMatchObject({ root: { transform } });
   const signal = new AbortController().signal;
   const content = await source.fetchContent(
-    `${source.endpoint}/part/mesh.glb`,
+    new URL("part/mesh.glb", source.endpoint).href,
     { signal },
   );
   expect(await content.arrayBuffer()).toEqual(wrapped().slice(-12));
   expect(fetcher).toHaveBeenLastCalledWith(
-    `${source.endpoint}/part/mesh.b3dm`,
+    new URL("part/mesh.b3dm", source.endpoint).href,
     { signal },
   );
 });

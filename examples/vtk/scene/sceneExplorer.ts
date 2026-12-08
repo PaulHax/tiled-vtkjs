@@ -128,7 +128,7 @@ const pointPresets: readonly PointSource[] = [
 
 const tilesPreset = (place: Place, radiusMeters = 3_000): TilesSource => ({
   label: `3DBAG buildings · ${place.label}`,
-  endpoint: BAG3D_ENDPOINT,
+  endpoint: `${BAG3D_ENDPOINT}/tileset.json`,
   place,
   fetchTileset: createBag3dTilesetFetch({
     endpoint: BAG3D_ENDPOINT,
@@ -155,10 +155,8 @@ const basename = (value: string): string => {
 
 const tilesEndpoint = (value: string): string => {
   const url = new URL(value);
-  if (url.pathname.toLowerCase().endsWith("/tileset.json")) {
-    url.pathname = url.pathname.slice(0, -"/tileset.json".length);
-  }
-  return url.href.replace(/\/$/, "");
+  if (url.pathname.endsWith("/")) url.pathname += "tileset.json";
+  return url.href;
 };
 
 const boundsView = (bounds: Bounds | undefined): ViewTarget | null => {

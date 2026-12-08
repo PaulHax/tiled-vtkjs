@@ -175,6 +175,11 @@ export const failedAdditive = {
   marker: origin,
 };
 
+export const extensionlessRoot = {
+  url: "/formats/exact-root/42?fixture=active",
+  marker: origin,
+};
+
 export const roundedRegion = {
   url: "/formats/rounded-region/tileset.json",
   marker: origin,
@@ -209,6 +214,17 @@ export const tilesetJsonFixtures = (): Map<string, JsonFixture> => {
       }),
     ],
     ["/formats/flat/marker.glb", mesh(flatBounds.marker, green)],
+    [
+      extensionlessRoot.url,
+      document({
+        ...leaf(extensionlessRoot.marker, "marker.glb"),
+        refine: "REPLACE",
+      }),
+    ],
+    [
+      "/formats/exact-root/marker.glb?fixture=active",
+      mesh(extensionlessRoot.marker, green),
+    ],
     [
       roundedRegion.url,
       document({

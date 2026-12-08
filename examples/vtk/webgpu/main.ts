@@ -540,8 +540,8 @@ const { mesh, splats } =
               "mesh",
               params.get("meshEndpoint") ??
                 (showGlobeAssets
-                  ? new URL("mesh", sampleAssets).href
-                  : "/mesh-fixture"),
+                  ? new URL("mesh/tileset.json", sampleAssets).href
+                  : "/mesh-fixture/tileset.json"),
             )
           : undefined;
         const splats = showSplats
@@ -549,8 +549,8 @@ const { mesh, splats } =
               "splats",
               params.get("splatEndpoint") ??
                 (showGlobeAssets
-                  ? new URL("splats", sampleAssets).href
-                  : "/splat-fixture"),
+                  ? new URL("splats/tileset.json", sampleAssets).href
+                  : "/splat-fixture/tileset.json"),
             )
           : undefined;
         return { mesh, splats };
