@@ -827,3 +827,19 @@ export const legacyTileFixtures = (): ReadonlyMap<string, JsonFixture> => {
     put(fixture.url, bodies[index]!);
   return out;
 };
+
+export function terrainCoverageFixture(): ReadonlyMap<string, JsonFixture> {
+  const root = {
+    boundingVolume: sphere([-25, 0, -12], 44),
+    geometricError: 0,
+    refine: "REPLACE",
+    content: { uri: "below.glb" },
+  };
+  return new Map([
+    ["tileset.json", document(root, { version: "1.1" }, 0)],
+    [
+      "below.glb",
+      { kind: "binary", body: markerGlb([-25, 0, -12], red, "Y", 100) },
+    ],
+  ]);
+}

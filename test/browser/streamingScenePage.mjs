@@ -1,3 +1,4 @@
+import { decodeAssets } from "tiled-vtkjs/assets";
 import {
   geodeticFromDegrees,
   geodeticToScene,
@@ -8,6 +9,7 @@ import {
   globe,
   sceneFrameAt,
   terrainRgb,
+  tileset3d,
   xyzImagery,
 } from "tiled-vtkjs/scene";
 
@@ -17,7 +19,12 @@ try {
   const frame = sceneFrameAt({ lon: 5, lat: 45, height: 0 });
   const scene = await createStreamingScene({
     canvas,
-    memory: { cacheBytes: 128 * 1024 },
+    assets: decodeAssets({ base: new URL("/library/", location.href) }),
+    memory: {
+      cacheBytes: new URL(location.href).searchParams.has("coverage")
+        ? 4 * 1024 * 1024
+        : 128 * 1024,
+    },
     frame,
   });
   const status = document.querySelector("output");
@@ -111,6 +118,50 @@ try {
     document.querySelector("[data-release]").onclick = () => {
       projection.release();
       generation++;
+    };
+  }
+  if (new URL(location.href).searchParams.has("coverage")) {
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const at = (x) =>
+      lookAt([x, 0, 80], [x, 0, 0], [0, 1, 0], { viewportCssPx: [128, 128] });
+    scene.navigation.setCamera(at(0));
+    let replacement;
+    const show = (name, replacesTerrain, center = 0) => {
+      replacement?.release();
+      scene.navigation.setCamera(at(center));
+      replacement = scene.add(
+        tileset3d({
+          url: "/replacement/tileset.json",
+          tilesetToScene: identity,
+          replacesTerrain,
+        }),
+      );
+      const handle = replacement;
+      void handle.ready.then((member) => {
+        const stop = scene.onFrame((view) => {
+          if (handle !== replacement) {
+            stop();
+            return;
+          }
+          if (member.pick(view, center ? 15 : 34, 64)?.status !== "hit") return;
+          document.body.dataset.replacement = name;
+          stop();
+        });
+      });
+    };
+    document.querySelector("[data-project]").onclick = () =>
+      show("plain", false);
+    document.querySelector("[data-update]").onclick = () =>
+      show("covered", true);
+    document.querySelector("[data-west]").onclick = () =>
+      show("panned", true, 16);
+    document.querySelector("[data-release]").onclick = () => {
+      replacement?.release();
+      replacement = undefined;
+      const stop = scene.onFrame(() => {
+        stop();
+        document.body.dataset.replacement = "removed";
+      });
     };
   }
   document.body.dataset.ready =

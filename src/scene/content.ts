@@ -148,6 +148,7 @@ export const globe = ({
       device: host.device,
       resources: host.resources,
       projectedImages,
+      terrainCoverage: host.terrainCoverage.viewTexture,
       member: id,
       segments,
       capacity: maximumPatches,

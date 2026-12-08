@@ -84,6 +84,7 @@ export type PagedTilesetOptions = Pick<
   readonly active?: boolean;
   readonly maximumScreenSpaceErrorPx?: number;
   readonly meshAppearance?: MeshAppearance;
+  readonly replacesTerrain?: boolean;
 };
 
 const meshPages = (tiles: readonly TilesetPageTile[]) =>
@@ -122,6 +123,7 @@ export const addPagedTileset = (
     member: options.id,
     appearance: options.meshAppearance,
     projectedImages: options.projectedImages,
+    terrainCoverage: options.replacesTerrain ? host.terrainCoverage : undefined,
     onReady: () => member.changed(),
     onError,
   });

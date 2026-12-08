@@ -3,6 +3,8 @@ import "@kitware/vtk.js/Rendering/WebGPU/Profiles/Geometry";
 import "@kitware/vtk.js/Rendering/WebGPU/RenderWindow";
 import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
+import vtkWebGPUOpaquePass from "@kitware/vtk.js/Rendering/WebGPU/OpaquePass";
+import { createTerrainCoverage } from "./terrainCoverage";
 import vtkWebGPUForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
 import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
 import type { WebGPUFrameTimes } from "@kitware/vtk.js/Rendering/WebGPU/FrameTimer";
@@ -65,6 +67,7 @@ export type FrameReport = {
 };
 
 export type SceneHost = {
+  readonly terrainCoverage: ReturnType<typeof createTerrainCoverage>;
   readonly renderer: ReturnType<typeof vtkRenderer.newInstance>;
   readonly resources: ResourcePipeline;
   device(): GPUDevice | null;
@@ -148,7 +151,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let deviceLoss: { unsubscribe(): void };
   let deleteTranslucentPass: (() => void) | undefined;
   const layers: RenderLayer[] = [];
+  const terrainCoverage = createTerrainCoverage();
   const gpuBackingBytes = () =>
+    terrainCoverage.bytes() +
     layers.reduce((sum, layer) => sum + layer.residentBytes(), 0);
   const prepareFailures = new Set<RenderLayer>();
   const reportedFailures = new WeakMap<RenderLayer, "prepare" | "commit">();
@@ -339,6 +344,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   };
 
   const releaseLayers = () => {
+    terrainCoverage.release();
     for (const layer of layers) layer.releaseGraphicsResources();
     deviceSeen = null;
     telemetry = emptyGpuTelemetry();
@@ -351,15 +357,38 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       options.canvas ? { canvas: options.canvas } : undefined,
     ) as unknown as Api;
     view.setWebGPUConfiguration(configuration);
-    if (options.translucency === "source-over") {
-      const translucentPass = vtkWebGPUSourceOverTranslucentPass.newInstance();
-      const forward = vtkWebGPUForwardPass.newInstance({ translucentPass });
-      view.setRenderPasses([forward]);
-      deleteTranslucentPass = () => {
-        forward.delete();
-        translucentPass.delete();
-      };
-    }
+    const translucentPass =
+      options.translucency === "source-over"
+        ? vtkWebGPUSourceOverTranslucentPass.newInstance()
+        : undefined;
+    const forward = vtkWebGPUForwardPass.newInstance(
+      translucentPass ? { translucentPass } : {},
+    );
+    const opaque = vtkWebGPUOpaquePass.newInstance();
+    forward.setOpaquePass({
+      ...opaque,
+      traverse(node, renderView) {
+        if (node.getRenderable() === renderer) {
+          const handle = device();
+          const encoder = renderView.getCommandEncoder();
+          const canvas = renderView.getCanvas();
+          if (handle && encoder && canvas)
+            terrainCoverage.encode(
+              handle,
+              encoder,
+              [canvas.width, canvas.height],
+              node.getYInvertedTiledSizeAndOrigin(),
+            );
+        }
+        opaque.traverse(node, renderView);
+      },
+    });
+    view.setRenderPasses([forward]);
+    deleteTranslucentPass = () => {
+      forward.delete();
+      opaque.delete();
+      translucentPass?.delete();
+    };
     view.setContainer(options.container);
     renderWindow.addView(view as never);
     if (gpuTimingListeners.size) attachGpuTimer();
@@ -604,6 +633,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
       resources.endFrame();
       applyCamera(context.camera);
+      terrainCoverage.setCamera(context.camera);
       const ready = performance.now();
       renderWindow.render();
       const sent = performance.now();
@@ -622,6 +652,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         residentBytes: gpuBackingBytes(),
       };
     },
+    terrainCoverage,
     async readColorPixels() {
       if (!device() || !frame)
         throw new Error("Render a frame before reading color");
