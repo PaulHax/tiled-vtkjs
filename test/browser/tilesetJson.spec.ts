@@ -17,6 +17,7 @@ import {
   external,
   externalCycle,
   extensionlessRoot,
+  fixedSubtree,
   flatBounds,
   roundedRegion,
   failedAdditive,
@@ -327,6 +328,30 @@ it("requests an extensionless root at the supplied URL", async () => {
     const rendered = await snapshot(page, { marker: extensionlessRoot.marker });
     expect(requested[0]).toBe(extensionlessRoot.url);
     expectMarker(sample(rendered, "marker"), green, extensionlessRoot.marker);
+  });
+});
+
+it("draws implicit content from a fixed URI for a single subtree", async () => {
+  await observe({ path: fixedSubtree.url }, async (page) => {
+    const state = await snapshot(page, { marker: fixedSubtree.marker });
+    expectMarker(sample(state, "marker"), green, fixedSubtree.marker);
+    expect(
+      requested.filter((path) => path === fixedSubtree.subtree),
+    ).toHaveLength(1);
+  });
+});
+
+it("requires subtree coordinates when another subtree level is available", async () => {
+  await observe({ path: fixedSubtree.tooManyLevels }, async (page) => {
+    const error = await page.evaluate(() =>
+      tilesetJsonFixture.reportedFailure(),
+    );
+    expect(error).toMatchObject({
+      typed: true,
+      name: "TilesetValidationError",
+      path: "root.implicitTiling.subtrees.uri",
+    });
+    expect(requested).not.toContain(fixedSubtree.subtree);
   });
 });
 

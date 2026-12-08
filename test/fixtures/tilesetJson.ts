@@ -180,6 +180,13 @@ export const extensionlessRoot = {
   marker: origin,
 };
 
+export const fixedSubtree = {
+  url: "/formats/fixed-subtree/tileset.json",
+  tooManyLevels: "/formats/fixed-subtree/multiple.json",
+  subtree: "/formats/fixed-subtree/root.subtree",
+  marker: origin,
+};
+
 export const roundedRegion = {
   url: "/formats/rounded-region/tileset.json",
   marker: origin,
@@ -214,6 +221,36 @@ export const tilesetJsonFixtures = (): Map<string, JsonFixture> => {
       }),
     ],
     ["/formats/flat/marker.glb", mesh(flatBounds.marker, green)],
+    ...[fixedSubtree.url, fixedSubtree.tooManyLevels].map(
+      (url) =>
+        [
+          url,
+          document({
+            boundingVolume: { box: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1] },
+            geometricError: 0,
+            refine: "REPLACE",
+            content: { uri: "tiles/{level}/{x}/{y}.glb" },
+            implicitTiling: {
+              subdivisionScheme: "QUADTREE",
+              subtreeLevels: 1,
+              availableLevels: url === fixedSubtree.url ? 1 : 2,
+              subtrees: { uri: "root.subtree" },
+            },
+          }),
+        ] as const,
+    ),
+    [
+      fixedSubtree.subtree,
+      {
+        kind: "json",
+        body: JSON.stringify({
+          tileAvailability: { constant: 1 },
+          contentAvailability: [{ constant: 1 }],
+          childSubtreeAvailability: { constant: 0 },
+        }),
+      },
+    ],
+    ["/formats/fixed-subtree/tiles/0/0/0.glb", mesh(origin, green)],
     [
       extensionlessRoot.url,
       document({
