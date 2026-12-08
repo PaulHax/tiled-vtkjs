@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Copc, Getter, type Hierarchy } from "copc";
 
-import { createCopcTileDecoder, createCopcTileSource } from "./copcTileSource";
+import { createCopcTileSource, decodeCopcTile } from "./copcTileSource";
 import { ROOT_KEY, keyFromString, keyToString } from "./octree";
 import type { TileSource } from "./tileSource";
 
@@ -381,16 +381,23 @@ describe("createCopcTileSource", () => {
     const getter = Getter.file(FIXTURE);
     const source = await createCopcTileSource({ source: getter });
     // Cloned as a worker message would be, so the state must be plain data.
-    const decoder = createCopcTileDecoder({
-      source: getter,
-      state: structuredClone(source.decodeState),
-    });
+    const state = structuredClone(source.decodeState);
     const infos = await source.nodes(ROOT_KEY);
     for (const info of infos.filter((n) => n.pointCount > 0)) {
       const entry = structuredClone(source.entry(info.key)!);
-      expect(await decoder.loadTile(info.key, entry)).toEqual(
-        await source.loadTile(info.key),
+      const bytes = await getter(
+        entry.pointDataOffset,
+        entry.pointDataOffset + entry.pointDataLength,
       );
+      expect(
+        await decodeCopcTile(
+          state,
+          undefined,
+          info.key,
+          entry,
+          Uint8Array.from(bytes).buffer,
+        ),
+      ).toEqual(await source.loadTile(info.key));
     }
   });
 

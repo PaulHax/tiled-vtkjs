@@ -1,12 +1,18 @@
 import { TileAttemptsExhausted } from "../core/retryPolicy";
-import type { CopcNodeEntry } from "./copcTileSource";
+import { copcByteRanges, type CopcNodeEntry } from "./copcTileSource";
 import type {
   CopcWorkerError,
   CopcWorkerRequest,
   CopcWorkerResponse,
 } from "./copcWorkerProtocol";
 import { ROOT_KEY, keyToString, type VoxelKey } from "./octree";
-import type { LoadOptions, NodeInfo, TileData, TileSource } from "./tileSource";
+import type {
+  LoadOptions,
+  NodeInfo,
+  StagedTileRead,
+  TileData,
+  TileSource,
+} from "./tileSource";
 
 export type CopcWorkerTileSourceOptions = {
   readonly signal?: AbortSignal;
@@ -36,6 +42,7 @@ type Channel = {
   readonly send: (
     request: CopcWorkerRequest,
     signal?: AbortSignal,
+    transfer?: Transferable[],
   ) => Promise<CopcWorkerResponse>;
   readonly inFlight: () => number;
   /** Idempotent: fail everything in flight and stop the worker. */
@@ -101,7 +108,7 @@ const openChannel = (worker: Worker, fail: (error: Error) => void): Channel => {
   worker.addEventListener("messageerror", onMessageError);
 
   return {
-    send: (request, signal) => {
+    send: (request, signal, transfer = []) => {
       if (closed) return Promise.reject(new Error("COPC source is disposed"));
       if (signal?.aborted) return Promise.reject(abortReason(signal));
       return new Promise((resolve, reject) => {
@@ -124,7 +131,7 @@ const openChannel = (worker: Worker, fail: (error: Error) => void): Channel => {
         });
         signal?.addEventListener("abort", onAbort, { once: true });
         try {
-          worker.postMessage(request);
+          worker.postMessage(request, transfer);
         } catch {
           fail(new Error("Could not send COPC worker request"));
         }
@@ -148,7 +155,7 @@ const openChannel = (worker: Worker, fail: (error: Error) => void): Channel => {
 };
 
 /**
- * Run COPC range reads, LAZ decoding, and point extraction in workers.
+ * Decode COPC tiles off the main thread and expose independent range reads.
  *
  * The first worker opens the file and reads the hierarchy. The others are
  * decoders, opened from the header and colour shift the first one sampled;
@@ -233,7 +240,6 @@ export const createCopcWorkerTileSource = async (
         {
           type: "open-decoder",
           id: ++nextId,
-          source: options.source,
           lazPerfWasmUrl,
           state,
         },
@@ -267,15 +273,47 @@ export const createCopcWorkerTileSource = async (
     return channel;
   };
 
-  const tileRequest = (
-    key: VoxelKey,
-  ): { readonly channel: Channel; readonly request: CopcWorkerRequest } => {
-    const channel = channelFor(key);
-    const entry = entries.get(keyToString(key));
-    const id = ++nextId;
-    return channel === hierarchy
-      ? { channel, request: { type: "load-tile", id, key } }
-      : { channel, request: { type: "load-tile", id, key, entry } };
+  const readRange = copcByteRanges(options.source);
+  const withLifetime = (signal?: AbortSignal) =>
+    signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal;
+  const requestTile = async (
+    channel: Channel,
+    request: CopcWorkerRequest,
+    signal?: AbortSignal,
+    transfer?: Transferable[],
+  ) => {
+    const response = await channel.send(
+      request,
+      withLifetime(signal),
+      transfer,
+    );
+    if (response.type !== "tile")
+      throw new Error(`COPC worker returned ${response.type} for tile`);
+    return response.tile;
+  };
+  const stagedTile = (key: VoxelKey): StagedTileRead | undefined => {
+    const keyString = keyToString(key);
+    const entry = entries.get(keyString);
+    if (!entry || keyString === rootKey) return;
+    return {
+      url: typeof options.source === "string" ? options.source : undefined,
+      async read(signal) {
+        const bytes = (
+          await readRange(
+            entry.pointDataOffset,
+            entry.pointDataOffset + entry.pointDataLength,
+            withLifetime(signal),
+          )
+        ).buffer;
+        return (decodeSignal) =>
+          requestTile(
+            channelFor(key),
+            { type: "decode-tile", id: ++nextId, key, entry, bytes },
+            decodeSignal,
+            [bytes],
+          );
+      },
+    };
   };
 
   return {
@@ -284,6 +322,7 @@ export const createCopcWorkerTileSource = async (
       return disposed || channel.inFlight() === 0;
     },
     metadata: () => metadata,
+    stagedTile,
 
     async nodes(key: VoxelKey, load?: LoadOptions): Promise<NodeInfo[]> {
       const response = await hierarchy.send(
@@ -299,7 +338,7 @@ export const createCopcWorkerTileSource = async (
       return response.nodes;
     },
 
-    async loadTile(key: VoxelKey, load?: LoadOptions): Promise<TileData> {
+    async loadTile(key, load): Promise<TileData> {
       const entry = entries.get(keyToString(key));
       if (entry)
         load?.memory?.resize(
@@ -309,12 +348,17 @@ export const createCopcWorkerTileSource = async (
               entry.pointDataLength * 2,
           ),
         );
-      const { channel, request } = tileRequest(key);
-      const response = await channel.send(request, load?.signal);
-      if (response.type !== "tile") {
-        throw new Error(`COPC worker returned ${response.type} for tile`);
+      const signal = load?.signal;
+      const staged = stagedTile(key);
+      if (staged) {
+        const decode = await staged.read(signal);
+        return decode(signal);
       }
-      return response.tile;
+      return requestTile(
+        hierarchy,
+        { type: "load-tile", id: ++nextId, key },
+        signal,
+      );
     },
 
     dispose() {
