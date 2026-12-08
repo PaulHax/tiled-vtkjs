@@ -257,20 +257,38 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     onError: (error, key) => datasetFor(key)?.onError?.(error),
     stage(key) {
       const { dataset, info } = entries.get(key)!;
+      const canStart = () => dataset.source.canRead?.("tile", info.key) ?? true;
+      const tile = (data: TileData) => ({
+        value: {
+          key,
+          depth: info.key.level,
+          member: dataset.id,
+          data: place(data, dataset.placement),
+        },
+      });
+      const staged = dataset.source.stagedTile?.(info.key);
+      if (staged) {
+        return {
+          lane: "network",
+          url: staged.url,
+          canStart,
+          async run(signal) {
+            const decode = await staged.read(signal);
+            return {
+              next: {
+                lane: "decode",
+                canStart,
+                run: async (signal) => tile(await decode(signal)),
+              },
+            };
+          },
+        };
+      }
       return {
         lane: "network",
-        canStart: () => dataset.source.canRead?.("tile", info.key) ?? true,
-        async run(signal) {
-          const data = await dataset.source.loadTile(info.key, { signal });
-          return {
-            value: {
-              key,
-              depth: info.key.level,
-              member: dataset.id,
-              data: place(data, dataset.placement),
-            },
-          };
-        },
+        canStart,
+        run: async (signal) =>
+          tile(await dataset.source.loadTile(info.key, { signal })),
       };
     },
   });

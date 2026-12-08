@@ -89,9 +89,18 @@ export type LoadOptions = {
   readonly memory?: MemoryWork;
 };
 
+/** A byte read whose result can be sent to a decoder in a separate stage. */
+export type StagedTileRead = {
+  readonly url?: string;
+  read(
+    signal?: AbortSignal,
+  ): Promise<(signal?: AbortSignal) => Promise<TileData>>;
+};
+
 /** A source of octree point-cloud tiles. */
 export type TileSource = {
   canRead?(kind: "hierarchy" | "tile", key: VoxelKey): boolean;
+  stagedTile?(key: VoxelKey): StagedTileRead | undefined;
 
   /** Dataset metadata, resolved when the source was created. */
   metadata(): TileSourceMetadata;
