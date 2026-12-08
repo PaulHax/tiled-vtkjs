@@ -196,6 +196,7 @@ beforeAll(async () => {
     }
     const draco = dracoLibraries.get(path);
     if (draco) {
+      requested.push(path);
       response
         .writeHead(200, {
           "Content-Type": path.endsWith(".wasm")
@@ -689,6 +690,22 @@ it.each([
     });
   },
 );
+
+it("rejects a mismatched Draco point count before loading a codec", async () => {
+  await observe({ path: "/point-count/tileset.json" }, async (page) => {
+    const failure = await page.evaluate(() =>
+      tilesetJsonFixture.reportedFailure(),
+    );
+    expect(failure).toMatchObject({
+      typed: true,
+      name: "TilesetValidationError",
+      path: "root.content.uri.extensions.3DTILES_draco_point_compression",
+    });
+    expect(
+      requested.filter((path) => path.startsWith("/tiles3d-codecs/")),
+    ).toEqual([]);
+  });
+});
 
 it("renders nested composite PNTS with isolated byte spans", async () => {
   await observe({ path: "/point-composite/tileset.json" }, async (page) => {
