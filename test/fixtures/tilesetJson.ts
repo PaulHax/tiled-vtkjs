@@ -175,6 +175,11 @@ export const failedAdditive = {
   marker: origin,
 };
 
+export const roundedRegion = {
+  url: "/formats/rounded-region/tileset.json",
+  marker: origin,
+};
+
 export const flatBounds = {
   url: "/formats/flat/tileset.json",
   marker: origin,
@@ -204,6 +209,20 @@ export const tilesetJsonFixtures = (): Map<string, JsonFixture> => {
       }),
     ],
     ["/formats/flat/marker.glb", mesh(flatBounds.marker, green)],
+    [
+      roundedRegion.url,
+      document({
+        boundingVolume: {
+          region: [
+            -3.14159265359, -1.5707963268, 3.14159265359, 1.5707963268, 0, 100,
+          ],
+        },
+        geometricError: 0,
+        refine: "REPLACE",
+        content: { uri: "marker.glb" },
+      }),
+    ],
+    ["/formats/rounded-region/marker.glb", mesh(roundedRegion.marker, green)],
     [
       multiple.url,
       document({
