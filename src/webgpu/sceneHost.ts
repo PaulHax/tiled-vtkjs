@@ -349,6 +349,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     deviceSeen = null;
     telemetry = emptyGpuTelemetry();
   };
+  let clearPresentation = false;
   const attachView = () => {
     appliedWidth = 0;
     appliedHeight = 0;
@@ -372,13 +373,30 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
           const handle = device();
           const encoder = renderView.getCommandEncoder();
           const canvas = renderView.getCanvas();
-          if (handle && encoder && canvas)
+          if (handle && encoder && canvas) {
+            if (clearPresentation) {
+              const [r, g, b, a = 1] = renderer.getBackground();
+              const target = renderView.getCurrentTexture();
+              encoder
+                .beginRenderPass({
+                  colorAttachments: [
+                    {
+                      view: target.createView(),
+                      loadOp: "clear",
+                      storeOp: "store",
+                      clearValue: [r, g, b, a],
+                    },
+                  ],
+                })
+                .end();
+            }
             terrainCoverage.encode(
               handle,
               encoder,
               [canvas.width, canvas.height],
               node.getYInvertedTiledSizeAndOrigin(),
             );
+          }
         }
         opaque.traverse(node, renderView);
       },
@@ -431,6 +449,14 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     vtkCamera.setViewUp(c.up[0], c.up[1], c.up[2]);
     const [width, height] = c.viewportCssPx;
     const [left, top, imageWidth, imageHeight] = c.projection.viewport;
+    // The final vtk.js blit touches only its viewport. Clear the surrounding
+    // presentation pixels before a letterboxed scene and its overlays draw.
+    clearPresentation =
+      left > 0 ||
+      top > 0 ||
+      left + imageWidth < width ||
+      top + imageHeight < height;
+
     renderer.setViewport(
       left / width,
       1 - (top + imageHeight) / height,
