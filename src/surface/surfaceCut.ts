@@ -44,7 +44,10 @@ const overlapsLongitude = (
     ? west < otherEast && east > otherWest
     : west < otherEast || east > otherWest;
 
-export const rasterCovers = (source: RasterSource, tile: TileId) => {
+export const rasterCovers = (
+  source: Pick<RasterSource, "coverage">,
+  tile: TileId,
+) => {
   if (!source.coverage) return true;
   const { west, east, north, south } = tileRectangle(tile);
   const b = source.coverage;
