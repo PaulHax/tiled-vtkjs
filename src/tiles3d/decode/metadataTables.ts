@@ -1,3 +1,4 @@
+import type { UnsupportedMetadata } from "./types";
 import type { FeatureProperty } from "../../core/featureMetadata";
 import {
   metadataComponents,
@@ -371,21 +372,21 @@ export const readLegacyBatchTable = (
   binary: Uint8Array<ArrayBuffer>,
   count: number,
   path: string,
+  onUnsupported?: (finding: UnsupportedMetadata) => void,
 ) => {
   if (raw === undefined) return { table: { count, columns: [] }, bytes: 0 };
   const input = record(raw, path);
-  const { extensions } = input;
+  const extensionsPath = path + ".extensions";
+  const hierarchy = "3DTILES_batch_table_hierarchy";
   if (
-    extensions &&
-    Object.hasOwn(
-      record(extensions, path + ".extensions"),
-      "3DTILES_batch_table_hierarchy",
-    )
-  )
-    invalid(
-      path + ".extensions",
-      "3DTILES_batch_table_hierarchy is unsupported",
-    );
+    input.extensions &&
+    Object.hasOwn(record(input.extensions, extensionsPath), hierarchy)
+  ) {
+    onUnsupported?.({
+      feature: hierarchy,
+      path: extensionsPath + "." + hierarchy,
+    });
+  }
   const entries = Object.entries(input).filter(
     ([key]) => key !== "extensions" && key !== "extras",
   );

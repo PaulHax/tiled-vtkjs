@@ -39,11 +39,12 @@ import {
   type TilesetRequestOptions,
   type TilesetRequestRules,
 } from "../requestPolicy";
-import type {
-  GeometricErrorScale,
-  TilesetContentFetch,
-  TilesetFetch,
-  TilesetTile,
+import {
+  TilesetUnsupportedError,
+  type GeometricErrorScale,
+  type TilesetContentFetch,
+  type TilesetFetch,
+  type TilesetTile,
 } from "../tilesetSource";
 import {
   createTilesetDocuments,
@@ -330,7 +331,10 @@ export const createTilesetStream = (
         ? documents.validate(external.packet, external.path)
         : undefined;
     },
-    onPublish({ bytes, splats, triangles, points, external, page }, key) {
+    onPublish(
+      { bytes, splats, triangles, points, external, page, unsupportedMetadata },
+      key,
+    ) {
       costs.set(key, {
         bytes: bytes + (page ? options.rendererBytes(page) : 0),
         splats,
@@ -340,6 +344,9 @@ export const createTilesetStream = (
       if (external) {
         documents.add(key, external.packet, external.origin);
         hierarchyDirty = true;
+      }
+      for (const { feature, path } of unsupportedMetadata ?? []) {
+        options.onError?.(new TilesetUnsupportedError(feature, path));
       }
     },
     onEvict({ external }, key) {

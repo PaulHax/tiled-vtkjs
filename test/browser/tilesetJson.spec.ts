@@ -899,6 +899,45 @@ it.each(["mesh", "point"] as const)(
   },
 );
 
+it.each(["mesh", "point"] as const)(
+  "draws legacy %s geometry and reports unsupported batch hierarchy metadata",
+  async (kind) => {
+    await observe(
+      {
+        path: legacyMetadata[
+          kind === "point" ? "pointHierarchy" : "meshHierarchy"
+        ],
+        pickMetadata: true,
+        keepRenderingAfterContentError: true,
+      },
+      async (page) => {
+        const error = await page.evaluate(() =>
+          tilesetJsonFixture.reportedFailure(),
+        );
+        expect(error).toMatchObject({
+          typed: true,
+          name: "TilesetUnsupportedError",
+          feature: "3DTILES_batch_table_hierarchy",
+          path: expect.stringContaining(
+            ".batchTable.extensions.3DTILES_batch_table_hierarchy",
+          ),
+        });
+        const markers = { building: legacyMetadata.marker };
+        const state =
+          kind === "point"
+            ? await pointSnapshot(page, markers, 1)
+            : await snapshot(page, markers);
+        expect(state.errorCount).toBe(1);
+        expect(sample(state, "building").rgb).toEqual(red);
+        expect(sample(state, "building").pick).toMatchObject({
+          status: "hit",
+          feature: { id: 1, properties: { family: "warehouse", address: 37 } },
+        });
+      },
+    );
+  },
+);
+
 it("picks the authored batch names from Draco-compressed b3dm", async () => {
   const { url, markers, names } = dracoBatchMetadata;
   for (const pickMetadata of [false, true]) {

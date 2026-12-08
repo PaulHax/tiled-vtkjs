@@ -17,6 +17,7 @@ import {
 import type { GeometryFeatureIds } from "../featureMetadata";
 import { readLegacyBatchTable } from "./metadataTables";
 import { readLegacyFeatureIds } from "./meshFeatures";
+import type { UnsupportedMetadata } from "./types";
 
 const MAX_POINT_COUNT = Math.floor(
   MAX_TILESET_CONTENT_BYTES / maxDecodedPointBytes,
@@ -39,6 +40,7 @@ type DracoPointAttributes = Readonly<
 
 export type DecodePntsOptions = {
   pickMetadata?: boolean;
+  onUnsupportedMetadata?: (finding: UnsupportedMetadata) => void;
   reserveMemory?: (bytes: number) => Promise<void>;
   decodeDraco?: (
     bytes: Uint8Array<ArrayBuffer>,
@@ -439,6 +441,7 @@ export const decodePnts = async (
       bytes.subarray(binaryStartOfTable),
       total,
       path + ".batchTable",
+      options.onUnsupportedMetadata,
     );
     if (compressedIds) {
       return {

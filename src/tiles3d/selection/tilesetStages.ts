@@ -13,6 +13,7 @@ import { buildTransferList } from "../decode/transfer";
 import {
   TileDependencyAuthorizationError,
   type DecodeTileRequest,
+  type DecodedTileContent,
   type DecodeWorkerPoolHandle,
   type PreparedTileset,
   type TextureCapabilities,
@@ -78,6 +79,7 @@ export type TilesetSlotRecord = {
   readonly splats: number;
   readonly points: number;
   readonly page?: TilesetPageTile;
+  readonly unsupportedMetadata?: DecodedTileContent["unsupportedMetadata"];
   readonly external?: {
     readonly packet: PreparedTileset;
     readonly origin: DocumentOrigin;
@@ -459,6 +461,7 @@ export const createTilesetStages = (options: StageOptions) => {
                     splats,
                     points,
                     bytes,
+                    unsupportedMetadata: result.unsupportedMetadata,
                     page: {
                       mesh,
                       splat,
