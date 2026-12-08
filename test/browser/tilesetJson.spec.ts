@@ -838,6 +838,30 @@ it("draws four-byte padded producer b3dm", async () => {
   });
 });
 
+it.each([
+  { label: "unpadded b3dm", path: legacyContent.unpadded },
+  { label: "b3dm without a feature table", path: legacyContent.noFeatureBytes },
+  {
+    label: "b3dm with an empty feature table",
+    path: legacyContent.emptyFeature,
+  },
+  {
+    label: "composite with an unpadded child",
+    path: legacyContent.unpaddedComposite,
+  },
+])("draws $label from an older exporter", async ({ path }) => {
+  await observe({ path }, async (page) => {
+    const markers = {
+      left: legacyContent.near,
+      right: legacyContent.unpaddedSibling,
+    };
+    const state = await snapshot(page, markers);
+    expectMarker(sample(state, "left"), green, markers.left);
+    if (path === legacyContent.unpaddedComposite)
+      expectMarker(sample(state, "right"), blue, markers.right);
+  });
+});
+
 it("adds feature properties to the same painted pick only when requested", async () => {
   const markers = { building: tilesetMetadata.marker };
   await observe({ path: tilesetMetadata.url }, async (page) => {
