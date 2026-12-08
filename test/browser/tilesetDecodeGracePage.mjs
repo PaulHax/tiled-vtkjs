@@ -102,16 +102,22 @@ const add = (name, color, x) => {
           },
         }),
       fetchContent: async () => {
-        const response = new Response(content);
-        if (name === "subject" && ++deliveries === 1 && !measureSlabs) {
-          const read = response.arrayBuffer.bind(response);
-          response.arrayBuffer = async () => {
-            bodyRead.resolve();
-            await bodyRelease.promise;
-            return read();
-          };
+        if (name !== "subject" || ++deliveries !== 1 || measureSlabs) {
+          return new Response(content);
         }
-        return response;
+        return new Response(
+          new ReadableStream(
+            {
+              async pull(controller) {
+                bodyRead.resolve();
+                await bodyRelease.promise;
+                controller.enqueue(new TextEncoder().encode(content));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        );
       },
     }),
     name,
