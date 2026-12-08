@@ -3,7 +3,8 @@ import vtkWebGPUShaderCache from "@kitware/vtk.js/Rendering/WebGPU/ShaderCache";
 import type { Vec3 } from "../core/geometry";
 import type { RenderLayer } from "../core/renderLayer";
 
-export const MAX_PROJECTED_IMAGES = 2;
+/** Maximum active video projections in a scene. */
+export const MAX_PROJECTED_IMAGES = 4;
 type Source = GPUCopyExternalImageSource;
 
 /** The source is retained for device recovery until it is replaced or released. */
@@ -145,7 +146,11 @@ export function createProjectedImages(
     add(options: ProjectedImageOptions): ProjectedImage {
       if (disposed) throw new Error("The streaming scene is disposed");
       if (entries.size >= MAX_PROJECTED_IMAGES)
-        throw new RangeError("The scene supports at most two projected images");
+        throw new RangeError(
+          "The scene supports at most " +
+            MAX_PROJECTED_IMAGES +
+            " projected images",
+        );
       const entry: Entry = {
         options: optionsFor(options),
         visible: true,

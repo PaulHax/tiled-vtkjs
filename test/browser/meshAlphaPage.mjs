@@ -50,15 +50,26 @@ const projector = createProjectedImages(
 );
 if (mode === "PROJECTED") {
   host.addLayer(projector.layer);
-  const source = document.createElement("canvas");
-  source.width = source.height = 1;
-  const paint = source.getContext("2d");
-  paint.fillStyle = "#b1ef32";
-  paint.fillRect(0, 0, 1, 1);
-  projector.add({
-    source,
-    worldToClip: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0, 1],
-  });
+  const projections =
+    params.get("layers") === "4"
+      ? [
+          [-1.5, "#b1ef32"],
+          [-0.5, "#ef32b1"],
+          [0.5, "#32b1ef"],
+          [1.5, "#b132ef"],
+        ].map(([center, color]) => ({ scale: 2, shift: -2 * center, color }))
+      : [{ scale: 1, shift: -1, color: "#b1ef32" }];
+  for (const { scale, shift, color } of projections) {
+    const source = document.createElement("canvas");
+    source.width = source.height = 1;
+    const paint = source.getContext("2d");
+    paint.fillStyle = color;
+    paint.fillRect(0, 0, 1, 1);
+    projector.add({
+      source,
+      worldToClip: [scale, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, shift, 0, 0, 1],
+    });
+  }
 }
 const sampler = {
   magFilter: 9728,
