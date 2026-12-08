@@ -472,13 +472,17 @@ const implicitTemplate = (
   value: unknown,
   path: string,
   scheme: ImplicitSubdivisionScheme,
+  allowFixedUri = false,
 ): string => {
   if (typeof value !== "string" || value.trim().length === 0)
     throw new TilesetValidationError(path, "expected a non-empty string");
   const slots =
     scheme === "QUADTREE" ? ["level", "x", "y"] : ["level", "x", "y", "z"];
   const placeholders: readonly string[] = value.match(/\{[^}]*\}/gu) ?? [];
-  if (slots.some((name) => !placeholders.includes(`{${name}}`)))
+  if (
+    (!allowFixedUri || placeholders.length > 0) &&
+    slots.some((name) => !placeholders.includes(`{${name}}`))
+  )
     throw new TilesetValidationError(
       path,
       `expected template variables ${slots.join(", ")}`,
@@ -595,7 +599,12 @@ const parseImplicitRootTile = (
     subtreeLevels,
     availableLevels,
     subtreePath,
-    subtreeUriTemplate: implicitTemplate(subtrees.uri, subtreePath, scheme),
+    subtreeUriTemplate: implicitTemplate(
+      subtrees.uri,
+      subtreePath,
+      scheme,
+      availableLevels <= subtreeLevels,
+    ),
     contentTemplates: Object.freeze(contentTemplates),
     ...(context.metadataSchema
       ? { metadataSchema: context.metadataSchema }
