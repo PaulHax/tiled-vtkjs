@@ -8,6 +8,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer, type StaticServer } from "./server";
+import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
 let browser: Browser;
 let server: StaticServer;
@@ -60,6 +61,33 @@ afterAll(async () => {
   else await browser?.close();
   await server?.close();
   if (directory) await rm(directory, { recursive: true, force: true });
+});
+
+it("clears the opened margins when the calibrated viewport changes within one paint", async () => {
+  const page = await browser.newPage({ viewport: { width: 128, height: 128 } });
+  try {
+    const { read } = await captureWebGpuFramePixels(page, [
+      { x: 8, y: 8 },
+      { x: 64, y: 64 },
+    ]);
+    await page.goto(`${server.origin}/fixture/index.html?viewportMargins`);
+    await page
+      .locator("body:is([data-result],[data-error])")
+      .waitFor({ state: "attached" });
+    const error = await page.locator("body").getAttribute("data-error");
+    if (error) throw new Error(error);
+    const [before, after] = (await read()).slice(-2);
+    expect(before?.pixels).toEqual([
+      [0, 0, 255],
+      [0, 0, 255],
+    ]);
+    expect(after?.pixels).toEqual([
+      [0, 0, 0],
+      [255, 0, 0],
+    ]);
+  } finally {
+    await page.close();
+  }
 });
 
 const tile = (size: number, [r, g, b]: readonly [number, number, number]) =>

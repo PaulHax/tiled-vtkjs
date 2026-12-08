@@ -1,3 +1,6 @@
+import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
+import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
+import vtkPlaneSource from "@kitware/vtk.js/Filters/Sources/PlaneSource";
 import { createStreamingScene, globe, terrainRgb } from "../../src/scene/index";
 import type { RasterImage } from "../../src/surface/rasterImagery";
 import { tessellatePatch } from "../../src/surface/surfacePatch";
@@ -27,8 +30,50 @@ const camera = (altitude: number) =>
     verticalFov: 2 * Math.atan(0.5),
   });
 
+const changeViewportWithinFrame = async (container: HTMLElement) => {
+  const host = createSceneHost({ container });
+  const plane = vtkPlaneSource.newInstance({
+    origin: [-10, -10, 0],
+    point1: [10, -10, 0],
+    point2: [-10, 10, 0],
+  });
+  const mapper = vtkMapper.newInstance();
+  mapper.setInputConnection(plane.getOutputPort());
+  const actor = vtkActor.newInstance();
+  actor.setMapper(mapper);
+  actor.getProperty().setLighting(false);
+  host.renderer.addActor(actor);
+  await host.ready();
+  const timestamp = await new Promise<number>(requestAnimationFrame);
+  const tick = { timestamp, intervalMs: null };
+  host.setCamera(camera(2));
+  actor.getProperty().setColor(0, 0, 1);
+  host.render(tick);
+
+  host.setCamera(
+    lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], {
+      viewportCssPx: viewport,
+      calibration: {
+        viewportCssPx: [32, 32, 64, 64],
+        imageSizePx: [64, 64],
+        fx: 64,
+        fy: 64,
+        cx: 32,
+        cy: 32,
+      },
+    }),
+  );
+  actor.getProperty().setColor(1, 0, 0);
+  host.render(tick);
+  document.body.dataset.result = "viewport changed";
+};
+
 const run = async () => {
   const container = document.querySelector<HTMLElement>("#view")!;
+  if (new URLSearchParams(location.search).has("viewportMargins")) {
+    await changeViewportWithinFrame(container);
+    return;
+  }
   let scheduled = 0;
   const host = createSceneHost({
     container,
