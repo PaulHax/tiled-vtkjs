@@ -412,15 +412,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     // vtk.js accepts an explicit matrix in GL clip space and remaps its depth
     // to reversed Z. Convert the infinite projection's depth row back for it.
     const projection = projectionMatrix(c);
-    const isOrthographic = c.far !== undefined;
-    vtkCamera.setParallelProjection(isOrthographic);
-    if (isOrthographic) {
-      projection[10] = -2 * projection[10]!;
-      projection[14] = 1 - 2 * projection[14]!;
-    } else {
-      projection[10] = -1;
-      projection[14] = -2 * c.near;
-    }
+    vtkCamera.setParallelProjection(c.far !== undefined);
+    for (let col = 0; col < projection.length; col += 4)
+      projection[col + 2] = projection[col + 3]! - 2 * projection[col + 2]!;
     vtkCamera.setExplicitProjectionMatrix(projection);
     // WebGPU's perspective has no far plane, so far only feeds vtk.js's
     // stabilized center, placed halfway between near and far and moved once

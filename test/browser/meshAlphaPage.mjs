@@ -1,5 +1,5 @@
 import { createSceneHost } from "../../src/webgpu/sceneHost";
-import { lookAt } from "../../src/core/sceneCamera";
+import { lookAt, projectToCssPx } from "../../src/core/sceneCamera";
 import { occlusionFromPick } from "../../src/core/streamedMember";
 import { packMeshPages } from "../../src/tiles3d/meshPageData";
 import { pickSubmittedTriangles } from "../../src/tiles3d/meshPicking";
@@ -13,7 +13,8 @@ if (
   mode !== "BLEND" &&
   mode !== "UNLIT" &&
   mode !== "VERTEX_MASK" &&
-  mode !== "APPEARANCE"
+  mode !== "APPEARANCE" &&
+  mode !== "WARP"
 ) {
   throw new Error(`unsupported alpha mode ${mode}`);
 }
@@ -23,6 +24,19 @@ const host = createSceneHost({ container, translucency: "source-over" });
 const camera = lookAt([0, 0, 3], [0, 0, 0], [0, 1, 0], {
   viewportCssPx: [96, 48],
   verticalFov: 2 * Math.atan(1 / 3),
+  ...(mode === "WARP"
+    ? {
+        calibration: {
+          fx: 72,
+          fy: 72,
+          cx: 48,
+          cy: 24,
+          imageSizePx: [96, 48],
+          viewportCssPx: [0, 0, 96, 48],
+          ndcWarp: [1, 0, 0.4, 0, 1, 0, 0.25, 0, 1],
+        },
+      }
+    : {}),
 });
 await host.ready();
 host.setCamera(camera);
@@ -148,15 +162,17 @@ const foreground = {
         ]
       : mode === "VERTEX_MASK"
         ? vertexMaskPrimitives()
-        : [
-            primitive(
-              0,
-              [1, 1, 1, 1],
-              mode === "APPEARANCE" ? "OPAQUE" : mode,
-              texture,
-              true,
-            ),
-          ],
+        : mode === "WARP"
+          ? [primitive(0, [1, 0, 0, 1], "OPAQUE", undefined, true, [0, 2])]
+          : [
+              primitive(
+                0,
+                [1, 1, 1, 1],
+                mode === "APPEARANCE" ? "OPAQUE" : mode,
+                texture,
+                true,
+              ),
+            ],
   byteEstimate: {
     geometry: 0,
     textures: mode === "UNLIT" ? 0 : texture.rgba.byteLength,
@@ -223,6 +239,18 @@ if (mode === "VERTEX_MASK") {
   document.documentElement.dataset.occlusion = JSON.stringify(
     samples.map(occlusionFromPick),
   );
+}
+if (mode === "WARP") {
+  const samplePoint = [0.3, 0, 0];
+  const pixel = projectToCssPx(camera, samplePoint);
+  document.documentElement.dataset.warp = JSON.stringify({
+    pixel,
+    pick: pickSubmittedTriangles(
+      camera,
+      ...pixel,
+      layer.drawnTiles().map(({ pick }) => pick),
+    ),
+  });
 }
 document.documentElement.dataset.adapterErrors = JSON.stringify(adapterErrors);
 document.documentElement.dataset.ready = "true";

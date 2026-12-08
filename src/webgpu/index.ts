@@ -24,6 +24,7 @@ export {
   projectToCssPx,
   rayThroughCssPixel,
   type CameraCalibration,
+  type ImageWarp,
   type SceneCamera,
 } from "../core/sceneCamera";
 export {
