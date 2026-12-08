@@ -4,6 +4,10 @@ import {
 } from "../../core/retryPolicy";
 import { TileResponseError, TileTransportError } from "../../core/tileResponse";
 import {
+  checkGoogleTileSession,
+  GoogleTileSessionExpiredError,
+} from "../googleTileTransport";
+import {
   fetchTilesetRequest,
   resolveTilesetRequestUrl,
   TilesetRequestError,
@@ -233,6 +237,7 @@ type GltfSampler = {
 };
 
 type GltfJson = {
+  asset?: { copyright?: unknown };
   scene?: number;
   scenes?: GltfScene[];
   nodes?: GltfNode[];
@@ -339,6 +344,8 @@ const fetchDependencyResponse = async (
     throw error;
   }
   if (!response.ok) {
+    if (policy?.provider === "google-maps")
+      await checkGoogleTileSession(url, response, signal);
     void response.body?.cancel().catch(() => {});
     if (policy && (response.status === 401 || response.status === 403)) {
       throw new TileDependencyAuthorizationError(
@@ -2145,6 +2152,17 @@ const decodeTileContentInner = async (
   const content = repairMeshoptFallbackOffsets(request.content);
   const originalJson = contentJson(content);
   const source = decodeSource(request);
+  const copyright = originalJson.asset?.copyright;
+  if (
+    request.requestPolicy?.provider === "google-maps" &&
+    typeof copyright === "string" &&
+    copyright.length > 4096
+  )
+    throw new TileDecodeError(
+      source,
+      "profile",
+      "asset.copyright exceeds the text limit",
+    );
   validateRequiredExtensions(originalJson, source);
   const usedExtensions = originalJson.extensionsUsed ?? [];
   if (
@@ -2354,6 +2372,9 @@ const decodeTileContentInner = async (
     origin,
     byteEstimate: actualBytes(primitives),
     ...(ignoredExtensions.length ? { ignoredExtensions } : {}),
+    ...(typeof copyright === "string" && copyright.length <= 4096
+      ? { copyright }
+      : {}),
     diagnostics: {
       totalDecodeMs: Math.max(0, now() - decodeStarted),
       ...diagnostics,
@@ -2370,6 +2391,7 @@ export const decodeTileContent = async (
   } catch (error) {
     if (
       error instanceof TileDecodeError ||
+      error instanceof GoogleTileSessionExpiredError ||
       error instanceof TileAttemptsExhausted ||
       error instanceof ResourcePolicyError
     )

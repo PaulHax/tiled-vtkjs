@@ -19,6 +19,7 @@ import {
 } from "../webgpu/sceneHost";
 import type { MountedContent, SceneContent } from "./content";
 import { installGlobeNavigation } from "./navigation";
+import { createGoogleMapsAttributionPresenter } from "./googleMapsAttributionPresenter";
 
 export type GeographicPosition = {
   readonly lon: number;
@@ -78,6 +79,9 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
   >();
   let attributions: readonly Attribution[] = [];
   let attributionSignature = "";
+  let googleAttribution:
+    | ReturnType<typeof createGoogleMapsAttributionPresenter>
+    | undefined;
   let workers: DecodeWorkerPool | undefined;
   let loop: FrameLoop | undefined;
   let interaction = false;
@@ -153,11 +157,32 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
 
   const updateAttributions = () => {
     const seen = new Map<string, Attribution>();
+    let googleSources: Map<string, number> | undefined;
     for (const state of members) {
       if (!state.visible) continue;
       for (const credit of state.mounted?.attributions?.() ?? [])
         seen.set(JSON.stringify([credit.text, credit.url]), credit);
+      const drawn = state.mounted?.googleCredits?.();
+      if (!drawn) continue;
+      googleSources ??= new Map();
+      for (const tile of drawn)
+        for (const credit of tile)
+          googleSources.set(credit, (googleSources.get(credit) ?? 0) + 1);
     }
+    const googleLabels =
+      googleSources &&
+      [...googleSources]
+        .sort(([a, aCount], [b, bCount]) => bCount - aCount || (a < b ? -1 : 1))
+        .map(([name]) => name);
+    if (googleLabels) {
+      googleAttribution ??= createGoogleMapsAttributionPresenter(container);
+      seen.set(JSON.stringify(["Google Maps", googleLabels]), {
+        text: "Google Maps",
+        provider: "google-maps",
+        sources: googleLabels,
+      });
+    }
+    googleAttribution?.update(googleLabels);
     const signature = JSON.stringify([...seen.keys()]);
     if (signature === attributionSignature) return;
     attributionSignature = signature;
@@ -332,6 +357,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
       frameListeners.clear();
       presentationListeners.clear();
       attributionListeners.clear();
+      googleAttribution?.dispose();
       host.dispose();
     },
   };

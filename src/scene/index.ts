@@ -25,3 +25,14 @@ export {
   type StreamTree,
 } from "../core/stream/selectionEngine";
 export type { SplatQuality } from "../tiles3d/webgpu/splatPageLayer";
+
+export {
+  createGooglePhotorealisticSession,
+  GooglePhotorealisticRootError,
+  GooglePhotorealisticSessionError,
+  type GooglePhotorealisticSession,
+} from "../tiles3d/googlePhotorealisticSession";
+export {
+  googlePhotorealisticTiles,
+  type GooglePhotorealisticTilesOptions,
+} from "./googlePhotorealisticTiles";

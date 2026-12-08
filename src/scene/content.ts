@@ -41,6 +41,7 @@ export type MountedContent<Value> = StreamedWorkRegistration & {
   readonly engine?: SelectionEngine;
   readonly attributions?: () => readonly Attribution[];
   readonly ignoredExtensions?: () => readonly string[];
+  readonly googleCredits?: () => readonly (readonly string[])[] | undefined;
   readonly setPointBudget?: (points: number) => void;
   readonly resetCameraHistory?: () => void;
 };
@@ -270,12 +271,14 @@ export type TilesetOptions = Partial<
   readonly attribution?: Attribution;
 };
 
-export const tileset3d = ({
-  url,
-  attribution,
-  ...options
-}: TilesetOptions) => ({
-  mount({
+type PreparedTilesetMount = Pick<
+  Parameters<typeof addPagedTileset>[1],
+  "preparedRoot" | "requestProvider"
+>;
+
+export const mountTileset = (
+  { url, attribution, ...options }: TilesetOptions,
+  {
     id,
     host,
     frame,
@@ -283,31 +286,38 @@ export const tileset3d = ({
     tilesetWorkers,
     splatQuality,
     onError,
-  }: SceneContentContext) {
-    const member = addPagedTileset(
-      host,
-      {
-        ...options,
-        id,
-        endpoint: url,
-        revision: options.revision ?? url,
-        tilesetToScene: options.tilesetToScene ?? ecefMatrix(frame),
-        wasm: assets.wasm,
-        onError: options.onError ?? onError,
-      },
-      tilesetWorkers(),
-      splatQuality,
-    );
-    return {
-      setActive: member.setActive,
-      release: member.release,
-      engine: member.engine,
-      value: member,
-      ignoredExtensions: member.ignoredExtensions,
-      attributions: () =>
-        attribution && member.stats().renderer.drawnTiles ? [attribution] : [],
-    };
-  },
+  }: SceneContentContext,
+  prepare: PreparedTilesetMount = {},
+) => {
+  const member = addPagedTileset(
+    host,
+    {
+      ...options,
+      ...prepare,
+      id,
+      endpoint: url,
+      revision: options.revision ?? url,
+      tilesetToScene: options.tilesetToScene ?? ecefMatrix(frame),
+      wasm: assets.wasm,
+      onError: options.onError ?? onError,
+    },
+    tilesetWorkers(),
+    splatQuality,
+  );
+  return {
+    setActive: member.setActive,
+    release: member.release,
+    engine: member.engine,
+    value: member,
+    ignoredExtensions: member.ignoredExtensions,
+    googleCredits: member.googleCredits,
+    attributions: () =>
+      attribution && member.stats().renderer.drawnTiles ? [attribution] : [],
+  };
+};
+
+export const tileset3d = (options: TilesetOptions) => ({
+  mount: (context: SceneContentContext) => mountTileset(options, context),
 });
 
 export type CopcPointCloudOptions = (

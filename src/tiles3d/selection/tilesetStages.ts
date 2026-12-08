@@ -14,6 +14,7 @@ import {
   type TextureCapabilities,
 } from "../decode/types";
 import type { MeshTilePages } from "../meshPageData";
+import { checkGoogleTileSession } from "../googleTileTransport";
 import {
   fetchTilesetRequest,
   resolveTilesetRequestUrl,
@@ -44,6 +45,7 @@ export type TilesetPageTile = {
   readonly mesh?: MeshTilePages;
   readonly splat?: SplatTilePages;
   readonly ignoredExtensions?: readonly string[];
+  readonly copyright?: readonly string[];
   readonly bytes: number;
 };
 
@@ -168,6 +170,8 @@ export const createTilesetStages = (options: StageOptions) => {
       readonly ok: boolean;
       readonly status: number;
       readonly body?: ReadableStream<Uint8Array> | null;
+      arrayBuffer?(): Promise<ArrayBuffer>;
+      readonly headers?: BufferedResponse["headers"];
     },
   >(
     key: string,
@@ -189,6 +193,12 @@ export const createTilesetStages = (options: StageOptions) => {
       throw error;
     });
     if (!response.ok) {
+      if (usedPolicy.provider === "google-maps" && response.arrayBuffer)
+        await checkGoogleTileSession(
+          url,
+          response as BufferedResponse & { status: number },
+          signal,
+        );
       void response.body?.cancel().catch(() => {});
       if (authStatus(response.status)) {
         if (usedPolicy !== options.policy())
@@ -359,7 +369,21 @@ export const createTilesetStages = (options: StageOptions) => {
                     0,
                   ) ?? 0;
                 const ignoredExtensions = result.ignoredExtensions;
+                const copyright = [
+                  ...new Set(
+                    [
+                      ...(document.packet.asset.copyright?.split(";") ?? []),
+                      ...(result.copyright?.split(";") ?? []),
+                    ]
+                      .map((credit) => credit.trim())
+                      .filter(Boolean),
+                  ),
+                ];
                 const bytes =
+                  copyright.reduce(
+                    (total, name) => total + name.length * 2,
+                    0,
+                  ) +
                   (ignoredExtensions?.reduce(
                     (total, name) => total + name.length * 2,
                     0,
@@ -377,7 +401,7 @@ export const createTilesetStages = (options: StageOptions) => {
                     triangles,
                     splats,
                     bytes,
-                    page: { mesh, splat, bytes, ignoredExtensions },
+                    page: { mesh, splat, bytes, ignoredExtensions, copyright },
                   },
                 };
               },
