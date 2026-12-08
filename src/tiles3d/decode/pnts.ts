@@ -14,6 +14,10 @@ import {
   TilesetValidationError,
 } from "../tilesetSource";
 
+import type { GeometryFeatureIds } from "../featureMetadata";
+import { readLegacyBatchTable } from "./metadataTables";
+import { readLegacyFeatureIds } from "./meshFeatures";
+
 const MAX_POINT_COUNT = Math.floor(
   MAX_TILESET_CONTENT_BYTES / maxDecodedPointBytes,
 );
@@ -26,11 +30,15 @@ const DRACO_COMPONENTS: Readonly<Record<string, number>> = {
   RGB: 3,
   RGBA: 4,
   NORMAL: 3,
+  BATCH_ID: 1,
 };
 
-type DracoPointAttributes = Readonly<Record<string, Float32Array | Uint8Array>>;
+type DracoPointAttributes = Readonly<
+  Record<string, Float32Array | Uint8Array | Uint32Array>
+>;
 
 export type DecodePntsOptions = {
+  pickMetadata?: boolean;
   reserveMemory?: (bytes: number) => Promise<void>;
   decodeDraco?: (
     bytes: Uint8Array<ArrayBuffer>,
@@ -64,7 +72,12 @@ export const decodePnts = async (
   transform: Mat4,
   path: string,
   options: DecodePntsOptions = {},
-): Promise<PointTileData> => {
+): Promise<
+  PointTileData & {
+    readonly features?: readonly GeometryFeatureIds[];
+    readonly metadataObjectBytes?: number;
+  }
+> => {
   const bad = (field: string, reason: string): never => {
     throw new TilesetValidationError(field ? path + "." + field : path, reason);
   };
@@ -198,7 +211,8 @@ export const decodePnts = async (
           "Draco property identifiers must be unsigned 32-bit integers",
         );
       } else {
-        if (semantic !== "BATCH_ID") properties[semantic] = id;
+        if (semantic !== "BATCH_ID" || options.pickMetadata)
+          properties[semantic] = id;
       }
     }
     const offset = range(draco.byteOffset, draco.byteLength, extensionPath);
@@ -310,7 +324,9 @@ export const decodePnts = async (
       const validType =
         semantic === "POSITION" || semantic === "NORMAL"
           ? values instanceof Float32Array
-          : values instanceof Uint8Array;
+          : semantic === "BATCH_ID"
+            ? values instanceof Uint32Array
+            : values instanceof Uint8Array;
       if (!validType || values?.length !== expected)
         bad(
           extensionPath,
@@ -375,7 +391,104 @@ export const decodePnts = async (
   if (local.positions.some((value) => !Number.isFinite(value))) {
     bad(position, "point range exceeds the renderer coordinate precision");
   }
-  return { ...local, pointCount: count, ...colors() };
+  const metadata = options.pickMetadata ? await loadMetadata() : undefined;
+  return {
+    ...local,
+    pointCount: count,
+    ...colors(),
+    ...(metadata
+      ? {
+          features: [metadata.features],
+          metadataObjectBytes: metadata.bytes,
+          sourcePointIndices: Uint32Array.from(
+            { length: count },
+            (_, index) => index,
+          ),
+        }
+      : {}),
+  };
+
+  async function loadMetadata() {
+    if (!record(table)) return;
+    const batchId = table.BATCH_ID;
+    const compressedIds = decoded?.BATCH_ID;
+    const batched = batchId !== undefined || compressedIds !== undefined;
+    if (!batched && !batchJsonBytes) return;
+    const total = batched ? global("BATCH_LENGTH", 1) : count;
+    if (!natural(total) || total === 0 || total > 0xffff_ffff)
+      return bad("BATCH_LENGTH", "expected a bounded positive batch count");
+    const jsonStart = binaryStart + featureBinaryBytes;
+    const binaryStartOfTable = jsonStart + batchJsonBytes;
+    await options.reserveMemory?.(
+      batchJsonBytes * 3 + batchBinaryBytes + count * 8,
+    );
+    let batchTable: unknown;
+    if (batchJsonBytes) {
+      try {
+        batchTable = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(
+            bytes.subarray(jsonStart, binaryStartOfTable),
+          ),
+        );
+      } catch {
+        return bad("batchTable", "invalid PNTS batch table JSON");
+      }
+    }
+    const batch = readLegacyBatchTable(
+      batchTable,
+      bytes.subarray(binaryStartOfTable),
+      total,
+      path + ".batchTable",
+    );
+    if (compressedIds) {
+      return {
+        features: readLegacyFeatureIds(
+          compressedIds,
+          count,
+          batch.table,
+          path + ".BATCH_ID",
+        ),
+        bytes: batch.bytes,
+      };
+    }
+    if (batchId === undefined)
+      return {
+        features: { count: total, table: batch.table },
+        bytes: batch.bytes,
+      };
+    if (!record(batchId))
+      return bad("BATCH_ID", "expected an attribute byteOffset object");
+    const component = batchId.componentType ?? "UNSIGNED_SHORT";
+    const width =
+      component === "UNSIGNED_BYTE"
+        ? 1
+        : component === "UNSIGNED_SHORT"
+          ? 2
+          : component === "UNSIGNED_INT"
+            ? 4
+            : 0;
+    if (!width) return bad("BATCH_ID", "unsupported batch id component type");
+    const offset = attribute("BATCH_ID", width, width)!;
+    const ids = new Uint32Array(count);
+    for (let index = 0; index < count; index += 1) {
+      const start = offset + index * width;
+      ids[index] =
+        width === 1
+          ? binary.getUint8(start)
+          : width === 2
+            ? binary.getUint16(start, true)
+            : binary.getUint32(start, true);
+    }
+    return {
+      features: readLegacyFeatureIds(
+        ids,
+        count,
+        batch.table,
+        path + ".BATCH_ID",
+      ),
+      bytes: batch.bytes,
+    };
+  }
 
   function colors(): Pick<PointTileData, "rgb"> {
     if (dracoNormals?.some((value) => !Number.isFinite(value)))

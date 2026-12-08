@@ -27,6 +27,11 @@ type DracoDecoder = {
     attribute: Attribute,
     result: DracoArray,
   ): boolean;
+  GetAttributeUInt32ForAllPoints(
+    cloud: PointCloud,
+    attribute: Attribute,
+    result: DracoArray,
+  ): boolean;
   GetAttributeUInt8ForAllPoints(
     cloud: PointCloud,
     attribute: Attribute,
@@ -39,9 +44,12 @@ type DracoModule = {
   PointCloud: new () => PointCloud;
   DracoFloat32Array: new () => DracoArray;
   DracoUInt8Array: new () => DracoArray;
+  DracoUInt32Array: new () => DracoArray;
   POINT_CLOUD: number;
   DT_FLOAT32: number;
   DT_UINT8: number;
+  DT_UINT16: number;
+  DT_UINT32: number;
   destroy(handle: object): void;
 };
 type DracoFactory = {
@@ -122,17 +130,22 @@ export const pntsDracoDecoder =
           "Draco point count or payload is invalid",
         );
       }
-      const values: Record<string, Float32Array | Uint8Array> =
+      const values: Record<string, Float32Array | Uint8Array | Uint32Array> =
         Object.create(null);
       for (const [semantic, id] of Object.entries(properties)) {
         const float = semantic === "POSITION" || semantic === "NORMAL";
-        const components = semantic === "RGBA" ? 4 : 3;
+        const batchId = semantic === "BATCH_ID";
+        const components = batchId ? 1 : semantic === "RGBA" ? 4 : 3;
         const attribute = decoder.GetAttributeByUniqueId(cloud, id);
         if (
           !attribute.ptr ||
           attribute.num_components() !== components ||
-          attribute.data_type() !==
-            (float ? module.DT_FLOAT32 : module.DT_UINT8)
+          !(batchId
+            ? [module.DT_UINT8, module.DT_UINT16, module.DT_UINT32].includes(
+                attribute.data_type(),
+              )
+            : attribute.data_type() ===
+              (float ? module.DT_FLOAT32 : module.DT_UINT8))
         ) {
           throw new TilesetValidationError(
             path,
@@ -141,15 +154,23 @@ export const pntsDracoDecoder =
         }
         const workspace = float
           ? new module.DracoFloat32Array()
-          : new module.DracoUInt8Array();
+          : batchId
+            ? new module.DracoUInt32Array()
+            : new module.DracoUInt8Array();
         try {
           const extracted = float
             ? decoder.GetAttributeFloatForAllPoints(cloud, attribute, workspace)
-            : decoder.GetAttributeUInt8ForAllPoints(
-                cloud,
-                attribute,
-                workspace,
-              );
+            : batchId
+              ? decoder.GetAttributeUInt32ForAllPoints(
+                  cloud,
+                  attribute,
+                  workspace,
+                )
+              : decoder.GetAttributeUInt8ForAllPoints(
+                  cloud,
+                  attribute,
+                  workspace,
+                );
           if (!extracted)
             throw new TilesetValidationError(
               path,
@@ -157,7 +178,9 @@ export const pntsDracoDecoder =
             );
           const output = float
             ? new Float32Array(count * components)
-            : new Uint8Array(count * components);
+            : batchId
+              ? new Uint32Array(count)
+              : new Uint8Array(count * components);
           for (let i = 0; i < output.length; i += 1)
             output[i] = workspace.GetValue(i);
           values[semantic] = output;

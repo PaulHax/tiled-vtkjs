@@ -1,5 +1,8 @@
 /** Renderer-neutral reader for explicit tilesets and implicit tiling. */
 
+import type { Attribution } from "../core/attribution";
+import { readTilesetAttribution } from "./tilesetAttribution";
+
 import {
   IDENTITY,
   affineProblem,
@@ -118,6 +121,7 @@ export type TilesetAsset = {
   readonly version: "1.0" | "1.1";
   readonly gltfUpAxis: "X" | "Y" | "Z";
   readonly copyright?: string;
+  readonly attributions?: readonly Attribution[];
 };
 
 export type TileContentReference = {
@@ -859,10 +863,17 @@ export const parseTileset = (
   if (copyright !== undefined && typeof copyright !== "string") {
     throw new TilesetValidationError("asset.copyright", "expected a string");
   }
+  const attributions = [
+    ...readTilesetAttribution(rawAsset.extras),
+    ...readTilesetAttribution(raw.extras),
+  ];
   const asset: TilesetAsset = Object.freeze({
     version,
     gltfUpAxis,
-    ...(copyright === undefined ? {} : { copyright }),
+    ...(typeof copyright === "string" && copyright.length <= 4096
+      ? { copyright }
+      : {}),
+    ...(attributions.length ? { attributions } : {}),
   });
   finiteAtLeastZero(raw.geometricError, "geometricError");
   if (raw.root === undefined) {

@@ -80,6 +80,7 @@ export type TilesetStreamOptions = TilesetRequestOptions & {
   readonly requestProvider?: "google-maps";
   readonly member?: string;
   readonly revision: string;
+  readonly pickMetadata?: boolean;
   readonly tilesetToScene: readonly number[];
   readonly workers: DecodeWorkerPoolHandle;
   readonly geometricErrorScale?: GeometricErrorScale;

@@ -311,8 +311,12 @@ export const mountTileset = (
     value: member,
     ignoredExtensions: member.ignoredExtensions,
     googleCredits: member.googleCredits,
-    attributions: () =>
-      attribution && member.stats().renderer.drawnTiles ? [attribution] : [],
+    attributions: () => {
+      const credits = member.attributionCredits();
+      return attribution && member.stats().renderer.drawnTiles
+        ? [...credits, attribution]
+        : credits;
+    },
   };
 };
 

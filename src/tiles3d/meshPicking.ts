@@ -18,6 +18,7 @@ import type { Bounds, Vec3 } from "../core/geometry";
 import { triangleHit } from "../core/rayTriangle";
 import { scenePoint as makeScenePoint } from "../core/frames";
 import type { DecodedMeshPrimitive, SerializableSampler } from "./decode";
+import { pickVertexFeature } from "./featureMetadata";
 
 export type PickAlphaTexture = {
   readonly width: number;
@@ -28,7 +29,7 @@ export type PickAlphaTexture = {
 
 export type SubmittedMeshPrimitive = Pick<
   DecodedMeshPrimitive,
-  "positions" | "indices" | "uvs"
+  "positions" | "indices" | "uvs" | "features"
 > & {
   readonly origin?: Vec3;
   readonly alphaMask?: {
@@ -217,8 +218,15 @@ export const pickSubmittedTriangles = (
   // The winning triangle in the member's unplaced frame, plus where on it the
   // ray landed. Kept so the hit can be reported in scene space even though it
   // had to be found in drawn space.
-  let bestLocal: { a: Vec3; b: Vec3; c: Vec3; u: number; v: number } | null =
-    null;
+  let bestLocal: {
+    a: Vec3;
+    b: Vec3;
+    c: Vec3;
+    u: number;
+    v: number;
+    featureSets?: SubmittedMeshPrimitive["features"];
+    featureVertex: number;
+  } | null = null;
   for (const tile of tiles) {
     if (!projectedBoundsContain(view, cssX, cssY, tile.bounds, drawnMatrix))
       continue;
@@ -260,7 +268,22 @@ export const pickSubmittedTriangles = (
         }
         if (hit.depth < bestDepth) {
           bestDepth = hit.depth;
-          bestLocal = { a, b, c, u: hit.u, v: hit.v };
+          const weightA = 1 - hit.u - hit.v;
+          const featureVertex =
+            weightA >= hit.u && weightA >= hit.v
+              ? ia
+              : hit.u >= hit.v
+                ? ib
+                : ic;
+          bestLocal = {
+            a,
+            b,
+            c,
+            u: hit.u,
+            v: hit.v,
+            featureSets: primitive.features,
+            featureVertex,
+          };
         }
       }
     }
@@ -272,7 +295,8 @@ export const pickSubmittedTriangles = (
   if (!Number.isFinite(bestDepth) || bestLocal === null) {
     return { status: "miss" };
   }
-  const { a, b, c, u, v } = bestLocal;
+  const { a, b, c, u, v, featureSets, featureVertex } = bestLocal;
+  const feature = pickVertexFeature(featureSets, featureVertex);
   const scenePoint = transformPoint(sceneMatrix, [
     a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0]),
     a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1]),
@@ -283,6 +307,7 @@ export const pickSubmittedTriangles = (
     rayDepth: bestDepth,
     scenePoint: makeScenePoint(scenePoint[0], scenePoint[1], scenePoint[2]),
     distancePx: 0,
+    ...(feature ? { feature } : {}),
   };
 };
 

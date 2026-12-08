@@ -2,6 +2,7 @@ import { orderTileForProgressiveDrawing } from "../../core/pointProgressiveOrder
 import { tileBytes } from "../../core/pointTileData";
 import { multiplyMat4 } from "../rtc";
 import { decodePnts } from "./pnts";
+import { readLegacyBatchTable } from "./metadataTables";
 import { pntsDracoDecoder } from "./pntsDraco";
 import { binaryTileType } from "../inspectionContent";
 import { TilesetUnsupportedError } from "../tilesetSource";
@@ -19,8 +20,20 @@ const decodeBatched = async (
   tile: TileByteSpan,
   options: DecodeTileOptions,
 ): Promise<DecodedTileContent> => {
-  const { glb, rtcCenter } = readBatchedTile(tile);
-  await options.reserveMemory?.(glb.bytes.byteLength);
+  const { glb, rtcCenter, batchLength, batchTable } = readBatchedTile(tile);
+  await options.reserveMemory?.(
+    glb.bytes.byteLength +
+      (request.pickMetadata ? (batchTable?.binary.length ?? 0) : 0),
+  );
+  const legacyBatch =
+    request.pickMetadata && batchLength
+      ? readLegacyBatchTable(
+          batchTable?.json,
+          batchTable?.binary ?? new Uint8Array(),
+          batchLength,
+          tile.path + ".batchTable",
+        )
+      : undefined;
   return decodeTileContent(
     {
       ...request,
@@ -34,7 +47,7 @@ const decodeBatched = async (
           }
         : {}),
     },
-    { ...options, featureRtcCenter: rtcCenter },
+    { ...options, featureRtcCenter: rtcCenter, legacyBatch },
   );
 };
 
@@ -49,14 +62,20 @@ const decodePointTile = async (
     tile.path,
     {
       reserveMemory: options.reserveMemory,
+      pickMetadata: request.pickMetadata,
       decodeDraco: pntsDracoDecoder(request.wasm?.draco),
     },
   );
   return {
     primitives: [
-      { kind: "points", ...orderTileForProgressiveDrawing(data, tile.path) },
+      {
+        kind: "points",
+        ...orderTileForProgressiveDrawing(data, tile.path),
+        features: data.features,
+      },
     ],
     origin: [0, 0, 0],
+    metadataObjectBytes: data.metadataObjectBytes,
     byteEstimate: { geometry: tileBytes(data), textures: 0 },
   };
 };
@@ -100,6 +119,9 @@ const combineComposite = async (
           : primitive,
       );
     }
+    if (content.metadataObjectBytes)
+      result.metadataObjectBytes =
+        (result.metadataObjectBytes ?? 0) + content.metadataObjectBytes;
     result.byteEstimate.geometry += content.byteEstimate.geometry;
     result.byteEstimate.textures += content.byteEstimate.textures;
     for (const extension of content.ignoredExtensions ?? [])

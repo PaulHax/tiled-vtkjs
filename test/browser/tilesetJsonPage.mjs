@@ -33,6 +33,7 @@ async function open({
   placement = identity,
   errorPx = 16,
   copc,
+  pickMetadata,
 }) {
   failures = Promise.withResolvers();
   drawnHistory = [];
@@ -58,6 +59,7 @@ async function open({
       url: new URL(path, location.href).href,
       tilesetToScene: placement,
       maximumScreenSpaceErrorPx: errorPx,
+      pickMetadata,
       onError,
     }),
   ).ready;
@@ -175,6 +177,7 @@ async function snapshot(markers, held = 0, expectedPoints, markerColors) {
   return {
     samples,
     history: drawnHistory.splice(0),
+    credits: scene.attributions(),
     drawn: [...tiles.stats().renderer.drawnTileIds].sort(),
     cacheBytes: scene.stats().cacheBytes,
     memoryLimited: tiles.stats().memoryLimited,

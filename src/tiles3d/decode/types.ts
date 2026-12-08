@@ -184,6 +184,7 @@ export type DecodedMeshPrimitive = {
   uvs?: Float32Array;
   indices?: Uint16Array | Uint32Array;
   material: DecodedMaterial;
+  features?: readonly import("../featureMetadata").GeometryFeatureIds[];
 };
 
 export type GaussianAppearanceProfile = {
@@ -215,7 +216,10 @@ export type DecodedGaussianPrimitive = {
   modelToScene: Float64Array;
 };
 
-export type DecodedPointPrimitive = PointTileData & { readonly kind: "points" };
+export type DecodedPointPrimitive = PointTileData & {
+  readonly kind: "points";
+  readonly features?: readonly import("../featureMetadata").GeometryFeatureIds[];
+};
 
 export type DecodedPrimitive =
   | DecodedMeshPrimitive
@@ -234,6 +238,7 @@ export type DecodedTileContent = {
   inspection?: TilesetInspection;
   ignoredExtensions?: readonly string[];
   copyright?: string;
+  metadataObjectBytes?: number;
   tileset?: PreparedTileset;
   subtree?: ParsedSubtree;
   meshPages?: MeshTilePages;
@@ -287,6 +292,7 @@ export type DecodeTileRequest = {
   content: ArrayBuffer;
   contentUrl: string;
   gltfUpAxis?: TilesetAsset["gltfUpAxis"];
+  pickMetadata?: boolean;
   requestPolicy?: TilesetRequestPolicy;
   /** Root below which external glTF dependencies may resolve. */
   dependencyRootUrl?: string;
