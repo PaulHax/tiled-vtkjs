@@ -32,6 +32,16 @@ export const binaryTileType = (
       ? magicTypes.get(viewOf(bytes).getUint32(0, true))
       : undefined;
 
+const whitespace = (value: number) =>
+  value === 0x20 || value === 0x09 || value === 0x0a || value === 0x0d;
+
+export const jsonObjectStart = (bytes: Uint8Array): number => {
+  let index =
+    bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  while (index < bytes.length && whitespace(bytes[index]!)) index += 1;
+  return bytes[index] === 0x7b ? index : -1;
+};
+
 type ContentSpan = {
   readonly partial: boolean;
   readonly bodyBytes?: number;

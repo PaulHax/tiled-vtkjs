@@ -322,8 +322,7 @@ export const simulate = (input: SimulationInput): RunMetrics => {
     if (children.length === 0) return false;
     for (const child of children) {
       if (!geometry.inFrustum(frame, child.id) || drawn.has(child.id)) continue;
-      if (child.contentUrl === undefined && child.children.length === 0)
-        continue;
+      if (child.contents.length === 0 && child.children.length === 0) continue;
       if (!coveredBelow(frame, child.id, drawn)) return false;
     }
     return true;

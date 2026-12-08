@@ -21,7 +21,7 @@ describe("binary subtree reader", () => {
     );
     const source = parseTileset(
       JSON.parse(readFileSync(new URL("tileset.json", directory), "utf8")),
-      "/fixture",
+      { documentUrl: new URL("tileset.json", directory).href },
     );
     const bytes = readFileSync(new URL("subtrees/0/0/0.subtree", directory));
     const content = bytes.buffer.slice(

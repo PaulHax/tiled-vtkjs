@@ -53,7 +53,9 @@ it("expands external roots without losing placement and fetches their original c
   const source = createFreemanSource();
   const response = await source.fetchTileset("unused", {});
   const document = await response.json();
-  const parsed = parseTileset(document, source.endpoint);
+  const parsed = parseTileset(document, {
+    documentUrl: source.endpoint + "/tileset.json",
+  });
   expect(parsed.tileById.size).toBe(2);
   expect(document).toMatchObject({ root: { transform } });
   const signal = new AbortController().signal;

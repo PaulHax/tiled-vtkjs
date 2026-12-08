@@ -128,6 +128,8 @@ const quantizedRange = (
   return [low / 2, high * 2];
 };
 
+export const SPLAT_RENDERER_PAGE_BYTES = SPLAT_PAGE_TUPLES * TUPLE_BYTES;
+
 let layerSerial = 0;
 
 export const createSplatPageLayer = (options: Options) => {
@@ -137,7 +139,7 @@ export const createSplatPageLayer = (options: Options) => {
   const alphaCutoff = options.quality?.alphaCutoff ?? (keyBits ? 1 / 255 : 0);
   const prefix = "splats:" + layerSerial++ + ":";
   let serial = 0;
-  const pageBytes = SPLAT_PAGE_TUPLES * TUPLE_BYTES;
+  const pageBytes = SPLAT_RENDERER_PAGE_BYTES;
   const mapper = vtkPointGaussianMapper.newInstance({
     anisotropic: true,
     emissive: true,

@@ -64,6 +64,16 @@ export type StreamTree = {
   readonly errorTargetPx?: number;
   /** Resolve a node with unknown children when the camera needs finer detail. */
   readonly expand?: (node: StreamNode) => readonly StreamNode[] | null;
+  /** Excludes a branch even from the offscreen sibling requests. */
+  readonly eligible?: (
+    node: StreamNode,
+    view: PreparedSelectionCamera,
+  ) => boolean;
+  /** Restricts prefetch of offscreen children in a replacement group. */
+  readonly prefetchSibling?: (
+    child: StreamNode,
+    siblingCount: number,
+  ) => boolean;
   /** Additional provider culling, such as the globe horizon. */
   readonly visible?: (
     node: StreamNode,
@@ -187,6 +197,7 @@ type State = {
   target: number;
   tree: StreamTree;
   expansionPass: number;
+  eligible: boolean;
   slot: number;
   visitPass: number;
   usedPass: number;
@@ -349,6 +360,7 @@ export const createSelectionEngine = (
         target,
         tree,
         slot,
+        eligible: true,
         expansionPass: -1,
         visitPass: -1,
         usedPass: -1,
@@ -411,7 +423,9 @@ export const createSelectionEngine = (
     state.visitPass = pass;
     stats.nodesVisited += 1;
     const volume = state.node.volume;
+    state.eligible = state.tree.eligible?.(state.node, view) ?? true;
     state.inFrustum =
+      state.eligible &&
       volumeInFrustum(volume, view.planes) &&
       (state.tree.visible?.(state.node, view) ?? true);
     state.distance = volumeDistance(volume, position);
@@ -427,6 +441,10 @@ export const createSelectionEngine = (
   const childrenKnown = (s: State) =>
     s.node.children !== null || s.childrenOf !== null;
   const additive = (s: State) => s.node.refine === "add";
+  const prefetchSibling = (parent: State, child: State) =>
+    loadSiblings &&
+    !additive(parent) &&
+    (parent.tree.prefetchSibling?.(child.node, parent.children.length) ?? true);
   const finished = (s: State) => contentState(s.node) === "ready";
   const childReady = (s: State) => !unconditional(s) && finished(s);
   /** Error-target refinement with merge hysteresis. */
@@ -443,12 +461,22 @@ export const createSelectionEngine = (
 
   const markUsedRecursively = (s: State, cacheOnly: boolean): void => {
     reset(s);
+    if (!s.eligible) return;
     if (cacheOnly) s.retainPass = pass;
     else s.usedPass = pass;
     if (unconditional(s) && childrenKnown(s)) {
       const children = childrenOf(s);
-      for (let i = 0; i < children.length; i += 1)
-        markUsedRecursively(children[i]!, cacheOnly);
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i]!;
+        if (!cacheOnly) reset(child);
+        if (
+          cacheOnly ||
+          !s.tree.prefetchSibling ||
+          child.inFrustum ||
+          prefetchSibling(s, child)
+        )
+          markUsedRecursively(child, cacheOnly);
+      }
     }
   };
 
@@ -478,9 +506,13 @@ export const createSelectionEngine = (
       return;
     }
     s.usedPass = pass;
-    if (anyUsed && loadSiblings && !additive(s))
-      for (let i = 0; i < children.length; i += 1)
-        markUsedRecursively(children[i]!, false);
+    if (anyUsed && loadSiblings && !additive(s)) {
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i]!;
+        if (child.inFrustum || prefetchSibling(s, child))
+          markUsedRecursively(child, false);
+      }
+    }
   };
 
   const markLeaves = (s: State): void => {
@@ -499,7 +531,7 @@ export const createSelectionEngine = (
 
   const markPreviouslyUsed = (s: State): void => {
     reset(s);
-    if (!usedLastPass(s)) return;
+    if (!s.eligible || !usedLastPass(s)) return;
     const active = wasActive(s);
     s.usedPass = pass;
     if (active) s.activePass = pass;
@@ -679,8 +711,9 @@ export const createSelectionEngine = (
     for (let i = 0; i < children.length; i += 1) {
       const child = children[i]!;
       reset(child);
+      if (!child.eligible) continue;
       if (child.inFrustum) nodes += ownNodes(child);
-      if (child.inFrustum || (loadSiblings && !additive(s))) {
+      if (child.inFrustum || prefetchSibling(s, child)) {
         if (hasUnknownCost(child, group)) {
           child.costProbePass = pass;
           discoveringCost = true;

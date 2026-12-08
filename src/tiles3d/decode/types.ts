@@ -1,8 +1,13 @@
 import type { TilesetInspection } from "../inspectTilesetWorker";
 import type { ParsedSubtree } from "../subtree";
 import type { MeshTilePages } from "../meshPageData";
-import type { PlacedTileset } from "../selection/tilesetTree";
-import type { GeometricErrorScale } from "../tilesetSource";
+import type { PackedTileset } from "../packedTileset";
+import type { TilesetRequestPolicy } from "../requestPolicy";
+import type {
+  GeometricErrorScale,
+  ParseTilesetOptions,
+  TilesetAsset,
+} from "../tilesetSource";
 import type { Mat4 } from "../../core/mat4";
 import type { MemoryWork } from "../../core/memoryResources";
 import type { Vec3 } from "../../core/geometry";
@@ -88,6 +93,17 @@ export class TileDecodeError extends Error {
     this.tileUri = tileUri;
     this.stage = stage;
     this.reason = reason;
+  }
+}
+
+/** A protected glTF dependency refused the worker request. */
+export class TileDependencyAuthorizationError extends TileDecodeError {
+  constructor(
+    tileUri: string,
+    readonly status: 401 | 403,
+  ) {
+    super(tileUri, "decode", "glTF dependency returned HTTP " + status);
+    this.name = "TileDependencyAuthorizationError";
   }
 }
 
@@ -198,9 +214,11 @@ export type DecodedGaussianPrimitive = {
 
 export type DecodedPrimitive = DecodedMeshPrimitive | DecodedGaussianPrimitive;
 
-export type PreparedTileset = {
-  readonly tree: string;
-  readonly placed?: PlacedTileset;
+export type PreparedTileset = PackedTileset;
+
+export type PrepareTilesetRequest = ParseTilesetOptions & {
+  readonly geometricErrorScale: GeometricErrorScale;
+  readonly document?: unknown;
 };
 
 export type DecodedTileContent = {
@@ -245,10 +263,10 @@ export type BasisTargetTimingStats = {
 export type DecodeTileRequest = {
   inspectTileset?: { readonly url: string };
   prepareSubtree?: { readonly levels: number; readonly schema: unknown };
-  prepareTileset?: {
-    readonly endpoint: string;
-    readonly document?: unknown;
-    readonly geometricErrorScale: GeometricErrorScale;
+  prepareTileset?: PrepareTilesetRequest;
+  stageTilesetContent?: {
+    readonly path: string;
+    readonly external: PrepareTilesetRequest;
   };
   prepareMeshPages?: { readonly id: string; readonly depth: number };
   prepareSplatPages?: SplatPagePreparation;
@@ -258,6 +276,8 @@ export type DecodeTileRequest = {
   };
   content: ArrayBuffer;
   contentUrl: string;
+  gltfUpAxis?: TilesetAsset["gltfUpAxis"];
+  requestPolicy?: TilesetRequestPolicy;
   /** Root below which external glTF dependencies may resolve. */
   dependencyRootUrl?: string;
   revision: string;

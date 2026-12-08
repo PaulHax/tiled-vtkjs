@@ -81,13 +81,13 @@ const stubFetch = (): string[] => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("3DBAG resolution", () => {
-  it("is rejected by the library before resolution", async () => {
-    stubFetch();
-    const error = await loadTileset({ endpoint: ENDPOINT }).catch(
-      (cause) => cause,
+  it("preserves the 3DBAG index document references", async () => {
+    const requested = stubFetch();
+    const source = await loadTileset({ endpoint: ENDPOINT });
+    expect(source.root.children[0]?.children[0]?.contents[0]?.uri).toBe(
+      "tileset-5-64-192.json",
     );
-    expect(error.name).toBe("TilesetUnsupportedError");
-    expect(error.path).toContain("content.uri");
+    expect(requested).toEqual([`${ENDPOINT}/tileset.json`]);
   });
 
   it("splices in externals within the radius and drops the rest", async () => {
@@ -107,8 +107,8 @@ describe("3DBAG resolution", () => {
       `${ENDPOINT}/tileset-5-64-192.json`,
     ]);
     const contentUrls = [...source.tileById.values()]
-      .filter((tile) => tile.contentUrl)
-      .map((tile) => tile.contentUrl);
+      .flatMap((tile) => tile.contents)
+      .map(({ uri }) => new URL(uri, ENDPOINT + "/").href);
     expect(contentUrls).toEqual([
       `${ENDPOINT}/t/4/64/128.glb`,
       `${ENDPOINT}/t/6/64/192.glb`,

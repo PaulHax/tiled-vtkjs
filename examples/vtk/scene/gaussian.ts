@@ -24,7 +24,7 @@ export const createGaussianSource = () => {
         );
       const document = (await response.json()) as unknown;
       const endpoint = new URL(".", request).href.replace(/\/$/, "");
-      const parsed = parseTileset(document, endpoint);
+      const parsed = parseTileset(document, { documentUrl: request.href });
       const placement = tilesetPlacement(parsed.root, true);
       const fetchTileset: TilesetOptions["fetchTileset"] = async (
         _url,

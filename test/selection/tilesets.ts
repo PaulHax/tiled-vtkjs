@@ -60,7 +60,7 @@ const contentSizes = (
   const bytes = new Map<string, number>();
   const splats = new Map<string, number>();
   for (const [id, tile] of tileById) {
-    if (tile.contentUrl === undefined) continue;
+    if (tile.contents.length === 0) continue;
     const random = createRandom(hashString(id, seed));
     const base = tile.children.length ? innerBytes : leafBytes;
     const size = Math.round(base * random.logNormal(0.4));
@@ -137,9 +137,8 @@ export const syntheticCity = (options: CityOptions = {}): SimTileset => {
       },
       transform: IDENTITY,
       worldTransform: IDENTITY,
-      ...(contentless
-        ? {}
-        : { contentUri: `${id}.glb`, contentUrl: `/city/${id}.glb` }),
+      refine: "replace",
+      contents: contentless ? [] : [{ uri: `${id}.glb`, path: "content.uri" }],
       children,
     };
     return tile;
@@ -164,7 +163,9 @@ export const syntheticCity = (options: CityOptions = {}): SimTileset => {
 
 /** The explicit generated fixture, placed in its root's local frame. */
 export const generatedFixture = (): SimTileset => {
-  const source = parseTileset(createTiles3dFixtureTileset(), "/fixture");
+  const source = parseTileset(createTiles3dFixtureTileset(), {
+    documentUrl: "https://example.test/fixture/tileset.json",
+  });
   const modelMatrix = invert(source.root.worldTransform)!;
   const { tileById, parentOf } = index(source.root);
   const { bytes, splats } = contentSizes(tileById, 11, 300_000, 500_000);
@@ -191,7 +192,9 @@ export const implicitFixture = (): SimTileset => {
   const document = JSON.parse(
     readFileSync(`${directory}tileset.json`, "utf8"),
   ) as unknown;
-  const source = parseTileset(document, "/implicit");
+  const source = parseTileset(document, {
+    documentUrl: "https://example.test/implicit/tileset.json",
+  });
   const descriptor = source.root.implicitTiling!;
   const bytes0 = readFileSync(`${directory}subtrees/0/0/0.subtree`);
   const parsed = parseSubtree(
@@ -207,13 +210,13 @@ export const implicitFixture = (): SimTileset => {
     configGeneration: 1,
     entries: [
       {
-        id: "subtree/0/0/0",
-        url: descriptor.subtreeUrlTemplate,
+        id: "root/@subtree/0/0/0",
+        url: descriptor.subtreeUriTemplate,
         status: "ready",
         attempt: 1,
       },
     ],
-    subtreeById: new Map([["subtree/0/0/0", parsed]]),
+    subtreeById: new Map([["root/@subtree/0/0/0", parsed]]),
   };
   const hierarchy = implicitHierarchy(source.root, subtrees.subtreeById);
   const modelMatrix = invert(source.root.worldTransform)!;

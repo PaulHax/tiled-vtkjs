@@ -12,6 +12,7 @@ import {
 } from "../../core/memoryResources";
 import {
   TileDecodeError,
+  TileDependencyAuthorizationError,
   TileUnsupportedExtensionError,
   TileUnsupportedGaussianProfileError,
   type TileDecodeStage,
@@ -63,6 +64,7 @@ type DecodeWorkerErrorMessage = {
     readonly exhausted?: { readonly attempts: number; readonly detail: string };
     readonly tileUri?: string;
     readonly stage?: TileDecodeStage;
+    readonly dependencyStatus?: 401 | 403;
     readonly reason?: string;
     readonly extension?: string;
     readonly path?: string;
@@ -425,6 +427,20 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
             );
             return;
           }
+        }
+        if (
+          payload?.name === "TileDependencyAuthorizationError" &&
+          typeof payload.tileUri === "string" &&
+          (payload.dependencyStatus === 401 || payload.dependencyStatus === 403)
+        ) {
+          this.#reject(
+            active,
+            new TileDependencyAuthorizationError(
+              payload.tileUri,
+              payload.dependencyStatus,
+            ),
+          );
+          return;
         }
         const decodeError =
           payload?.name === "ResourcePolicyError" &&

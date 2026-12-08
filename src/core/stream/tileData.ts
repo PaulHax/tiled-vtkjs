@@ -13,6 +13,9 @@ export const createTileData = <T>(options: {
   readonly member?: string | ((value: T) => string);
   readonly change: () => void;
   readonly onError?: (error: unknown, key: string) => void;
+  readonly validate?: (value: T, key: string) => Error | undefined;
+  readonly onPublish?: (value: T, key: string) => void;
+  readonly onEvict?: (value: T, key: string) => void;
 }) => {
   const { cache, requests } = options.resources;
   const prefix = (nextOwner++).toString(36) + ":";
@@ -24,6 +27,18 @@ export const createTileData = <T>(options: {
 
   const use = (key: string) =>
     cache.markUsed(prefix + key, options.resources.frame);
+  const evict = (key: string) => {
+    const value = records.get(key);
+    records.delete(key);
+    if (value !== undefined) options.onEvict?.(value, key);
+  };
+  const fail = (error: unknown, key: string) => {
+    if (!(error instanceof Error) || error.name !== "AbortError") {
+      failed.add(key);
+      options.onError?.(error, key);
+    }
+    options.change();
+  };
   return {
     get: (key: string) => records.get(key),
     use,
@@ -52,6 +67,11 @@ export const createTileData = <T>(options: {
           (value) => {
             if (disposed || loading.get(key) !== ticket) return;
             loading.delete(key);
+            const error = options.validate?.(value, key);
+            if (error) {
+              fail(error, key);
+              return;
+            }
             records.set(key, value);
             cache.add(
               prefix + key,
@@ -59,34 +79,34 @@ export const createTileData = <T>(options: {
               depth,
               options.resources.frame,
               () => {
-                records.delete(key);
+                evict(key);
                 options.change();
               },
               typeof options.member === "function"
                 ? options.member(value)
                 : options.member,
             );
+            options.onPublish?.(value, key);
             options.change();
           },
           (error: unknown) => {
             if (disposed || loading.get(key) !== ticket) return;
             loading.delete(key);
-            if (!(error instanceof Error) || error.name !== "AbortError") {
-              failed.add(key);
-              options.onError?.(error, key);
-            }
-            options.change();
+            fail(error, key);
           },
         );
       }
     },
     values: () => records.values(),
+    retryFailed(key: string) {
+      return failed.delete(key);
+    },
     remove(key: string) {
       const ticket = loading.get(key);
       loading.delete(key);
       ticket?.cancel();
       failed.delete(key);
-      records.delete(key);
+      evict(key);
       cache.remove(prefix + key);
     },
     pendingFor(prefix: string) {

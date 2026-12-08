@@ -1,7 +1,4 @@
-/**
- * Strict, renderer-neutral reader for the explicit/implicit 3D Tiles 1.1 profile used
- * by the streamed-scene mesh member.
- */
+/** Renderer-neutral reader for explicit tilesets and the supported implicit profile. */
 
 import {
   IDENTITY,
@@ -17,6 +14,14 @@ import type { MemoryWork } from "../core/memoryResources";
 
 import { regionBounds } from "./regionBounds";
 import {
+  createTilesetRequestPolicy,
+  fetchTilesetRequest,
+  TilesetRequestError,
+  tilesetDocumentUrl,
+  type TilesetRequestOptions,
+  type TilesetTransportInit,
+} from "./requestPolicy";
+import {
   MAX_TILESET_CHILDREN,
   MAX_TILESET_DOCUMENT_BYTES,
   MAX_TILESET_TILES,
@@ -27,7 +32,7 @@ export type GeometricErrorScale = "maximum" | "horizontal";
 
 export type TilesetContentFetch = (
   url: string,
-  options: { readonly signal: AbortSignal },
+  options: TilesetTransportInit & { readonly signal: AbortSignal },
 ) => Promise<
   BufferedResponse & {
     readonly ok: boolean;
@@ -51,7 +56,7 @@ export type TilesetFetchResponse = Partial<BufferedResponse> & {
 
 export type TilesetFetch = (
   url: string,
-  init: { readonly signal?: AbortSignal },
+  init: TilesetTransportInit,
 ) => Promise<TilesetFetchResponse>;
 
 export type TilesetBox = {
@@ -100,6 +105,20 @@ export const encloseTilesetVolume = (
   return volume;
 };
 
+export type TilesetRefinement = "add" | "replace";
+
+export type TilesetAsset = {
+  readonly version: "1.0" | "1.1";
+  readonly gltfUpAxis: "X" | "Y" | "Z";
+  readonly copyright?: string;
+};
+
+export type TileContentReference = {
+  readonly uri: string;
+  readonly path: string;
+  readonly boundingVolume?: TilesetBoundingVolume;
+};
+
 export type TilesetTile = {
   /** Stable explicit-hierarchy path (`root`, `root/0`, ...). */
   readonly id: string;
@@ -109,10 +128,9 @@ export type TilesetTile = {
   readonly transform: readonly number[];
   /** Parent-to-child accumulated column-major transform, retained as f64 numbers. */
   readonly worldTransform: readonly number[];
-  /** Omitted for a standards-defined contentless hierarchy tile. */
-  readonly contentUri?: string;
-  /** Omitted for a standards-defined contentless hierarchy tile. */
-  readonly contentUrl?: string;
+  readonly refine: TilesetRefinement;
+  readonly contents: readonly TileContentReference[];
+  readonly viewerRequestVolume?: TilesetBoundingVolume;
   readonly children: readonly TilesetTile[];
   /** Present only on the document root of an implicit quadtree. */
   readonly implicitTiling?: TilesetImplicitTiling;
@@ -131,20 +149,19 @@ export type TilesetImplicitTiling = {
   readonly subtreeLevels: number;
   readonly availableLevels: number;
   readonly subtreeUriTemplate: string;
-  readonly subtreeUrlTemplate: string;
   readonly contentUriTemplate: string;
-  readonly contentUrlTemplate: string;
   /** Tileset-level schema used by subtree property tables. */
   readonly metadataSchema: Readonly<Record<string, unknown>>;
 };
 
 export type TilesetSource = {
+  readonly asset: TilesetAsset;
   readonly root: TilesetTile;
   /** Every tile, in stable pre-order of source-document child order. */
   readonly tileById: ReadonlyMap<string, TilesetTile>;
 };
 
-export type LoadTilesetOptions = {
+export type LoadTilesetOptions = TilesetRequestOptions & {
   readonly endpoint: string;
   readonly fetch?: TilesetFetch;
   readonly signal?: AbortSignal;
@@ -215,19 +232,12 @@ export const parseTilesetDocument = (content: ArrayBuffer): unknown => {
 
 /** Network, HTTP-status, or JSON transport failure. */
 export class TilesetFetchError extends Error {
-  readonly url: string;
-  readonly status?: number;
-
   constructor(
-    url: string,
     message: string,
-    status?: number,
-    options?: ErrorOptions,
+    readonly status?: number,
   ) {
-    super(`failed to fetch 3D Tiles source ${url}: ${message}`, options);
+    super("failed to fetch 3D Tiles source: " + message);
     this.name = "TilesetFetchError";
-    this.url = url;
-    this.status = status;
   }
 }
 
@@ -470,34 +480,100 @@ const boundingVolume = (
   });
 };
 
-const contentUri = (value: unknown, path: string): string => {
-  const content = objectAt(value, path);
-  if ("url" in content) {
-    throw new TilesetUnsupportedError("content.url", `${path}.url`);
+const tileRefine = (
+  value: unknown,
+  inherited: TilesetRefinement | undefined,
+  path: string,
+): TilesetRefinement => {
+  if (value === undefined && inherited !== undefined) return inherited;
+  const normalized =
+    typeof value === "string" ? value.toLowerCase() : undefined;
+  if (normalized === "add" || normalized === "replace") return normalized;
+  throw new TilesetValidationError(path, 'expected "ADD" or "REPLACE"');
+};
+
+const placedTransform = (
+  parent: readonly number[],
+  local: readonly number[],
+  path: string,
+): readonly number[] => {
+  if (local === IDENTITY) return parent;
+  if (parent === IDENTITY) return local;
+  const composed = multiply(parent, local);
+  if (composed.some((value) => !Number.isFinite(value))) {
+    throw new TilesetValidationError(path, "composed transform is not finite");
   }
-  if (typeof content.uri !== "string" || content.uri.length === 0) {
-    throw new TilesetValidationError(
-      `${path}.uri`,
-      "expected a non-empty string",
+  return Object.freeze(composed);
+};
+
+const tileContent = (
+  value: unknown,
+  path: string,
+  version: TilesetAsset["version"],
+): TileContentReference => {
+  const raw = objectAt(value, path);
+  if ("url" in raw && "uri" in raw) {
+    throw new TilesetValidationError(path, 'expected either "url" or "uri"');
+  }
+  const spelling = "url" in raw ? "url" : "uri";
+  const sourcePath = path + "." + spelling;
+  if (spelling === "url" && version === "1.1") {
+    throw new TilesetUnsupportedError("content.url", sourcePath);
+  }
+  const uri = raw[spelling];
+  if (typeof uri !== "string" || uri.trim().length === 0) {
+    throw new TilesetValidationError(sourcePath, "expected a non-empty string");
+  }
+  return Object.freeze({
+    uri,
+    path: sourcePath,
+    ...(raw.boundingVolume === undefined
+      ? {}
+      : {
+          boundingVolume: boundingVolume(
+            raw.boundingVolume,
+            path + ".boundingVolume",
+          ),
+        }),
+  });
+};
+
+const tileContents = (
+  raw: Record<string, unknown>,
+  path: string,
+  version: TilesetAsset["version"],
+): readonly TileContentReference[] => {
+  if (raw.contents === undefined) {
+    return Object.freeze(
+      raw.content === undefined
+        ? []
+        : [tileContent(raw.content, path + ".content", version)],
     );
   }
-  const decoded = decodeRepeatedly(content.uri).at(-1)!.toLowerCase();
-  const pathOnly = decoded.split(/[?#]/, 1)[0]!;
-  const extension = pathOnly.includes(".")
-    ? pathOnly.slice(pathOnly.lastIndexOf("."))
-    : "";
-  if (extension !== ".glb" && extension !== ".gltf") {
-    throw new TilesetUnsupportedError("content.uri", `${path}.uri`);
+  if (raw.content !== undefined) {
+    throw new TilesetValidationError(
+      path,
+      'expected either "content" or "contents"',
+    );
   }
-  return content.uri;
+  if (!Array.isArray(raw.contents) || raw.contents.length === 0) {
+    throw new TilesetValidationError(
+      path + ".contents",
+      "expected a non-empty array",
+    );
+  }
+  return Object.freeze(
+    raw.contents.map((entry, index) =>
+      tileContent(entry, path + ".contents[" + index + "]", version),
+    ),
+  );
 };
 
 const implicitTemplate = (
-  endpoint: string,
   value: unknown,
   path: string,
   extension: ".subtree" | ".glb" | ".gltf",
-): { readonly uri: string; readonly url: string } => {
+): string => {
   if (typeof value !== "string" || value.length === 0) {
     throw new TilesetValidationError(path, "expected a non-empty string");
   }
@@ -528,7 +604,7 @@ const implicitTemplate = (
     throw new TilesetValidationError(path, `expected a ${extension} path`);
   }
   try {
-    resolveTilesetContentUri(endpoint, substituted);
+    resolveTilesetContentUri("implicit", substituted);
   } catch (error) {
     throw new TilesetValidationError(
       path,
@@ -538,10 +614,7 @@ const implicitTemplate = (
       },
     );
   }
-  return Object.freeze({
-    uri: value,
-    url: `${normalizeEndpoint(endpoint)}/${value}`,
-  });
+  return value;
 };
 
 export const substituteImplicitTemplate = (
@@ -554,7 +627,7 @@ export const substituteImplicitTemplate = (
     .replace("{y}", String(address.y));
 
 type ParseContext = {
-  readonly endpoint: string;
+  readonly asset: TilesetAsset;
   readonly metadataSchema?: Readonly<Record<string, unknown>>;
   readonly tileById: Map<string, TilesetTile>;
 };
@@ -569,10 +642,11 @@ const parseImplicitRootTile = (
   path: string,
   id: string,
   parentTransform: readonly number[],
-  inheritedRefine: "REPLACE" | undefined,
+  inheritedRefine: TilesetRefinement | undefined,
+  depth: number,
   context: ParseContext,
 ): TilesetTile => {
-  if (id !== "root") {
+  if (depth !== 0) {
     throw new TilesetValidationError(
       `${path}.implicitTiling`,
       "implicit tiling is only allowed on the root",
@@ -581,8 +655,8 @@ const parseImplicitRootTile = (
   if ("contents" in raw) {
     throw new TilesetUnsupportedError("contents", `${path}.contents`);
   }
-  const refine = raw.refine ?? inheritedRefine;
-  if (refine !== "REPLACE") {
+  const refine = tileRefine(raw.refine, inheritedRefine, path + ".refine");
+  if (refine !== "replace") {
     throw new TilesetValidationError(`${path}.refine`, 'expected "REPLACE"');
   }
   if (raw.children !== undefined) {
@@ -609,16 +683,21 @@ const parseImplicitRootTile = (
       ? ".gltf"
       : ".glb";
   const contentTemplate = implicitTemplate(
-    context.endpoint,
     contentValue,
     contentPath,
     contentExtension,
   );
   const implicit = objectAt(raw.implicitTiling, `${path}.implicitTiling`);
-  if (implicit.subdivisionScheme !== "QUADTREE") {
+  if (implicit.subdivisionScheme === "OCTREE") {
     throw new TilesetUnsupportedError(
-      `implicitTiling.${String(implicit.subdivisionScheme)}`,
-      `${path}.implicitTiling.subdivisionScheme`,
+      "implicitTiling.OCTREE",
+      path + ".implicitTiling.subdivisionScheme",
+    );
+  }
+  if (implicit.subdivisionScheme !== "QUADTREE") {
+    throw new TilesetValidationError(
+      path + ".implicitTiling.subdivisionScheme",
+      'expected "QUADTREE" or "OCTREE"',
     );
   }
   const subtreeLevels = integerAtLeast(
@@ -656,21 +735,22 @@ const parseImplicitRootTile = (
     );
   }
   const subtreeTemplate = implicitTemplate(
-    context.endpoint,
     subtrees.uri,
     `${path}.implicitTiling.subtrees.uri`,
     ".subtree",
   );
   const transform = affineMatrix(raw.transform, `${path}.transform`);
-  const worldTransform = Object.freeze(multiply(parentTransform, transform));
+  const worldTransform = placedTransform(
+    parentTransform,
+    transform,
+    path + ".transform",
+  );
   const descriptor: TilesetImplicitTiling = Object.freeze({
     subdivisionScheme: "QUADTREE",
     subtreeLevels,
     availableLevels,
-    subtreeUriTemplate: subtreeTemplate.uri,
-    subtreeUrlTemplate: subtreeTemplate.url,
-    contentUriTemplate: contentTemplate.uri,
-    contentUrlTemplate: contentTemplate.url,
+    subtreeUriTemplate: subtreeTemplate,
+    contentUriTemplate: contentTemplate,
     metadataSchema:
       context.metadataSchema ??
       (() => {
@@ -692,6 +772,16 @@ const parseImplicitRootTile = (
     ),
     transform,
     worldTransform,
+    refine,
+    contents: Object.freeze([]),
+    ...(raw.viewerRequestVolume === undefined
+      ? {}
+      : {
+          viewerRequestVolume: boundingVolume(
+            raw.viewerRequestVolume,
+            path + ".viewerRequestVolume",
+          ),
+        }),
     children: Object.freeze([]),
     implicitTiling: descriptor,
     implicitAddress: Object.freeze({ level: 0, x: 0, y: 0 }),
@@ -705,7 +795,7 @@ const parseTile = (
   path: string,
   id: string,
   parentTransform: readonly number[],
-  inheritedRefine: "REPLACE" | undefined,
+  inheritedRefine: TilesetRefinement | undefined,
   depth: number,
   context: ParseContext,
 ): TilesetTile => {
@@ -729,34 +819,18 @@ const parseTile = (
       id,
       parentTransform,
       inheritedRefine,
+      depth,
       context,
     );
   }
-  if ("contents" in raw) {
-    throw new TilesetUnsupportedError("contents", `${path}.contents`);
-  }
-  const refine = raw.refine ?? inheritedRefine;
-  if (refine !== "REPLACE") {
-    throw new TilesetValidationError(`${path}.refine`, 'expected "REPLACE"');
-  }
-
-  const transform = affineMatrix(raw.transform, `${path}.transform`);
-  const worldTransform = Object.freeze(multiply(parentTransform, transform));
-  let uri: string | undefined;
-  let resolved: string | undefined;
-  if (raw.content !== undefined) {
-    uri = contentUri(raw.content, `${path}.content`);
-    try {
-      resolved = resolveTilesetContentUri(context.endpoint, uri);
-    } catch (error) {
-      if (error instanceof TilesetValidationError) {
-        throw new TilesetValidationError(`${path}.content.uri`, error.message, {
-          cause: error,
-        });
-      }
-      throw error;
-    }
-  }
+  const refine = tileRefine(raw.refine, inheritedRefine, path + ".refine");
+  const transform = affineMatrix(raw.transform, path + ".transform");
+  const worldTransform = placedTransform(
+    parentTransform,
+    transform,
+    path + ".transform",
+  );
+  const contents = tileContents(raw, path, context.asset.version);
 
   if (raw.children !== undefined && !Array.isArray(raw.children)) {
     throw new TilesetValidationError(`${path}.children`, "expected an array");
@@ -781,9 +855,16 @@ const parseTile = (
     ),
     transform,
     worldTransform,
-    ...(uri === undefined || resolved === undefined
+    refine,
+    contents,
+    ...(raw.viewerRequestVolume === undefined
       ? {}
-      : { contentUri: uri, contentUrl: resolved }),
+      : {
+          viewerRequestVolume: boundingVolume(
+            raw.viewerRequestVolume,
+            path + ".viewerRequestVolume",
+          ),
+        }),
     children,
   };
   context.tileById.set(id, parsed);
@@ -804,65 +885,90 @@ const parseTile = (
   return Object.freeze(parsed);
 };
 
+export type ParseTilesetOptions = {
+  readonly documentUrl: string;
+  readonly idPrefix?: string;
+  readonly parentTransform?: readonly number[];
+  readonly inheritedRefine?: TilesetRefinement;
+};
+
 export const parseTileset = (
   value: unknown,
-  endpointValue: string,
+  options: ParseTilesetOptions,
 ): TilesetSource => {
-  const endpoint = normalizeEndpoint(endpointValue);
   const raw = objectAt(value, "tileset");
-  const asset = objectAt(raw.asset, "asset");
-  if (asset.version !== "1.1") {
-    throw new TilesetValidationError("asset.version", 'expected "1.1"');
+  const rawAsset = objectAt(raw.asset, "asset");
+  const { version, copyright } = rawAsset;
+  if (version !== "1.0" && version !== "1.1") {
+    throw new TilesetValidationError(
+      "asset.version",
+      'expected "1.0" or "1.1"',
+    );
   }
+  const gltfUpAxis =
+    rawAsset.gltfUpAxis === undefined ? "Y" : rawAsset.gltfUpAxis;
+  if (gltfUpAxis !== "X" && gltfUpAxis !== "Y" && gltfUpAxis !== "Z") {
+    throw new TilesetValidationError(
+      "asset.gltfUpAxis",
+      'expected "X", "Y", or "Z"',
+    );
+  }
+  if (copyright !== undefined && typeof copyright !== "string") {
+    throw new TilesetValidationError("asset.copyright", "expected a string");
+  }
+  const asset: TilesetAsset = Object.freeze({
+    version,
+    gltfUpAxis,
+    ...(copyright === undefined ? {} : { copyright }),
+  });
   finiteAtLeastZero(raw.geometricError, "geometricError");
   if (raw.root === undefined) {
     throw new TilesetValidationError("root", "expected an object");
   }
   const context: ParseContext = {
-    endpoint,
+    asset,
     ...(raw.schema === undefined
       ? {}
       : { metadataSchema: objectAt(raw.schema, "schema") }),
     tileById: new Map(),
   };
+  const parentTransform =
+    options.parentTransform === undefined
+      ? IDENTITY
+      : Object.freeze([...options.parentTransform]);
   const root = parseTile(
     raw.root,
     "root",
-    "root",
-    IDENTITY,
-    undefined,
+    options.idPrefix ?? "root",
+    parentTransform,
+    options.inheritedRefine,
     0,
     context,
   );
-  return Object.freeze({ root, tileById: context.tileById });
+  return Object.freeze({ asset, root, tileById: context.tileById });
 };
 
 export const loadTileset = async (
   options: LoadTilesetOptions,
 ): Promise<TilesetSource> => {
-  const endpoint = normalizeEndpoint(options.endpoint);
-  const url = `${endpoint}/tileset.json`;
-  const fetcher =
-    options.fetch ?? (globalThis.fetch as unknown as TilesetFetch);
-  if (typeof fetcher !== "function") {
-    throw new TilesetFetchError(url, "fetch is unavailable");
-  }
-
+  const url = tilesetDocumentUrl(options.endpoint);
+  const policy = createTilesetRequestPolicy(url, options);
   let response: TilesetFetchResponse;
   try {
-    response = await fetcher(url, { signal: options.signal });
+    response = await fetchTilesetRequest<TilesetFetchResponse>(
+      policy,
+      url,
+      options.fetch ?? globalThis.fetch,
+      options.signal,
+    );
   } catch (error) {
-    throw new TilesetFetchError(url, "network request failed", undefined, {
-      cause: error,
-    });
+    if (!(error instanceof TilesetRequestError) || error.kind !== "network")
+      throw error;
+    throw new TilesetFetchError("network request failed");
   }
   if (!response.ok) {
     if (response.body) await response.body.cancel().catch(() => {});
-    throw new TilesetFetchError(
-      url,
-      `HTTP ${response.status} ${response.statusText}`.trim(),
-      response.status,
-    );
+    throw new TilesetFetchError("HTTP " + response.status, response.status);
   }
 
   let document: unknown;
@@ -878,11 +984,11 @@ export const loadTileset = async (
       : await response.json();
   } catch (error) {
     if (error instanceof TilesetValidationError) throw error;
-    throw new TilesetFetchError(url, "response is not valid JSON", undefined, {
-      cause: error,
-    });
+    if (options.signal?.aborted)
+      throw new DOMException("3D Tiles request aborted", "AbortError");
+    throw new TilesetFetchError("response is not valid JSON");
   }
-  const parsed = parseTileset(document, endpoint);
+  const parsed = parseTileset(document, { documentUrl: url });
   options.memory?.resize(
     Math.max(options.memory.bytes(), parsed.tileById.size * 2048),
   );

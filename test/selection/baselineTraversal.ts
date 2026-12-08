@@ -282,8 +282,7 @@ type VisitResult = {
   readonly drawn: string[];
 };
 
-const hasContent = (tile: TilesetTile): boolean =>
-  tile.contentUrl !== undefined;
+const hasContent = (tile: TilesetTile): boolean => tile.contents.length !== 0;
 
 export const sameSubtreeHierarchy = (
   left: SubtreeHierarchyState | null | undefined,

@@ -2,7 +2,12 @@ import {
   retryTileRequest,
   TileAttemptsExhausted,
 } from "../../core/retryPolicy";
-import { TileResponseError } from "../../core/tileResponse";
+import { TileResponseError, TileTransportError } from "../../core/tileResponse";
+import {
+  fetchTilesetRequest,
+  resolveTilesetRequestUrl,
+  TilesetRequestError,
+} from "../requestPolicy";
 import { parse } from "@loaders.gl/core";
 import { GLTFLoader } from "@loaders.gl/gltf";
 import { BasisLoader } from "@loaders.gl/textures";
@@ -51,6 +56,7 @@ import {
 } from "./supportedGltfExtensions";
 import {
   TileDecodeError,
+  TileDependencyAuthorizationError,
   TileUnsupportedExtensionError,
   TileUnsupportedGaussianProfileError,
 } from "./types";
@@ -298,14 +304,52 @@ const COMPONENT_BYTES: Readonly<Record<number, number>> = {
   5126: 4,
 };
 
+const decodeSource = (request: DecodeTileRequest): string =>
+  request.stageTilesetContent?.path ??
+  (request.requestPolicy ? "tileset.content" : request.contentUrl);
+
+const X_UP_TO_Z_UP: Mat4 = [0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 1];
+
+const gltfUpAxisTransform = (request: DecodeTileRequest): readonly number[] => {
+  switch (request.gltfUpAxis) {
+    case "X":
+      return X_UP_TO_Z_UP;
+    case "Z":
+      return IDENTITY;
+    default:
+      return Y_UP_TO_Z_UP;
+  }
+};
+
 const fetchDependencyResponse = async (
+  request: DecodeTileRequest,
   url: string,
   signal: AbortSignal,
 ): Promise<Response> => {
-  const response = await fetch(url, { signal });
+  const policy = request.requestPolicy;
+  let response: Response;
+  try {
+    response = policy
+      ? await fetchTilesetRequest(policy, url, undefined, signal)
+      : await fetch(url, { signal });
+  } catch (error) {
+    if (error instanceof TilesetRequestError && error.kind === "network") {
+      throw new TileTransportError("glTF dependency request failed");
+    }
+    throw error;
+  }
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
-    throw new TileResponseError(url, response.status);
+    if (policy && (response.status === 401 || response.status === 403)) {
+      throw new TileDependencyAuthorizationError(
+        decodeSource(request),
+        response.status,
+      );
+    }
+    throw new TileResponseError(
+      policy ? "glTF dependency" : url,
+      response.status,
+    );
   }
   return response;
 };
@@ -490,6 +534,14 @@ export const dependencyUrl = (
   request: DecodeTileRequest,
   value: string,
 ): string => {
+  if (request.requestPolicy) {
+    return resolveTilesetRequestUrl(
+      request.requestPolicy,
+      value,
+      request.contentUrl,
+      decodeSource(request),
+    );
+  }
   if (!request.dependencyRootUrl || !value) {
     throw new Error(
       `external glTF dependency URI is not same-root relative: ${value}`,
@@ -579,7 +631,13 @@ const dependencyRequestForms = (
   let current = value;
   for (;;) {
     urls.push(new URL(current, contentUrl).href);
-    const decoded = decodeURIComponent(current);
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      // A prior decoding pass may produce a literal percent in a valid URI.
+      return urls;
+    }
     if (decoded === current) return urls;
     current = decoded;
   }
@@ -1738,6 +1796,7 @@ const rasterDimensions = (
 };
 
 const fetchManagedDependency = async (
+  request: DecodeTileRequest,
   url: string,
   options: DecodeTileOptions,
 ): Promise<ArrayBuffer> => {
@@ -1747,51 +1806,54 @@ const fetchManagedDependency = async (
     await options.reserveMemory?.(bytes - reserved);
     reserved = bytes;
   };
-  return retryTileRequest(url, async (signal) => {
-    if (options.fetchDependency) {
-      const bytes = await options.fetchDependency(url);
-      await reserve(bytes.byteLength * 2);
-      return bytes;
-    }
-    const response = await fetchDependencyResponse(url, signal);
-    if (!options.reserveMemory) return response.arrayBuffer();
-    const stated = Number(response.headers.get("content-length"));
-    try {
-      if (Number.isFinite(stated) && stated > 0) await reserve(stated * 2);
-    } catch (error) {
-      await response.body?.cancel().catch(() => {});
-      throw error;
-    }
-    if (!response.body) {
-      const bytes = await response.arrayBuffer();
-      await reserve(bytes.byteLength * 2);
-      return bytes;
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let length = 0;
-    try {
-      while (true) {
-        const next = await reader.read();
-        if (next.done) break;
-        length += next.value.byteLength;
-        await reserve(length * 2);
-        chunks.push(next.value);
+  return retryTileRequest(
+    request.requestPolicy ? "glTF dependency" : url,
+    async (signal) => {
+      if (options.fetchDependency) {
+        const bytes = await options.fetchDependency(url);
+        await reserve(bytes.byteLength * 2);
+        return bytes;
       }
-      const output = new Uint8Array(length);
-      let offset = 0;
-      for (const chunk of chunks) {
-        output.set(chunk, offset);
-        offset += chunk.length;
+      const response = await fetchDependencyResponse(request, url, signal);
+      if (!options.reserveMemory) return response.arrayBuffer();
+      const stated = Number(response.headers.get("content-length"));
+      try {
+        if (Number.isFinite(stated) && stated > 0) await reserve(stated * 2);
+      } catch (error) {
+        await response.body?.cancel().catch(() => {});
+        throw error;
       }
-      return output.buffer;
-    } catch (error) {
-      await reader.cancel().catch(() => {});
-      throw error;
-    } finally {
-      reader.releaseLock();
-    }
-  });
+      if (!response.body) {
+        const bytes = await response.arrayBuffer();
+        await reserve(bytes.byteLength * 2);
+        return bytes;
+      }
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let length = 0;
+      try {
+        while (true) {
+          const next = await reader.read();
+          if (next.done) break;
+          length += next.value.byteLength;
+          await reserve(length * 2);
+          chunks.push(next.value);
+        }
+        const output = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+          output.set(chunk, offset);
+          offset += chunk.length;
+        }
+        return output.buffer;
+      } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+    },
+  );
 };
 
 const decodeRasterTexture = async (
@@ -1838,7 +1900,7 @@ const decodeTexture = async (
   const texture = requireIndex(gltf.json.textures, textureIndex, "texture");
   const image = requireIndex(gltf.json.images, texture.source ?? -1, "image");
   const { bytes, mediaType } = await imageBytes(gltf, image, request, (url) =>
-    fetchManagedDependency(url, options),
+    fetchManagedDependency(request, url, options),
   );
   const sampler = samplerFor(gltf.json, texture.sampler);
   const mimeType = image.mimeType ?? mediaType;
@@ -2082,7 +2144,8 @@ const decodeTileContentInner = async (
   // bytes handed to the parser describe the same buffer layout.
   const content = repairMeshoptFallbackOffsets(request.content);
   const originalJson = contentJson(content);
-  validateRequiredExtensions(originalJson, request.contentUrl);
+  const source = decodeSource(request);
+  validateRequiredExtensions(originalJson, source);
   const usedExtensions = originalJson.extensionsUsed ?? [];
   if (
     !Array.isArray(usedExtensions) ||
@@ -2091,7 +2154,7 @@ const decodeTileContentInner = async (
     )
   ) {
     throw new TileDecodeError(
-      request.contentUrl,
+      source,
       "profile",
       "extensionsUsed must contain non-empty strings",
     );
@@ -2115,11 +2178,11 @@ const decodeTileContentInner = async (
           if (colorSpaces && extension !== undefined) {
             const profile =
               extension?.extensions?.[SPZ_EXTENSION] !== undefined
-                ? spzProfileFor(extension, request.contentUrl)
-                : gaussianProfileFor(extension, request.contentUrl);
+                ? spzProfileFor(extension, source)
+                : gaussianProfileFor(extension, source);
             if (!colorSpaces.includes(profile.colorSpace))
               throw new TileUnsupportedGaussianProfileError(
-                request.contentUrl,
+                source,
                 "colorSpace",
                 profile.colorSpace,
               );
@@ -2196,11 +2259,9 @@ const decodeTileContentInner = async (
       const requestedUrl = new URL(value, request.contentUrl).href;
       const canonicalUrl = allowedDependencies.external.get(requestedUrl);
       if (!canonicalUrl) {
-        throw new Error(
-          `glTF parser requested an unauthorized dependency: ${value}`,
-        );
+        throw new Error("glTF parser requested an unauthorized dependency");
       }
-      const data = await fetchManagedDependency(canonicalUrl, options);
+      const data = await fetchManagedDependency(request, canonicalUrl, options);
       return new Response(data, { status: 200 });
     })();
     dependencyJobs.push(operation);
@@ -2251,13 +2312,13 @@ const decodeTileContentInner = async (
 
   const sceneTransform = multiplyMat4(
     multiplyMat4(request.tilesetToScene, request.accumulatedTransform),
-    Y_UP_TO_Z_UP,
+    gltfUpAxisTransform(request),
   );
   const pending = await applySceneRtc(
     parsed,
     originalJson,
     sceneTransform,
-    request.contentUrl,
+    source,
   );
   const origin = commonOrigin(pending);
   const context: DecodeContext = {
@@ -2313,9 +2374,26 @@ export const decodeTileContent = async (
       error instanceof ResourcePolicyError
     )
       throw error;
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new TileDecodeError(request.contentUrl, "decode", reason, {
-      cause: error,
-    });
+    if (error instanceof TilesetRequestError) {
+      throw new TileDecodeError(
+        decodeSource(request),
+        "profile",
+        error.message,
+      );
+    }
+    const managed =
+      request.stageTilesetContent !== undefined ||
+      request.requestPolicy !== undefined;
+    const reason = managed
+      ? "glTF parsing or decoding failed"
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    throw new TileDecodeError(
+      decodeSource(request),
+      "decode",
+      reason,
+      managed ? undefined : { cause: error },
+    );
   }
 };

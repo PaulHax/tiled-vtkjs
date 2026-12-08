@@ -1,39 +1,44 @@
 /**
- * Presents a 3D Tiles hierarchy (explicit, or implicit once materialized) as
- * selection-engine nodes: world volumes from accumulated tile transforms,
- * world-space geometric error, REPLACE refinement, and unknown implicit
- * subtrees as nodes whose children are pending.
+ * Presents explicit, implicit and external tiles as one hierarchy. Explicit
+ * branches use worker-placed volumes and open only when selection visits them.
  */
 
-import { IDENTITY, multiply } from "../../core/mat4";
+import { ecefToGeodetic } from "../../core/ellipsoid";
+import type { Vec3 } from "../../core/geometry";
+import { IDENTITY, invert, multiply, transformPoint } from "../../core/mat4";
 import type { StreamNode } from "../../core/stream/selectionEngine";
 import {
   createTileVolume,
   TILE_VOLUME_FLOATS,
+  type TileVolume,
+  volumeDistance,
 } from "../../core/stream/tileVolume";
-import type { GeometricErrorScale } from "../tilesetSource";
-import { encloseTilesetVolume, type TilesetTile } from "../tilesetSource";
+import { packedTileReference } from "../packedTileset";
+import {
+  encloseTilesetVolume,
+  type GeometricErrorScale,
+  type TilesetBoundingVolume,
+  type TilesetTile,
+} from "../tilesetSource";
 
 export type TilesetTreeOptions = {
   readonly root: TilesetTile;
-  readonly placed?: PlacedTileset;
   /** Caller-owned anchor x tileset-to-scene transform. */
   readonly modelMatrix?: readonly number[];
   readonly geometricErrorScale?: GeometricErrorScale;
   readonly bytes?: (tile: TilesetTile) => number;
-  /** Primitive count of a tile's content, for count budgets. */
   readonly count?: (tile: TilesetTile) => number;
   readonly triangles?: (tile: TilesetTile) => number;
   readonly costKnown?: (tile: TilesetTile) => boolean;
-  /** Tiles whose children are not known yet, such as unloaded subtrees. */
-  readonly childrenPending?: (tile: TilesetTile) => boolean;
-  /** Prefix that keeps keys unique when trees share one engine. */
+  readonly children?: (tile: TilesetTile) => readonly TilesetTile[] | null;
+  readonly hasContent?: (tile: TilesetTile) => boolean;
   readonly keyPrefix?: string;
 };
 
 export type TilesetTree = {
   readonly root: StreamNode;
   tileOf(key: string): TilesetTile | undefined;
+  eligible(node: StreamNode, position: Vec3): boolean;
 };
 
 const columnScale = (m: readonly number[], column: number): number =>
@@ -41,30 +46,35 @@ const columnScale = (m: readonly number[], column: number): number =>
 
 type PlacedTile = Pick<StreamNode, "volume" | "geometricError">;
 
+export const placeTilesetVolume = (
+  volume: TilesetBoundingVolume,
+  model: readonly number[],
+  transform: readonly number[],
+): TileVolume =>
+  createTileVolume(
+    encloseTilesetVolume(volume),
+    "region" in volume ? model : transform,
+    "radius" in volume,
+  );
+
 const placeTile = (
   tile: TilesetTile,
   model: readonly number[],
   transform: readonly number[],
   scaleMode: GeometricErrorScale,
 ): PlacedTile => {
-  const local = tile.boundingVolume;
   const scale = Math.max(
     columnScale(transform, 0),
     columnScale(transform, 1),
     scaleMode === "horizontal" ? 0 : columnScale(transform, 2),
   );
   return {
-    volume: createTileVolume(
-      encloseTilesetVolume(local),
-      "region" in local ? model : transform,
-      "radius" in local,
-    ),
+    volume: placeTilesetVolume(tile.boundingVolume, model, transform),
     geometricError: tile.geometricError * scale,
   };
 };
 
-const PLACED_TILE_FLOATS = 3 + TILE_VOLUME_FLOATS;
-const NEXT_SUBTREE = 2;
+const PLACED_TILE_FLOATS = 2 + TILE_VOLUME_FLOATS;
 
 export type PlacedTileset = Float64Array<ArrayBuffer>;
 
@@ -75,7 +85,8 @@ export const placeTileset = (
   scaleMode: GeometricErrorScale,
 ): PlacedTileset => {
   const packed = new Float64Array(tileCount * PLACED_TILE_FLOATS);
-  const pack = (tile: TilesetTile, offset: number): number => {
+  let offset = 0;
+  const pack = (tile: TilesetTile): void => {
     const placed = placeTile(
       tile,
       model,
@@ -84,108 +95,114 @@ export const placeTileset = (
     );
     packed[offset] = placed.geometricError;
     packed[offset + 1] = Number(placed.volume.sphere);
-    packed.set(placed.volume.data, offset + 3);
-    let next = offset + PLACED_TILE_FLOATS;
-    for (const child of tile.children) next = pack(child, next);
-    packed[offset + NEXT_SUBTREE] = next;
-    return next;
+    packed.set(placed.volume.data, offset + 2);
+    offset += PLACED_TILE_FLOATS;
+    for (const child of tile.children) pack(child);
   };
-  pack(root, 0);
+  pack(root);
   return packed;
 };
 
-const packedTree = (
-  options: TilesetTreeOptions,
-  packed: PlacedTileset,
-): TilesetTree => {
-  const prefix = options.keyPrefix ?? "";
-  const tiles = new Map<string, TilesetTile>();
-  const build = (tile: TilesetTile, offset: number): StreamNode => {
-    const key = prefix + tile.id;
-    tiles.set(key, tile);
-    const data = packed.subarray(offset + 3, offset + PLACED_TILE_FLOATS);
-    let children: readonly StreamNode[] | undefined;
-    return {
-      key,
-      geometricError: packed[offset]!,
-      volume: {
-        data,
-        sphere: packed[offset + 1] === 1,
-        center: [data[0]!, data[1]!, data[2]!],
-      },
-      refine: "replace",
-      hasContent: tile.contentUrl !== undefined,
-      get count() {
-        return options.count?.(tile) ?? 0;
-      },
-      get triangles() {
-        return options.triangles?.(tile) ?? 0;
-      },
-      get costKnown() {
-        return options.costKnown?.(tile) ?? true;
-      },
-      bytes: options.bytes?.(tile) ?? 0,
-      get children() {
-        // The sibling offset skips the previous child's unopened subtree.
-        let childOffset = offset + PLACED_TILE_FLOATS;
-        return (children ??= tile.children.map((child) => {
-          const node = build(child, childOffset);
-          childOffset = packed[childOffset + NEXT_SUBTREE]!;
-          return node;
-        }));
-      },
-    };
+const placedTileAt = (packed: PlacedTileset, index: number): PlacedTile => {
+  const offset = index * PLACED_TILE_FLOATS;
+  const data = packed.subarray(offset + 2, offset + PLACED_TILE_FLOATS);
+  return {
+    geometricError: packed[offset]!,
+    volume: {
+      data,
+      sphere: packed[offset + 1] === 1,
+      center: [data[0]!, data[1]!, data[2]!],
+    },
   };
-  return { root: build(options.root, 0), tileOf: (key) => tiles.get(key) };
 };
 
-/**
- * Nodes are cached per tile object, so rebuilding after an implicit subtree
- * arrives reuses every node whose tile did not change.
- */
+const requestVolumeTest = (
+  volume: TilesetBoundingVolume,
+  model: readonly number[],
+  transform: readonly number[],
+): ((point: Vec3) => boolean) => {
+  if ("region" in volume) {
+    const sceneToEcef = invert(model);
+    if (!sceneToEcef) return () => false;
+    const [west, south, east, north, low, high] = volume.region;
+    return (point) => {
+      const { longitude, latitude, height } = ecefToGeodetic(
+        transformPoint(sceneToEcef, point),
+      );
+      const insideLongitude =
+        west <= east
+          ? longitude >= west && longitude <= east
+          : longitude >= west || longitude <= east;
+      return (
+        insideLongitude &&
+        latitude >= south &&
+        latitude <= north &&
+        height >= low &&
+        height <= high
+      );
+    };
+  }
+  if ("radius" in volume) {
+    const sceneToLocal = invert(transform);
+    if (!sceneToLocal) return () => false;
+    return (point) => {
+      const [x, y, z] = transformPoint(sceneToLocal, point);
+      const dx = x - volume.center[0];
+      const dy = y - volume.center[1];
+      const dz = z - volume.center[2];
+      return dx * dx + dy * dy + dz * dz <= volume.radius * volume.radius;
+    };
+  }
+  const placed = placeTilesetVolume(volume, model, transform);
+  return (point) => volumeDistance(placed, point) === 0;
+};
+
 export const createTilesetTreeBuilder = () => {
-  let cache = new WeakMap<TilesetTile, StreamNode>();
+  let cached = new WeakMap<TilesetTile, PlacedTile>();
   let placedBy: readonly number[] = IDENTITY;
+  let placedScale: GeometricErrorScale = "maximum";
   return (options: TilesetTreeOptions): TilesetTree => {
-    if (options.placed) return packedTree(options, options.placed);
     const model = options.modelMatrix ?? IDENTITY;
-    if (model.some((value, i) => value !== placedBy[i])) {
-      cache = new WeakMap();
-      placedBy = Array.from(model);
-    }
     const scaleMode = options.geometricErrorScale ?? "maximum";
+    if (
+      (placedBy !== model && model.some((value, i) => value !== placedBy[i])) ||
+      scaleMode !== placedScale
+    ) {
+      cached = new WeakMap();
+      placedBy = Array.from(model);
+      placedScale = scaleMode;
+    }
     const prefix = options.keyPrefix ?? "";
     const tiles = new Map<string, TilesetTile>();
-    const build = (
-      tile: TilesetTile,
-      parentTransform: readonly number[],
-    ): StreamNode => {
+    const volumeTests = new Map<string, (point: Vec3) => boolean>();
+    const build = (tile: TilesetTile): StreamNode => {
       const key = prefix + tile.id;
       tiles.set(key, tile);
-      const transform = multiply(parentTransform, tile.transform);
-      const cached = cache.get(tile);
-      const count = options.count?.(tile) ?? 0;
-      const bytes = options.bytes?.(tile) ?? 0;
-      const pending = options.childrenPending?.(tile) ?? false;
-      const children = pending
-        ? null
-        : tile.children.map((child) => build(child, transform));
-      if (
-        cached &&
-        cached.count === count &&
-        cached.bytes === bytes &&
-        (cached.children === null
-          ? children === null
-          : children !== null &&
-            cached.children.length === children.length &&
-            cached.children.every((child, i) => child === children[i]))
-      )
-        return cached;
-      const node: StreamNode = {
+      const reference = packedTileReference(tile);
+      const packed = reference?.packet.placed;
+      const transform = () => multiply(model, tile.worldTransform);
+      let placed = cached.get(tile);
+      if (!placed) {
+        placed =
+          reference && packed
+            ? placedTileAt(packed, reference.index)
+            : placeTile(tile, model, transform(), scaleMode);
+        cached.set(tile, placed);
+      }
+      const viewerVolume = tile.viewerRequestVolume;
+      if (viewerVolume)
+        volumeTests.set(
+          key,
+          requestVolumeTest(viewerVolume, model, transform()),
+        );
+      let children: readonly StreamNode[] | null | undefined;
+      return {
         key,
-        ...placeTile(tile, model, transform, scaleMode),
-        refine: "replace",
-        hasContent: tile.contentUrl !== undefined,
+        ...placed,
+        refine: tile.refine,
+        get hasContent() {
+          return options.hasContent?.(tile) ?? tile.contents.length !== 0;
+        },
         get count() {
           return options.count?.(tile) ?? 0;
         },
@@ -195,13 +212,23 @@ export const createTilesetTreeBuilder = () => {
         get costKnown() {
           return options.costKnown?.(tile) ?? true;
         },
-        bytes,
-        children,
+        get bytes() {
+          return options.bytes?.(tile) ?? 0;
+        },
+        get children() {
+          if (children !== undefined) return children;
+          const authored = options.children
+            ? options.children(tile)
+            : tile.children;
+          return (children = authored === null ? null : authored.map(build));
+        },
       };
-      cache.set(tile, node);
-      return node;
     };
-    const root = build(options.root, model);
-    return { root, tileOf: (key) => tiles.get(key) };
+    return {
+      root: build(options.root),
+      tileOf: (key) => tiles.get(key),
+      eligible: (node, position) =>
+        volumeTests.get(node.key)?.(position) ?? true,
+    };
   };
 };

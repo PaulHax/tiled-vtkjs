@@ -38,4 +38,10 @@ export {
   type DecodeTileRequest,
 } from "./decode";
 
+export {
+  TilesetRequestError,
+  type TilesetOriginRule,
+  type TilesetRequestOptions,
+  type TilesetRequestRules,
+} from "./requestPolicy";
 export { createEcefToEnuTransform, wgs84ToEcef } from "./rtc";
