@@ -349,8 +349,7 @@ describe("decoded tile contract", () => {
   /**
    * Compressed views that share a fallback buffer and both claim offset zero.
    * loaders.gl decompresses in place, so the vertex view overwrites the index
-   * view and a vertex silently becomes a copy of its neighbour — no error, a
-   * wrong mesh. Decoding to the same geometry as the well-formed fixture is
+   * view and a vertex silently becomes a copy of its neighbour. Decoding to the same geometry as the well-formed fixture is
    * the only way to see that the repair ran.
    */
   it("repairs colliding meshopt fallback-buffer offsets", async () => {

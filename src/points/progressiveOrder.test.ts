@@ -23,8 +23,8 @@ const PATCHES_PER_SIDE = 16;
 const PATCH_SIDE = PATCH * PATCHES_PER_SIDE;
 
 /**
- * A node whose record order walks 16x16 patches, so 256 consecutive points —
- * one reorder block — are one compact piece of it. That is what makes record
+ * A node whose record order walks 16x16 patches, so a block of 256
+ * consecutive points is one compact piece of it. That is what makes record
  * order unusable as a progressive prefix, and it is the property the reorder
  * has to defeat: a prefix that misses whole blocks misses whole patches.
  */
@@ -188,7 +188,7 @@ describe("orderTileForProgressiveDrawing", () => {
     });
 
     // Every block of record order is represented at every fraction, and no
-    // block is ever more than one doubling round — 2x — deeper than another.
+    // block is ever more than one doubling round (2x) deeper than another.
     expect(
       measured.map(({ fraction, emptyPatches, leastDrawn, mostDrawn }) => ({
         fraction,

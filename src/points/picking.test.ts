@@ -139,9 +139,9 @@ describe("pickPointInTiles", () => {
     // only minimum depth within the 10 px bucket selects it.
     const tiles = [
       tile([
-        [0.05, 0, -0.5], // 5 px, depth 0.5 — frontmost in the 10 px bucket
-        [0.02, 0, 0.8], // 2 px, depth 1.8 — closer to the cursor, but behind
-        [0.15, 0, -0.9], // 15 px, depth 0.1 — nearer, but outside the bucket
+        [0.05, 0, -0.5], // 5 px, depth 0.5, frontmost in the 10 px bucket
+        [0.02, 0, 0.8], // 2 px, depth 1.8, closer to the cursor, but behind
+        [0.15, 0, -0.9], // 15 px, depth 0.1, nearer, but outside the bucket
       ]),
     ];
     const result = hit(pickPointInTiles(VIEW, ...CENTER, tiles));
@@ -231,8 +231,8 @@ describe("pickPointInTiles", () => {
     // The z = 0.5 corners sit behind the camera, so no screen AABB is
     // usable and the tile must stay a candidate outright. Dropping just the
     // bad corners would keep the survivors' AABB, whose far z = -6 corners
-    // project 100+ px left of the cursor — perspective magnification puts
-    // this in-bounds point far outside their hull — and skip the tile.
+    // project 100+ px left of the cursor, causing it to skip the tile.
+    // Perspective magnification puts the in-bounds point outside that hull.
     const straddling = tile([[2.8, 0, -2]], {
       bounds: { min: [2, -1, -6], max: [4, 1, 0.5] },
     });

@@ -1,9 +1,9 @@
 /**
  * One numeric policy for every public boundary in this package:
  *
- * - construction options are programmer errors — an invalid one throws naming
- *   the option and the offending value;
- * - live setters and reported measurements carry wire input — an invalid value
+ * - invalid construction options throw an error that names the option
+ *   and its value.
+ * - live setters and reported measurements carry wire input. An invalid value
  *   is ignored and leaves state exactly as it was.
  *
  * Either way nothing non-finite reaches a budget, a `Math.min`, a selection

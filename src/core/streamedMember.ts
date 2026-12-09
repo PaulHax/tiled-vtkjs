@@ -25,9 +25,8 @@ export type MemberPickResult =
        */
       readonly rayDepth: number;
       /**
-       * The hit in canonical scene coordinates — NOT `origin + direction * rayDepth`
-       * whenever the member draws in a transformed frame (terrain vertical
-       * exaggeration). This is the value the host may store.
+       * The canonical scene point the host may store. The drawn ray can use
+       * a different frame, such as terrain with vertical exaggeration.
        */
       readonly scenePoint: ScenePoint;
       readonly distancePx: number;

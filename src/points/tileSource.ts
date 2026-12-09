@@ -25,8 +25,8 @@ export type TileSourceMetadata = {
    * The data's own extent, when the source knows it.
    *
    * Deliberately not the octree's root cube: that cube encloses the data, so
-   * for a survey far wider than it is tall its centre sits high in empty air —
-   * a host framing the scene from it orbits about a point in the sky. A source
+   * for a survey far wider than it is tall its centre sits high in empty air.
+   * A host framing the scene from it orbits about a point in the sky. A source
    * that cannot state the real extent omits this, and a host then has nothing
    * to frame from but the root node's bounds.
    */
@@ -88,8 +88,8 @@ export type TileSource = {
   /**
    * Fetch and decode one node's points, in the progressive order
    * {@link TileData.positions} describes. Ordering belongs to the source
-   * because that is where the payload is already being touched — for a
-   * worker-backed source, off the main thread and before transfer.
+   * because that is where the payload is already handled. A worker-backed
+   * source orders the payload off the main thread and before transfer.
    */
   loadTile(key: VoxelKey, opts?: LoadOptions): Promise<TileData>;
   /** Release source-owned resources such as a decoding worker. The host owns this lifetime. */
