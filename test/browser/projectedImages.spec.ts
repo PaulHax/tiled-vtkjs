@@ -155,3 +155,32 @@ it("enforces four active projected images while retaining hidden handles", () =>
     expectPixels(restored.slots, original);
     expect(restored.notice).toBe("");
   }));
+
+it("replaces a projected image when the new source has different dimensions", () =>
+  run("resize", async (page) => {
+    const first = await paint(page, "initial", "Project original");
+    expectPixels(first.halves, [red, red]);
+    const resized = await paint(page, "resized", "Replace with larger source");
+    expectPixels(resized.halves, [blue, yellow]);
+    expect(resized.notice).toBe("");
+  }));
+
+it("paints owned projector pixels after real device destruction and explicit reset", () =>
+  run("loss", async (page) => {
+    const first = await paint(page, "initial", "Project original");
+    expectPixels(first.halves, [red, red]);
+    const resized = await paint(page, "resized", "Replace with larger source");
+    expectPixels(resized.halves, [blue, yellow]);
+    expect(resized.notice).toBe("");
+
+    const recovered = await paint(
+      page,
+      "recovered",
+      "Destroy device and recover",
+    );
+    expectPixels(recovered.halves, [blue, yellow]);
+    expect(
+      await page.locator("[data-frame]").getAttribute("data-loss-reason"),
+    ).toBe("destroyed");
+    expect(recovered.notice).toBe("");
+  }));

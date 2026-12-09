@@ -181,4 +181,38 @@ if (mode === "limit") {
   });
 }
 
+if (mode === "resize" || mode === "loss") {
+  let image;
+  const worldToClip = matrixAt(0, 15);
+  control("Project original", "initial", () => {
+    image = scene.addProjectedImage({
+      source: sourceCanvas([red]),
+      worldToClip,
+    });
+  });
+  control("Replace with larger source", "resized", () => {
+    const source = sourceCanvas([blue, yellow], 8, 4);
+    if (mode === "resize") {
+      image.update({ source, worldToClip });
+      return;
+    }
+    const frame = new VideoFrame(source, { timestamp: 0 });
+    try {
+      image.update({ source: frame, worldToClip });
+    } finally {
+      frame.close();
+    }
+  });
+  if (mode === "loss")
+    control("Destroy device and recover", "recovered", async () => {
+      const old = scene.host.device();
+      if (!old) throw new Error("Expected the painted WebGPU device");
+      old.destroy();
+      const { reason } = await old.lost;
+      status.dataset.lossReason = reason;
+      scene.host.requestDeviceReset();
+      return old;
+    });
+}
+
 await publish("ready");
