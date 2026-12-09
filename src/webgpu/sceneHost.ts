@@ -71,8 +71,8 @@ export type SceneHost = {
   readonly terrainCoverage: ReturnType<typeof createTerrainCoverage>;
   readonly renderer: ReturnType<typeof vtkRenderer.newInstance>;
   readonly resources: ResourcePipeline;
-  device(): GPUDevice | null;
-  webGpuDevice(): vtkWebGPUDevice | null;
+  device(): GPUDevice | undefined;
+  webGpuDevice(): vtkWebGPUDevice | undefined;
   memberContext(): {
     readonly resources: ResourcePipeline;
     readonly scheduleRender: () => void;
@@ -184,7 +184,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const workMembers = new Set<SceneWorkMember>();
   let camera: SceneCamera | undefined;
   let frame = 0;
-  let deviceSeen: GPUDevice | null = null;
+  let deviceSeen: GPUDevice | undefined;
   let surfaceLayerMs = 0;
   let resetRequested: "loss" | "explicit" | undefined;
 
@@ -297,9 +297,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   });
   observer.observe(options.container);
 
-  const webGpuDevice = (): vtkWebGPUDevice | null =>
-    !disposed && view.getInitialized() ? (view.getDevice() ?? null) : null;
-  const device = (): GPUDevice | null => webGpuDevice()?.getHandle() ?? null;
+  const webGpuDevice = (): vtkWebGPUDevice | undefined =>
+    !disposed && view.getInitialized()
+      ? (view.getDevice() ?? undefined)
+      : undefined;
+  const device = () => webGpuDevice()?.getHandle() ?? undefined;
 
   const initialize = async () => {
     const adapter = await navigator.gpu?.requestAdapter({
@@ -368,7 +370,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const releaseLayers = () => {
     terrainCoverage.release();
     for (const layer of layers) layer.releaseGraphicsResources();
-    deviceSeen = null;
+    deviceSeen = undefined;
     telemetry = emptyGpuTelemetry();
   };
   let clearPresentation = false;

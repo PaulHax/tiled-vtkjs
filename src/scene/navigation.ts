@@ -62,7 +62,7 @@ type ReplacementPick = (
   view: SceneCamera,
   x: number,
   y: number,
-) => MemberPickResult | null;
+) => MemberPickResult | undefined;
 
 const nearestReplacement = (
   replacements: Iterable<ReplacementPick>,

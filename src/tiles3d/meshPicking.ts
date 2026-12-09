@@ -81,12 +81,16 @@ export type MeshPlacement = {
 export type MeshPickSet = {
   replaceDrawn(tiles: readonly SubmittedMeshTile[]): void;
   setPlacement(placement: MeshPlacement | null): void;
-  pick(view: SceneCamera, cssX: number, cssY: number): MemberPickResult | null;
+  pick(
+    view: SceneCamera,
+    cssX: number,
+    cssY: number,
+  ): MemberPickResult | undefined;
   occlusionDepth(
     view: SceneCamera,
     cssX: number,
     cssY: number,
-  ): OcclusionResult | null;
+  ): OcclusionResult | undefined;
   dispose(): void;
 };
 
@@ -203,9 +207,9 @@ export const pickSubmittedTriangles = (
   cssY: number,
   tiles: readonly SubmittedMeshTile[],
   placement: MeshPlacement | null = null,
-): MemberPickResult | null => {
+): MemberPickResult | undefined => {
   if (!usableSceneCamera(view) || !containsScenePixel(view, cssX, cssY))
-    return null;
+    return undefined;
   const ray = rayThroughCssPixel(view, cssX, cssY);
   const minimumDepth = rayNearDepth(view, ray);
   const maximumDepth = view.far ?? Infinity;
@@ -291,7 +295,7 @@ export const pickSubmittedTriangles = (
   // Compressed MASK alpha is not CPU-readable. If it is in front of the first
   // certain hit, report unavailable rather than inventing either a hit or a
   // clear path through an unknown texel.
-  if (nearestUnknownDepth < bestDepth) return null;
+  if (nearestUnknownDepth < bestDepth) return undefined;
   if (!Number.isFinite(bestDepth) || bestLocal === null) {
     return { status: "miss" };
   }
@@ -332,15 +336,13 @@ export const createMeshPickSet = (): MeshPickSet => {
             };
     },
     pick(view, cssX, cssY) {
-      return disposed
-        ? null
-        : pickSubmittedTriangles(view, cssX, cssY, drawn, placement);
+      if (disposed) return;
+      return pickSubmittedTriangles(view, cssX, cssY, drawn, placement);
     },
     occlusionDepth(view, cssX, cssY) {
+      if (disposed) return;
       return occlusionFromPick(
-        disposed
-          ? null
-          : pickSubmittedTriangles(view, cssX, cssY, drawn, placement),
+        pickSubmittedTriangles(view, cssX, cssY, drawn, placement),
       );
     },
     dispose() {

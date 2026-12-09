@@ -51,7 +51,7 @@ export type MountedContent<Value> = StreamedWorkRegistration & {
     camera: SceneCamera,
     cssX: number,
     cssY: number,
-  ) => MemberPickResult | null;
+  ) => MemberPickResult | undefined;
 };
 
 export type SceneContentContext = {

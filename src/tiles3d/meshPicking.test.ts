@@ -79,7 +79,7 @@ describe("submitted mesh picking", () => {
     };
     expect(
       pickSubmittedTriangles(view, 50, 50, [tile("behind", 1), unknown]),
-    ).toBeNull();
+    ).toBeUndefined();
   });
 
   it.each([
@@ -183,9 +183,9 @@ describe("submitted mesh picking", () => {
   it("reports unavailable for invalid queries and mirrors hits as occlusion depth", () => {
     const set = createMeshPickSet();
     set.replaceDrawn([tile("mesh", 0)]);
-    expect(
-      set.pick({ ...view, projection: { ...view.projection, fy: 0 } }, 50, 50),
-    ).toBeNull();
+    const invalid = { ...view, projection: { ...view.projection, fy: 0 } };
+    expect(set.pick(invalid, 50, 50)).toBeUndefined();
+    expect(set.occlusionDepth(invalid, 50, 50)).toBeUndefined();
     expect(set.occlusionDepth(view, 50, 50)).toEqual({
       status: "hit",
       rayDepth: 5,
@@ -193,7 +193,8 @@ describe("submitted mesh picking", () => {
     set.replaceDrawn([]);
     expect(set.occlusionDepth(view, 50, 50)).toEqual({ status: "clear" });
     set.dispose();
-    expect(set.pick(view, 50, 50)).toBeNull();
+    expect(set.pick(view, 50, 50)).toBeUndefined();
+    expect(set.occlusionDepth(view, 50, 50)).toBeUndefined();
   });
 
   it("uses a conservative projected tile-bounds prefilter", () => {

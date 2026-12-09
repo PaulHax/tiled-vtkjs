@@ -91,7 +91,7 @@ const optionsFor = ({
 };
 
 export function createProjectedImages(
-  device: () => GPUDevice | null,
+  device: () => GPUDevice | undefined,
   invalidate: () => void,
   onError?: (error: unknown) => void,
 ) {
@@ -129,7 +129,7 @@ export function createProjectedImages(
   const layer: RenderLayer = {
     pass: "opaque",
     prepare() {
-      const next = device() ?? undefined;
+      const next = device();
       if (next !== gpu) {
         reset();
         gpu = next;
