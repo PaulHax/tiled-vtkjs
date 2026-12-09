@@ -1,3 +1,7 @@
+import {
+  MAX_RASTER_PAGES,
+  RESERVED_SURFACE_TEXTURE_SLOTS,
+} from "../../webgpu/surfaceTextureSlots";
 import type { RasterImage } from "../rasterImagery";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import { tileKey, tileParent, type TileId } from "../../core/webMercator";
@@ -13,7 +17,6 @@ export type RasterPageOptions = {
   readonly slotsPerPage?: number;
 };
 
-export const MAX_RASTER_PAGES = 4;
 export const RASTER_PAGE_SLOT_STRIDE = 256;
 
 type ImageBinding = {
@@ -37,7 +40,38 @@ export const createRasterPages = (
   resources: ResourcePipeline,
   options: readonly RasterPageOptions[],
   member?: string,
+  onError?: (error: unknown) => void,
 ) => {
+  const layout = options.map(({ capacity = 256, slotsPerPage = 64 }) => {
+    const slots = Math.max(
+      1,
+      Math.min(
+        slotsPerPage,
+        device.limits.maxTextureArrayLayers,
+        RASTER_PAGE_SLOT_STRIDE,
+      ),
+    );
+    const pageCount = Math.min(MAX_RASTER_PAGES, Math.ceil(capacity / slots));
+    return { slots, pageCount, reserved: 0 };
+  });
+  let remaining =
+    device.limits.maxSampledTexturesPerShaderStage -
+    RESERVED_SURFACE_TEXTURE_SLOTS;
+  for (let page = 0; page < MAX_RASTER_PAGES && remaining > 0; page++) {
+    for (const layer of layout) {
+      if (!remaining || page >= layer.pageCount) continue;
+      layer.reserved++;
+      remaining--;
+    }
+  }
+  const requested = layout.reduce((sum, layer) => sum + layer.pageCount, 0);
+  const available = layout.reduce((sum, layer) => sum + layer.reserved, 0);
+  if (available < requested)
+    onError?.(
+      new RangeError(
+        `Surface raster pages requested ${requested} and can bind ${available} on this device.`,
+      ),
+    );
   const empty = device.createTexture({
     size: [1, 1, 1],
     format: "rgba8unorm",
@@ -48,19 +82,10 @@ export const createRasterPages = (
   let bytes = 4;
   const cachePrefix = "surface-raster:" + nextRasterCache++ + ":";
   const layers = options.map(
-    ({ tileSize, capacity = 256, slotsPerPage = 64 }, layer) => {
-      const slots = Math.max(
-        1,
-        Math.min(
-          slotsPerPage,
-          device.limits.maxTextureArrayLayers,
-          RASTER_PAGE_SLOT_STRIDE,
-        ),
-      );
-      const limit = Math.min(MAX_RASTER_PAGES * slots, capacity);
-      const pages: (TilePage | undefined)[] = Array.from({
-        length: Math.ceil(limit / slots),
-      });
+    ({ tileSize, capacity: requestedTileCapacity = 256 }, layer) => {
+      const { slots, reserved } = layout[layer]!;
+      const limit = Math.min(reserved * slots, requestedTileCapacity);
+      const pages: (TilePage | undefined)[] = Array.from({ length: reserved });
       const images = new Map<RasterImage, ImageBinding>();
       let upload: (() => void) | undefined;
       let backlog: readonly RasterImage[] = [];
@@ -258,11 +283,7 @@ export const createRasterPages = (
           if (page) resources.cache.markUsed(page.key, frame);
           return true;
         },
-        textures: () =>
-          Array.from(
-            { length: MAX_RASTER_PAGES },
-            (_, i) => pages[i]?.texture ?? empty,
-          ),
+        textures: () => pages.map((page) => page?.texture ?? empty),
         dispose() {
           upload?.();
           for (const page of pages) {

@@ -1,5 +1,6 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import type { TerrainCoverageBinding } from "../../webgpu/terrainCoverage";
+import { MAX_RASTER_LAYERS } from "../../webgpu/surfaceTextureSlots";
 import type { Attribution } from "../../core/attribution";
 import type { Vec3 } from "../../core/geometry";
 import { boxIntersectsPlanes } from "../../core/orientedBox";
@@ -41,11 +42,7 @@ import {
   type RasterPageOptions,
   type RasterTexturePages,
 } from "./rasterPage";
-import {
-  MAX_RASTER_LAYERS,
-  newSurfaceMapper,
-  PATCH_RECORD_BYTES,
-} from "./surfaceMapper";
+import { newSurfaceMapper, PATCH_RECORD_BYTES } from "./surfaceMapper";
 
 type Rgba = readonly [number, number, number, number];
 const white: Rgba = [0.85, 0.88, 0.92, 1];
@@ -62,6 +59,7 @@ export type SurfaceEntry = {
 
 export type SurfaceLayerOptions = {
   readonly member?: string;
+  readonly onError?: (error: unknown) => void;
   readonly renderer: {
     addActor(actor: unknown): void;
     removeActor(actor: unknown): void;
@@ -477,6 +475,7 @@ export const createSurfaceLayer = (
               resources,
               rasterOptions,
               options.member,
+              options.onError,
             );
             for (let slot = slots - 1; slot >= 0; slot -= 1) free.push(slot);
             resources.invalidate();
@@ -567,16 +566,11 @@ export const createSurfaceLayer = (
       const eyeHigh = camera.eye.map(Math.fround);
       const eyeLow = camera.eye.map((value, i) => value - eyeHigh[i]!);
       const rasterTextures = raster.layers.map((layer) => layer.textures());
-      const textureSlots = Math.max(
-        0,
-        buffers.device.limits.maxSampledTexturesPerShaderStage -
-          rasterTextures.reduce((count, pages) => count + pages.length, 0),
-      );
       const images = options.projectedImages?.();
       const projected = images?.length
         ? projections.submit(
             buffers.device,
-            images.slice(0, textureSlots),
+            images,
             visible.map(({ patch }) => ({
               index: resident.get(patch)!.slot,
               origin: patch.origin,

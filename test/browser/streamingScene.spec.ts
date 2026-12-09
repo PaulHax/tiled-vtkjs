@@ -13,6 +13,7 @@ import {
 } from "../fixtures/tilesetJson";
 import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer } from "./server";
+import { captureSampledTextureLimits } from "./webgpuTextureBudget";
 
 const fixtures = [
   "plain",
@@ -22,6 +23,8 @@ const fixtures = [
   "footprintMesh",
   "footprintSplat",
   "coverageOpacity",
+  "textureBudget16",
+  "textureBudgetNative",
 ] as const;
 
 it.each(fixtures)(
@@ -29,6 +32,8 @@ it.each(fixtures)(
   async (fixture) => {
     const region = fixture === "region";
     const coverageOpacity = fixture === "coverageOpacity";
+    const textureBudget =
+      fixture === "textureBudget16" || fixture === "textureBudgetNative";
     const footprint =
       fixture === "footprintMesh"
         ? "mesh"
@@ -85,8 +90,17 @@ it.each(fixtures)(
           }));
         browser = launched;
         const page = await launched.newPage({
-          viewport: { width: 128, height: footprint || coverageOpacity ? 300 : 156 },
+          viewport: {
+            width: 128,
+            height: footprint || coverageOpacity || textureBudget ? 300 : 156,
+          },
         });
+        const readTextureLimits = textureBudget
+          ? await captureSampledTextureLimits(
+              page,
+              fixture === "textureBudget16",
+            )
+          : undefined;
         const tile = await sharp({
           create: {
             width: 1,
@@ -121,7 +135,12 @@ it.each(fixtures)(
           if (z > 0 && x < 2 ** (z - 1)) outside.push(segments.join("/"));
           return route.fulfill({ body: elevation, contentType: "image/png" });
         });
-        if (fixture === "coverage" || footprint || coverageOpacity) {
+        if (
+          fixture === "coverage" ||
+          footprint ||
+          coverageOpacity ||
+          textureBudget
+        ) {
           const tiles = footprint
             ? terrainFootprintFixture(footprint)
             : coverageOpacity
@@ -152,7 +171,15 @@ it.each(fixtures)(
         expect(await page.locator("body").getAttribute("data-ready")).toBe(
           "true",
         );
-        await page.getByText("Fixture imagery", { exact: true }).waitFor();
+        const credits = page
+          .locator("output")
+          .filter({ hasText: "Fixture imagery" });
+        await credits.waitFor();
+        if (textureBudget)
+          await credits
+            .filter({ hasText: "Second imagery" })
+            .filter({ hasText: "Third imagery" })
+            .waitFor();
         const screenshot = await page.locator("canvas").screenshot();
         const color = await sharp(screenshot)
           .extract({ left: 63, top: 63, width: 1, height: 1 })
@@ -261,13 +288,60 @@ it.each(fixtures)(
               .toBeCloseTo(4, 1);
           }
         }
+        if (readTextureLimits) {
+          await page
+            .getByRole("button", { name: "Project", exact: true })
+            .click();
+          await page
+            .locator('body:is([data-texture-budget="painted"],[data-error])')
+            .waitFor({ state: "attached" });
+          expect(
+            await page.locator("body").getAttribute("data-error"),
+          ).toBeNull();
+          const png = await page.locator("canvas").screenshot();
+          const samples = [
+            { x: 22, y: 45, rgb: [236, 54, 66], name: "projector 1" },
+            { x: 50, y: 45, rgb: [242, 190, 41], name: "projector 2" },
+            { x: 78, y: 45, rgb: [58, 139, 232], name: "projector 3" },
+            { x: 106, y: 45, rgb: [177, 60, 200], name: "projector 4" },
+            { x: 64, y: 96, rgb: [255, 0, 0], name: "terrain replacement" },
+            { x: 100, y: 105, rgb: [32, 220, 96], name: "uncovered raster" },
+          ];
+          for (const { x, y, rgb, name } of samples) {
+            const pixel = await sharp(png)
+              .extract({ left: x, top: y, width: 1, height: 1 })
+              .removeAlpha()
+              .raw()
+              .toBuffer();
+            expect.soft([...pixel], name).toEqual(rgb);
+          }
+          const limits = await readTextureLimits();
+          expect(limits).toBeDefined();
+          if (fixture === "textureBudget16") {
+            expect(limits?.device).toBe(16);
+            expect
+              .soft(
+                await page
+                  .locator('[data-role="texture-notice"]')
+                  .textContent(),
+              )
+              .toMatch(/raster pages.*12.*11/i);
+          } else if (limits && limits.adapter > 16) {
+            expect(limits.requested).toBeGreaterThanOrEqual(
+              Math.min(21, limits.adapter),
+            );
+            expect(limits.device).toBeGreaterThanOrEqual(limits.requested);
+          }
+        }
         if (coverageOpacity) {
           const paint = async (button: string, stage: string) => {
             await page
               .getByRole("button", { name: button, exact: true })
               .click();
             await page
-              .locator(`body:is([data-coverage-opacity="${stage}"],[data-error])`)
+              .locator(
+                `body:is([data-coverage-opacity="${stage}"],[data-error])`,
+              )
               .waitFor({ state: "attached" });
             expect(
               await page.locator("body").getAttribute("data-error"),
@@ -297,12 +371,20 @@ it.each(fixtures)(
           expect(plain[2]![0]).toBeGreaterThan(80);
           expect(plain[2]![1]).toBeGreaterThan(80);
 
-          expect.soft(covered[0], "opaque replacement below terrain").toEqual(red);
+          expect
+            .soft(covered[0], "opaque replacement below terrain")
+            .toEqual(red);
           expect.soft(covered[1]).toEqual(red);
-          expect.soft(covered[2], "authored BLEND over terrain").toEqual(plain[2]);
+          expect
+            .soft(covered[2], "authored BLEND over terrain")
+            .toEqual(plain[2]);
 
-          expect.soft(faded[0], "restored terrain over lower mesh").toEqual(green);
-          expect.soft(faded[1], "member opacity blends over terrain").toEqual(plain[2]);
+          expect
+            .soft(faded[0], "restored terrain over lower mesh")
+            .toEqual(green);
+          expect
+            .soft(faded[1], "member opacity blends over terrain")
+            .toEqual(plain[2]);
           expect.soft(opaqueAgain).toEqual([red, red, plain[2]]);
           expect.soft(released).toEqual([green, green, green]);
         }
@@ -333,9 +415,7 @@ it.each(fixtures)(
           expect(outside).toEqual([]);
         }
         await page.getByRole("button", { name: "Hide imagery" }).click();
-        await page
-          .getByText("Fixture imagery", { exact: true })
-          .waitFor({ state: "hidden" });
+        await credits.waitFor({ state: "hidden" });
       } finally {
         if (closeGpu) await closeGpu();
         else await browser?.close();

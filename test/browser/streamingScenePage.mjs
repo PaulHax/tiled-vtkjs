@@ -23,19 +23,29 @@ try {
   const params = new URL(location.href).searchParams;
   const region = params.has("region");
   const coverageOpacity = params.has("coverageOpacity");
+  const textureBudget =
+    params.has("textureBudget16") || params.has("textureBudgetNative");
   const footprint = params.has("footprintMesh")
     ? "mesh"
     : params.has("footprintSplat")
       ? "splat"
       : undefined;
   const frame = sceneFrameAt({ lon: 5, lat: 45, height: 0 });
+  const budgetNotice = document.createElement("output");
+  budgetNotice.dataset.role = "texture-notice";
+  if (textureBudget) document.body.append(budgetNotice);
   const scene = await createStreamingScene({
+    onError: textureBudget
+      ? (error) => {
+          budgetNotice.textContent = String(error);
+        }
+      : undefined,
     canvas,
     assets: decodeAssets({ base: new URL("/library/", location.href) }),
     memory: {
       cacheBytes: footprint
         ? 32 * 1024 * 1024
-        : params.has("coverage") || coverageOpacity
+        : params.has("coverage") || coverageOpacity || textureBudget
           ? 4 * 1024 * 1024
           : 128 * 1024,
     },
@@ -72,6 +82,16 @@ try {
           tileSize: 1,
           attribution: { text: "Fixture imagery" },
         }),
+        ...(textureBudget
+          ? ["Second imagery", "Third imagery"].map((text, index) =>
+              xyzImagery({
+                url: "/imagery/extra-" + index + "/{z}/{x}/{y}.png",
+                maxZoom: 0,
+                tileSize: 1,
+                attribution: { text },
+              }),
+            )
+          : []),
       ],
     }),
   );
@@ -106,14 +126,17 @@ try {
     lookAt([0, north, 120], [0, 0, 0], [0, 1, 0], {
       viewportCssPx: [128, 128],
     });
-  const project = (color, moveCamera) => {
+  const projectionPixels = (color) => {
     const source = document.createElement("canvas");
     source.width = source.height = 2;
     const paint = source.getContext("2d");
     paint.fillStyle = color;
     paint.fillRect(0, 0, 2, 2);
+    return source;
+  };
+  const project = (color, moveCamera) => {
     const next = {
-      source,
+      source: projectionPixels(color),
       worldToClip: [0.025, 0, 0, 0, 0, 0.025, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
     };
     if (projection) projection.update(next);
@@ -178,6 +201,67 @@ try {
         stop();
         document.body.dataset.replacement = "removed";
       });
+    };
+  }
+  if (textureBudget) {
+    scene.navigation.setCamera(
+      lookAt([0, 0, 80], [0, 0, 0], [0, 1, 0], {
+        viewportCssPx: [128, 128],
+      }),
+    );
+    document.querySelector("[data-project]").onclick = () => {
+      const strips = [
+        [-30, "#ec3642"],
+        [-10, "#f2be29"],
+        [10, "#3a8be8"],
+        [30, "#b13cc8"],
+      ];
+      const scale = 1 / 6;
+      strips.forEach(([east, color], order) => {
+        scene.addProjectedImage({
+          source: projectionPixels(color),
+          worldToClip: [
+            scale,
+            0,
+            0,
+            0,
+            0,
+            scale,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            -east * scale,
+            -14 * scale,
+            0,
+            1,
+          ],
+          order,
+        });
+      });
+      const replacement = scene.add(
+        tileset3d({
+          url: "/replacement/tileset.json",
+          tilesetToScene: [
+            0.2, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0.2, 0, 5, -24, 0, 1,
+          ],
+          replacesTerrain: true,
+        }),
+      );
+      void replacement.ready
+        .then((member) => {
+          const stop = scene.onFrame((view) => {
+            if (member.pick(view, 64, 96)?.status !== "hit") return;
+            stop();
+            document.body.dataset.textureBudget = "painted";
+          });
+          scene.invalidate();
+        })
+        .catch((error) => {
+          document.body.dataset.error = String(error);
+        });
     };
   }
   if (coverageOpacity) {
