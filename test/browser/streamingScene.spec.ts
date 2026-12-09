@@ -68,6 +68,7 @@ it.each(fixtures)(
 <button data-project>Project</button><button data-update>Update</button><button data-release>Release</button>
 <button data-graze>Cover grazing view</button><button data-wheel>Wheel to splats</button>
 <button data-half-opacity>Half opacity</button><button data-full-opacity>Full opacity</button>
+<button data-measure-wheel>Measure wheel result</button><output data-ground-result></output>
 <script type="module" src="fixture.js"></script>`,
       );
       const server = await startStaticServer({
@@ -99,7 +100,7 @@ it.each(fixtures)(
             width: 128,
             height:
               footprint || coverageOpacity || textureBudget || projectionSource
-                ? 300
+                ? 420
                 : 156,
           },
         });
@@ -107,6 +108,7 @@ it.each(fixtures)(
           ? await captureWebGpuFramePixels(page, [
               { x: 64, y: 64 },
               { x: 116, y: 64 },
+              { x: 79, y: 49 },
             ])
           : undefined;
         const projectionFrames = projectionSource
@@ -239,19 +241,61 @@ it.each(fixtures)(
             ).toBeNull();
             const frame = (await footprintFrames.read()).at(-1);
             expect(frame, "submitted canvas after " + stage).toBeDefined();
-            return { inside: frame!.pixels[0]!, outside: frame!.pixels[1]! };
+            return {
+              inside: frame!.pixels[0]!,
+              outside: frame!.pixels[1]!,
+              perimeter: frame!.pixels[2]!,
+            };
+          };
+          const readGround = async () => {
+            await page.locator("canvas").click({ position: { x: 64, y: 64 } });
+            return JSON.parse(
+              (await page.locator("[data-ground-result]").textContent())!,
+            ) as { inside?: number; outside?: number; perimeter?: number };
           };
           const baseline = await paint("Project", "plain-overhead");
+          const plainGround = await readGround();
           const covered = await paint("Update", "covered-overhead");
+          const coveredGround = await readGround();
+          expect.soft(plainGround.inside).toBeCloseTo(5, 1);
+          expect
+            .soft(coveredGround.inside, "hidden ground pick")
+            .toBeUndefined();
+          expect.soft(coveredGround.outside).toBeCloseTo(0, 1);
+          if (footprint === "splat") {
+            expect
+              .soft(
+                coveredGround.perimeter,
+                "visible terrain inside the splat box",
+              )
+              .toBeGreaterThan(4.5);
+            expect.soft(covered.perimeter).toEqual([32, 220, 96]);
+          }
           const grazing = await paint("Look west", "plain-grazing");
           const protectedRidge = await paint(
             "Cover grazing view",
             "covered-grazing",
           );
-          const wheel =
-            footprint === "splat"
-              ? await paint("Wheel to splats", "wheeled")
-              : undefined;
+          let wheel: typeof covered | undefined;
+          if (footprint === "splat") {
+            await paint("Wheel to splats", "wheel-ready");
+            const canvas = page.locator("canvas");
+            await canvas.scrollIntoViewIfNeeded();
+            const bounds = (await canvas.boundingBox())!;
+            await page.mouse.move(bounds.x + 64, bounds.y + 64);
+            for (let step = 0; step < 72; step++)
+              await page.mouse.wheel(0, -40);
+            await page
+              .getByRole("button", { name: "Measure wheel result" })
+              .click();
+            await page.locator('body[data-footprint="wheeled"]').waitFor();
+            const frame = (await footprintFrames.read()).at(-1)!;
+            wheel = {
+              inside: frame.pixels[0]!,
+              outside: frame.pixels[1]!,
+              perimeter: frame.pixels[2]!,
+            };
+          }
           const wheelResult = wheel
             ? JSON.parse(
                 (await page.locator("body").getAttribute("data-wheel-result"))!,
@@ -288,8 +332,8 @@ it.each(fixtures)(
           if (wheel && wheelResult) {
             expectRed(wheel.inside);
             expect
-              .soft(wheelResult.height, "eye above the picked splat")
-              .toBeGreaterThan(4.001);
+              .soft(wheelResult.height, "eye above the 3-sigma splat extent")
+              .toBeGreaterThan(4.6);
             expect
               .soft(wheelResult.height, "eye below hidden terrain")
               .toBeLessThan(4.99);

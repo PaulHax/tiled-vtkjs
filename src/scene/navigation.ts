@@ -46,7 +46,8 @@ type Options = {
   readonly surface: () => SurfaceLayer | undefined;
   readonly camera: SceneCamera;
   readonly terrainClearance?: boolean;
-  readonly replacements?: () => Iterable<Replacement>;
+  readonly replacements?: () => Iterable<ReplacementPick>;
+  readonly replacementHeight?: (point: Vec3) => number | undefined;
   readonly pickAsset?: (
     camera: SceneCamera,
     x: number,
@@ -57,48 +58,26 @@ type Options = {
   readonly endInteraction: () => void;
 };
 
-type Replacement = {
-  readonly replacementPick?: (
-    view: SceneCamera,
-    x: number,
-    y: number,
-  ) => MemberPickResult | null;
-  readonly replacementHeight: (point: Vec3) => number | undefined;
-};
-
-const replacementGround = (
-  frame: SceneFrame,
-  replacements: Iterable<Replacement>,
-  point: Vec3,
-  pivot?: Vec3,
-): number | undefined => {
-  let ground: number | undefined;
-  for (const member of replacements) {
-    const fallback = member.replacementHeight(point);
-    if (fallback === undefined) continue;
-    // Keep the picked elevation while the eye stays on that support level.
-    const height =
-      pivot && member.replacementHeight(pivot) === fallback
-        ? sceneToGeodetic(frame, pivot).height
-        : fallback;
-    ground = ground === undefined ? height : Math.max(ground, height);
-  }
-  return ground;
-};
-
-const nearestReplacement = (
-  replacements: Iterable<Replacement>,
+type ReplacementPick = (
   view: SceneCamera,
   x: number,
   y: number,
+) => MemberPickResult | null;
+
+const nearestReplacement = (
+  replacements: Iterable<ReplacementPick>,
+  view: SceneCamera,
+  x: number,
+  y: number,
+  replacementHeight?: Options["replacementHeight"],
 ): Extract<MemberPickResult, { status: "hit" }> | undefined => {
   let nearest: Extract<MemberPickResult, { status: "hit" }> | undefined;
-  for (const member of replacements) {
-    const result = member.replacementPick?.(view, x, y);
+  for (const pick of replacements) {
+    const result = pick(view, x, y);
     if (
       result?.status === "hit" &&
       (!nearest || result.rayDepth < nearest.rayDepth) &&
-      member.replacementHeight(result.scenePoint) !== undefined
+      replacementHeight?.(result.scenePoint) !== undefined
     )
       nearest = result;
   }
@@ -112,7 +91,7 @@ const surfacePivot = (view: SceneCamera, hit: SurfaceHit): Vec3 | undefined => {
 };
 
 const pickNavigation = (
-  { frame, surface, pickAsset, replacements }: Options,
+  { frame, surface, pickAsset, replacements, replacementHeight }: Options,
   view: SceneCamera,
   x: number,
   y: number,
@@ -129,29 +108,29 @@ const pickNavigation = (
   )
     return;
 
-  const terrain = layer?.pick(x, y);
+  const ground = layer?.probeGround(x, y);
+  const terrain = ground?.terrain;
   const existing = pickAsset?.(view, x, y);
   if (existing) return existing;
 
-  const members = [...(replacements?.() ?? [])];
-  if (!members.length) return terrain && surfacePivot(view, terrain);
-
-  const asset = nearestReplacement(members, view, x, y);
-  const hiddenHeight =
-    terrain && replacementGround(frame, members, terrain.drawnPoint);
-  if (
-    terrain &&
-    hiddenHeight === undefined &&
-    (!asset || terrain.rayDepth <= asset.rayDepth)
-  )
+  const asset = nearestReplacement(
+    replacements?.() ?? [],
+    view,
+    x,
+    y,
+    replacementHeight,
+  );
+  if (terrain && (!asset || terrain.rayDepth <= asset.rayDepth))
     return surfacePivot(view, terrain);
   if (asset) return asset.scenePoint;
 
-  // A hole in the picked geometry still uses the covering content's altitude.
+  // A ray through a masked texel can miss the content from a grazing view.
+  // Use the support under the ground intersection as a geographic anchor.
   const point =
-    terrain?.drawnPoint ??
-    ellipsoidPivot(frame, rayThroughCssPixel(view, x, y));
-  const height = hiddenHeight ?? replacementGround(frame, members, point);
+    ground?.replacementHeight === undefined
+      ? ellipsoidPivot(frame, rayThroughCssPixel(view, x, y))
+      : ground.point;
+  const height = ground?.replacementHeight ?? replacementHeight?.(point);
   if (height !== undefined)
     return geodeticToScene(frame, { ...sceneToGeodetic(frame, point), height });
 };
@@ -166,13 +145,9 @@ export const installGlobeNavigation = (options: Options) => {
   const controller = createSceneNavigation({
     frame,
     groundHeight: options.terrainClearance
-      ? (point, pivot) =>
-          replacementGround(
-            frame,
-            options.replacements?.() ?? [],
-            point,
-            pivot,
-          ) ?? surface()?.referenceHeightAt(frame, point)
+      ? (point) =>
+          options.replacementHeight?.(point) ??
+          surface()?.referenceHeightAt(frame, point)
       : undefined,
     pick: (view, x, y) => pickNavigation(options, view, x, y),
   });

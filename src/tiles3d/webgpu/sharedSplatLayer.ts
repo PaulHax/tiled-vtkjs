@@ -44,7 +44,11 @@ const createSharedSplatLayer = (host: SceneHost, quality?: SplatQuality) => {
       const belongs = (tile: SplatTilePages) => owners.get(tile) === source;
       const coverage = layer.addTerrainCoverageSource(belongs);
       return {
-        terrainCoverage: { getTiles: coverage.getTiles, draw: coverage.draw },
+        terrainCoverage: {
+          getTiles: coverage.getTiles,
+          draw: coverage.draw,
+          top: coverage.top,
+        },
         ready: layer.ready,
         retain: layer.retain,
         applyColors: layer.applyColors,

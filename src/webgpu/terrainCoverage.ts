@@ -10,6 +10,8 @@ export type TerrainCoverageProjection = {
   readonly origin: Vec3;
   readonly east: Vec3;
   readonly north: Vec3;
+  readonly up: Vec3;
+  readonly depth: number;
   readonly width: number;
   readonly height: number;
 };
@@ -26,12 +28,17 @@ type CoverageSource = {
   readonly frame?: SceneFrame;
   readonly draw: TerrainCoverageDraw;
   readonly getTiles: () => readonly CoverageTile[];
+  readonly top: (
+    location: Vec3,
+    projection: TerrainCoverageProjection,
+  ) => Vec3 | undefined;
 };
 
 type CoverageRegion = {
   readonly source: CoverageSource;
   readonly tiles: readonly CoverageTile[];
   readonly projection: TerrainCoverageProjection;
+  readonly samples: Map<number, Vec3 | undefined>;
 };
 
 export type TerrainCoverageBinding = {
@@ -60,11 +67,13 @@ const projectionFor = (
   ];
   let east: Vec3 = [1, 0, 0];
   let north: Vec3 = [0, 1, 0];
+  let up: Vec3 = [0, 0, 1];
   if (frame) {
     const { longitude, latitude } = sceneToGeodetic(frame, origin);
     const basis = enuBasis(longitude, latitude);
     east = ecefDirectionToScene(frame, basis.east);
     north = ecefDirectionToScene(frame, basis.north);
+    up = ecefDirectionToScene(frame, basis.up);
   }
   const span = (direction: Vec3) =>
     Math.max(
@@ -75,7 +84,47 @@ const projectionFor = (
         0,
       ) * 1.005,
     );
-  return { origin, east, north, width: span(east), height: span(north) };
+  return {
+    origin,
+    east,
+    north,
+    up,
+    depth: span(up),
+    width: span(east),
+    height: span(north),
+  };
+};
+
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+const sampleTop = (
+  { source, projection, samples }: CoverageRegion,
+  point: Vec3,
+  resolution: number,
+) => {
+  const { origin, east, north, width, height } = projection;
+  const delta: Vec3 = [
+    point[0] - origin[0],
+    point[1] - origin[1],
+    point[2] - origin[2],
+  ];
+  const x = Math.floor((dot(delta, east) / width + 0.5) * resolution);
+  const y = Math.floor((0.5 - dot(delta, north) / height) * resolution);
+  if (x < 0 || x >= resolution || y < 0 || y >= resolution) return;
+  const index = y * resolution + x;
+  if (!samples.has(index)) {
+    // The terrain shader samples the footprint at the texel center.
+    const u = ((x + 0.5) / resolution - 0.5) * width;
+    const v = (0.5 - (y + 0.5) / resolution) * height;
+    const center: Vec3 = [
+      origin[0] + east[0] * u + north[0] * v,
+      origin[1] + east[1] * u + north[1] * v,
+      origin[2] + east[2] * u + north[2] * v,
+    ];
+    if (samples.size >= 1024) samples.clear();
+    samples.set(index, source.top(center, projection));
+  }
+  return samples.get(index);
 };
 
 const writeTransforms = (
@@ -120,6 +169,18 @@ export function createTerrainCoverage() {
       return () => sources.delete(source);
     },
     binding: () => current,
+    heightAt(frame: SceneFrame, point: Vec3) {
+      if (!current) return;
+      let highest: number | undefined;
+      for (const region of previous) {
+        if (!sources.has(region.source)) continue;
+        const top = sampleTop(region, point, current.texture.width);
+        if (!top) continue;
+        const height = sceneToGeodetic(frame, top).height;
+        highest = Math.max(highest ?? height, height);
+      }
+      return highest;
+    },
     encode(
       device: GPUDevice,
       encoder: GPUCommandEncoder,
@@ -198,7 +259,7 @@ export function createTerrainCoverage() {
           pass.end();
         }
         changed = true;
-        return { source, tiles, projection };
+        return { source, tiles, projection, samples: new Map() };
       });
       if (changed) writeTransforms(device, binding!.transforms, next);
       previous = next;

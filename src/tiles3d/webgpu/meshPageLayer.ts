@@ -1,4 +1,5 @@
-import type { Bounds } from "../../core/geometry";
+import { lookAt } from "../../core/sceneCamera";
+import type { Bounds, Vec3 } from "../../core/geometry";
 import type { SceneFrame } from "../../core/sceneFrame";
 import type { FrameContext, RenderLayer } from "../../core/renderLayer";
 import type { SceneCamera } from "../../core/sceneCamera";
@@ -201,6 +202,20 @@ export const createMeshPageLayer = (options: Options) => {
       frame: options.terrainFrame,
       draw: coverage.draw,
       getTiles: terrainTiles,
+      top(point, { up, north, depth }) {
+        const distance = depth / 2 + 1;
+        const eye: Vec3 = [
+          point[0] + up[0] * distance,
+          point[1] + up[1] * distance,
+          point[2] + up[2] * distance,
+        ];
+        const view = lookAt(eye, point, north, {
+          viewportCssPx: [1, 1],
+          orthographic: { parallelScale: 0.5, far: 2 * distance },
+        });
+        const result = pickOpaque(view, 0.5, 0.5);
+        return result?.status === "hit" ? result.scenePoint : undefined;
+      },
     });
 
   const drop = (tile: MeshTilePages, record: Tile) => {

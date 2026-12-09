@@ -1,6 +1,6 @@
 import type { vtkWebGPUGaussianPageStorage } from "@kitware/vtk.js/Rendering/WebGPU/GaussianPageStorage";
 
-import type { Bounds } from "../../core/geometry";
+import type { Bounds, Vec3 } from "../../core/geometry";
 import type {
   TerrainCoverageDraw,
   TerrainCoverageProjection,
@@ -11,9 +11,12 @@ import {
   type SplatTilePages,
 } from "../splatPageData";
 
+type SplatPage = SplatTilePages["pages"][number];
+type CoveragePage = { readonly page: SplatPage; readonly bounds: Bounds };
 type CoverageTile = {
   readonly tile: SplatTilePages;
   readonly bounds: Bounds;
+  readonly pages: readonly CoveragePage[];
 };
 
 type Page = {
@@ -22,6 +25,8 @@ type Page = {
 };
 
 const maximumOpacity = 1000;
+const maximumSupport =
+  3 + 0.7 * (Math.sqrt(1 + Math.E * Math.log(maximumOpacity)) - 1);
 const opacitySupport = (opacity: number) =>
   3 + 0.7 * (Math.sqrt(1 + Math.E * Math.log(Math.max(1, opacity))) - 1);
 
@@ -36,57 +41,155 @@ function supportedRadius(opacity: number, cutoff: number) {
 }
 
 function supportedBounds(
-  tile: SplatTilePages,
+  { origin, tuples }: SplatPage,
   cutoff: number,
 ): Bounds | undefined {
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
 
-  for (const { origin, tuples } of tile.pages) {
-    for (let i = 0; i < tuples.length; i += SPLAT_TUPLE_FLOATS) {
-      const support = supportedRadius(tuples[i + 3]!, cutoff);
-      if (!(support > 0)) continue;
+  for (let i = 0; i < tuples.length; i += SPLAT_TUPLE_FLOATS) {
+    const support = supportedRadius(tuples[i + 3]!, cutoff);
+    if (!(support > 0)) continue;
 
-      const w = tuples[i + 8]!;
-      const x = tuples[i + 9]!;
-      const y = tuples[i + 10]!;
-      const z = tuples[i + 11]!;
-      const squaredLength = w * w + x * x + y * y + z * z;
-      const twice = squaredLength > 0 ? 2 / squaredLength : 0;
-      const xx = x * x * twice;
-      const yy = y * y * twice;
-      const zz = z * z * twice;
-      const xy = x * y * twice;
-      const xz = x * z * twice;
-      const yz = y * z * twice;
-      const wx = w * x * twice;
-      const wy = w * y * twice;
-      const wz = w * z * twice;
-      const sx = tuples[i + 4]!;
-      const sy = tuples[i + 5]!;
-      const sz = tuples[i + 6]!;
-      const east =
-        support *
-        Math.hypot(sx * (1 - yy - zz), sy * (xy - wz), sz * (xz + wy));
-      const north =
-        support *
-        Math.hypot(sx * (xy + wz), sy * (1 - xx - zz), sz * (yz - wx));
-      const up =
-        support *
-        Math.hypot(sx * (xz - wy), sy * (yz + wx), sz * (1 - xx - yy));
-      const a = origin[0] + tuples[i]!;
-      const b = origin[1] + tuples[i + 1]!;
-      const c = origin[2] + tuples[i + 2]!;
-      min[0] = Math.min(min[0], a - east);
-      min[1] = Math.min(min[1], b - north);
-      min[2] = Math.min(min[2], c - up);
-      max[0] = Math.max(max[0], a + east);
-      max[1] = Math.max(max[1], b + north);
-      max[2] = Math.max(max[2], c + up);
-    }
+    const w = tuples[i + 8]!;
+    const x = tuples[i + 9]!;
+    const y = tuples[i + 10]!;
+    const z = tuples[i + 11]!;
+    const squaredLength = w * w + x * x + y * y + z * z;
+    const twice = squaredLength > 0 ? 2 / squaredLength : 0;
+    const xx = x * x * twice;
+    const yy = y * y * twice;
+    const zz = z * z * twice;
+    const xy = x * y * twice;
+    const xz = x * z * twice;
+    const yz = y * z * twice;
+    const wx = w * x * twice;
+    const wy = w * y * twice;
+    const wz = w * z * twice;
+    const sx = tuples[i + 4]!;
+    const sy = tuples[i + 5]!;
+    const sz = tuples[i + 6]!;
+    const east =
+      support * Math.hypot(sx * (1 - yy - zz), sy * (xy - wz), sz * (xz + wy));
+    const north =
+      support * Math.hypot(sx * (xy + wz), sy * (1 - xx - zz), sz * (yz - wx));
+    const up =
+      support * Math.hypot(sx * (xz - wy), sy * (yz + wx), sz * (1 - xx - yy));
+    const a = origin[0] + tuples[i]!;
+    const b = origin[1] + tuples[i + 1]!;
+    const c = origin[2] + tuples[i + 2]!;
+    min[0] = Math.min(min[0], a - east);
+    min[1] = Math.min(min[1], b - north);
+    min[2] = Math.min(min[2], c - up);
+    max[0] = Math.max(max[0], a + east);
+    max[1] = Math.max(max[1], b + north);
+    max[2] = Math.max(max[2], c + up);
   }
 
   return min[0] <= max[0] ? { min, max } : undefined;
+}
+
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+const coverageTile = (
+  tile: SplatTilePages,
+  cutoff: number,
+): CoverageTile | undefined => {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity];
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  const pages = tile.pages.flatMap((page) => {
+    const bounds = supportedBounds(page, cutoff);
+    if (!bounds) return [];
+    for (const axis of [0, 1, 2] as const) {
+      min[axis] = Math.min(min[axis], bounds.min[axis]);
+      max[axis] = Math.max(max[axis], bounds.max[axis]);
+    }
+    return [{ page, bounds }];
+  });
+  if (pages.length) return { tile, pages, bounds: { min, max } };
+};
+
+function horizontalBoundsContain(
+  { min, max }: Bounds,
+  point: Vec3,
+  { east, north }: TerrainCoverageProjection,
+) {
+  const center: Vec3 = [
+    (min[0] + max[0]) / 2 - point[0],
+    (min[1] + max[1]) / 2 - point[1],
+    (min[2] + max[2]) / 2 - point[2],
+  ];
+  const radius = (axis: Vec3) =>
+    (Math.abs(axis[0]) * (max[0] - min[0]) +
+      Math.abs(axis[1]) * (max[1] - min[1]) +
+      Math.abs(axis[2]) * (max[2] - min[2])) /
+    2;
+  return (
+    Math.abs(dot(east, center)) <= radius(east) &&
+    Math.abs(dot(north, center)) <= radius(north)
+  );
+}
+
+function projectedTop(
+  tuples: Float32Array,
+  i: number,
+  projection: TerrainCoverageProjection,
+  x: number,
+  y: number,
+  maskRadius: number,
+  displayRadius: number,
+) {
+  const w = tuples[i + 8]!;
+  const a = tuples[i + 9]!;
+  const b = tuples[i + 10]!;
+  const c = tuples[i + 11]!;
+  const lengthSquared = w * w + a * a + b * b + c * c;
+  const t = lengthSquared > 0 ? 2 / lengthSquared : 0;
+  const sx = tuples[i + 4]!;
+  const sy = tuples[i + 5]!;
+  const sz = tuples[i + 6]!;
+  const right: Vec3 = [
+    sx * (1 - (b * b + c * c) * t),
+    sx * (a * b + w * c) * t,
+    sx * (a * c - w * b) * t,
+  ];
+  const forward: Vec3 = [
+    sy * (a * b - w * c) * t,
+    sy * (1 - (a * a + c * c) * t),
+    sy * (b * c + w * a) * t,
+  ];
+  const vertical: Vec3 = [
+    sz * (a * c + w * b) * t,
+    sz * (b * c - w * a) * t,
+    sz * (1 - (a * a + b * b) * t),
+  ];
+  const row = (axis: Vec3): Vec3 => [
+    dot(axis, right),
+    dot(axis, forward),
+    dot(axis, vertical),
+  ];
+  const e = row(projection.east);
+  const n = row(projection.north);
+  const u = row(projection.up);
+  const xx = dot(e, e);
+  const xy = dot(e, n);
+  const yy = dot(n, n);
+  const det = xx * yy - xy * xy;
+  if (!(det > 0)) return;
+  const v = (yy * x - xy * y) / det;
+  const p = (xx * y - xy * x) / det;
+  const horizontalDistance = x * v + y * p;
+  if (horizontalDistance > maskRadius * maskRadius) return;
+  // The mask identifies which splats replace the ground. Within it,
+  // clear the full support of the splat the user sees.
+  const spare = displayRadius * displayRadius - horizontalDistance;
+  const xu = dot(e, u);
+  const yu = dot(n, u);
+  const remaining = Math.max(
+    0,
+    dot(u, u) - (yy * xu * xu - 2 * xy * xu * yu + xx * yu * yu) / det,
+  );
+  return xu * v + yu * p + Math.sqrt(spare * remaining);
 }
 
 const shader = `
@@ -303,14 +406,78 @@ export function createSplatTerrainCoverage(options: {
       visible = next;
       snapshot = next.flatMap((tile) => {
         if (!boundsByTile.has(tile)) {
-          const bounds = supportedBounds(tile, options.alphaCutoff);
-          boundsByTile.set(tile, bounds && { tile, bounds });
+          boundsByTile.set(tile, coverageTile(tile, options.alphaCutoff));
         }
         const coverage = boundsByTile.get(tile);
         return coverage ? [coverage] : [];
       });
     }
     return snapshot;
+  };
+
+  const top = (
+    point: Vec3,
+    projection: TerrainCoverageProjection,
+  ): Vec3 | undefined => {
+    const { east, north, up } = projection;
+    let highest = -Infinity;
+    for (const tile of snapshot) {
+      if (!horizontalBoundsContain(tile.bounds, point, projection)) continue;
+      for (const {
+        page: { origin, tuples },
+        bounds,
+      } of tile.pages) {
+        if (!horizontalBoundsContain(bounds, point, projection)) continue;
+        const delta: Vec3 = [
+          point[0] - origin[0],
+          point[1] - origin[1],
+          point[2] - origin[2],
+        ];
+        const x = dot(east, delta);
+        const y = dot(north, delta);
+        const z = dot(up, delta);
+        for (let i = 0; i < tuples.length; i += SPLAT_TUPLE_FLOATS) {
+          const position: Vec3 = [tuples[i]!, tuples[i + 1]!, tuples[i + 2]!];
+          const dx = x - dot(east, position);
+          const dy = y - dot(north, position);
+          const width = Math.max(
+            tuples[i + 4]!,
+            tuples[i + 5]!,
+            tuples[i + 6]!,
+          );
+          const opacity = tuples[i + 3]!;
+          if (
+            Math.abs(dx) > width * maximumSupport ||
+            Math.abs(dy) > width * maximumSupport
+          )
+            continue;
+          const sigma = supportedRadius(opacity, options.alphaCutoff);
+          if (
+            !(sigma > 0) ||
+            Math.abs(dx) > width * sigma ||
+            Math.abs(dy) > width * sigma
+          )
+            continue;
+          const upper = projectedTop(
+            tuples,
+            i,
+            projection,
+            dx,
+            dy,
+            sigma,
+            opacitySupport(Math.min(maximumOpacity, opacity)),
+          );
+          if (upper !== undefined)
+            highest = Math.max(highest, dot(up, position) - z + upper);
+        }
+      }
+    }
+    if (Number.isFinite(highest))
+      return [
+        point[0] + up[0] * highest,
+        point[1] + up[1] * highest,
+        point[2] + up[2] * highest,
+      ];
   };
 
   const draw: TerrainCoverageDraw = (pass, projection, device) => {
@@ -352,6 +519,7 @@ export function createSplatTerrainCoverage(options: {
 
   return {
     getTiles,
+    top,
     draw,
     reset,
     release() {
