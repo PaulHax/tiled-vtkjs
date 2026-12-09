@@ -2803,19 +2803,32 @@ describe("WebGPU XYZ imagery", () => {
           });
         },
       );
-      await page.goto(
-        server.origin +
-          "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=13",
-      );
+      // The cut admits some finer requests and reserves the center's
+      // intermediate coverage under the same slot budget.
+      const finerTile = /\/webgpu-fixtures\/imagery\/4\.png\?/;
+      await Promise.all([
+        page.waitForRequest(finerTile),
+        page.goto(
+          server.origin +
+            "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=15",
+        ),
+      ]);
       await page.getByText(/^Imagery z3(?: loading)?$/).waitFor();
       await centerPixels.waitFor([colors[1]]);
 
+      const heldFrame = await fixtureFrame(page);
+      expect(heldFrame).toMatch(/^\d+$/);
+      const finerResponseFinished = page.waitForEvent(
+        "requestfinished",
+        (request) => finerTile.test(request.url()),
+      );
       release();
-      const ready = page.getByText(/^Imagery z[34]$/);
-      await ready.waitFor();
+      await finerResponseFinished;
+      await waitForFixtureIdle(page, heldFrame);
+
       const center = rgb(await pixels(page), 320, 240);
       expect(
-        await ready.textContent(),
+        await page.locator("#surface-status").textContent(),
         JSON.stringify({ center, responses }),
       ).toBe("Imagery z3");
       expect(center).toEqual(colors[1]);
