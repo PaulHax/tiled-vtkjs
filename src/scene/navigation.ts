@@ -30,6 +30,15 @@ import {
 import type { MemberPickResult } from "../core/streamedMember";
 import type { SurfaceHit } from "../surface/surfacePicking";
 import type { SurfaceLayer } from "../surface/webgpu/surfaceLayer";
+import {
+  beginBoxZoom,
+  beginTwoContact,
+  interactiveTarget,
+  keyCameraStep,
+  orbitDegrees,
+  type ScreenPoint,
+  viewCenter,
+} from "./freeMapGestures";
 
 type Options = {
   readonly container: HTMLElement;
@@ -153,6 +162,7 @@ export const installGlobeNavigation = (options: Options) => {
   const listenerOptions = { signal: controls.signal };
   let camera = options.camera;
   let enabled = true;
+  let freeMapGestures = true;
   const controller = createSceneNavigation({
     frame,
     groundHeight: options.terrainClearance
@@ -169,7 +179,7 @@ export const installGlobeNavigation = (options: Options) => {
   const local = createLocalSceneNavigation();
   let mapped = true;
   const navigation = () => (mapped ? controller : local);
-  const pointer = (event: MouseEvent): readonly [number, number] => {
+  const pointer = (event: MouseEvent): ScreenPoint => {
     const rect = container.getBoundingClientRect();
     return [event.clientX - rect.left, event.clientY - rect.top];
   };
@@ -183,7 +193,17 @@ export const installGlobeNavigation = (options: Options) => {
         readonly id: number;
         readonly move: (x: number, y: number) => SceneCamera;
         readonly samples: PointerSample[];
+        readonly allowInertia: boolean;
+        readonly touch: boolean;
         distance: number;
+      }
+    | undefined;
+  let box: { id: number; gesture: ReturnType<typeof beginBoxZoom> } | undefined;
+  let contacts:
+    | {
+        ids: readonly [number, number];
+        points: Map<number, ScreenPoint>;
+        move: ReturnType<typeof beginTwoContact>;
       }
     | undefined;
   let wheelFocusRange: ZoomFocusRange | undefined;
@@ -201,13 +221,17 @@ export const installGlobeNavigation = (options: Options) => {
     | { move: (x: number, y: number) => SceneCamera; inertia: Inertia }
     | undefined;
   let flight:
-    | { move: (fraction: number) => SceneCamera; startedAt?: number }
+    | {
+        move: (fraction: number) => SceneCamera;
+        duration: number;
+        startedAt?: number;
+      }
     | undefined;
 
   const advance = (now: number) => {
     if (flight) {
       flight.startedAt ??= now;
-      const fraction = Math.min(1, (now - flight.startedAt) / 400);
+      const fraction = Math.min(1, (now - flight.startedAt) / flight.duration);
       update(flight.move(fraction));
       if (fraction === 1) flight = undefined;
     } else if (glide) {
@@ -220,18 +244,35 @@ export const installGlobeNavigation = (options: Options) => {
     }
   };
 
+  const release = (id: number) => {
+    if (container.hasPointerCapture(id)) container.releasePointerCapture(id);
+  };
   const cancelGestures = () => {
     flight = glide = undefined;
     wheel = undefined;
-    if (drag) {
-      const { id } = drag;
-      drag = undefined;
-      container.releasePointerCapture(id);
-      options.endInteraction();
-    }
+    const captured = drag
+      ? [drag.id]
+      : box
+        ? [box.id]
+        : [...(contacts?.points.keys() ?? [])];
+    box?.gesture.cancel();
+    drag = box = contacts = undefined;
+    for (const id of captured) release(id);
+    if (captured.length) options.endInteraction();
+  };
+
+  const animateGesture = (move: NonNullable<typeof flight>["move"]) => {
+    wheel = glide = undefined;
+    flight = {
+      move: (fraction) => move(1 - (1 - fraction) ** 2),
+      duration: 300,
+    };
+    options.schedulePaint();
   };
 
   const touchAction = container.style.touchAction;
+  const assignedTabIndex = !container.hasAttribute("tabindex");
+  if (assignedTabIndex) container.tabIndex = 0;
   container.style.touchAction = "none";
   container.addEventListener(
     "contextmenu",
@@ -241,27 +282,94 @@ export const installGlobeNavigation = (options: Options) => {
   container.addEventListener(
     "pointerdown",
     (event) => {
-      if (!enabled || drag || (event.button !== 0 && event.button !== 2))
+      if (
+        !enabled ||
+        box ||
+        contacts ||
+        (event.button !== 0 && event.button !== 2)
+      )
         return;
-      const [x, y] = pointer(event);
-      const begin =
-        event.button === 0 ? navigation().beginPan : navigation().beginOrbit;
+      if (freeMapGestures && interactiveTarget(event.target)) return;
+      const point = pointer(event);
+      const [x, y] = point;
+      if (drag) {
+        if (!freeMapGestures || event.pointerType !== "touch" || !drag.touch)
+          return;
+        const first = drag.samples.at(-1)!;
+        const firstPoint: ScreenPoint = [first.x, first.y];
+        const ids = [drag.id, event.pointerId] as const;
+        contacts = {
+          ids,
+          points: new Map([
+            [ids[0], firstPoint],
+            [ids[1], point],
+          ]),
+          move: beginTwoContact(navigation(), camera, [firstPoint, point]),
+        };
+        drag = undefined;
+        container.setPointerCapture(event.pointerId);
+        return;
+      }
       flight = glide = undefined;
       wheel = undefined;
+      container.setPointerCapture(event.pointerId);
+      options.beginInteraction();
+      if (freeMapGestures) container.focus({ preventScroll: true });
+      if (
+        freeMapGestures &&
+        event.pointerType === "mouse" &&
+        event.button === 0
+      ) {
+        if (event.shiftKey) {
+          box = {
+            id: event.pointerId,
+            gesture: beginBoxZoom(navigation(), camera, point, container),
+          };
+          event.preventDefault();
+          return;
+        }
+        if (event.ctrlKey) {
+          const rotate = orbitDegrees(navigation(), camera, viewCenter(camera));
+          drag = {
+            id: event.pointerId,
+            move: (nextX, nextY) =>
+              rotate((nextX - x) * 0.8, (y - nextY) * 0.5),
+            samples: [{ t: event.timeStamp, x, y }],
+            distance: 0,
+            touch: false,
+            allowInertia: false,
+          };
+          event.preventDefault();
+          return;
+        }
+      }
+      const begin =
+        event.button === 0 ? navigation().beginPan : navigation().beginOrbit;
       drag = {
         id: event.pointerId,
         move: begin(camera, x, y),
         samples: [{ t: event.timeStamp, x, y }],
         distance: 0,
+        touch: event.pointerType === "touch",
+        allowInertia: true,
       };
-      container.setPointerCapture(event.pointerId);
-      options.beginInteraction();
     },
     listenerOptions,
   );
   container.addEventListener(
     "pointermove",
     (event) => {
+      if (box?.id === event.pointerId) {
+        box.gesture.move(pointer(event));
+        return;
+      }
+      if (contacts?.points.has(event.pointerId)) {
+        contacts.points.set(event.pointerId, pointer(event));
+        const first = contacts.points.get(contacts.ids[0]);
+        const second = contacts.points.get(contacts.ids[1]);
+        if (first && second) update(contacts.move([first, second]));
+        return;
+      }
       if (drag?.id === event.pointerId) {
         const [x, y] = pointer(event);
         const last = drag.samples.at(-1)!;
@@ -281,8 +389,26 @@ export const installGlobeNavigation = (options: Options) => {
     listenerOptions,
   );
   const end = (event: PointerEvent) => {
+    if (box?.id === event.pointerId) {
+      const { gesture } = box;
+      box = undefined;
+      gesture.cancel();
+      options.endInteraction();
+      if (event.type === "pointerup") {
+        const move = gesture.finish(pointer(event));
+        if (move) animateGesture(move);
+      }
+      return;
+    }
+    if (contacts?.points.delete(event.pointerId)) {
+      if (!contacts.points.size) {
+        contacts = undefined;
+        options.endInteraction();
+      }
+      return;
+    }
     if (drag?.id !== event.pointerId) return;
-    if (event.type === "pointerup") {
+    if (event.type === "pointerup" && drag.allowInertia) {
       const inertia = inertiaFromSamples(drag.samples, event.timeStamp, {
         dragDistance: drag.distance,
       });
@@ -298,10 +424,39 @@ export const installGlobeNavigation = (options: Options) => {
   container.addEventListener("pointercancel", end, listenerOptions);
   container.addEventListener("lostpointercapture", end, listenerOptions);
   container.addEventListener(
+    "keydown",
+    (event) => {
+      if (!enabled || !freeMapGestures) return;
+      if (box && event.key === "Escape") {
+        event.preventDefault();
+        cancelGestures();
+        return;
+      }
+      if (drag || box || contacts) return;
+      const move = keyCameraStep(navigation(), camera, event);
+      if (!move) return;
+      event.preventDefault();
+      animateGesture(move);
+    },
+    listenerOptions,
+  );
+  container.addEventListener(
+    "dblclick",
+    (event) => {
+      if (!enabled || !freeMapGestures || interactiveTarget(event.target))
+        return;
+      event.preventDefault();
+      const zoom = navigation().beginZoom(camera, ...pointer(event));
+      const ratio = event.shiftKey ? Math.LN2 : -Math.LN2;
+      animateGesture((fraction) => zoom(ratio * fraction));
+    },
+    listenerOptions,
+  );
+  container.addEventListener(
     "wheel",
     (event) => {
       event.preventDefault();
-      if (!enabled || drag || event.deltaY === 0) return;
+      if (!enabled || drag || box || contacts || event.deltaY === 0) return;
       advance(event.timeStamp);
       flight = glide = undefined;
       const [x, y] = pointer(event);
@@ -346,6 +501,8 @@ export const installGlobeNavigation = (options: Options) => {
       cancelGestures();
       controls.abort();
       container.style.touchAction = touchAction;
+      if (assignedTabIndex && container.tabIndex === 0)
+        container.removeAttribute("tabindex");
     },
     camera: () => camera,
     advance,
@@ -380,6 +537,12 @@ export const installGlobeNavigation = (options: Options) => {
       wheelFocusRange = range;
       wheel = undefined;
     },
+    /** Free-map input shortcuts. Basic pan, orbit and wheel remain available. */
+    setFreeMapGestures(next: boolean) {
+      if (freeMapGestures === next) return;
+      freeMapGestures = next;
+      cancelGestures();
+    },
     setEnabled(next: boolean) {
       enabled = next;
       if (!next) cancelGestures();
@@ -391,7 +554,7 @@ export const installGlobeNavigation = (options: Options) => {
     },
     flyTo(target: SceneExtent) {
       cancelGestures();
-      flight = { move: controller.beginFlyTo(camera, target) };
+      flight = { move: controller.beginFlyTo(camera, target), duration: 400 };
       options.schedulePaint();
     },
   };
