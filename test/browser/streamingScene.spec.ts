@@ -103,6 +103,12 @@ it.each(fixtures)(
                 : 156,
           },
         });
+        const footprintFrames = footprint
+          ? await captureWebGpuFramePixels(page, [
+              { x: 64, y: 64 },
+              { x: 116, y: 64 },
+            ])
+          : undefined;
         const projectionFrames = projectionSource
           ? await captureWebGpuFramePixels(page, [{ x: 63, y: 63 }])
           : undefined;
@@ -220,7 +226,7 @@ it.each(fixtures)(
             expect([...(await pixel(95))]).toEqual([32, 220, 96]);
           }
         }
-        if (footprint) {
+        if (footprintFrames) {
           const paint = async (button: string, stage: string) => {
             await page
               .getByRole("button", { name: button, exact: true })
@@ -231,16 +237,9 @@ it.each(fixtures)(
             expect(
               await page.locator("body").getAttribute("data-error"),
             ).toBeNull();
-            const png = await page.locator("canvas").screenshot();
-            const rgb = async (left: number) => {
-              const channels = await sharp(png)
-                .extract({ left, top: 64, width: 1, height: 1 })
-                .removeAlpha()
-                .raw()
-                .toBuffer();
-              return [channels[0]!, channels[1]!, channels[2]!] as const;
-            };
-            return { inside: await rgb(64), outside: await rgb(116) };
+            const frame = (await footprintFrames.read()).at(-1);
+            expect(frame, "submitted canvas after " + stage).toBeDefined();
+            return { inside: frame!.pixels[0]!, outside: frame!.pixels[1]! };
           };
           const baseline = await paint("Project", "plain-overhead");
           const covered = await paint("Update", "covered-overhead");
@@ -260,10 +259,10 @@ it.each(fixtures)(
             : undefined;
           const restored = await paint("Release", "restored");
           const green = [32, 220, 96];
-          const expectRed = ([r, g, b]: readonly [number, number, number]) => {
+          const expectRed = ([r, g, b]: readonly number[]) => {
             expect.soft(r).toBeGreaterThan(175);
-            expect.soft(r - g).toBeGreaterThan(100);
-            expect.soft(r - b).toBeGreaterThan(100);
+            expect.soft(r! - g!).toBeGreaterThan(100);
+            expect.soft(r! - b!).toBeGreaterThan(100);
           };
           expect
             .soft(baseline.inside, "terrain hides content above the site")
