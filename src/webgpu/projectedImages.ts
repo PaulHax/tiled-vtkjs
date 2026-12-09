@@ -3,7 +3,7 @@ import vtkWebGPUShaderCache from "@kitware/vtk.js/Rendering/WebGPU/ShaderCache";
 import type { Vec3 } from "../core/geometry";
 import type { RenderLayer } from "../core/renderLayer";
 
-/** Maximum active video projections in a scene. */
+/** Maximum simultaneously visible projected images in a scene. */
 export const MAX_PROJECTED_IMAGES = 4;
 type Source = GPUCopyExternalImageSource;
 type RetainedSource = { readonly image: Source; readonly release?: () => void };
@@ -19,7 +19,8 @@ export type ProjectedImageOptions = {
 };
 
 export type ProjectedImage = {
-  update(options: ProjectedImageOptions): void;
+  /** A source update uploads new pixels. Pose and appearance updates reuse existing pixels. */
+  update(options: Partial<ProjectedImageOptions>): void;
   setVisible(visible: boolean): void;
   release(): void;
 };
@@ -31,12 +32,8 @@ type View = {
 };
 
 type Entry = {
-  options: {
-    source?: RetainedSource;
-    worldToClip: Float64Array;
-    opacity: number;
-    order: number;
-  };
+  options: ReturnType<typeof optionsFor>;
+  source?: RetainedSource;
   visible: boolean;
   dirty: boolean;
   texture?: GPUTexture;
@@ -75,11 +72,10 @@ const retainSource = (source: Source): RetainedSource => {
 };
 
 const optionsFor = ({
-  source,
   worldToClip,
   opacity = 1,
   order = 0,
-}: ProjectedImageOptions) => {
+}: Omit<ProjectedImageOptions, "source">) => {
   const matrix = Float64Array.from(worldToClip);
   if (matrix.length !== 16 || !matrix.every(Number.isFinite))
     throw new RangeError(
@@ -91,7 +87,7 @@ const optionsFor = ({
     );
   if (!Number.isFinite(order))
     throw new RangeError("Projected image order must be finite");
-  return { source, worldToClip: matrix, opacity, order };
+  return { worldToClip: matrix, opacity, order };
 };
 
 export function createProjectedImages(
@@ -108,6 +104,15 @@ export function createProjectedImages(
     }
   };
   const entries = new Set<Entry>();
+  const reserveVisible = () => {
+    const count = [...entries].filter(({ visible }) => visible).length;
+    if (count >= MAX_PROJECTED_IMAGES)
+      throw new RangeError(
+        "The scene supports at most " +
+          MAX_PROJECTED_IMAGES +
+          " visible projected images",
+      );
+  };
   let gpu: GPUDevice | null = null;
   let views: readonly View[] = [];
   let disposed = false;
@@ -134,7 +139,8 @@ export function createProjectedImages(
         .sort((a, b) => a.options.order - b.options.order)
         .flatMap((entry) => {
           if (!entry.visible || !entry.options.opacity) return [];
-          const { source, worldToClip, opacity } = entry.options;
+          const { source } = entry;
+          const { worldToClip, opacity } = entry.options;
           if (entry.dirty && source) {
             entry.dirty = false;
             const prior = entry.texture;
@@ -181,7 +187,7 @@ export function createProjectedImages(
     dispose() {
       disposed = true;
       reset();
-      for (const entry of entries) entry.options.source?.release?.();
+      for (const entry of entries) entry.source?.release?.();
       entries.clear();
     },
   };
@@ -190,15 +196,10 @@ export function createProjectedImages(
     views: () => views,
     add(options: ProjectedImageOptions): ProjectedImage {
       if (disposed) throw new Error("The streaming scene is disposed");
-      if (entries.size >= MAX_PROJECTED_IMAGES)
-        throw new RangeError(
-          "The scene supports at most " +
-            MAX_PROJECTED_IMAGES +
-            " projected images",
-        );
-      const normalized = optionsFor(options);
+      reserveVisible();
       const entry: Entry = {
-        options: { ...normalized, source: capture(normalized.source) },
+        options: optionsFor(options),
+        source: capture(options.source),
         visible: true,
         dirty: true,
       };
@@ -207,22 +208,30 @@ export function createProjectedImages(
       return {
         update(next) {
           if (!entries.has(entry)) return;
-          const normalized = optionsFor(next);
-          const source = capture(normalized.source);
-          if (!source) return;
-          entry.options.source?.release?.();
-          entry.options = { ...normalized, source };
-          entry.dirty = true;
+          const normalized = optionsFor({
+            worldToClip: next.worldToClip ?? entry.options.worldToClip,
+            opacity: next.opacity ?? entry.options.opacity,
+            order: next.order ?? entry.options.order,
+          });
+          if (next.source !== undefined) {
+            const source = capture(next.source);
+            if (!source) return;
+            entry.source?.release?.();
+            entry.source = source;
+            entry.dirty = true;
+          }
+          entry.options = normalized;
           invalidate();
         },
         setVisible(visible) {
           if (!entries.has(entry) || entry.visible === visible) return;
+          if (visible) reserveVisible();
           entry.visible = visible;
           invalidate();
         },
         release() {
           if (!entries.delete(entry)) return;
-          entry.options.source?.release?.();
+          entry.source?.release?.();
           forget(entry);
           invalidate();
         },
