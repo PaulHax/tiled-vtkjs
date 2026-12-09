@@ -2149,10 +2149,32 @@ describe("WebGPU decoded terrain", () => {
       await page.getByText("Terrain z0", { exact: true }).waitFor();
       const status = page.locator("#navigation-status");
       await status.filter({ hasText: "Altitude 100.000 m" }).waitFor();
+      // The elevation source level can appear before the locally prepared geometry.
+      const knownGround = /^Ground (?:49\.(?!00)\d{2}|50\.\d{2}) m$/;
+      await page.evaluate((pattern) => {
+        const viewer = document.querySelector("#viewer")!;
+        const hit = document.querySelector("#hit")!;
+        const expected = new RegExp(pattern);
+        const check = () => {
+          const { left, top, width, height } = viewer.getBoundingClientRect();
+          viewer.dispatchEvent(
+            new MouseEvent("click", {
+              clientX: left + width / 2,
+              clientY: top + height / 2,
+            }),
+          );
+          if (expected.test(hit.textContent ?? "")) presented.disconnect();
+        };
+        const presented = new MutationObserver(check);
+        presented.observe(document.body, { attributeFilter: ["data-frame"] });
+        check();
+      }, knownGround.source);
+      const hit = page.locator("#hit");
+      await hit.filter({ hasText: knownGround }).waitFor();
       await page.locator("#viewer canvas").click({
         position: { x: VIEWPORT[0] / 2, y: VIEWPORT[1] / 2 },
       });
-      const label = await page.locator("#hit").textContent();
+      const label = await hit.textContent();
       const pickedHeight = Number(label?.match(/^Ground (-?[\d.]+) m$/)?.[1]);
       expect(Math.abs(pickedHeight - 50)).toBeLessThan(1);
       await page.mouse.move(VIEWPORT[0] / 2, VIEWPORT[1] / 2);
