@@ -350,7 +350,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     deviceSeen = undefined;
     telemetry = emptyGpuTelemetry();
   };
-  let clearPresentation = false;
   const attachView = () => {
     appliedWidth = 0;
     appliedHeight = 0;
@@ -428,15 +427,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     vtkCamera.setViewUp(c.up[0], c.up[1], c.up[2]);
     const [width, height] = c.viewportCssPx;
     const [left, top, imageWidth, imageHeight] = c.projection.viewport;
-    // The final vtk.js blit touches only its viewport. Clear the surrounding
-    // presentation pixels before a letterboxed scene and its overlays draw.
-    clearPresentation =
-      left > 0 ||
-      top > 0 ||
-      left + imageWidth < width ||
-      top + imageHeight < height;
-    void clearPresentation;
-
     renderer.setViewport(
       left / width,
       1 - (top + imageHeight) / height,
