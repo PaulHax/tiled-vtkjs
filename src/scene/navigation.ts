@@ -13,6 +13,7 @@ import {
   createLocalSceneNavigation,
   ellipsoidPivot,
   type SceneExtent,
+  type ZoomFocusRange,
 } from "../core/sceneNavigation";
 import type { Vec3 } from "../core/geometry";
 import {
@@ -185,11 +186,12 @@ export const installGlobeNavigation = (options: Options) => {
         distance: number;
       }
     | undefined;
+  let wheelFocusRange: ZoomFocusRange | undefined;
   let wheel:
     | {
         readonly x: number;
         readonly y: number;
-        readonly move: (ratio: number) => SceneCamera;
+        readonly move: ReturnType<typeof controller.beginZoom>;
         ratio: number;
         value: number;
         ease: EasedValue | null;
@@ -307,7 +309,7 @@ export const installGlobeNavigation = (options: Options) => {
         wheel = {
           x,
           y,
-          move: navigation().beginZoom(camera, x, y),
+          move: navigation().beginZoom(camera, x, y, wheelFocusRange),
           ratio: 0,
           value: 0,
           ease: null,
@@ -319,7 +321,10 @@ export const installGlobeNavigation = (options: Options) => {
           : event.deltaMode === 2
             ? camera.viewportCssPx[1]
             : 1;
-      wheel.ratio += event.deltaY * step * 0.002;
+      const ratio = wheel.ratio + event.deltaY * step * 0.002;
+      const limited = wheel.move.limitRatio?.(ratio) ?? ratio;
+      if (limited === wheel.ratio) return;
+      wheel.ratio = limited;
       if (event.deltaMode === 0 && Math.abs(event.deltaY) < 50) {
         wheel.ease = null;
         wheel.value = wheel.ratio;
@@ -365,6 +370,15 @@ export const installGlobeNavigation = (options: Options) => {
         return;
       cancelGestures();
       update(resizeSceneCamera(camera, viewportCssPx, devicePixelRatio));
+    },
+    setWheelFocusRange(range: ZoomFocusRange | undefined) {
+      if (
+        range?.[0] === wheelFocusRange?.[0] &&
+        range?.[1] === wheelFocusRange?.[1]
+      )
+        return;
+      wheelFocusRange = range;
+      wheel = undefined;
     },
     setEnabled(next: boolean) {
       enabled = next;
