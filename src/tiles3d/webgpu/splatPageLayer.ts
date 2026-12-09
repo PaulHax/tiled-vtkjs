@@ -417,12 +417,14 @@ export const createSplatPageLayer = (options: Options) => {
         visible: () => visibleTiles().filter(includes),
         storage: () => storage,
         slots: (tile) => resident.get(tile)?.slots,
-        alphaCutoff,
+        // Leave terrain visible through faint halos and isolated translucent splats.
+        alphaCutoff: Math.max(alphaCutoff, 0.5),
       });
       coverageSources.add(coverage);
       return {
         getTiles: coverage.getTiles,
         draw: coverage.draw,
+        top: coverage.top,
         release() {
           coverageSources.delete(coverage);
           coverage.release();
@@ -668,6 +670,7 @@ export const createSplatPageLayer = (options: Options) => {
     addTerrainCoverageSource(includes: (tile: SplatTilePages) => boolean): {
       getTiles: ReturnType<typeof createSplatTerrainCoverage>["getTiles"];
       draw: ReturnType<typeof createSplatTerrainCoverage>["draw"];
+      top: ReturnType<typeof createSplatTerrainCoverage>["top"];
       release(): void;
     };
     pick(camera: SceneCamera, x: number, y: number): MemberPickResult | null;

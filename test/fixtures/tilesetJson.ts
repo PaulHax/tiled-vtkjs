@@ -838,7 +838,7 @@ export function terrainFootprintFixture(
 ): ReadonlyMap<string, JsonFixture> {
   if (kind === "mesh") return terrainCoverageFixture();
   const root = {
-    boundingVolume: sphere([-25, 0, 4], 12),
+    boundingVolume: sphere([-25, 0, 4], 32),
     geometricError: 0,
     refine: "REPLACE",
     content: { uri: "splats.glb" },
@@ -846,10 +846,12 @@ export function terrainFootprintFixture(
   const extension = "KHR_gaussian_splatting:";
   const glb = gaussianGlb({
     mutate(_json, arrays) {
-      // Default glTF Y-up, mapped to a horizontal row at scene height 4 m.
-      arrays.get("POSITION")!.set([-26.5, 4, 0, -25, 4, 0, -23.5, 4, 0]);
-      arrays.get(extension + "SCALE")!.fill(1.7);
-      arrays.get(extension + "OPACITY")!.fill(0.98);
+      // Two ground splats at 4 m and a faint floater 16 m above them.
+      arrays.get("POSITION")!.set([-25, 4, 0, -23.5, 4, 0, -6, 20, 0]);
+      arrays
+        .get(extension + "SCALE")!
+        .set([1.7, 0.2, 1.7, 1.7, 0.2, 1.7, 1.7, 0.2, 1.7]);
+      arrays.get(extension + "OPACITY")!.set([0.98, 0.98, 0.2]);
       const colors = arrays.get(extension + "SH_DEGREE_0_COEF_0")!;
       for (let channel = 0; channel < colors.length; channel++) {
         const value = channel % 3 === 0 ? 1 : 0;

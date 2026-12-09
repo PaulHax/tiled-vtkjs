@@ -137,13 +137,11 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
         if (state.visible && state.mounted?.surface)
           return state.mounted.surface;
     },
+    replacementHeight: (point) =>
+      host.terrainCoverage.heightAt(options.frame, point),
     *replacements() {
       for (const { visible, mounted } of members) {
-        if (!visible || !mounted?.replacementHeight) continue;
-        yield {
-          replacementPick: mounted.replacementPick,
-          replacementHeight: mounted.replacementHeight,
-        };
+        if (visible && mounted?.replacementPick) yield mounted.replacementPick;
       }
     },
     camera:

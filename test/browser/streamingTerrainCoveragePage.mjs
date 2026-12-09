@@ -71,6 +71,16 @@ export const mountFootprintFixture = async (
   const setStage = (stage) => {
     document.body.dataset.footprint = stage;
   };
+  const reportGround = () => {
+    document.querySelector("[data-ground-result]").textContent = JSON.stringify(
+      {
+        inside: layer.pick(...center)?.drawnPoint[2],
+        outside: layer.pick(116, 64)?.drawnPoint[2],
+        perimeter: layer.pick(79, 49)?.drawnPoint[2],
+      },
+    );
+  };
+  canvas.addEventListener("click", reportGround);
   const move = async (camera, groundBand) => {
     scene.navigation.setCamera(camera);
     await afterFrame((view) => {
@@ -128,23 +138,15 @@ export const mountFootprintFixture = async (
     remove();
     await move(overhead, (north) => Math.abs(north) < 2);
     await show(overhead, true);
-    const { left, top } = canvas.getBoundingClientRect();
-    const nextFrame = afterFrame(() => true);
-    for (let step = 0; step < 128; step++) {
-      canvas.dispatchEvent(
-        new WheelEvent("wheel", {
-          clientX: left + center[0],
-          clientY: top + center[1],
-          deltaY: -40,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-    }
-    const view = await nextFrame;
+    setStage("wheel-ready");
+  });
+  handle("[data-measure-wheel]", async () => {
+    const view = await afterFrame(
+      (view) => !sameEye(view, overhead) && !scene.navigation.animating(),
+    );
     const hit = member.pick(view, ...center);
     document.body.dataset.wheelResult = JSON.stringify({
-      height: sceneToGeodetic(frame, scene.navigation.camera().eye).height,
+      height: sceneToGeodetic(frame, view.eye).height,
       hit: hit?.status === "hit" ? hit.scenePoint : undefined,
     });
     setStage("wheeled");

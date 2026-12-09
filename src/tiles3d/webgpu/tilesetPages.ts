@@ -1,11 +1,6 @@
 import { pickVertexFeature, type GeometryFeatureIds } from "../featureMetadata";
 import type { PickedFeature } from "../../core/featureMetadata";
-import type { Bounds, Vec3 } from "../../core/geometry";
-import {
-  geodeticToScene,
-  sceneToGeodetic,
-  type SceneFrame,
-} from "../../core/sceneFrame";
+import { type SceneFrame } from "../../core/sceneFrame";
 import type { SceneCamera } from "../../core/sceneCamera";
 import { occlusionFromPick } from "../../core/streamedMember";
 import { pickPointInTiles } from "../../core/pointPicking";
@@ -301,38 +296,6 @@ export const addPagedTileset = (
       : meshOrSplat;
   };
 
-  const floorEstimates = new WeakMap<Bounds, number>();
-  const replacementHeight = (point: Vec3) => {
-    const frame = options.terrainFrame;
-    if (!options.replacesTerrain || !frame) return;
-    const eye = sceneToGeodetic(frame, point);
-    let floor: number | undefined;
-    for (const { bounds } of [
-      ...mesh.terrainTiles(),
-      ...splat.terrainCoverage.getTiles(),
-    ]) {
-      let height = floorEstimates.get(bounds);
-      if (height === undefined) {
-        const { min, max } = bounds;
-        height = sceneToGeodetic(frame, [
-          (min[0] + max[0]) * 0.5,
-          (min[1] + max[1]) * 0.5,
-          min[2],
-        ]).height;
-        floorEstimates.set(bounds, height);
-      }
-      const [x, y] = geodeticToScene(frame, { ...eye, height });
-      if (
-        x >= bounds.min[0] &&
-        x <= bounds.max[0] &&
-        y >= bounds.min[1] &&
-        y <= bounds.max[1]
-      )
-        floor = Math.min(floor ?? height, height);
-    }
-    return floor;
-  };
-
   const ignoredExtensions = () =>
     [
       ...new Set(
@@ -378,7 +341,6 @@ export const addPagedTileset = (
       ? (camera: SceneCamera, x: number, y: number) =>
           pickSurface(camera, x, y, true)
       : undefined,
-    replacementHeight: options.replacesTerrain ? replacementHeight : undefined,
     /** Nearest depth-writing mesh surface, honoring supported MASK holes. */
     opaqueMeshDepth: mesh.opaqueMeshDepth,
     occlusionDepth: (camera: SceneCamera, x: number, y: number) =>

@@ -36,7 +36,6 @@ import {
 } from "../surface/webgpu/surfaceLayer";
 import type { MemberPickResult } from "../core/streamedMember";
 import type { SceneCamera } from "../core/sceneCamera";
-import type { Vec3 } from "../core/geometry";
 import type { Attribution } from "../core/attribution";
 
 export type MountedContent<Value> = StreamedWorkRegistration & {
@@ -53,7 +52,6 @@ export type MountedContent<Value> = StreamedWorkRegistration & {
     cssX: number,
     cssY: number,
   ) => MemberPickResult | null;
-  readonly replacementHeight?: (point: Vec3) => number | undefined;
 };
 
 export type SceneContentContext = {
@@ -158,6 +156,7 @@ export const globe = ({
       resources: host.resources,
       projectedImages,
       terrainCoverage: host.terrainCoverage.binding,
+      replacementHeight: (point) => host.terrainCoverage.heightAt(frame, point),
       onError: options.onError ?? onError,
       member: id,
       segments,
@@ -335,7 +334,6 @@ export const mountTileset = (
     ignoredExtensions: member.ignoredExtensions,
     googleCredits: member.googleCredits,
     replacementPick: member.replacementPick,
-    replacementHeight: member.replacementHeight,
     attributions: () => {
       const credits = member.attributionCredits();
       return attribution && member.stats().renderer.drawnTiles

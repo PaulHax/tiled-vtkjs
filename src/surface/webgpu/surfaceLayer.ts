@@ -72,6 +72,7 @@ export type SurfaceLayerOptions = {
   readonly rasterLayers?: readonly RasterPageOptions[];
   readonly projectedImages?: ProjectedViews;
   readonly terrainCoverage?: () => TerrainCoverageBinding | undefined;
+  readonly replacementHeight?: (point: Vec3) => number | undefined;
   readonly capColor?: Rgba;
   readonly residentReferenceHeight?: (
     longitude: number,
@@ -97,6 +98,14 @@ export type SurfaceLayerStats = {
   readonly dropped: number;
 };
 
+type GroundProbe =
+  | { readonly terrain: SurfaceHit; readonly replacementHeight?: undefined }
+  | {
+      readonly point: Vec3;
+      readonly replacementHeight: number;
+      readonly terrain?: undefined;
+    };
+
 export type SurfaceLayer = RenderLayer & {
   stats(): SurfaceLayerStats;
   setEntries(
@@ -108,6 +117,7 @@ export type SurfaceLayer = RenderLayer & {
   transitioning(): boolean;
   attributions(): readonly Attribution[];
   pick(cssX: number, cssY: number): SurfaceHit | undefined;
+  probeGround(cssX: number, cssY: number): GroundProbe | undefined;
   heightAt(frame: SceneFrame, point: Vec3): number | undefined;
   referenceHeightAt(frame: SceneFrame, point: Vec3): number | undefined;
 };
@@ -383,6 +393,23 @@ export const createSurfaceLayer = (
     return rasterTile;
   };
 
+  const probeGround = (x: number, y: number): GroundProbe | undefined => {
+    if (!presented || !drawnPatches.length) return;
+    const terrain = pickSurface(
+      presented.camera,
+      drawnPatches,
+      x,
+      y,
+      clipLayout,
+    );
+    if (!terrain) return;
+    const point = terrain.drawnPoint;
+    const height = options.replacementHeight?.(point);
+    return height === undefined
+      ? { terrain }
+      : { point, replacementHeight: height };
+  };
+
   return {
     pass: "ground",
     setEntries(next, images = []) {
@@ -400,11 +427,8 @@ export const createSurfaceLayer = (
     presentedFrame: () => presented,
     transitioning: () => transitioning,
     attributions: () => [...visibleCredits],
-    pick(cssX, cssY) {
-      return presented && drawnPatches.length
-        ? pickSurface(presented.camera, drawnPatches, cssX, cssY, clipLayout)
-        : undefined;
-    },
+    pick: (x, y) => probeGround(x, y)?.terrain,
+    probeGround,
     heightAt(frame, point) {
       if (drawnPatches.length)
         return surfaceHeightAt(frame, point, drawnPatches, clipLayout);
