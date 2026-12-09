@@ -127,8 +127,8 @@ const vertexShader = `
   let offsetLo = r.originLo.xyz - tileMeshUBO.CenterLo.xyz;
   let positionSC = local + (offsetHi + offsetLo);
   output.Position = rendererUBO.SCPCMatrix * vec4f(positionSC, 1.0);
-  // Reversed Z: raise a layer's depth to break ties without moving geometry.
-  output.Position.z = min(output.Position.w, output.Position.z + tileMeshUBO.Appearance.z * output.Position.w);
+  // With perspective reversed Z, scaling clip depth applies a relative distance bias.
+  output.Position.z = min(output.Position.w, output.Position.z * (1.0 + tileMeshUBO.Appearance.z));
   let n = vec3f(dot(r.rot0.xyz, normalMC.xyz), dot(r.rot1.xyz, normalMC.xyz), dot(r.rot2.xyz, normalMC.xyz));
   output.normalVC = (rendererUBO.WCVCNormals * vec4f(n, 0.0)).xyz;
   output.color = r.color * rgbaMC;
@@ -360,7 +360,8 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
       model.UBO.setArray("Shading", shading);
       appearance[0] = renderable.getOpacity();
       appearance[1] = renderable.getTextureBlend();
-      appearance[2] = renderable.getOverlayOrder() * 0.000001;
+      const order = renderable.getOverlayOrder();
+      appearance[2] = (0.0001 * order) / (1 + order);
       model.UBO.setArray("Appearance", appearance);
       shadingKey = key;
     }

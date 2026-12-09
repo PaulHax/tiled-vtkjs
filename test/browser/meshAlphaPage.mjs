@@ -8,6 +8,9 @@ import { createMeshPageLayer } from "../../src/tiles3d/webgpu/meshPageLayer";
 
 const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode");
+const distance = Number(params.get("distance") ?? 3);
+const marker = params.get("marker") === "1";
+const footprintScale = distance / 3;
 if (
   mode !== "MASK" &&
   mode !== "OPAQUE" &&
@@ -23,7 +26,7 @@ if (
 
 const container = document.querySelector("#view");
 const host = createSceneHost({ container, translucency: "source-over" });
-const camera = lookAt([0, 0, 3], [0, 0, 0], [0, 1, 0], {
+const camera = lookAt([0, 0, distance], [0, 0, 0], [0, 1, 0], {
   viewportCssPx: [96, 48],
   verticalFov: 2 * Math.atan(1 / 3),
   ...(mode === "WARP"
@@ -85,20 +88,21 @@ const primitive = (
   unlit = false,
   xRange = [-2, 2],
   normalZ = 1,
+  halfHeight = 1,
 ) => ({
   kind: "mesh",
   positions: new Float32Array([
-    xRange[0],
-    -1,
+    xRange[0] * footprintScale,
+    -halfHeight * footprintScale,
     z,
-    xRange[1],
-    -1,
+    xRange[1] * footprintScale,
+    -halfHeight * footprintScale,
     z,
-    xRange[1],
-    1,
+    xRange[1] * footprintScale,
+    halfHeight * footprintScale,
     z,
-    xRange[0],
-    1,
+    xRange[0] * footprintScale,
+    halfHeight * footprintScale,
     z,
   ]),
   normals: new Float32Array([
@@ -133,16 +137,19 @@ const primitive = (
     },
   },
 });
+const blue = [0, 0, 1, 1];
 const background = {
   origin: [0, 0, 0],
   primitives: [
-    primitive(
-      mode === "APPEARANCE" ? 0 : -0.2,
-      [0, 0, 1, 1],
-      "OPAQUE",
-      undefined,
-      true,
-    ),
+    marker
+      ? primitive(1, blue, "OPAQUE", undefined, true, [-0.2, 0.2], 1, 0.2)
+      : primitive(
+          mode === "APPEARANCE" ? 0 : -0.2,
+          blue,
+          "OPAQUE",
+          undefined,
+          true,
+        ),
   ],
   byteEstimate: { geometry: 0, textures: 0 },
 };
@@ -249,7 +256,8 @@ do {
     : !layer.drawnTiles().length || !foregroundLayer.drawnTiles().length)
 );
 if (mode === "APPEARANCE") {
-  window.meshAppearance = (appearance) => {
+  window.meshAppearance = (appearance, backgroundAppearance) => {
+    if (backgroundAppearance) layer.setAppearance(backgroundAppearance);
     foregroundLayer.setAppearance(appearance);
     render();
     return {
