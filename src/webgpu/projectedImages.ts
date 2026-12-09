@@ -6,8 +6,9 @@ import type { RenderLayer } from "../core/renderLayer";
 /** Maximum active video projections in a scene. */
 export const MAX_PROJECTED_IMAGES = 4;
 type Source = GPUCopyExternalImageSource;
+type RetainedSource = { readonly image: Source; readonly release?: () => void };
 
-/** The source is retained for device recovery until it is replaced or released. */
+/** Video frames and image bitmaps may be closed after add or update returns. */
 export type ProjectedImageOptions = {
   readonly source: Source;
   /** Column-major scene-world to image clip coordinates. */
@@ -31,7 +32,7 @@ type View = {
 
 type Entry = {
   options: {
-    source: Source;
+    source?: RetainedSource;
     worldToClip: Float64Array;
     opacity: number;
     order: number;
@@ -48,6 +49,29 @@ const dimensions = (source: Source): readonly [number, number] => {
   if ("naturalWidth" in source)
     return [source.naturalWidth, source.naturalHeight];
   return [source.width, source.height];
+};
+
+const sourceSize = (source: Source) => {
+  const [width, height] = dimensions(source);
+  if (width <= 0 || height <= 0)
+    throw new RangeError("A projected image source must have a nonzero size");
+  return { width, height };
+};
+
+const retainSource = (source: Source): RetainedSource => {
+  const { width, height } = sourceSize(source);
+  if ("clone" in source) {
+    const frame = source.clone();
+    return { image: frame, release: () => frame.close() };
+  }
+  if ("close" in source) {
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Cannot retain the projected image bitmap");
+    context.drawImage(source, 0, 0);
+    return { image: canvas };
+  }
+  return { image: source };
 };
 
 const optionsFor = ({
@@ -75,6 +99,14 @@ export function createProjectedImages(
   invalidate: () => void,
   onError?: (error: unknown) => void,
 ) {
+  const capture = (source: Source) => {
+    try {
+      return retainSource(source);
+    } catch (error) {
+      onError?.(error);
+      return undefined;
+    }
+  };
   const entries = new Set<Entry>();
   let gpu: GPUDevice | null = null;
   let views: readonly View[] = [];
@@ -103,32 +135,32 @@ export function createProjectedImages(
         .flatMap((entry) => {
           if (!entry.visible || !entry.options.opacity) return [];
           const { source, worldToClip, opacity } = entry.options;
-          if (entry.dirty) {
-            const [width, height] = dimensions(source);
-            if (!width || !height) return [];
+          if (entry.dirty && source) {
+            entry.dirty = false;
             const prior = entry.texture;
-            if (prior?.width !== width || prior.height !== height) {
-              forget(entry);
-              entry.texture = gpu!.createTexture({
-                label: "projected image",
-                size: [width, height],
-                format: "rgba8unorm",
-                usage:
-                  GPUTextureUsage.COPY_DST |
-                  GPUTextureUsage.RENDER_ATTACHMENT |
-                  GPUTextureUsage.TEXTURE_BINDING,
-              });
-            }
+            let texture = prior;
             try {
+              const size = sourceSize(source.image);
+              if (prior?.width !== size.width || prior.height !== size.height) {
+                texture = gpu!.createTexture({
+                  label: "projected image",
+                  size,
+                  format: "rgba8unorm",
+                  usage:
+                    GPUTextureUsage.COPY_DST |
+                    GPUTextureUsage.RENDER_ATTACHMENT |
+                    GPUTextureUsage.TEXTURE_BINDING,
+                });
+              }
               gpu!.queue.copyExternalImageToTexture(
-                { source },
-                { texture: entry.texture! },
-                [width, height],
+                { source: source.image },
+                { texture: texture! },
+                size,
               );
-              entry.dirty = false;
+              if (prior !== texture) prior?.destroy();
+              entry.texture = texture;
             } catch (error: unknown) {
-              forget(entry);
-              entry.dirty = false;
+              if (prior !== texture) texture?.destroy();
               onError?.(error);
             }
           }
@@ -149,6 +181,7 @@ export function createProjectedImages(
     dispose() {
       disposed = true;
       reset();
+      for (const entry of entries) entry.options.source?.release?.();
       entries.clear();
     },
   };
@@ -163,8 +196,9 @@ export function createProjectedImages(
             MAX_PROJECTED_IMAGES +
             " projected images",
         );
+      const normalized = optionsFor(options);
       const entry: Entry = {
-        options: optionsFor(options),
+        options: { ...normalized, source: capture(normalized.source) },
         visible: true,
         dirty: true,
       };
@@ -173,7 +207,11 @@ export function createProjectedImages(
       return {
         update(next) {
           if (!entries.has(entry)) return;
-          entry.options = optionsFor(next);
+          const normalized = optionsFor(next);
+          const source = capture(normalized.source);
+          if (!source) return;
+          entry.options.source?.release?.();
+          entry.options = { ...normalized, source };
           entry.dirty = true;
           invalidate();
         },
@@ -184,6 +222,7 @@ export function createProjectedImages(
         },
         release() {
           if (!entries.delete(entry)) return;
+          entry.options.source?.release?.();
           forget(entry);
           invalidate();
         },
