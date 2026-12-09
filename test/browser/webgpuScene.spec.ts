@@ -190,11 +190,11 @@ const presidioTileFromUrl = (url: string): TileId => {
 const sameTile = (wanted: TileId, actual: TileId) =>
   actual.z === wanted.z && actual.x === wanted.x && actual.y === wanted.y;
 
-const open = async (query: string) => {
+const open = async (query: string, options?: Parameters<Page["goto"]>[1]) => {
   const page = await browser.newPage({
     viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
   });
-  await page.goto(`${server.origin}/webgpu/fixtures.html?${query}`);
+  await page.goto(`${server.origin}/webgpu/fixtures.html?${query}`, options);
   return page;
 };
 
@@ -225,7 +225,9 @@ describe("WebGPU scene precision 1 cm above ground, 2,000 km from the origin", (
   ] as const)(
     "puts the edge of %s where f64 math does",
     async (_, query, zoom) => {
-      const page = await open(`scenario=precision&${query}#offset=0`);
+      const page = await open(`scenario=precision&${query}#offset=0`, {
+        waitUntil: "commit",
+      });
       try {
         let frame = await settled(page);
         for (const offset of OFFSETS) {
@@ -1416,9 +1418,16 @@ describe("WebGPU decoded terrain", () => {
     const page = await browser.newPage({
       viewport: { width: 565, height: 850 },
     });
-    const { read: readFrames } = await captureWebGpuFramePixels(page, [
-      { x: 484, y: 300 },
-    ]);
+    const { read: readFrames, waitFor: waitForDetailed } =
+      await captureWebGpuFramePixels(page, [
+        { x: 484, y: 300 },
+        { x: 460, y: 300 },
+      ]);
+    const detail = [31, 160, 70] as const;
+    const detailStatus = page.getByText(
+      /^Presidio imagery z1[34](?: loading)?$/,
+    );
+    const anchor = geodeticFromDegrees(-122.473, 37.803, 0);
     const outsideBayArea = new Set<string>();
     const northwest = geodeticFromDegrees(-126, 41, 0);
     const southeast = geodeticFromDegrees(-119, 34, 0);
@@ -1505,10 +1514,14 @@ describe("WebGPU decoded terrain", () => {
         if (zoom >= 12)
           return route.fulfill({ body: imagery, contentType: "image/jpeg" });
         if (zoom >= 9) {
-          if (holdOverview) {
-            overviewRequested();
-            await held;
-          }
+          const center = tileContaining(
+            anchor.longitude,
+            anchor.latitude,
+            zoom,
+          );
+          const coversAnchor = center.x === x && center.y === y;
+          if (coversAnchor) overviewRequested();
+          if (coversAnchor || holdOverview) await held;
           return route.fulfill({ body: masked, contentType: "image/png" });
         }
         return route.fulfill({ body: overview, contentType: "image/jpeg" });
@@ -1523,7 +1536,7 @@ describe("WebGPU decoded terrain", () => {
       await page.goto(
         `${server.origin}/webgpu/fixtures.html?scenario=presidio`,
       );
-      await page.getByText(/^Presidio imagery z1[34]$/).waitFor();
+      await detailStatus.waitFor();
       await page
         .getByRole("link", { name: "USGS National Geospatial Program" })
         .waitFor();
@@ -1556,12 +1569,17 @@ describe("WebGPU decoded terrain", () => {
         width: 920,
         height: 600,
       });
-      await page.getByText(/^Presidio imagery z1[34]$/).waitFor();
+      await detailStatus.waitFor();
+      await waitForSurface(page);
+      await waitForDetailed([detail, detail]);
       holdOverview = true;
       await page.mouse.move(460, 300);
       await page.mouse.wheel(0, 1200);
       await requested;
       await page.getByText(/Altitude [6-8][0-9]{4}\./).waitFor();
+      await settled(page);
+      await waitForSurface(page);
+      await waitForDetailed([detail, detail]);
       const stillDetailed = await pixels(page);
       const [oldRed, oldGreen, oldBlue] = rgb(stillDetailed, 460, 300);
       expect(oldGreen).toBeGreaterThan(120);
@@ -1592,8 +1610,9 @@ describe("WebGPU decoded terrain", () => {
       const reversal = (await readFrames()).slice(beforeReversal);
       expect(reversal.length).toBeGreaterThanOrEqual(6);
       for (const {
-        pixels: [[red, green, blue]],
-      } of reversal as { pixels: [[number, number, number]] }[]) {
+        pixels: [anchorPixel],
+      } of reversal) {
+        const [red, green, blue] = anchorPixel!;
         expect(green).toBeGreaterThan(120);
         expect(red).toBeLessThan(50);
         expect(blue).toBeLessThan(100);
@@ -2149,10 +2168,32 @@ describe("WebGPU decoded terrain", () => {
       await page.getByText("Terrain z0", { exact: true }).waitFor();
       const status = page.locator("#navigation-status");
       await status.filter({ hasText: "Altitude 100.000 m" }).waitFor();
+      // The elevation source level can appear before the locally prepared geometry.
+      const knownGround = /^Ground (?:49\.(?!00)\d{2}|50\.\d{2}) m$/;
+      await page.evaluate((pattern) => {
+        const viewer = document.querySelector("#viewer")!;
+        const hit = document.querySelector("#hit")!;
+        const expected = new RegExp(pattern);
+        const check = () => {
+          const { left, top, width, height } = viewer.getBoundingClientRect();
+          viewer.dispatchEvent(
+            new MouseEvent("click", {
+              clientX: left + width / 2,
+              clientY: top + height / 2,
+            }),
+          );
+          if (expected.test(hit.textContent ?? "")) presented.disconnect();
+        };
+        const presented = new MutationObserver(check);
+        presented.observe(document.body, { attributeFilter: ["data-frame"] });
+        check();
+      }, knownGround.source);
+      const hit = page.locator("#hit");
+      await hit.filter({ hasText: knownGround }).waitFor();
       await page.locator("#viewer canvas").click({
         position: { x: VIEWPORT[0] / 2, y: VIEWPORT[1] / 2 },
       });
-      const label = await page.locator("#hit").textContent();
+      const label = await hit.textContent();
       const pickedHeight = Number(label?.match(/^Ground (-?[\d.]+) m$/)?.[1]);
       expect(Math.abs(pickedHeight - 50)).toBeLessThan(1);
       await page.mouse.move(VIEWPORT[0] / 2, VIEWPORT[1] / 2);
@@ -2198,6 +2239,7 @@ describe("WebGPU decoded terrain", () => {
       );
       await page.goto(
         `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=flat`,
+        { waitUntil: "commit" },
       );
       await page.getByText("Terrain z16", { exact: true }).waitFor();
       await page
@@ -2803,19 +2845,32 @@ describe("WebGPU XYZ imagery", () => {
           });
         },
       );
-      await page.goto(
-        server.origin +
-          "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=13",
-      );
+      // The cut admits some finer requests and reserves the center's
+      // intermediate coverage under the same slot budget.
+      const finerTile = /\/webgpu-fixtures\/imagery\/4\.png\?/;
+      await Promise.all([
+        page.waitForRequest(finerTile),
+        page.goto(
+          server.origin +
+            "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=15",
+        ),
+      ]);
       await page.getByText(/^Imagery z3(?: loading)?$/).waitFor();
       await centerPixels.waitFor([colors[1]]);
 
+      const heldFrame = await fixtureFrame(page);
+      expect(heldFrame).toMatch(/^\d+$/);
+      const finerResponseFinished = page.waitForEvent(
+        "requestfinished",
+        (request) => finerTile.test(request.url()),
+      );
       release();
-      const ready = page.getByText(/^Imagery z[34]$/);
-      await ready.waitFor();
+      await finerResponseFinished;
+      await waitForFixtureIdle(page, heldFrame);
+
       const center = rgb(await pixels(page), 320, 240);
       expect(
-        await ready.textContent(),
+        await page.locator("#surface-status").textContent(),
         JSON.stringify({ center, responses }),
       ).toBe("Imagery z3");
       expect(center).toEqual(colors[1]);

@@ -1,9 +1,13 @@
+import { setTimeout } from "node:timers/promises";
 import type { Page } from "playwright";
+
+const FRAME_PIXEL_TIMEOUT_MS = 30_000;
 
 type Probe = { readonly x: number; readonly y: number };
 type Frame = { readonly pixels: readonly (readonly number[])[] };
 type Captures = {
   readonly frames: Promise<Frame>[];
+  readonly listeners: Set<() => void>;
   latest?: { readonly index: number; readonly frame: Frame };
 };
 
@@ -20,7 +24,7 @@ export const captureWebGpuFramePixels = async (
         GPUQueue,
         { configuration: GPUCanvasConfiguration; texture: GPUTexture }
       >();
-      const captures: Captures = { frames: [] };
+      const captures: Captures = { frames: [], listeners: new Set() };
       Object.defineProperty(window, key, { value: captures });
 
       const configure = GPUCanvasContext.prototype.configure;
@@ -80,6 +84,9 @@ export const captureWebGpuFramePixels = async (
             const frame = { pixels };
             if (!captures.latest || index > captures.latest.index) {
               captures.latest = { index, frame };
+              if (index === captures.frames.length - 1) {
+                for (const listener of captures.listeners) listener();
+              }
             }
             return frame;
           }),
@@ -98,14 +105,48 @@ export const captureWebGpuFramePixels = async (
         key,
       ),
     async waitFor(pixels: Frame["pixels"]) {
-      await page.waitForFunction(
-        ({ key, pixels }) => {
-          const latest = (window as unknown as Record<string, Captures>)[key]
-            ?.latest?.frame;
-          return JSON.stringify(latest?.pixels) === JSON.stringify(pixels);
+      const expected = JSON.stringify(pixels);
+      const message =
+        "Timed out waiting for submitted WebGPU pixels " + expected;
+      const waiting = page.evaluate(
+        ({ key, expected, message, timeout }) => {
+          const captures = (window as unknown as Record<string, Captures>)[
+            key
+          ]!;
+          const matches = () =>
+            captures.latest?.index === captures.frames.length - 1 &&
+            JSON.stringify(captures.latest.frame.pixels) === expected;
+          if (matches()) return;
+          return new Promise<void>((resolve, reject) => {
+            const check = () => {
+              if (!matches()) return;
+              window.clearTimeout(watchdog);
+              captures.listeners.delete(check);
+              resolve();
+            };
+            const watchdog = window.setTimeout(() => {
+              captures.listeners.delete(check);
+              reject(new Error(message));
+            }, timeout);
+            captures.listeners.add(check);
+          });
         },
-        { key, pixels },
+        { key, expected, message, timeout: FRAME_PIXEL_TIMEOUT_MS },
       );
+      // A stalled tab cannot dispatch the cleanup timer.
+      const watchdog = new AbortController();
+      try {
+        await Promise.race([
+          waiting,
+          setTimeout(FRAME_PIXEL_TIMEOUT_MS, undefined, {
+            signal: watchdog.signal,
+          }).then(() => {
+            throw new Error(message);
+          }),
+        ]);
+      } finally {
+        watchdog.abort();
+      }
     },
   };
 };
