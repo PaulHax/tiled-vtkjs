@@ -144,9 +144,16 @@ const run = async () => {
   );
   const hidden = await sample(await settled(() => cloud.setVisible(false)));
   const restored = await sample(await settled(() => cloud.setVisible(true)));
+  const previousDevice = scene.host.device();
   const recreated = await sample(
     await settled(() => scene.host.requestDeviceReset()),
   );
+  if (
+    !previousDevice ||
+    !scene.host.device() ||
+    scene.host.device() === previousDevice
+  )
+    throw new Error("Explicit device reset must replace the GPU device");
   const local = createLocalSceneNavigation();
   const start = view(4);
   const [grabX, grabY] = projectToCssPx(start, rootPoint)!;
