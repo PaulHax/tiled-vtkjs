@@ -142,7 +142,7 @@ export function createMeshTerrainCoverage(
       pass.setPipeline(resources.pipeline);
       pass.setBindGroup(0, resources.prepare(mesh.table(), projection));
       for (const slab of mesh.slabs()) {
-        if (!slab.opaque.size && !slab.translucent.length) continue;
+        if (!slab.opaque.size) continue;
         pass.setVertexBuffer(0, slab.vertex);
         pass.setIndexBuffer(slab.index, "uint32");
         const submit = (range: TileMeshRange) => {
@@ -157,13 +157,6 @@ export function createMeshTerrainCoverage(
         for (const [page, ranges] of slab.opaque) {
           pass.setBindGroup(1, resources.bindImage(page));
           ranges.forEach(submit);
-        }
-        for (const range of slab.translucent) {
-          pass.setBindGroup(
-            1,
-            resources.bindImage(range.image?.page ?? mesh.defaultPage()),
-          );
-          submit(range);
         }
       }
     },

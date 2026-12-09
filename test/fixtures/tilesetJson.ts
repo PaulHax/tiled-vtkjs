@@ -87,9 +87,13 @@ function markerGlb(
       },
     ],
   };
+  return fixtureBinaryGlb(gltf, bytes, options?.alignment);
+}
+
+function fixtureBinaryGlb(gltf: object, bytes: Buffer, alignment?: 4 | 8) {
   const json = Buffer.from(JSON.stringify(gltf));
   let jsonEnd = 20 + Math.ceil(json.length / 4) * 4;
-  if (options?.alignment === 8 && (jsonEnd + 8 + bytes.length) % 8 !== 0)
+  if (alignment === 8 && (jsonEnd + 8 + bytes.length) % 8 !== 0)
     jsonEnd += 4;
   const output = Buffer.alloc(jsonEnd + 8 + bytes.length, 0x20);
   output.write("glTF", 0, "ascii");
@@ -857,6 +861,76 @@ export function terrainFootprintFixture(
   return new Map([
     ["tileset.json", document(root, { version: "1.1" }, 0)],
     ["splats.glb", { kind: "binary", body: Buffer.from(glb) }],
+  ]);
+}
+
+export function terrainOpacityFixture(): ReadonlyMap<string, JsonFixture> {
+  const markers = [
+    { x: -20, z: -8, alpha: 1 },
+    { x: 0, z: 8, alpha: 1 },
+    { x: 20, z: 8, alpha: 0.5 },
+  ];
+  const triangles = markers.map(({ x, z }) => [
+    [x - 7, z, 6],
+    [x + 7, z, 6],
+    [x, z, -8],
+  ]);
+  const bytes = Buffer.from(Float32Array.from(triangles.flat(2)).buffer);
+  const glb = fixtureBinaryGlb(
+    {
+      asset: { version: "2.0" },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ mesh: 0 }],
+      meshes: [
+        {
+          primitives: markers.map((_, index) => ({
+            attributes: { POSITION: index },
+            material: index,
+          })),
+        },
+      ],
+      materials: markers.map(({ alpha }) => ({
+        doubleSided: true,
+        alphaMode: alpha === 1 ? "OPAQUE" : "BLEND",
+        pbrMetallicRoughness: { baseColorFactor: [...red, alpha] },
+        extensions: { KHR_materials_unlit: {} },
+      })),
+      extensionsUsed: ["KHR_materials_unlit"],
+      extensionsRequired: ["KHR_materials_unlit"],
+      buffers: [{ byteLength: bytes.length }],
+      bufferViews: markers.map((_, index) => ({
+        buffer: 0,
+        byteOffset: index * 36,
+        byteLength: 36,
+        target: 34962,
+      })),
+      accessors: markers.map(({ x, z }, index) => ({
+        bufferView: index,
+        componentType: 5126,
+        count: 3,
+        type: "VEC3",
+        min: [x - 7, z, -8],
+        max: [x + 7, z, 6],
+      })),
+    },
+    bytes,
+  );
+  return new Map([
+    [
+      "tileset.json",
+      document(
+        {
+          boundingVolume: sphere([0, 0, 0], 32),
+          geometricError: 0,
+          refine: "REPLACE",
+          content: { uri: "opacity.glb" },
+        },
+        { version: "1.1" },
+        0,
+      ),
+    ],
+    ["opacity.glb", { kind: "binary", body: glb }],
   ]);
 }
 

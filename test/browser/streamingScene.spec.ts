@@ -9,6 +9,7 @@ import { expect, it } from "vitest";
 import {
   terrainCoverageFixture,
   terrainFootprintFixture,
+  terrainOpacityFixture,
 } from "../fixtures/tilesetJson";
 import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer } from "./server";
@@ -20,12 +21,14 @@ const fixtures = [
   "coverage",
   "footprintMesh",
   "footprintSplat",
+  "coverageOpacity",
 ] as const;
 
 it.each(fixtures)(
   "renders the scene and applies the %s fixture",
   async (fixture) => {
     const region = fixture === "region";
+    const coverageOpacity = fixture === "coverageOpacity";
     const footprint =
       fixture === "footprintMesh"
         ? "mesh"
@@ -54,6 +57,7 @@ it.each(fixtures)(
 <main><canvas></canvas></main><output></output><button>Hide imagery</button><button data-west>Look west</button>
 <button data-project>Project</button><button data-update>Update</button><button data-release>Release</button>
 <button data-graze>Cover grazing view</button><button data-wheel>Wheel to splats</button>
+<button data-half-opacity>Half opacity</button><button data-full-opacity>Full opacity</button>
 <script type="module" src="fixture.js"></script>`,
       );
       const server = await startStaticServer({
@@ -81,7 +85,7 @@ it.each(fixtures)(
           }));
         browser = launched;
         const page = await launched.newPage({
-          viewport: { width: 128, height: footprint ? 300 : 156 },
+          viewport: { width: 128, height: footprint || coverageOpacity ? 300 : 156 },
         });
         const tile = await sharp({
           create: {
@@ -117,10 +121,12 @@ it.each(fixtures)(
           if (z > 0 && x < 2 ** (z - 1)) outside.push(segments.join("/"));
           return route.fulfill({ body: elevation, contentType: "image/png" });
         });
-        if (fixture === "coverage" || footprint) {
+        if (fixture === "coverage" || footprint || coverageOpacity) {
           const tiles = footprint
             ? terrainFootprintFixture(footprint)
-            : terrainCoverageFixture();
+            : coverageOpacity
+              ? terrainOpacityFixture()
+              : terrainCoverageFixture();
           await page.route("**/replacement/**", (route) => {
             const key = new URL(route.request().url()).pathname
               .split("/")
@@ -254,6 +260,51 @@ it.each(fixtures)(
               .soft(wheelResult.hit?.[2], "wheel center still picks the splats")
               .toBeCloseTo(4, 1);
           }
+        }
+        if (coverageOpacity) {
+          const paint = async (button: string, stage: string) => {
+            await page
+              .getByRole("button", { name: button, exact: true })
+              .click();
+            await page
+              .locator(`body:is([data-coverage-opacity="${stage}"],[data-error])`)
+              .waitFor({ state: "attached" });
+            expect(
+              await page.locator("body").getAttribute("data-error"),
+            ).toBeNull();
+            const png = await page.locator("canvas").screenshot();
+            return Promise.all(
+              [39, 64, 95].map(async (left) => [
+                ...(await sharp(png)
+                  .extract({ left, top: 64, width: 1, height: 1 })
+                  .removeAlpha()
+                  .raw()
+                  .toBuffer()),
+              ]),
+            );
+          };
+          const [plain, covered, faded, opaqueAgain, released] = [
+            await paint("Project", "plain"),
+            await paint("Update", "covered"),
+            await paint("Half opacity", "half"),
+            await paint("Full opacity", "opaque-again"),
+            await paint("Release", "released"),
+          ];
+          const green = [32, 220, 96];
+          const red = [255, 0, 0];
+          expect(plain[0]).toEqual(green);
+          expect(plain[1]).toEqual(red);
+          expect(plain[2]![0]).toBeGreaterThan(80);
+          expect(plain[2]![1]).toBeGreaterThan(80);
+
+          expect.soft(covered[0], "opaque replacement below terrain").toEqual(red);
+          expect.soft(covered[1]).toEqual(red);
+          expect.soft(covered[2], "authored BLEND over terrain").toEqual(plain[2]);
+
+          expect.soft(faded[0], "restored terrain over lower mesh").toEqual(green);
+          expect.soft(faded[1], "member opacity blends over terrain").toEqual(plain[2]);
+          expect.soft(opaqueAgain).toEqual([red, red, plain[2]]);
+          expect.soft(released).toEqual([green, green, green]);
         }
         if (fixture === "projection") {
           for (const [index, name, expected] of [

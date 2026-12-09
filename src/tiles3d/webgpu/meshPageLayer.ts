@@ -4,11 +4,12 @@ import type { FrameContext, RenderLayer } from "../../core/renderLayer";
 import type { SceneCamera } from "../../core/sceneCamera";
 import {
   occlusionFromPick,
+  type MemberPickResult,
   type OcclusionResult,
 } from "../../core/streamedMember";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import type { MeshPagePrimitive, MeshTilePages } from "../meshPageData";
-import { pickSubmittedTriangles } from "../meshPicking";
+import { pickSubmittedTriangles, type SubmittedMeshTile } from "../meshPicking";
 import { createMeshTexturePages, meshTextureBytes } from "./meshTexturePages";
 import {
   createProjectionDraws,
@@ -65,7 +66,7 @@ export const meshTileBytes = (tile: MeshTilePages): number =>
     0,
   );
 
-const footprintBounds = ({ pick }: MeshTilePages): Bounds => {
+const footprintBounds = (pick: SubmittedMeshTile): Bounds => {
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   for (const { positions, origin = pick.origin } of pick.primitives) {
@@ -138,18 +139,42 @@ export const createMeshPageLayer = (options: Options) => {
   if (options.appearance) setAppearance(options.appearance);
   const coverage =
     options.terrainCoverage && createMeshTerrainCoverage(() => storage);
-  const footprints = new WeakMap<MeshTilePages, { bounds: Bounds }>();
+  const opaqueGeometry = new WeakMap<MeshTilePages, SubmittedMeshTile>();
+  const opaqueTile = (tile: MeshTilePages) => {
+    let geometry = opaqueGeometry.get(tile);
+    if (!geometry) {
+      geometry = {
+        ...tile.pick,
+        // Packing preserves the primitive order in both arrays.
+        primitives: tile.pick.primitives.filter(
+          (_, i) => tile.primitives[i]!.material.raw.alphaMode !== "BLEND",
+        ),
+      };
+      opaqueGeometry.set(tile, geometry);
+    }
+    return geometry;
+  };
+  const footprints = new WeakMap<SubmittedMeshTile, { bounds: Bounds }>();
   const terrainTiles = () =>
-    opacity > 0
-      ? Array.from(visible, (tile) => {
-          let footprint = footprints.get(tile);
+    opacity === 1
+      ? Array.from(visible).flatMap((tile) => {
+          const geometry = opaqueTile(tile);
+          if (!geometry.primitives.length) return [];
+          let footprint = footprints.get(geometry);
           if (!footprint) {
-            footprint = { bounds: footprintBounds(tile) };
-            footprints.set(tile, footprint);
+            footprint = { bounds: footprintBounds(geometry) };
+            footprints.set(geometry, footprint);
           }
-          return footprint;
+          return [footprint];
         })
       : [];
+  const pickOpaque = (camera: SceneCamera, x: number, y: number) =>
+    pickSubmittedTriangles(
+      camera,
+      x,
+      y,
+      opacity === 1 ? Array.from(visible, opaqueTile) : [],
+    );
   const detachCoverage =
     coverage &&
     options.terrainCoverage?.add({
@@ -299,22 +324,9 @@ export const createMeshPageLayer = (options: Options) => {
     setAppearance,
     drawnTiles: () => (opacity > 0 ? [...visible] : []),
     terrainTiles,
-    opaqueMeshDepth(camera: SceneCamera, x: number, y: number) {
-      const candidates =
-        opacity === 1
-          ? Array.from(visible, ({ pick, primitives }) => ({
-              ...pick,
-              // Packing preserves the primitive order in both arrays.
-              primitives: pick.primitives.filter(
-                (_, index) =>
-                  primitives[index]!.material.raw.alphaMode !== "BLEND",
-              ),
-            }))
-          : [];
-      return occlusionFromPick(
-        pickSubmittedTriangles(camera, x, y, candidates),
-      );
-    },
+    pickOpaque,
+    opaqueMeshDepth: (camera: SceneCamera, x: number, y: number) =>
+      occlusionFromPick(pickOpaque(camera, x, y)),
     prepare() {
       const handle = options.device();
       if (!handle) return;
@@ -415,6 +427,11 @@ export const createMeshPageLayer = (options: Options) => {
     retain(tile: MeshTilePages): void;
     drawnTiles(): readonly MeshTilePages[];
     terrainTiles(): readonly { bounds: Bounds }[];
+    pickOpaque(
+      camera: SceneCamera,
+      x: number,
+      y: number,
+    ): MemberPickResult | null;
     opaqueMeshDepth(
       camera: SceneCamera,
       x: number,
