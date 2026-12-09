@@ -5,6 +5,13 @@ const FRAME_PIXEL_TIMEOUT_MS = 30_000;
 
 type Probe = { readonly x: number; readonly y: number };
 type Frame = { readonly pixels: readonly (readonly number[])[] };
+export type CanvasFramePixels = {
+  readonly data: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+  readonly bytesPerRow: number;
+  readonly bgra: boolean;
+};
 type Captures = {
   readonly frames: Promise<Frame>[];
   readonly listeners: Set<() => void>;
@@ -15,16 +22,19 @@ type Captures = {
 export const captureWebGpuFramePixels = async (
   page: Page,
   probes: readonly Probe[],
+  canvasEvent?: string,
 ) => {
   const key = "__webgpuFramePixels";
   await page.addInitScript(
-    ({ key, probes }) => {
+    ({ key, probes, canvasEvent }) => {
       const contexts = new WeakMap<GPUCanvasContext, GPUCanvasConfiguration>();
       const current = new WeakMap<
         GPUQueue,
         { configuration: GPUCanvasConfiguration; texture: GPUTexture }
       >();
       const captures: Captures = { frames: [], listeners: new Set() };
+      let canvasFrame = 0;
+      let lastDelivered = -1;
       Object.defineProperty(window, key, { value: captures });
 
       const configure = GPUCanvasContext.prototype.configure;
@@ -53,6 +63,46 @@ export const captureWebGpuFramePixels = async (
         current.delete(this);
         const { texture, configuration } = canvas;
         const { device, format } = configuration;
+        if (canvasEvent) {
+          const { width, height } = texture;
+          const bytesPerRow = Math.ceil(width / 64) * 256;
+          const buffer = device.createBuffer({
+            size: bytesPerRow * height,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          });
+          const encoder = device.createCommandEncoder();
+          encoder.copyTextureToBuffer(
+            { texture },
+            { buffer, bytesPerRow },
+            { width, height },
+          );
+          const index = canvasFrame++;
+          submit.call(this, [...commands, encoder.finish()]);
+          void buffer.mapAsync(GPUMapMode.READ).then(
+            () => {
+              try {
+                if (index <= lastDelivered) return;
+                lastDelivered = index;
+                // The mapped bytes are valid during the synchronous event.
+                window.dispatchEvent(
+                  new CustomEvent<CanvasFramePixels>(canvasEvent, {
+                    detail: {
+                      data: new Uint8Array(buffer.getMappedRange()),
+                      width,
+                      height,
+                      bytesPerRow,
+                      bgra: format.startsWith("bgra"),
+                    },
+                  }),
+                );
+              } finally {
+                buffer.destroy();
+              }
+            },
+            () => buffer.destroy(),
+          );
+          return;
+        }
         const stride = 256;
         const buffer = device.createBuffer({
           size: stride * probes.length,
@@ -93,7 +143,7 @@ export const captureWebGpuFramePixels = async (
         );
       };
     },
-    { key, probes },
+    { key, probes, canvasEvent },
   );
   return {
     read: () =>
