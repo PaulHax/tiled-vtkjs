@@ -13,12 +13,15 @@ import {
 } from "../fixtures/tilesetJson";
 import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer } from "./server";
+import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 import { captureSampledTextureLimits } from "./webgpuTextureBudget";
 
 const fixtures = [
   "plain",
   "region",
   "projection",
+  "closedProjectionFrame",
+  "zeroSizeProjection",
   "coverage",
   "footprintMesh",
   "footprintSplat",
@@ -31,6 +34,8 @@ it.each(fixtures)(
   "renders the scene and applies the %s fixture",
   async (fixture) => {
     const region = fixture === "region";
+    const projectionSource =
+      fixture === "closedProjectionFrame" || fixture === "zeroSizeProjection";
     const coverageOpacity = fixture === "coverageOpacity";
     const textureBudget =
       fixture === "textureBudget16" || fixture === "textureBudgetNative";
@@ -92,9 +97,15 @@ it.each(fixtures)(
         const page = await launched.newPage({
           viewport: {
             width: 128,
-            height: footprint || coverageOpacity || textureBudget ? 300 : 156,
+            height:
+              footprint || coverageOpacity || textureBudget || projectionSource
+                ? 300
+                : 156,
           },
         });
+        const projectionFrames = projectionSource
+          ? await captureWebGpuFramePixels(page, [{ x: 63, y: 63 }])
+          : undefined;
         const readTextureLimits = textureBudget
           ? await captureSampledTextureLimits(
               page,
@@ -405,6 +416,36 @@ it.each(fixtures)(
               .raw()
               .toBuffer();
             expect([...center]).toEqual(expected);
+          }
+        }
+        if (projectionFrames) {
+          await page
+            .getByRole("button", { name: "Project", exact: true })
+            .click();
+          await page
+            .locator("body[data-projection='1']")
+            .waitFor({ state: "attached" });
+          const first = (await projectionFrames.read()).at(-1)?.pixels[0];
+          expect(first).toEqual([239, 47, 50]);
+
+          await page
+            .getByRole("button", { name: "Update", exact: true })
+            .click();
+          await page
+            .locator("body[data-projection='2']")
+            .waitFor({ state: "attached" });
+          const updated = (await projectionFrames.read()).at(-1)?.pixels[0];
+          const error = await page.getByRole("alert").textContent();
+          if (fixture === "closedProjectionFrame") {
+            expect(updated).toEqual([13, 77, 229]);
+            expect(error).toBe("");
+          } else {
+            expect
+              .soft(updated, "the last valid drape remains visible")
+              .toEqual(first);
+            expect
+              .soft(error?.trim(), "the invalid source is reported")
+              .toBeTruthy();
           }
         }
         if (region) {

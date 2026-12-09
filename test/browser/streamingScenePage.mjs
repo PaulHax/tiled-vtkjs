@@ -31,15 +31,20 @@ try {
       ? "splat"
       : undefined;
   const frame = sceneFrameAt({ lon: 5, lat: 45, height: 0 });
+  const closeFrame = params.has("closedProjectionFrame");
+  const emptyCanvas = params.has("zeroSizeProjection");
   const budgetNotice = document.createElement("output");
   budgetNotice.dataset.role = "texture-notice";
-  if (textureBudget) document.body.append(budgetNotice);
+  if (closeFrame || emptyCanvas) budgetNotice.setAttribute("role", "alert");
+  if (textureBudget || closeFrame || emptyCanvas)
+    document.body.append(budgetNotice);
   const scene = await createStreamingScene({
-    onError: textureBudget
-      ? (error) => {
-          budgetNotice.textContent = String(error);
-        }
-      : undefined,
+    onError:
+      textureBudget || closeFrame || emptyCanvas
+        ? (error) => {
+            budgetNotice.textContent = String(error);
+          }
+        : undefined,
     canvas,
     assets: decodeAssets({ base: new URL("/library/", location.href) }),
     memory: {
@@ -134,9 +139,9 @@ try {
     paint.fillRect(0, 0, 2, 2);
     return source;
   };
-  const project = (color, moveCamera) => {
+  const project = (source, moveCamera = false) => {
     const next = {
-      source: projectionPixels(color),
+      source,
       worldToClip: [0.025, 0, 0, 0, 0, 0.025, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
     };
     if (projection) projection.update(next);
@@ -148,12 +153,28 @@ try {
   scene.onFrame(() => {
     document.body.dataset.projection = String(generation);
   });
-  if (new URL(location.href).searchParams.has("projection")) {
+  if (params.has("projection") || closeFrame || emptyCanvas) {
     scene.navigation.setCamera(projectorCamera(0));
     document.querySelector("[data-project]").onclick = () =>
-      project("#ef2f32", false);
-    document.querySelector("[data-update]").onclick = () =>
-      project("#0d4de5", true);
+      project(projectionPixels("#ef2f32"));
+    document.querySelector("[data-update]").onclick = () => {
+      if (closeFrame) {
+        const frame = new VideoFrame(projectionPixels("#0d4de5"), {
+          timestamp: 0,
+        });
+        try {
+          project(frame);
+        } finally {
+          frame.close();
+        }
+      } else if (emptyCanvas) {
+        const source = document.createElement("canvas");
+        source.width = 0;
+        project(source);
+      } else {
+        project(projectionPixels("#0d4de5"), true);
+      }
+    };
     document.querySelector("[data-release]").onclick = () => {
       projection.release();
       generation++;
