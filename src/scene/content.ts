@@ -125,11 +125,14 @@ export type GlobeOptions = Omit<
   SurfaceMemberOptions,
   "frame" | "source" | "rasterLayers" | "member"
 > & {
+  /** "backdrop" draws the surface behind all other scene content. Use it for a ground that stands in for missing elevation. */
+  readonly depth?: "occluding" | "backdrop";
   readonly terrain?: TerrainSource;
   readonly imagery?: readonly RasterSource[];
 };
 
 export const globe = ({
+  depth = "occluding",
   terrain,
   imagery = [],
   maximumPatches = 384,
@@ -151,6 +154,7 @@ export const globe = ({
       maximumPatches,
     });
     const layer = createSurfaceLayer({
+      depth,
       renderer: host.renderer,
       device: host.device,
       resources: host.resources,

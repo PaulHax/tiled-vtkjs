@@ -18,6 +18,8 @@ import { captureSampledTextureLimits } from "./webgpuTextureBudget";
 
 const fixtures = [
   "plain",
+  "backdropGround",
+  "defaultGround",
   "region",
   "projection",
   "closedProjectionFrame",
@@ -34,6 +36,8 @@ it.each(fixtures)(
   "renders the scene and applies the %s fixture",
   async (fixture) => {
     const region = fixture === "region";
+    const groundDepth =
+      fixture === "backdropGround" || fixture === "defaultGround";
     const projectionSource =
       fixture === "closedProjectionFrame" || fixture === "zeroSizeProjection";
     const coverageOpacity = fixture === "coverageOpacity";
@@ -156,6 +160,7 @@ it.each(fixtures)(
         });
         if (
           fixture === "coverage" ||
+          groundDepth ||
           footprint ||
           coverageOpacity ||
           textureBudget
@@ -194,6 +199,30 @@ it.each(fixtures)(
           .locator("output")
           .filter({ hasText: "Fixture imagery" });
         await credits.waitFor();
+        if (groundDepth) {
+          if (hardware) {
+            const renderer = await page.evaluate(() => {
+              const gl = document.createElement("canvas").getContext("webgl2");
+              const debug = gl?.getExtension("WEBGL_debug_renderer_info");
+              return debug
+                ? String(gl?.getParameter(debug.UNMASKED_RENDERER_WEBGL))
+                : "";
+            });
+            expect(renderer).toMatch(/NVIDIA RTX 3000 Ada/i);
+            expect(renderer).not.toMatch(/SwiftShader|llvmpipe/i);
+            console.info("Hardware renderer:", renderer);
+          }
+          const png = await page.locator("canvas").screenshot();
+          const center = await sharp(png)
+            .extract({ left: 64, top: 64, width: 1, height: 1 })
+            .removeAlpha()
+            .raw()
+            .toBuffer();
+          expect([...center]).toEqual(
+            fixture === "backdropGround" ? [255, 0, 0] : [32, 220, 96],
+          );
+          return;
+        }
         if (textureBudget)
           await credits
             .filter({ hasText: "Second imagery" })

@@ -39,6 +39,7 @@ export type SurfaceDrawState = {
   readonly eyeLow: readonly number[];
   readonly time: number;
   readonly capMode: "stretch" | "flat";
+  readonly depth: "occluding" | "backdrop";
   readonly capColor: readonly [number, number, number, number];
 };
 
@@ -81,6 +82,7 @@ const vertexShader = `
   output.patchIndex = patchIndex;
   //VTK::ProjectedImage::Position
   //VTK::Surface::GroundPosition
+  output.Position.z = output.Position.z * surfaceUBO.DepthScale;
   return output;
 }
 `;
@@ -481,6 +483,10 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     model.UBO.setValue("Time", state.time);
     model.UBO.setArray("CapColor", [...state.capColor]);
     model.UBO.setValue("Cells", cells);
+    model.UBO.setValue(
+      "DepthScale",
+      state.depth === "backdrop" ? 0.0009765625 : 1,
+    );
     model.UBO.setValue("CapMode", state.capMode === "flat" ? 1 : 0);
     model.UBO.sendIfNeeded(model.device);
     publicAPI.setNumberOfVertices(cells * cells * 6);
@@ -506,6 +512,7 @@ const extendWebGPUSurfaceMapper = (
   model.UBO.addEntry("ViewRotation", "mat4x4<f32>");
   model.UBO.addEntry("CapColor", "vec4<f32>");
   model.UBO.addEntry("Cells", "u32");
+  model.UBO.addEntry("DepthScale", "f32");
   model.UBO.addEntry("CapMode", "u32");
   model.UBO.addEntry("EyeHigh", "vec4<f32>");
   model.UBO.addEntry("EyeLow", "vec4<f32>");
