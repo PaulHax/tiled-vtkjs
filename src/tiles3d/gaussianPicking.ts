@@ -1,9 +1,11 @@
 import { scenePoint } from "../core/frames";
 import type { Vec3 } from "../core/geometry";
+import { multiply } from "../core/mat4";
 import {
-  cameraRight,
   containsScenePixel,
+  projectionMatrix,
   rayThroughCssPixel,
+  viewRotationMatrix,
   type SceneCamera,
 } from "../core/sceneCamera";
 import type { MemberPickResult } from "../core/streamedMember";
@@ -21,15 +23,24 @@ export const pickGaussian = (
   boundScale: number,
 ): MemberPickResult | null => {
   if (!containsScenePixel(camera, cssX, cssY)) return null;
-  const {
-    viewport: [left, top, width, height],
-    fx,
-    fy,
-    cx,
-    cy,
-  } = camera.projection;
-  const { forward, up, eye, near } = camera;
-  const right = cameraRight(camera);
+  const [left, top, width, height] = camera.projection.viewport;
+  const { forward, eye } = camera;
+  const viewProj = multiply(
+    projectionMatrix(camera),
+    viewRotationMatrix(camera),
+  );
+  const row = (axis: number): Vec3 => [
+    viewProj[axis]!,
+    viewProj[axis + 4]!,
+    viewProj[axis + 8]!,
+  ];
+  const rowX = row(0);
+  const rowY = row(1);
+  const rowZ = row(2);
+  const rowW = row(3);
+  const normX = Math.hypot(...rowX);
+  const normY = Math.hypot(...rowY);
+  const normW = Math.hypot(...rowW);
   const ray = rayThroughCssPixel(camera, cssX, cssY);
   const alongRay = dot(forward, ray.direction);
   const origin: Vec3 = [
@@ -59,26 +70,29 @@ export const pickGaussian = (
       tuples[position + 2]! + origin[2],
     ];
     const z = dot(point, forward);
-    if (!(z >= near && z < depth)) continue;
-    const x = dot(point, right) / z;
-    const y = dot(point, up) / z;
-    const px = cx + fx * x;
-    const py = cy - fy * y;
-    const dx = cssX - left - px;
-    const dy = cssY - top - py;
+    if (!(z < depth)) continue;
+    const clipW = dot(point, rowW) + viewProj[15]!;
+    const clipZ = dot(point, rowZ) + viewProj[14]!;
+    if (!(clipW > 0 && clipZ >= 0 && clipZ <= clipW)) continue;
+    const x = (dot(point, rowX) + viewProj[12]!) / clipW;
+    const y = (dot(point, rowY) + viewProj[13]!) / clipW;
+    const dx = cssX - left - ((x + 1) * width) / 2;
+    const dy = cssY - top - ((1 - y) * height) / 2;
 
-    // Calibrated perspective derivatives use the same offscreen clamp as
-    // the WebGPU covariance projection.
-    const safePx = Math.max(-0.15 * width, Math.min(1.15 * width, px));
-    const safePy = Math.max(-0.15 * height, Math.min(1.15 * height, py));
-    const slopeX = (safePx - cx) / fx;
-    const slopeY = (cy - safePy) / fy;
+    // Use the renderer's projective Jacobian and its offscreen guard.
+    const safeX = Math.max(-1.3, Math.min(1.3, x));
+    const safeY = Math.max(-1.3, Math.min(1.3, y));
+    const pixelX = width / (2 * clipW);
+    const pixelY = height / (2 * clipW);
     const scaleX = tuples[scaleOffset]!;
     const scaleY = tuples[scaleOffset + 1]!;
     const scaleZ = tuples[scaleOffset + 2]!;
     const radius =
-      ((Math.max(scaleX, scaleY, scaleZ) * Math.max(fx, fy)) / z) *
-      (1 + Math.max(Math.abs(slopeX), Math.abs(slopeY)));
+      Math.max(scaleX, scaleY, scaleZ) *
+      Math.max(
+        pixelX * (normX + Math.abs(safeX) * normW),
+        pixelY * (normY + Math.abs(safeY) * normW),
+      );
     const support = Math.SQRT2 * boundScale * (radius + blur);
     if (Math.abs(dx) > support || Math.abs(dy) > support) continue;
 
@@ -102,9 +116,9 @@ export const pickGaussian = (
     for (let j = 0; j < 3; j += 1) {
       const axis = axes[j]!;
       const scale = tuples[scaleOffset + j]!;
-      const depthRate = dot(axis, forward);
-      const u = ((scale * fx) / z) * (dot(axis, right) - slopeX * depthRate);
-      const v = ((scale * fy) / z) * (slopeY * depthRate - dot(axis, up));
+      const depthRate = dot(axis, rowW);
+      const u = scale * pixelX * (dot(axis, rowX) - safeX * depthRate);
+      const v = scale * pixelY * (safeY * depthRate - dot(axis, rowY));
       xx += u * u;
       xy += u * v;
       yy += v * v;
@@ -124,9 +138,9 @@ export const pickGaussian = (
     rayDepth,
     distancePx,
     scenePoint: scenePoint(
-      eye[0] + ray.direction[0] * rayDepth,
-      eye[1] + ray.direction[1] * rayDepth,
-      eye[2] + ray.direction[2] * rayDepth,
+      ray.origin[0] + ray.direction[0] * rayDepth,
+      ray.origin[1] + ray.direction[1] * rayDepth,
+      ray.origin[2] + ray.direction[2] * rayDepth,
     ),
   };
 };

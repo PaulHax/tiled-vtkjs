@@ -15,7 +15,11 @@ import {
   type SceneExtent,
 } from "../core/sceneNavigation";
 import type { Vec3 } from "../core/geometry";
-import { rayThroughCssPixel, type SceneCamera } from "../core/sceneCamera";
+import {
+  rayThroughCssPixel,
+  resizeSceneCamera,
+  type SceneCamera,
+} from "../core/sceneCamera";
 import {
   geodeticToScene,
   sceneToGeodetic,
@@ -358,19 +362,7 @@ export const installGlobeNavigation = (options: Options) => {
       )
         return;
       cancelGestures();
-      const scale = height / oldHeight;
-      update({
-        ...camera,
-        viewportCssPx,
-        devicePixelRatio,
-        projection: {
-          viewport: [0, 0, width, height],
-          fx: camera.projection.fx * scale,
-          fy: camera.projection.fy * scale,
-          cx: width / 2,
-          cy: height / 2,
-        },
-      });
+      update(resizeSceneCamera(camera, viewportCssPx, devicePixelRatio));
     },
     setEnabled(next: boolean) {
       enabled = next;

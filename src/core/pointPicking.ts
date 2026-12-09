@@ -10,13 +10,14 @@
  * and tests without a GL context.
  */
 
-import type { Mat16 } from "./mat4";
+import { multiply, type Mat16 } from "./mat4";
 import {
-  cameraRight,
   containsScenePixel,
   projectedBoundsCssPx,
+  projectionMatrix,
   rayThroughCssPixel,
   usableSceneCamera,
+  viewRotationMatrix,
   type Ray,
   type SceneCamera,
 } from "./sceneCamera";
@@ -257,39 +258,16 @@ const scenePickQuery = (
   cssX: number,
   cssY: number,
 ): PickQuery => {
-  const {
-    fx,
-    fy,
-    cx,
-    cy,
-    viewport: [left, top, width, height],
-  } = camera.projection;
-  const right = cameraRight(camera);
-  const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const span = camera.far === undefined ? 0 : camera.far - camera.near;
-  const horizontalOffset = (2 * cx) / width - 1;
-  const verticalOffset = 1 - (2 * cy) / height;
-  const column = (axis: Vec3) => {
-    const depth = dot(camera.forward, axis);
-    const w = span ? 0 : depth;
-    return [
-      ((2 * fx) / width) * dot(right, axis) + horizontalOffset * w,
-      ((2 * fy) / height) * dot(camera.up, axis) + verticalOffset * w,
-      span ? (-2 * depth) / span : -depth,
-      w,
-    ];
-  };
-  // The point sweep accepts clip Z in [-W, W].
+  const [left, top, width, height] = camera.projection.viewport;
+  const viewProj = multiply(
+    projectionMatrix(camera),
+    viewRotationMatrix(camera),
+  );
+  // The point sweep accepts OpenGL clip Z. WebGPU reversed Z is in [0, W].
+  for (let column = 0; column < 16; column += 4)
+    viewProj[column + 2] = 2 * viewProj[column + 2]! - viewProj[column + 3]!;
   return {
-    viewProj: [
-      ...column([1, 0, 0]),
-      ...column([0, 1, 0]),
-      ...column([0, 0, 1]),
-      span ? horizontalOffset : 0,
-      span ? verticalOffset : 0,
-      span ? 1 + (2 * camera.near) / span : 2 * camera.near,
-      span ? 1 : 0,
-    ],
+    viewProj,
     projectionOrigin: camera.eye,
     ray: rayThroughCssPixel(camera, cssX, cssY),
     cursorXCssPx: cssX - left,

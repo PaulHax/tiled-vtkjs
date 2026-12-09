@@ -34,6 +34,7 @@ async function open({
   placement = identity,
   errorPx = 16,
   copc,
+  calibrated,
   pickMetadata,
   keepRenderingAfterContentError = false,
 }) {
@@ -50,7 +51,20 @@ async function open({
   scene = await createStreamingScene({
     container: document.querySelector("main"),
     frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
-    initialCamera: view(camera),
+    initialCamera: calibrated
+      ? lookAt([0, 0, 4], [0, 0, 0], [0, 1, 0], {
+          viewportCssPx: viewport,
+          calibration: {
+            viewportCssPx: [20, 10, 120, 80],
+            imageSizePx: [120, 80],
+            fx: 80,
+            fy: 80,
+            cx: 60,
+            cy: 40,
+            ndcWarp: [1, 0, 0.5, 0, 1, 0.2, 0.12, 0, 1],
+          },
+        })
+      : view(camera),
     assets: decodeAssets({
       base: location.origin + "/",
       tilesetWorker: worker,
@@ -68,9 +82,12 @@ async function open({
     }),
   ).ready;
   if (copc) {
-    const origin = [0, 0.8, 0];
-    await scene.add(
+    const origin = calibrated ? [-1, 0, 0] : [0, 0.8, 0];
+    const points = await scene.add(
       copcPointCloud({
+        ...(calibrated
+          ? { presentation: { mode: "fixed", diameterCssPx: 7 } }
+          : {}),
         source: {
           metadata: { pointCount: 1 },
           async nodes(key) {
@@ -78,7 +95,9 @@ async function open({
               {
                 key,
                 pointCount: 1,
-                bounds: { min: [-0.1, 0.7, -0.1], max: [0.1, 0.9, 0.1] },
+                bounds: calibrated
+                  ? { min: [-1.1, -0.1, -0.1], max: [-0.9, 0.1, 0.1] }
+                  : { min: [-0.1, 0.7, -0.1], max: [0.1, 0.9, 0.1] },
                 spacing: 0.01,
                 children: [],
               },
@@ -87,7 +106,7 @@ async function open({
           async loadTile() {
             return {
               positions: new Float32Array([0, 0, 0]),
-              rgb: new Uint8Array([0, 255, 255]),
+              rgb: new Uint8Array(calibrated ? [0, 255, 0] : [0, 255, 255]),
               origin,
               pointCount: 1,
             };
@@ -95,6 +114,40 @@ async function open({
         },
       }),
     ).ready;
+    if (calibrated) {
+      const main = document.querySelector("main");
+      const canvas = main.querySelector("canvas");
+      const size = document.createElement("output");
+      size.dataset.calibratedFrame = "";
+      const hit = document.createElement("output");
+      hit.dataset.calibratedPick = "";
+      const resize = document.createElement("button");
+      resize.textContent = "Resize calibrated view";
+      resize.onclick = () => {
+        main.style.width = "192px";
+        main.style.height = "120px";
+      };
+      document.body.append(resize, size, hit);
+
+      let presented;
+      scene.onFrame((view) => {
+        presented = view;
+        size.value = view.viewportCssPx.join(" x ");
+      });
+      main.addEventListener("click", (event) => {
+        if (!presented) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        const point = points.pick(presented, x, y);
+        const splat = tiles.pick(presented, x, y);
+        hit.value = JSON.stringify({
+          point: point?.status === "hit" ? point : undefined,
+          splat: splat?.status === "hit" ? splat : undefined,
+        });
+      });
+      scene.invalidate();
+    }
   }
   scene.onFrame(() => {
     const ids = [...tiles.stats().renderer.drawnTileIds].sort();

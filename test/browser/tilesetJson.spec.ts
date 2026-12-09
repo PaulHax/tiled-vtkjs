@@ -29,6 +29,7 @@ import {
   tilesetBoundaryFixtures,
   tilesetJsonFixtures,
 } from "../fixtures/tilesetJson";
+import { gaussianGlb } from "../fixtures/gaussianGlb";
 import { pointMarkers, pointTilesFixtures } from "../fixtures/pointTiles";
 import {
   dracoBatchMetadata,
@@ -39,6 +40,7 @@ import {
   tilesetMetadata,
 } from "../fixtures/tilesetMetadata";
 import { browserFor, closeBrowsers } from "./browserSession";
+import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
 type Point = readonly [number, number, number];
 type Camera = readonly [number, number];
@@ -48,6 +50,7 @@ type FixtureOpen = {
   placement?: number[];
   errorPx?: number;
   copc?: boolean;
+  calibrated?: boolean;
   pickMetadata?: boolean;
   keepRenderingAfterContentError?: boolean;
 };
@@ -120,6 +123,37 @@ const fixtures = new Map([
   ...metadataFixtures(),
   ...legacyMetadataFixtures(),
 ]);
+const calibratedTileset = "/calibrated-picks/tileset.json";
+fixtures.set(calibratedTileset, {
+  kind: "json",
+  body: JSON.stringify({
+    asset: { version: "1.1" },
+    geometricError: 0,
+    root: {
+      boundingVolume: { sphere: [1, 0, 0, 1] },
+      geometricError: 0,
+      refine: "REPLACE",
+      content: { uri: "red.glb" },
+    },
+  }),
+});
+fixtures.set("/calibrated-picks/red.glb", {
+  kind: "binary",
+  body: Buffer.from(
+    gaussianGlb({
+      mutate(_document, arrays) {
+        const attribute = "KHR_gaussian_splatting:";
+        arrays.get("POSITION")!.set([1, 0, 0, 1, 0, 0, 1, 0, 0]);
+        arrays.get(attribute + "SCALE")!.fill(0.22);
+        arrays.get(attribute + "OPACITY")!.fill(1);
+        const colors = arrays.get(attribute + "SH_DEGREE_0_COEF_0")!;
+        for (let i = 0; i < colors.length; i++) {
+          colors[i] = ((i % 3 === 0 ? 1 : 0) - 0.5) / 0.2820947917738781;
+        }
+      },
+    }),
+  ),
+});
 const requested: string[] = [];
 const held = new Map<string, HeldResponse>();
 
@@ -297,6 +331,75 @@ function expectMarker(value: Sample, rgb: number[], marker?: Point) {
     expect(coordinate).toBeCloseTo(marker[axis]!, 4),
   );
 }
+
+it("picks drawn points and splats through a warped camera before and after resize", async () => {
+  const page = await browser.newPage({
+    viewport: { width: 320, height: 240 },
+    deviceScaleFactor: 1,
+  });
+  try {
+    const initial = [
+      { x: 90, y: 42 },
+      { x: 128, y: 42 },
+    ] as const;
+    const resized = [
+      { x: 108, y: 50 },
+      { x: 153, y: 50 },
+    ] as const;
+    const frames = await captureWebGpuFramePixels(page, [
+      ...initial,
+      ...resized,
+    ]);
+    await page.goto(origin);
+    await page.waitForFunction(() => typeof tilesetJsonFixture !== "undefined");
+    await page.evaluate(
+      (path) =>
+        tilesetJsonFixture.open({
+          path,
+          calibrated: true,
+          copc: true,
+        }),
+      calibratedTileset,
+    );
+    await frames.waitFor([green, red, undefined, undefined]);
+
+    const checkPick = async (
+      position: { x: number; y: number },
+      kind: "point" | "splat",
+      centerX: number,
+    ) => {
+      await page.locator("canvas").click({ position });
+      const result = JSON.parse(
+        (await page.locator("[data-calibrated-pick]").textContent()) ?? "null",
+      ) as Partial<
+        Record<"point" | "splat", { scenePoint: Point; distancePx: number }>
+      >;
+      const hit = result[kind];
+      expect.soft(hit, "a pick at the visible " + kind).toBeDefined();
+      if (hit) {
+        expect
+          .soft(hit.distancePx, "pick aligns with the visible " + kind)
+          .toBeLessThan(2);
+        expect.soft(hit.scenePoint[0]).toBeCloseTo(centerX, 1);
+      }
+    };
+    await checkPick(initial[0], "point", -1);
+    await checkPick(initial[1], "splat", 1);
+
+    await page.getByRole("button", { name: "Resize calibrated view" }).click();
+    await page
+      .locator("[data-calibrated-frame]")
+      .filter({ hasText: "192 x 120" })
+      .waitFor();
+    expect
+      .soft((await frames.read()).at(-1)?.pixels.slice(2))
+      .toEqual([green, red]);
+    await checkPick(resized[0], "point", -1);
+    await checkPick(resized[1], "splat", 1);
+  } finally {
+    await page.close();
+  }
+});
 
 it.each(["missing", "transparent"] as const)(
   "draws additive descendants after a permanently %s ancestor fails",
