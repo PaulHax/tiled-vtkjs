@@ -113,7 +113,7 @@ export function createProjectedImages(
           " visible projected images",
       );
   };
-  let gpu: GPUDevice | null = null;
+  let gpu: GPUDevice | undefined;
   let views: readonly View[] = [];
   let disposed = false;
   const forget = (entry: Entry) => {
@@ -124,12 +124,12 @@ export function createProjectedImages(
   const reset = () => {
     views = [];
     for (const entry of entries) forget(entry);
-    gpu = null;
+    gpu = undefined;
   };
   const layer: RenderLayer = {
     pass: "opaque",
     prepare() {
-      const next = device();
+      const next = device() ?? undefined;
       if (next !== gpu) {
         reset();
         gpu = next;

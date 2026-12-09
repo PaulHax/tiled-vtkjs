@@ -268,6 +268,7 @@ if (mode === "APPEARANCE") {
         foregroundLayer.drawnTiles().map(({ pick }) => pick),
       ),
       opaque: foregroundLayer.opaqueMeshDepth(camera, 72, 24),
+      outsideOpaque: foregroundLayer.opaqueMeshDepth(camera, 96, 24),
     };
   };
 }

@@ -163,6 +163,7 @@ describe("vtk glTF alpha realization", () => {
               meshAppearance(value: typeof options): {
                 hit: { status: string } | null;
                 opaque: { status: string; rayDepth?: number } | null;
+                outsideOpaque?: { status: string; rayDepth?: number };
               };
             }
           ).meshAppearance;
@@ -179,6 +180,7 @@ describe("vtk glTF alpha realization", () => {
       expect(opaque.color[0]).toBeGreaterThan(220);
       expect(opaque.color[2]).toBeLessThan(30);
       expect(opaque.opaque?.status).toBe("hit");
+      expect(opaque.outsideOpaque).toBeUndefined();
       const partial = await draw({ opacity: 0.5, overlayOrder: 1 });
       expect(partial.color[0]).toBeGreaterThan(80);
       expect(partial.color[2]).toBeGreaterThan(80);
