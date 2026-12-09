@@ -15,6 +15,10 @@ import { AMSTERDAM } from "../../examples/vtk/scene/places";
 import { globeAssets } from "../../examples/vtk/webgpu/globeAssets";
 import { geodeticFromDegrees } from "../../src/core/ellipsoid";
 import { startStaticServer, type StaticServer } from "./server";
+import {
+  captureWebGpuFramePixels,
+  type CanvasFramePixels,
+} from "./webgpuFramePixels";
 
 let browser: Browser;
 let server: StaticServer;
@@ -232,6 +236,92 @@ const waitForPaintedValue = async <T>(
     if (matches(value)) return value;
     await waitForSceneFrame(page, previous, false);
   }
+};
+
+type ReadinessColors = Pick<
+  Awaited<ReturnType<typeof coloredPixels>>,
+  "green" | "orange" | "cyan" | "blue" | "luxembourgBlue"
+>;
+
+const observePaintedColors = async (page: Page) => {
+  const eventName = "test-webgpu-canvas-pixels";
+  await page.addInitScript((eventName) => {
+    const events = new EventTarget();
+    let latest: ReadinessColors | undefined;
+    Object.defineProperty(window, "__explorerPaintedColors", {
+      value: (
+        minimum: Partial<ReadinessColors>,
+        maximum: Partial<ReadinessColors>,
+      ) => {
+        const above = Object.entries(minimum) as [
+          keyof ReadinessColors,
+          number,
+        ][];
+        const below = Object.entries(maximum) as [
+          keyof ReadinessColors,
+          number,
+        ][];
+        const reached = (colors: ReadinessColors | undefined) =>
+          colors !== undefined &&
+          above.every(([color, count]) => colors[color] > count) &&
+          below.every(([color, count]) => colors[color] <= count);
+        if (reached(latest)) return true;
+        return new Promise<boolean>((resolve) => {
+          const listener = () => {
+            if (!reached(latest)) return;
+            events.removeEventListener("frame", listener);
+            resolve(true);
+          };
+          events.addEventListener("frame", listener);
+        });
+      },
+    });
+    window.addEventListener(eventName, (event) => {
+      const { data, width, height, bytesPerRow, bgra } = (
+        event as CustomEvent<CanvasFramePixels>
+      ).detail;
+      const colors = {
+        green: 0,
+        orange: 0,
+        cyan: 0,
+        blue: 0,
+        luxembourgBlue: 0,
+      };
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const i = y * bytesPerRow + x * 4;
+          const r = data[i + (bgra ? 2 : 0)]!;
+          const g = data[i + 1]!;
+          const b = data[i + (bgra ? 0 : 2)]!;
+          if (r === 34 && g === 75 && b === 205) colors.luxembourgBlue++;
+          if (g > 110 && g > 1.8 * r && g > 1.8 * b) colors.green++;
+          if (r > 135 && g > 50 && r > 1.3 * g && g > 1.6 * b) colors.orange++;
+          if (g > 105 && b > 105 && b > r * 1.4 && g > r * 1.4) colors.cyan++;
+          if (b > 130 && b > 2 * r && b > 2 * g) colors.blue++;
+        }
+      }
+      latest = colors;
+      events.dispatchEvent(new Event("frame"));
+    });
+  }, eventName);
+  await captureWebGpuFramePixels(page, [], eventName);
+
+  return (
+    minimum: Partial<ReadinessColors>,
+    maximum: Partial<ReadinessColors> = {},
+  ) =>
+    page.waitForFunction(
+      ({ minimum, maximum }) =>
+        (
+          window as unknown as {
+            __explorerPaintedColors: (
+              minimum: Partial<ReadinessColors>,
+              maximum: Partial<ReadinessColors>,
+            ) => boolean | Promise<boolean>;
+          }
+        ).__explorerPaintedColors(minimum, maximum),
+      { minimum, maximum },
+    );
 };
 
 const waitForPaintedColors = (
@@ -501,6 +591,7 @@ describe("the WebGPU demo with a basemap", () => {
         tile([34, 75, 205]),
         tile([220, 110, 25]),
       ]);
+      const waitForColors = await observePaintedColors(page);
       let panning = false;
       await page.route("https://wmts1.geoportail.lu/**", async (route) => {
         const heldForPan = panning;
@@ -518,10 +609,7 @@ describe("the WebGPU demo with a basemap", () => {
       await imageryCredit(page)
         .getByRole("link", { name: "Luxembourg aerial imagery", exact: true })
         .waitFor();
-      await waitForPaintedColors(
-        page,
-        ({ luxembourgBlue }) => luxembourgBlue > 200,
-      );
+      await waitForColors({ luxembourgBlue: 200 });
       const requested = page.waitForRequest(
         (request) => new URL(request.url()).hostname === "wmts1.geoportail.lu",
       );
@@ -544,14 +632,8 @@ describe("the WebGPU demo with a basemap", () => {
       } finally {
         await page.mouse.up();
       }
-      const beforeRelease = await paintedFrame(page);
       release();
-      await waitForSceneFrame(page, beforeRelease, false);
-      const replacement = await waitForPaintedColors(
-        page,
-        ({ orange }) => orange > 200,
-      );
-      expect(replacement.orange).toBeGreaterThan(200);
+      await waitForColors({ orange: 200 });
     } finally {
       release();
       await page.close();
@@ -832,6 +914,7 @@ describe("the WebGPU demo with a basemap", () => {
   it("draws the paged Polish Gaussian preset and returns from the globe view", async () => {
     const page = await browser.newPage({ viewport });
     try {
+      const waitForColors = await observePaintedColors(page);
       await addMapRoutes(page);
       const assets = globeAssets(geodeticFromDegrees(18.31, 54.83, 50));
       await page.route("**/gaussian-city/**", (route) => {
@@ -860,27 +943,19 @@ describe("the WebGPU demo with a basemap", () => {
         .getByRole("link", { name: "GUGiK orthophotomap", exact: true })
         .waitFor();
       await page.getByRole("link", { name: "CC BY 4.0" }).waitFor();
-      const rendered = ({
-        green,
-        cyan,
-        blue,
-      }: Awaited<ReturnType<typeof coloredPixels>>) =>
-        green > 20_000 && cyan > 200 && blue > 5_000;
-      await waitForPaintedColors(page, rendered);
+      const rendered = { green: 20_000, cyan: 200, blue: 5_000 };
+      await waitForColors(rendered);
       await page.locator("#viewer canvas").hover();
-      const beforeZoom = await paintedFrame(page);
       await page.mouse.wheel(0, 5_500);
-      await waitForSceneFrame(page, beforeZoom);
+      await waitForColors({ blue: 50_000 }, { green: 20_000, cyan: 200 });
       const { blue, uncoveredGlobePixels, southernPixels, backgroundCorners } =
         await coloredPixels(page);
       expect(blue).toBeGreaterThan(50_000);
       expect(uncoveredGlobePixels).toBe(0);
       expect(southernPixels).toBe(0);
       expect(backgroundCorners).toBe(4);
-      const beforeReset = await paintedFrame(page);
       await page.getByRole("button", { name: "Reset view" }).click();
-      await waitForSceneFrame(page, beforeReset, false);
-      await waitForPaintedColors(page, rendered);
+      await waitForColors(rendered);
     } finally {
       await page.close();
     }
