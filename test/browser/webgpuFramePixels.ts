@@ -104,18 +104,29 @@ export const captureWebGpuFramePixels = async (
           ),
         key,
       ),
-    async waitFor(pixels: Frame["pixels"]) {
-      const expected = JSON.stringify(pixels);
+    /** An undefined entry leaves that probe unconstrained for this frame. */
+    async waitFor(pixels: readonly (readonly number[] | undefined)[]) {
       const message =
-        "Timed out waiting for submitted WebGPU pixels " + expected;
+        "Timed out waiting for submitted WebGPU pixels " +
+        JSON.stringify(pixels);
       const waiting = page.evaluate(
-        ({ key, expected, message, timeout }) => {
+        ({ key, pixels, message, timeout }) => {
           const captures = (window as unknown as Record<string, Captures>)[
             key
           ]!;
-          const matches = () =>
-            captures.latest?.index === captures.frames.length - 1 &&
-            JSON.stringify(captures.latest.frame.pixels) === expected;
+          const matches = () => {
+            const latest = captures.latest;
+            return (
+              latest?.index === captures.frames.length - 1 &&
+              latest.frame.pixels.length === pixels.length &&
+              pixels.every(
+                (target, index) =>
+                  target === undefined ||
+                  JSON.stringify(latest.frame.pixels[index]) ===
+                    JSON.stringify(target),
+              )
+            );
+          };
           if (matches()) return;
           return new Promise<void>((resolve, reject) => {
             const check = () => {
@@ -131,7 +142,7 @@ export const captureWebGpuFramePixels = async (
             captures.listeners.add(check);
           });
         },
-        { key, expected, message, timeout: FRAME_PIXEL_TIMEOUT_MS },
+        { key, pixels, message, timeout: FRAME_PIXEL_TIMEOUT_MS },
       );
       // A stalled tab cannot dispatch the cleanup timer.
       const watchdog = new AbortController();

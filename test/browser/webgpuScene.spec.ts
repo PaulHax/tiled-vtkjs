@@ -1424,6 +1424,7 @@ describe("WebGPU decoded terrain", () => {
       await captureWebGpuFramePixels(page, [
         { x: 484, y: 300 },
         { x: 460, y: 300 },
+        { x: 282, y: 425 },
       ]);
     const detail = [31, 160, 70] as const;
     const detailStatus = page.getByText(
@@ -1559,21 +1560,25 @@ describe("WebGPU decoded terrain", () => {
       const bounds = await canvas.boundingBox();
       expect(bounds?.width).toBe(565);
       expect(bounds?.height).toBe(850);
+      await waitForDetailed([undefined, undefined, detail]);
       const [r, g, b] = rgb(await pixels(page), 282, 425);
       expect(g).toBeGreaterThan(120);
       expect(r).toBeLessThan(50);
       expect(b).toBeLessThan(100);
 
       const frame = await settled(page);
-      await page.setViewportSize({ width: 920, height: 600 });
+      const viewport = { width: 920, height: 600 };
+      await page.setViewportSize(viewport);
+      await page.waitForFunction(({ width, height }) => {
+        const bounds = document
+          .querySelector("#viewer canvas")
+          ?.getBoundingClientRect();
+        return bounds?.width === width && bounds.height === height;
+      }, viewport);
       await settled(page, frame);
-      expect(await canvas.boundingBox()).toMatchObject({
-        width: 920,
-        height: 600,
-      });
       await detailStatus.waitFor();
       await waitForSurface(page);
-      await waitForDetailed([detail, detail]);
+      await waitForDetailed([detail, detail, undefined]);
       holdOverview = true;
       await page.mouse.move(460, 300);
       await page.mouse.wheel(0, 1200);
@@ -1581,7 +1586,7 @@ describe("WebGPU decoded terrain", () => {
       await page.getByText(/Altitude [6-8][0-9]{4}\./).waitFor();
       await settled(page);
       await waitForSurface(page);
-      await waitForDetailed([detail, detail]);
+      await waitForDetailed([detail, detail, undefined]);
       const stillDetailed = await pixels(page);
       const [oldRed, oldGreen, oldBlue] = rgb(stillDetailed, 460, 300);
       expect(oldGreen).toBeGreaterThan(120);
