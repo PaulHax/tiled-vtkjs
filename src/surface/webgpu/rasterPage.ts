@@ -1,6 +1,7 @@
 import {
   MAX_RASTER_PAGES,
   RESERVED_SURFACE_TEXTURE_SLOTS,
+  SURFACE_TEXTURE_SLOTS,
 } from "../../webgpu/surfaceTextureSlots";
 import type { RasterImage } from "../rasterImagery";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
@@ -55,8 +56,10 @@ export const createRasterPages = (
     return { slots, pageCount, reserved: 0 };
   });
   let remaining =
-    device.limits.maxSampledTexturesPerShaderStage -
-    RESERVED_SURFACE_TEXTURE_SLOTS;
+    Math.min(
+      SURFACE_TEXTURE_SLOTS,
+      device.limits.maxSampledTexturesPerShaderStage,
+    ) - RESERVED_SURFACE_TEXTURE_SLOTS;
   for (let page = 0; page < MAX_RASTER_PAGES && remaining > 0; page++) {
     for (const layer of layout) {
       if (!remaining || page >= layer.pageCount) continue;
