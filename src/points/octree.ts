@@ -59,9 +59,8 @@ export const keyFromString = (s: string): VoxelKey => {
  * The level of an encoded key, without decoding the rest of it.
  *
  * Request order is by level first, and both queues sort on every selection
- * pass, so this runs a few times per key per pass — enough that building a
- * whole key object and running a regex to read one number off it is worth
- * avoiding. Malformed input reads as `NaN`, which sorts as equal rather than
+ * pass. Reading the level directly avoids building whole key objects
+ * and running a regex several times per key. Malformed input reads as `NaN`, which sorts as equal rather than
  * throwing: an ordering is not the place to reject a key `keyFromString`
  * refuses anyway.
  */
@@ -91,7 +90,7 @@ export const childKeys = (key: VoxelKey): VoxelKey[] => {
 
 /**
  * World-space bounds of a node: the root cube halved per level
- * (COPC convention — every node is itself a cube).
+ * using the COPC convention of a cube at each node.
  */
 export const nodeBounds = (root: Cube, key: VoxelKey): Bounds => {
   const size = (root.halfSize * 2) / 2 ** key.level;

@@ -23,7 +23,7 @@ const sourceFiles = async (directory) =>
         const path = resolve(directory, entry.name);
         return entry.isDirectory()
           ? sourceFiles(path)
-          : path.endsWith(".ts") && !path.endsWith(".test.ts")
+          : path.endsWith(".ts")
             ? [path]
             : [];
       }),
@@ -34,10 +34,11 @@ for (const module of modules) {
   const paths = await sourceFiles(resolve(root, "src", module));
   if (module === "core") paths.push(resolve(root, "src/index.ts"));
   for (const path of paths) {
-    const source = (await readFile(path, "utf8")).replace(
-      /\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
-      "",
-    );
+    const text = await readFile(path, "utf8");
+    const dash = text.split("\n").findIndex((line) => line.includes("\u2014"));
+    assert(dash < 0, `${relative(root, path)}:${dash + 1} contains an em dash`);
+    if (path.endsWith(".test.ts")) continue;
+    const source = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
     const check = (specifier) => {
       const location = relative(root, path);
       if (specifier.startsWith(".")) {

@@ -1,7 +1,7 @@
 /**
  * End-to-end CopcTileSource tests against the committed fixture
- * (test/fixtures/fixture.copc.laz — 2000 points, full-range 16-bit RGB, two
- * hierarchy levels; regenerate with test/fixtures/generate_fixture.py).
+ * (test/fixtures/fixture.copc.laz) with 2000 points, full-range 16-bit RGB
+ * and two hierarchy levels. Regenerate with test/fixtures/generate_fixture.py.
  * Decoding runs through the real laz-perf WASM in node.
  */
 
@@ -38,9 +38,9 @@ type StubAsset = {
 };
 
 /**
- * RGB-depth cases no committed fixture can express — dark and bright
- * neighbours in one cloud, 8-bit channels, an unreadable root, a colorless
- * point format — need a synthetic asset, so an installed stub stands in for
+ * Uncovered RGB-depth cases include dark and bright neighbours in one cloud,
+ * 8-bit channels, an unreadable root, and a colorless point format.
+ * An installed stub supplies the synthetic assets and stands in for
  * the copc reader. With nothing installed every call reaches the real package
  * and the fixture still decodes through laz-perf.
  */
@@ -158,9 +158,8 @@ const openStub = async (asset: StubAsset): Promise<TileSource> => {
 
 /**
  * Colors as a sorted set of per-point triplets. A source delivers its points
- * in progressive order — a deterministic permutation of the file's record
- * order — and every rule asserted here is about a point's own channels, not
- * about where in the tile that point landed.
+ * in progressive order, a deterministic permutation of the file's record
+ * order. The assertions evaluate each point's own channels.
  */
 const rgbPoints = (channels: ArrayLike<number> | undefined): string[] => {
   const values = Array.from(channels ?? []);
@@ -177,11 +176,11 @@ const loadRgb = async (source: TileSource, key: string) =>
 /**
  * The `reg-ui` HTTP tile service rule, transcribed from
  * `app/telesculptor_web/app/pointcloud_tiles/service.py`: `_asset_rgb_shift`
- * samples the root node once — 8 when any channel there exceeds 255 — and
+ * sets the shift to 8 when any channel in the root node exceeds 255, and
  * `_rgb_to_uint8` applies `(rgb16 >> shift).astype(np.uint8)` to every tile of
  * the asset. Every asset asserted against this is one the sample decides
  * correctly, so each shifted channel already fits a byte and the clipping this
- * source adds cannot move it — agreement holds byte for byte.
+ * source adds cannot move it. Agreement holds byte for byte.
  */
 const serviceRgb = (rootChannels: number[], channels: number[]): Uint8Array => {
   const shift = Math.max(...rootChannels) > 255 ? 8 : 0;
@@ -312,8 +311,7 @@ describe("createCopcTileSource", () => {
       (n) => keyToString(n.key) === "0-0-0-0",
     )!;
     for (let axis = 0; axis < 3; axis += 1) {
-      // Inside the cube, and — on a fixture that is not a perfect cube — some
-      // axis is strictly inside it. That difference is the whole reason a host
+      // The fixture fits inside the root cube with room on at least one axis. That difference is the whole reason a host
       // frames from this rather than from the node bounds.
       expect(bounds!.min[axis]).toBeGreaterThanOrEqual(root.bounds.min[axis]!);
       expect(bounds!.max[axis]).toBeLessThanOrEqual(root.bounds.max[axis]!);

@@ -131,9 +131,8 @@ describe("submitted mesh picking", () => {
 
   it("finds the hit where it is drawn but reports it where it is stored", () => {
     // Terrain drawn at 3x vertical exaggeration. The cursor lands on the
-    // exaggerated surface — so the ray must be cast against it — but the point
-    // handed back is what the app writes into a control point, and that must
-    // be the real elevation, unchanged by a display-only scale.
+    // exaggerated surface, where the ray lands. The control point stores
+    // the real elevation before applying the display scale.
     const exaggeration = createVerticalExaggerationTransform(3, 0);
     const composed = pickSubmittedTriangles(view, 50, 50, [tile("source", 1)], {
       drawn: Array.from(exaggeration) as never,

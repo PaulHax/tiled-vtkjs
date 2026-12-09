@@ -65,7 +65,7 @@ class FakeWorker {
 
 /**
  * A timer turn runs only once the microtask queue is empty, so any settlement
- * chained off the abort — however many `then` hops deep — has landed by then.
+ * chained off the abort has landed after all `then` callbacks.
  */
 const drainMicrotasks = (): Promise<void> =>
   new Promise((resolve) => {

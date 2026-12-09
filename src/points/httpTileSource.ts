@@ -85,7 +85,7 @@ type HierarchyEntryJson = {
 export type HttpTileSourceOptions = {
   /**
    * Base URL of one asset revision, absolute or page-relative, without a
-   * trailing slash — e.g. `/pointcloud/<asset>/<revision>`.
+   * trailing slash. For example, `/pointcloud/<asset>/<revision>`.
    */
   endpoint: string;
   /** Additional identity when a host reports the source revision separately. */

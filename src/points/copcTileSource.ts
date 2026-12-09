@@ -2,13 +2,12 @@ import { retryTileRequest } from "../core/retryPolicy";
 import { TileResponseError, TileTransportError } from "../core/tileResponse";
 /**
  * TileSource reading COPC (Cloud-Optimized Point Cloud) files directly via
- * the 'copc' package — typically over HTTP Range requests, so any static
+ * the 'copc' package, typically over HTTP Range requests, so any static
  * file host serves LOD point clouds with no tile server at all.
  *
  * Positions are delivered tile-local against each node's cube center (the
  * per-tile Float32 precision pattern); `TileData.origin` restores world
- * coordinates. Coordinates stay in whatever CRS the file uses — reprojection
- * is out of scope here.
+ * coordinates. Coordinates stay in the file's CRS.
  */
 
 import { Copc, type Hierarchy } from "copc";
@@ -199,8 +198,7 @@ const abortableGetter = (
  * once. A root that cannot be read, that holds no points, or that is simply
  * darker than the rest of the cloud falls back to no shift: shifting a
  * genuinely 8-bit cloud would crush every channel to zero, while leaving a
- * 16-bit cloud unshifted clips its channels to white (see `clipToByte`) — a
- * washed-out cloud, still recognisably the survey. The `reg-ui` HTTP tile
+ * 16-bit cloud unshifted clips its channels to white (see `clipToByte`), washing out the cloud. The `reg-ui` HTTP tile
  * service samples by the same rule, so both transports hand the renderer
  * identical bytes wherever that sample is right, which is every cloud whose
  * root carries its brightest decade.
@@ -222,7 +220,7 @@ const rgbShiftOf = (view: PointDataView): number => {
 /**
  * A shifted channel narrowed to what a Uint8Array can hold.
  *
- * The asset-wide shift is a sample, and a sample can miss — a dark root over a
+ * The asset-wide shift is a sample, and a sample can miss. A dark root over a
  * 16-bit cloud decides no shift, and then a deeper node's real channels arrive
  * far above 255. Storing those straight into the byte array would wrap them mod
  * 256, so a smooth 16-bit gradient lands as pseudo-random noise that reads as a
@@ -300,7 +298,7 @@ const readTile = async (
   const hasRgb = RGB_POINT_FORMATS.has(copc.header.pointDataRecordFormat);
   const positions = new Float32Array(pointCount * 3);
   // The asset-wide shift is already known, so channels land in their final
-  // 8-bit form here — no intermediate 16-bit copy of the whole tile.
+  // 8-bit form without an intermediate 16-bit copy of the whole tile.
   const rgb = hasRgb ? new Uint8Array(pointCount * 3) : undefined;
   const getR = hasRgb ? view.getter("Red") : null;
   const getG = hasRgb ? view.getter("Green") : null;
@@ -336,10 +334,8 @@ export const createCopcTileSource = async (
   const copc = await Copc.create(getter);
   const metadata: TileSourceMetadata = {
     pointCount: copc.header.pointCount,
-    // The LAS header's own extent, which is the data's — unlike `info.cube`,
-    // the octree's enclosing cube, whose centre for a wide, flat survey floats
-    // well above anything in the file. Omitted rather than invented when the
-    // header does not carry a usable one.
+    // Use the LAS data extent when the header supplies it. The octree's
+    // enclosing cube can place the center far above a wide, flat survey.
     bounds: headerBounds(copc.header),
   };
   const rootCube = rootCubeOf(copc);
@@ -347,7 +343,7 @@ export const createCopcTileSource = async (
   const nodeMap = new Map<string, Hierarchy.Node>();
   const pageMap = new Map<string, Hierarchy.Page>();
 
-  /** Where a key sits in the octree — the same derivation for nodes and pages. */
+  /** Derive a node or page position from its octree key. */
   const geometry = (key: VoxelKey) => ({
     bounds: nodeBounds(rootCube, key),
     spacing: pointSpacing(copc.info.spacing, key.level),
