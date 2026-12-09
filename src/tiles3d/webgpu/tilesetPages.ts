@@ -250,9 +250,20 @@ export const addPagedTileset = (
     },
     { id: options.id, active: options.active },
   );
-  const pickSurface = (camera: SceneCamera, x: number, y: number) => {
-    const candidates = mesh.drawnTiles().map(({ pick }) => pick);
-    const surface = pickSubmittedTriangles(camera, x, y, candidates);
+  const pickSurface = (
+    camera: SceneCamera,
+    x: number,
+    y: number,
+    opaqueOnly = false,
+  ) => {
+    const surface = opaqueOnly
+      ? mesh.pickOpaque(camera, x, y)
+      : pickSubmittedTriangles(
+          camera,
+          x,
+          y,
+          mesh.drawnTiles().map(({ pick }) => pick),
+        );
     const gaussian = splat.pick(camera, x, y);
     return gaussian?.status === "hit" &&
       (surface?.status !== "hit" || gaussian.rayDepth < surface.rayDepth)
@@ -363,7 +374,10 @@ export const addPagedTileset = (
       errorTarget = value;
     },
     pick,
-    replacementPick: options.replacesTerrain ? pickSurface : undefined,
+    replacementPick: options.replacesTerrain
+      ? (camera: SceneCamera, x: number, y: number) =>
+          pickSurface(camera, x, y, true)
+      : undefined,
     replacementHeight: options.replacesTerrain ? replacementHeight : undefined,
     /** Nearest depth-writing mesh surface, honoring supported MASK holes. */
     opaqueMeshDepth: mesh.opaqueMeshDepth,

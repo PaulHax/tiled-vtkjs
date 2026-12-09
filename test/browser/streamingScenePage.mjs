@@ -22,6 +22,7 @@ const canvas = document.querySelector("canvas");
 try {
   const params = new URL(location.href).searchParams;
   const region = params.has("region");
+  const coverageOpacity = params.has("coverageOpacity");
   const footprint = params.has("footprintMesh")
     ? "mesh"
     : params.has("footprintSplat")
@@ -34,7 +35,7 @@ try {
     memory: {
       cacheBytes: footprint
         ? 32 * 1024 * 1024
-        : params.has("coverage")
+        : params.has("coverage") || coverageOpacity
           ? 4 * 1024 * 1024
           : 128 * 1024,
     },
@@ -178,6 +179,60 @@ try {
         document.body.dataset.replacement = "removed";
       });
     };
+  }
+  if (coverageOpacity) {
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    scene.navigation.setCamera(
+      lookAt([0, 0, 80], [0, 0, 0], [0, 1, 0], {
+        viewportCssPx: [128, 128],
+      }),
+    );
+    let handle;
+    let member;
+    const afterFrame = (stage) =>
+      new Promise((resolve) => {
+        const stop = scene.onFrame((view) => {
+          if (member && member.pick(view, 64, 64)?.status !== "hit") return;
+          stop();
+          document.body.dataset.coverageOpacity = stage;
+          resolve();
+        });
+        scene.invalidate();
+      });
+    const show = async (replacesTerrain, stage) => {
+      handle?.release();
+      handle = scene.add(
+        tileset3d({
+          url: "/replacement/tileset.json",
+          tilesetToScene: identity,
+          replacesTerrain,
+        }),
+      );
+      member = await handle.ready;
+      await afterFrame(stage);
+    };
+    const action = (selector, run) => {
+      document.querySelector(selector).onclick = () => {
+        void run().catch((error) => {
+          document.body.dataset.error = String(error);
+        });
+      };
+    };
+    action("[data-project]", () => show(false, "plain"));
+    action("[data-update]", () => show(true, "covered"));
+    action("[data-half-opacity]", () => {
+      member.setMeshAppearance({ opacity: 0.5 });
+      return afterFrame("half");
+    });
+    action("[data-full-opacity]", () => {
+      member.setMeshAppearance({ opacity: 1 });
+      return afterFrame("opaque-again");
+    });
+    action("[data-release]", () => {
+      handle.release();
+      member = undefined;
+      return afterFrame("released");
+    });
   }
   if (footprint)
     await mountFootprintFixture(scene, surface, frame, canvas, footprint);
