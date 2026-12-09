@@ -16,6 +16,7 @@ import {
 } from "../core/sceneNavigation";
 import type { Vec3 } from "../core/geometry";
 import {
+  containsScenePixel,
   rayThroughCssPixel,
   resizeSceneCamera,
   type SceneCamera,
@@ -106,6 +107,7 @@ const pickNavigation = (
   x: number,
   y: number,
 ): Vec3 | undefined => {
+  if (view.projection.imageViewport && !containsScenePixel(view, x, y)) return;
   const layer = surface();
   const shown = layer?.presentedFrame()?.camera;
   if (

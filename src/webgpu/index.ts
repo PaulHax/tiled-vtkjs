@@ -19,7 +19,9 @@ export type {
   RenderPassKind,
 } from "../core/renderLayer";
 export {
+  adjustSceneCameraImage,
   cameraRight,
+  containsScenePixel,
   lookAt,
   projectToCssPx,
   rayThroughCssPixel,

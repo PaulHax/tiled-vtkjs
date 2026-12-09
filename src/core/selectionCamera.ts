@@ -1,6 +1,7 @@
 import type { Vec3 } from "./geometry";
 import {
   cameraRight,
+  containsScenePixel,
   cullingPlanes,
   projectedErrorCssPx,
   rayThroughCssPixel,
@@ -38,6 +39,7 @@ export const sameSelectionCamera = (
     equalCoordinates(a.up, b.up) &&
     ap.fx === bp.fx &&
     ap.fy === bp.fy &&
+    Boolean(ap.imageViewport) === Boolean(bp.imageViewport) &&
     ap.cx === bp.cx &&
     ap.cy === bp.cy &&
     equalCoordinates(ap.viewport, bp.viewport) &&
@@ -62,7 +64,12 @@ export const prepareSelectionCamera = (
   const {
     viewport: [left, top, width, height],
   } = camera.projection;
-  const center = rayThroughCssPixel(camera, left + width / 2, top + height / 2);
+  const x = left + width / 2;
+  const y = top + height / 2;
+  const center =
+    !camera.projection.imageViewport || containsScenePixel(camera, x, y)
+      ? rayThroughCssPixel(camera, x, y)
+      : { origin: camera.eye, direction: camera.forward };
   const [dx, dy, dz] = center.direction;
   const [ox, oy, oz] = center.origin;
   const right = cameraRight(camera);
