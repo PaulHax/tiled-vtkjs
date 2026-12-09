@@ -190,11 +190,11 @@ const presidioTileFromUrl = (url: string): TileId => {
 const sameTile = (wanted: TileId, actual: TileId) =>
   actual.z === wanted.z && actual.x === wanted.x && actual.y === wanted.y;
 
-const open = async (query: string) => {
+const open = async (query: string, options?: Parameters<Page["goto"]>[1]) => {
   const page = await browser.newPage({
     viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
   });
-  await page.goto(`${server.origin}/webgpu/fixtures.html?${query}`);
+  await page.goto(`${server.origin}/webgpu/fixtures.html?${query}`, options);
   return page;
 };
 
@@ -225,7 +225,9 @@ describe("WebGPU scene precision 1 cm above ground, 2,000 km from the origin", (
   ] as const)(
     "puts the edge of %s where f64 math does",
     async (_, query, zoom) => {
-      const page = await open(`scenario=precision&${query}#offset=0`);
+      const page = await open(`scenario=precision&${query}#offset=0`, {
+        waitUntil: "commit",
+      });
       try {
         let frame = await settled(page);
         for (const offset of OFFSETS) {
