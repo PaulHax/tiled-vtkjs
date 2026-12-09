@@ -53,9 +53,24 @@ export type ImageWarp = readonly [
   number,
 ];
 
+type ImageAdjustment = {
+  readonly zoom: number;
+  readonly shiftNdc: readonly [number, number];
+};
+
+type CropBasis = Intrinsics & {
+  readonly canvasSize: SceneCamera["viewportCssPx"];
+  readonly viewport: ImageViewport;
+};
+
 type CameraProjection = Intrinsics & {
   /** Focal lengths and principal point are in CSS pixels within this rect. */
   readonly viewport: ImageViewport;
+  /** The fitted image rectangle before pan and zoom, when drawing the full canvas. */
+  readonly imageViewport?: ImageViewport;
+  readonly canvasCalibration?: CameraCalibration;
+  readonly cropBasis?: CropBasis;
+  readonly imageAdjustment?: ImageAdjustment;
   readonly calibrated?: true;
   readonly warp?: {
     readonly rows: ImageWarp;
@@ -69,6 +84,8 @@ export type CameraCalibration = Intrinsics & {
   readonly imageSizePx: readonly [number, number];
   readonly viewportCssPx: ImageViewport;
   readonly ndcWarp?: ImageWarp;
+  /** Draw the canvas around the uniformly fitted image rectangle. */
+  readonly renderViewport?: "canvas";
 };
 
 export const DEFAULT_NEAR = 0.001;
@@ -109,6 +126,7 @@ const warpPoint = (h: ImageWarp, x: number, y: number): Vec3 => [
 const prepareWarp = (
   input: ImageWarp,
   aspect: number,
+  imageCenter?: readonly [number, number],
 ): NonNullable<CameraProjection["warp"]> => {
   const [a, b, c, d, e, f, g, h, i] = input;
   const adjugate: ImageWarp = [
@@ -133,7 +151,9 @@ const prepareWarp = (
   const inverse = adjugate.map(
     (value) => value / determinant,
   ) as unknown as ImageWarp;
-  const sign = Math.sign(inverse[8]);
+  const sign = Math.sign(
+    imageCenter ? warpPoint(inverse, ...imageCenter)[2] : inverse[8],
+  );
   if (sign * determinant <= 0)
     throw new RangeError("calibrated image warp reverses orientation");
   const rows = input.map((value) => value * sign) as unknown as ImageWarp;
@@ -141,14 +161,14 @@ const prepareWarp = (
   const denominators = ([-1, 1] as const).flatMap((x) =>
     ([-1, 1] as const).map((y) => {
       const depth = warpPoint(unwarp, x, y)[2];
-      if (!(depth > 0) || !Number.isFinite(depth)) {
+      if (!Number.isFinite(depth) || (!imageCenter && !(depth > 0))) {
         throw new RangeError("calibrated image warp crosses the horizon");
       }
       return depth;
     }),
   );
-  // Bound the image Jacobian over the visible rect in pixel coordinates.
-  const maxDepth = Math.max(...denominators);
+  // The inverse depth is linear, and is zero along the clipped horizon.
+  const maxDepth = Math.max(0, ...denominators);
   const errorScale =
     maxDepth *
     Math.hypot(
@@ -158,6 +178,104 @@ const prepareWarp = (
       Math.abs(rows[4]) + Math.abs(rows[7]),
     );
   return { rows, inverse: unwarp, errorScale };
+};
+
+const multiplyWarp = (left: ImageWarp, right: ImageWarp): ImageWarp => {
+  const row = (offset: number): Vec3 => {
+    const a = left[offset]!;
+    const b = left[offset + 1]!;
+    const c = left[offset + 2]!;
+    return [
+      a * right[0] + b * right[3] + c * right[6],
+      a * right[1] + b * right[4] + c * right[7],
+      a * right[2] + b * right[5] + c * right[8],
+    ];
+  };
+  return [...row(0), ...row(3), ...row(6)];
+};
+
+const canvasProjection = (
+  [canvasWidth, canvasHeight]: SceneCamera["viewportCssPx"],
+  calibration: CameraCalibration,
+  adjustment?: ImageAdjustment,
+): CameraProjection => {
+  const [left, top, width, height] = calibration.viewportCssPx;
+  const [imageWidth, imageHeight] = calibration.imageSizePx;
+  const scale = width / imageWidth;
+  if (Math.abs(height / imageHeight / scale - 1) > 1e-9)
+    throw new RangeError(
+      "canvas calibration requires a uniformly fitted image",
+    );
+
+  const sx = width / canvasWidth;
+  const sy = height / canvasHeight;
+  const x = (2 * left) / canvasWidth + sx - 1;
+  const y = 1 - (2 * top) / canvasHeight - sy;
+  const sourceWarp = calibration.ndcWarp;
+  // Check the authored branch in image NDC before extending it to the canvas.
+  const imageWarp = sourceWarp && prepareWarp(sourceWarp, width / height).rows;
+  const imageToCanvas: ImageWarp = [sx, 0, x, 0, sy, y, 0, 0, 1];
+  const canvasToImage: ImageWarp = [
+    1 / sx,
+    0,
+    -x / sx,
+    0,
+    1 / sy,
+    -y / sy,
+    0,
+    0,
+    1,
+  ];
+  let warp =
+    imageWarp &&
+    multiplyWarp(imageToCanvas, multiplyWarp(imageWarp, canvasToImage));
+  const zoom = adjustment?.zoom ?? 1;
+  const [shiftX, shiftY] = adjustment?.shiftNdc ?? [0, 0];
+  if (zoom !== 1 || shiftX !== 0 || shiftY !== 0) {
+    const transform: ImageWarp = [zoom, 0, shiftX, 0, zoom, shiftY, 0, 0, 1];
+    warp = warp ? multiplyWarp(transform, warp) : transform;
+  }
+  return {
+    viewport: [0, 0, canvasWidth, canvasHeight],
+    imageViewport: calibration.viewportCssPx,
+    canvasCalibration: calibration,
+    imageAdjustment: adjustment,
+    calibrated: true,
+    fx: calibration.fx * scale,
+    fy: calibration.fy * scale,
+    cx: left + calibration.cx * scale,
+    cy: top + calibration.cy * scale,
+    ...(warp
+      ? {
+          warp: prepareWarp(warp, canvasWidth / canvasHeight, [
+            zoom * x + shiftX,
+            zoom * y + shiftY,
+          ]),
+        }
+      : {}),
+  };
+};
+
+/** Apply absolute zoom and translation around the canvas center in NDC. */
+export const adjustSceneCameraImage = (
+  camera: SceneCamera,
+  zoom: number,
+  shiftNdc: readonly [number, number],
+): SceneCamera => {
+  const calibration = camera.projection.canvasCalibration;
+  if (!calibration || camera.far !== undefined)
+    throw new RangeError(
+      "image adjustment requires a canvas perspective calibration",
+    );
+  if (!finitePositive(zoom) || !shiftNdc.every(Number.isFinite))
+    throw new RangeError("invalid canvas image adjustment");
+  return {
+    ...camera,
+    projection: canvasProjection(camera.viewportCssPx, calibration, {
+      zoom,
+      shiftNdc,
+    }),
+  };
 };
 
 const cameraProjection = (options: LookAtOptions): CameraProjection => {
@@ -200,9 +318,13 @@ const cameraProjection = (options: LookAtOptions): CameraProjection => {
   }
   const sx = width / imageWidth;
   const sy = height / imageHeight;
-  if (calibration.ndcWarp && options.orthographic) {
+  if (
+    (calibration.ndcWarp || calibration.renderViewport) &&
+    options.orthographic
+  )
     throw new RangeError("calibrated image warp requires a perspective camera");
-  }
+  if (calibration.renderViewport === "canvas")
+    return canvasProjection(options.viewportCssPx, calibration);
   return {
     viewport,
     calibrated: true,
@@ -222,28 +344,56 @@ export const resizeSceneCamera = (
   devicePixelRatio: number,
 ): SceneCamera => {
   const [width, height] = viewportCssPx;
-  const [oldWidth, oldHeight] = camera.viewportCssPx;
+  const [, oldHeight] = camera.viewportCssPx;
   const previous = camera.projection;
   const sy = height / oldHeight;
   let projection: CameraProjection;
-  if (previous.calibrated || previous.warp) {
-    const sx = width / oldWidth;
-    const [left, top, imageWidth, imageHeight] = previous.viewport;
+  if (previous.canvasCalibration) {
+    const calibration = previous.canvasCalibration;
+    const [imageWidth, imageHeight] = calibration.imageSizePx;
+    const scale = Math.min(width / imageWidth, height / imageHeight);
+    const fittedWidth = Math.min(width, imageWidth * scale);
+    const fittedHeight = Math.min(height, imageHeight * scale);
+    projection = canvasProjection(
+      viewportCssPx,
+      {
+        ...calibration,
+        viewportCssPx: [
+          (width - fittedWidth) / 2,
+          (height - fittedHeight) / 2,
+          fittedWidth,
+          fittedHeight,
+        ],
+      },
+      previous.imageAdjustment,
+    );
+  } else if (previous.calibrated || previous.warp) {
+    const cropBasis = previous.cropBasis ?? {
+      canvasSize: camera.viewportCssPx,
+      viewport: previous.viewport,
+      fx: previous.fx,
+      fy: previous.fy,
+      cx: previous.cx,
+      cy: previous.cy,
+    };
+    const {
+      canvasSize: [baseWidth, baseHeight],
+      viewport: [left, top, imageWidth, imageHeight],
+    } = cropBasis;
+    const scale = Math.min(width / baseWidth, height / baseHeight);
     projection = {
       ...previous,
-      viewport: [left * sx, top * sy, imageWidth * sx, imageHeight * sy],
-      fx: previous.fx * sx,
-      fy: previous.fy * sy,
-      cx: previous.cx * sx,
-      cy: previous.cy * sy,
-      ...(previous.warp
-        ? {
-            warp: prepareWarp(
-              previous.warp.rows,
-              (imageWidth * sx) / (imageHeight * sy),
-            ),
-          }
-        : {}),
+      cropBasis,
+      viewport: [
+        (width - baseWidth * scale) / 2 + left * scale,
+        (height - baseHeight * scale) / 2 + top * scale,
+        imageWidth * scale,
+        imageHeight * scale,
+      ],
+      fx: cropBasis.fx * scale,
+      fy: cropBasis.fy * scale,
+      cx: cropBasis.cx * scale,
+      cy: cropBasis.cy * scale,
     };
   } else {
     projection = {
@@ -357,6 +507,7 @@ export const cullingPlanes = (camera: SceneCamera): Plane[] => {
         normal: depth,
         d: -dot(depth, camera.eye) - camera.near / Math.hypot(...w),
       },
+      ...(camera.projection.imageViewport ? [plane(camera.forward)] : []),
     ];
   }
   const nearPlane = {
@@ -388,6 +539,7 @@ export const cullingPlanes = (camera: SceneCamera): Plane[] => {
 
 export type Ray = { readonly origin: Vec3; readonly direction: Vec3 };
 
+/** Ray through a CSS position. Throws beyond a whole-canvas image warp's horizon. */
 export const rayThroughCssPixel = (
   camera: SceneCamera,
   cssX: number,
@@ -407,6 +559,8 @@ export const rayThroughCssPixel = (
       (2 * (cssX - left)) / width - 1,
       1 - (2 * (cssY - top)) / height,
     );
+    if (camera.projection.imageViewport && !(w > 0))
+      throw new RangeError("pixel is beyond the calibrated projection horizon");
     cssX = left + ((x / w + 1) * width) / 2;
     cssY = top + ((1 - y / w) * height) / 2;
   }
@@ -436,9 +590,23 @@ export const containsScenePixel = (
   cssX: number,
   cssY: number,
 ) => {
-  const [left, top, width, height] = camera.projection.viewport;
+  const {
+    viewport: [left, top, width, height],
+    imageViewport,
+    warp,
+  } = camera.projection;
+  if (
+    !(cssX >= left && cssX < left + width && cssY >= top && cssY < top + height)
+  )
+    return false;
   return (
-    cssX >= left && cssX < left + width && cssY >= top && cssY < top + height
+    !imageViewport ||
+    !warp ||
+    warpPoint(
+      warp.inverse,
+      (2 * (cssX - left)) / width - 1,
+      1 - (2 * (cssY - top)) / height,
+    )[2] > 0
   );
 };
 
@@ -456,6 +624,8 @@ export const projectToCssPx = (
   const v = sub(p, camera.eye);
   const warp = camera.projection.warp;
   if (warp) {
+    if (camera.projection.imageViewport && !(dot(v, camera.forward) > 0))
+      return null;
     const [x, y, w] = warpedBasis(camera, warp.rows);
     const depth = dot(v, w);
     if (!(depth > 0)) return null;

@@ -1,6 +1,11 @@
 import { enuBasis, type Geodetic, WGS84_A, WGS84_B } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
-import { rayThroughCssPixel, type Ray, type SceneCamera } from "./sceneCamera";
+import {
+  containsScenePixel,
+  rayThroughCssPixel,
+  type Ray,
+  type SceneCamera,
+} from "./sceneCamera";
 import {
   ecefDirectionToScene,
   ecefToScene,
@@ -133,6 +138,11 @@ export const ellipsoidPivot = (frame: SceneFrame, ray: Ray): Vec3 => {
   ]);
 };
 
+const navigationRay = (camera: SceneCamera, x: number, y: number) =>
+  camera.projection.imageViewport && !containsScenePixel(camera, x, y)
+    ? undefined
+    : rayThroughCssPixel(camera, x, y);
+
 const panOnPlane = (
   camera: SceneCamera,
   pivot: Vec3,
@@ -142,7 +152,8 @@ const panOnPlane = (
 ): PointerGesture => {
   const planeDepth = dot(sub(pivot, camera.eye), normal);
   const intersection = (x: number, y: number) => {
-    const ray = rayThroughCssPixel(camera, x, y);
+    const ray = navigationRay(camera, x, y);
+    if (!ray) return;
     const slope = dot(ray.direction, normal);
     if (Math.abs(slope) < 1e-6) return undefined;
     const depth = planeDepth / slope;
@@ -271,11 +282,10 @@ export const createSceneNavigation = ({
   maximumZoomDistance = 4 * WGS84_A,
 }: SceneNavigationOptions): SceneNavigation => {
   const pivotAt = (camera: SceneCamera, x: number, y: number) => {
+    const ray = navigationRay(camera, x, y);
+    if (!ray) return;
     const picked = pick?.(camera, x, y);
-    return {
-      pivot: picked ?? ellipsoidPivot(frame, rayThroughCssPixel(camera, x, y)),
-      picked,
-    };
+    return { pivot: picked ?? ellipsoidPivot(frame, ray), picked, ray };
   };
 
   const minimumAltitude = (point: Vec3, pivot?: Vec3) =>
@@ -409,12 +419,12 @@ export const createSceneNavigation = ({
       };
     },
     beginPan(camera, x, y) {
-      const { pivot, picked } = pivotAt(camera, x, y);
+      const target = pivotAt(camera, x, y);
+      if (!target) return () => camera;
+      const { pivot, picked, ray: initial } = target;
       const normal = sceneUp(frame, pivot);
-      const initial = rayThroughCssPixel(camera, x, y);
       const eye = sceneToEcef(frame, camera.eye);
-      const target = sceneToEcef(frame, pivot);
-      const radius = length(target);
+      const radius = length(sceneToEcef(frame, pivot));
       const eyeRadius = length(eye);
       const planeGesture = panOnPlane(camera, pivot, normal, x, y);
       const inPlane = (nextX: number, nextY: number) => {
@@ -446,7 +456,8 @@ export const createSceneNavigation = ({
       if (!destination) return inPlane;
       return (nextX, nextY) => {
         if (nextX === x && nextY === y) return camera;
-        const point = spherePoint(rayThroughCssPixel(camera, nextX, nextY));
+        const ray = navigationRay(camera, nextX, nextY);
+        const point = ray && spherePoint(ray);
         if (!point) return camera;
         const axis = cross(point, destination);
         const sine = length(axis);
@@ -470,7 +481,9 @@ export const createSceneNavigation = ({
       };
     },
     beginZoom(camera, x, y) {
-      const { pivot, picked } = pivotAt(camera, x, y);
+      const target = pivotAt(camera, x, y);
+      if (!target) return () => camera;
+      const { pivot, picked } = target;
       const offset = sub(camera.eye, pivot);
       const distance = length(offset);
       if (!(distance > 0)) return () => camera;
@@ -538,7 +551,8 @@ export const createSceneNavigation = ({
           };
         };
       }
-      const pointerRay = rayThroughCssPixel(camera, x, y);
+      const pointerRay = navigationRay(camera, x, y);
+      if (!pointerRay) return () => camera;
       const { origin, direction } = scaledEllipsoidRay(frame, pointerRay);
       const depth = ellipsoidDepth(origin, direction);
       const picked = pick?.(camera, x, y);
@@ -631,13 +645,15 @@ export const createLocalSceneNavigation = (): Omit<
     beginPan(camera, x, y) {
       const distance = focus(camera);
       const point = (sx: number, sy: number) => {
-        const ray = rayThroughCssPixel(camera, sx, sy);
-        return onRay(ray, distance / dot(ray.direction, camera.forward));
+        const ray = navigationRay(camera, sx, sy);
+        return ray && onRay(ray, distance / dot(ray.direction, camera.forward));
       };
       const anchor = point(x, y);
       return (sx, sy) => {
-        const shift = sub(anchor, point(sx, sy));
-        return { ...camera, eye: add(camera.eye, shift) };
+        const end = point(sx, sy);
+        return anchor && end
+          ? { ...camera, eye: add(camera.eye, sub(anchor, end)) }
+          : camera;
       };
     },
     beginOrbit(camera, x, y) {
@@ -669,7 +685,8 @@ export const createLocalSceneNavigation = (): Omit<
       };
     },
     beginZoom(camera, x, y) {
-      const ray = rayThroughCssPixel(camera, x, y);
+      const ray = navigationRay(camera, x, y);
+      if (!ray) return () => camera;
       const depth = Math.max(camera.near * 2, focus(camera));
       return (ratio) => {
         const next = clamp(depth * Math.exp(ratio), camera.near * 2, 1e10);

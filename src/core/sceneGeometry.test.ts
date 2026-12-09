@@ -15,13 +15,17 @@ import {
   type OrientedBox,
 } from "./orientedBox";
 import {
+  adjustSceneCameraImage,
+  containsScenePixel,
   cullingPlanes,
   lookAt,
   projectedErrorCssPx,
   projectionMatrix,
   projectToCssPx,
   rayThroughCssPixel,
+  resizeSceneCamera,
   viewRotationMatrix,
+  type CameraCalibration,
 } from "./sceneCamera";
 import {
   createSceneFrame,
@@ -139,6 +143,131 @@ describe("scene camera", () => {
     expect(boxIntersectsPlanes(box([0, 0, 0]), planes)).toBe(true);
     expect(boxIntersectsPlanes(box([200, 200, 200]), planes)).toBe(false);
     expect(boxIntersectsPlanes(box([20, -40, 60]), planes)).toBe(false);
+  });
+});
+
+describe("whole-canvas calibrated camera", () => {
+  const calibration: CameraCalibration = {
+    imageSizePx: [1600, 900],
+    viewportCssPx: [0, 225, 800, 450],
+    fx: 1200,
+    fy: 1200,
+    cx: 800,
+    cy: 450,
+    ndcWarp: [1, 0, 0, 0, 1, 0, 0, 2 / 3, 1],
+  };
+  const camera = (included: CameraCalibration = calibration) =>
+    lookAt([0, 0, 0], [0, 0, -1], [0, 1, 0], {
+      viewportCssPx: [800, 900],
+      calibration: included,
+    });
+  const canvas = () => camera({ ...calibration, renderViewport: "canvas" });
+  const interior: Vec3 = [36, 45, -100];
+  const margin: Vec3 = [250 / 3, 225, -100];
+  const behind: Vec3 = [0, 300, 100];
+
+  function closeTo(
+    actual: readonly number[] | null,
+    expected: readonly number[],
+  ) {
+    expect(actual).not.toBeNull();
+    expected.forEach((value, index) =>
+      expect(actual?.[index]).toBeCloseTo(value, 10),
+    );
+  }
+
+  it("preserves the deliberate image viewport and rejects a horizon through the authored image", () => {
+    const cropped = camera();
+    expect(cropped.projection.viewport).toEqual([0, 225, 800, 450]);
+    expect(containsScenePixel(cropped, 500, 180)).toBe(false);
+    closeTo(projectToCssPx(cropped, interior), [520, 300]);
+    expect(() =>
+      camera({
+        ...calibration,
+        renderViewport: "canvas",
+        ndcWarp: [1, 0, 0, 0, 1, 0, 0, 2, 1],
+      }),
+    ).toThrow(/crosses the horizon/);
+  });
+
+  it("uniformly resizes an off-center deliberate crop without changing its original fit", () => {
+    const original = camera({
+      ...calibration,
+      viewportCssPx: [50, 60, 400, 360],
+    });
+    const resized = resizeSceneCamera(original, [1000, 1200], 1);
+    expect(resized.projection.viewport).toEqual([62.5, 112.5, 500, 450]);
+    expect(resized.projection.fx).toBe(375);
+    expect(resized.projection.fy).toBe(600);
+    expect(containsScenePixel(resized, 50, 200)).toBe(false);
+    const short = resizeSceneCamera(resized, [1600, 450], 2);
+    const back = resizeSceneCamera(short, [800, 900], 1);
+    expect(back.projection.viewport).toEqual(original.projection.viewport);
+    closeTo(
+      projectToCssPx(back, interior),
+      projectToCssPx(original, interior)!,
+    );
+  });
+
+  it("projects and picks margin rays up to the physical horizon", () => {
+    const view = canvas();
+    expect(view.projection.viewport).toEqual([0, 0, 800, 900]);
+    expect(view.projection.imageViewport).toEqual([0, 225, 800, 450]);
+    closeTo(projectToCssPx(view, interior), [520, 300]);
+    closeTo(projectToCssPx(view, margin), [500, 180]);
+    const length = Math.hypot(5 / 6, 9 / 4, -1);
+    closeTo(rayThroughCssPixel(view, 500, 180).direction, [
+      5 / 6 / length,
+      9 / 4 / length,
+      -1 / length,
+    ]);
+    expect(containsScenePixel(view, 500, 180)).toBe(true);
+    expect(containsScenePixel(view, 400, 112.5)).toBe(false);
+    expect(containsScenePixel(view, 400, 100)).toBe(false);
+    expect(() => rayThroughCssPixel(view, 400, 100)).toThrow(/horizon/);
+    expect(projectToCssPx(view, behind)).toBeNull();
+    const planes = cullingPlanes(view);
+    const inside = (point: Vec3) =>
+      planes.every(
+        ({ normal, d }) =>
+          normal.reduce(
+            (value, component, index) => value + component * point[index]!,
+            d,
+          ) >= 0,
+      );
+    expect(inside(margin)).toBe(true);
+    expect(inside(behind)).toBe(false);
+    const error = projectedErrorCssPx(view, 1, 100);
+    expect(error).toBeGreaterThan(0);
+    expect(error).toBeLessThan(100);
+  });
+
+  it("translates absolute lock adjustments and recomputes a uniform fit on resize", () => {
+    const view = canvas();
+    const adjusted = adjustSceneCameraImage(view, 0.75, [0.1, 1 / 15]);
+    closeTo(projectToCssPx(adjusted, interior), [530, 307.5]);
+    closeTo(projectToCssPx(adjusted, margin), [515, 217.5]);
+    expect(containsScenePixel(adjusted, 400, 166)).toBe(false);
+    expect(containsScenePixel(adjusted, 400, 168)).toBe(true);
+    const resized = resizeSceneCamera(view, [1000, 1200], 2);
+    expect(resized.devicePixelRatio).toBe(2);
+    expect(resized.projection.viewport).toEqual([0, 0, 1000, 1200]);
+    expect(resized.projection.imageViewport).toEqual([0, 318.75, 1000, 562.5]);
+    expect(resized.projection.fx).toBe(750);
+    expect(resized.projection.fy).toBe(750);
+    closeTo(projectToCssPx(resized, interior), [650, 412.5]);
+    closeTo(projectToCssPx(resized, margin), [625, 262.5]);
+    const resizedAdjusted = resizeSceneCamera(adjusted, [1000, 1200], 2);
+    closeTo(projectToCssPx(resizedAdjusted, interior), [662.5, 419.375]);
+    const readjusted = adjustSceneCameraImage(resizedAdjusted, 1, [0, 0]);
+    closeTo(projectToCssPx(readjusted, interior), [650, 412.5]);
+  });
+
+  it("keeps the authored branch even when panning moves the horizon past the canvas center", () => {
+    const shifted = adjustSceneCameraImage(canvas(), 1, [0, -1]);
+    closeTo(projectToCssPx(shifted, interior), [520, 750]);
+    expect(containsScenePixel(shifted, 400, 450)).toBe(false);
+    expect(containsScenePixel(shifted, 520, 750)).toBe(true);
   });
 });
 
