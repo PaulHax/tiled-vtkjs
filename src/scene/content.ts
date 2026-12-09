@@ -158,6 +158,7 @@ export const globe = ({
       resources: host.resources,
       projectedImages,
       terrainCoverage: host.terrainCoverage.binding,
+      onError: options.onError ?? onError,
       member: id,
       segments,
       capacity: maximumPatches,

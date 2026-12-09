@@ -5,6 +5,7 @@ import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
 import vtkWebGPUOpaquePass from "@kitware/vtk.js/Rendering/WebGPU/OpaquePass";
 import { createTerrainCoverage } from "./terrainCoverage";
+import { SURFACE_TEXTURE_SLOTS } from "./surfaceTextureSlots";
 import vtkWebGPUForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
 import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
 import type { WebGPUFrameTimes } from "@kitware/vtk.js/Rendering/WebGPU/FrameTimer";
@@ -301,6 +302,27 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const device = (): GPUDevice | null => webGpuDevice()?.getHandle() ?? null;
 
   const initialize = async () => {
+    const adapter = await navigator.gpu?.requestAdapter({
+      powerPreference: configuration.getPowerPreference(),
+    });
+    if (disposed) return;
+    if (adapter) {
+      const {
+        maxBufferSize,
+        maxStorageBufferBindingSize,
+        maxUniformBufferBindingSize,
+        maxSampledTexturesPerShaderStage,
+      } = adapter.limits;
+      configuration.setRequiredLimits({
+        maxBufferSize,
+        maxStorageBufferBindingSize,
+        maxUniformBufferBindingSize,
+        maxSampledTexturesPerShaderStage: Math.min(
+          SURFACE_TEXTURE_SLOTS,
+          maxSampledTexturesPerShaderStage,
+        ),
+      } as GPUSupportedLimits);
+    }
     const initialized = await configuration.initialize();
     if (disposed) return;
     if (!initialized) {

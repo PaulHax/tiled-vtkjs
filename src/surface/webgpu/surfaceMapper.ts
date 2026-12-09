@@ -12,7 +12,11 @@ import {
   type ProjectionDraws,
 } from "../../webgpu/projectedImages";
 import type { TerrainCoverageBinding } from "../../webgpu/terrainCoverage";
-import { MAX_RASTER_PAGES, RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
+import {
+  MAX_RASTER_LAYERS,
+  MAX_RASTER_PAGES,
+} from "../../webgpu/surfaceTextureSlots";
+import { RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
 
 /**
  * What one frame of the surface needs on the GPU. The surface layer owns the
@@ -39,7 +43,6 @@ export type SurfaceDrawState = {
 };
 
 /** Offset, fallback colors, parameters, geometry slot, and raster cell transforms. */
-export const MAX_RASTER_LAYERS = 4;
 export const PATCH_RECORD_BYTES = 96 + MAX_RASTER_LAYERS * 3 * 16;
 
 // Each instance is one patch. Its triangles are expanded from the vertex index,
@@ -380,7 +383,7 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
   let slice = i32(address % ${RASTER_PAGE_SLOT_STRIDE}u);
   switch(address / ${RASTER_PAGE_SLOT_STRIDE}u) {
     ${Array.from(
-      { length: MAX_RASTER_PAGES },
+      { length: model.rasterTextures[layer].length },
       (_, page) =>
         `case ${page}u: { return textureSampleGrad(surfacePage${layer}_${page}, surfaceSampler, coord, slice, dx * binding.z, dy * binding.z); }`,
     ).join("\n")}
@@ -418,7 +421,9 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
   publicAPI.computePipelineHash = () => {
     model.pipelineHash =
       "tiled-surface:" +
-      model.rasterTextures.length +
+      model.rasterTextures
+        .map((pages: readonly GPUTexture[]) => pages.length)
+        .join(",") +
       ":" +
       model.projectedCount +
       ":" +
@@ -434,17 +439,8 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     model.rasterTextures = state.rasterTextures;
     const mask = state.terrainCoverage?.();
     const handle = model.device.getHandle() as GPUDevice;
-    const slots = handle.limits.maxSampledTexturesPerShaderStage;
-    const rasterCount = state.rasterTextures.reduce(
-      (n, textures) => n + textures.length,
-      0,
-    );
-    const maskFits = !!mask && slots > rasterCount;
-    model.hasCoverage = maskFits;
-    const textures = state.projected?.textures.slice(
-      0,
-      Math.max(0, slots - rasterCount - Number(maskFits)),
-    );
+    model.hasCoverage = !!mask;
+    const textures = state.projected?.textures;
     model.projectedCount = textures?.length ?? 0;
     model.additionalBindables = state.rasterTextures.length
       ? [
@@ -465,7 +461,7 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
           textures,
         }),
       ];
-    if (maskFits) {
+    if (mask) {
       bind(coverageTransforms, mask.transforms);
       model.additionalBindables = [
         ...model.additionalBindables,
