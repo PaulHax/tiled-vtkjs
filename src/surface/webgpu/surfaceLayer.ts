@@ -69,6 +69,7 @@ export type SurfaceLayerOptions = {
   readonly segments: number;
   readonly capacity: number;
   readonly capMode?: "stretch" | "flat";
+  readonly depth?: "occluding" | "backdrop";
   readonly rasterLayers?: readonly RasterPageOptions[];
   readonly projectedImages?: ProjectedViews;
   readonly terrainCoverage?: () => TerrainCoverageBinding | undefined;
@@ -615,6 +616,7 @@ export const createSurfaceLayer = (
         viewRotation: viewRotationMatrix(camera),
         rasterTextures,
         capMode: options.capMode ?? "flat",
+        depth: options.depth ?? "occluding",
         capColor: options.capColor ?? white,
         eyeHigh,
         eyeLow,

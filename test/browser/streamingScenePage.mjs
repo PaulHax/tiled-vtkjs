@@ -22,6 +22,8 @@ const canvas = document.querySelector("canvas");
 try {
   const params = new URL(location.href).searchParams;
   const region = params.has("region");
+  const backdropGround = params.has("backdropGround");
+  const groundDepth = backdropGround || params.has("defaultGround");
   const coverageOpacity = params.has("coverageOpacity");
   const textureBudget =
     params.has("textureBudget16") || params.has("textureBudgetNative");
@@ -50,7 +52,10 @@ try {
     memory: {
       cacheBytes: footprint
         ? 32 * 1024 * 1024
-        : params.has("coverage") || coverageOpacity || textureBudget
+        : params.has("coverage") ||
+            coverageOpacity ||
+            textureBudget ||
+            groundDepth
           ? 4 * 1024 * 1024
           : 128 * 1024,
     },
@@ -62,6 +67,7 @@ try {
   });
   const surface = scene.add(
     globe({
+      ...(backdropGround ? { depth: "backdrop" } : {}),
       ...(footprint
         ? { terrain: footprintTerrain(frame) }
         : region
@@ -337,6 +343,26 @@ try {
       handle.release();
       member = undefined;
       return afterFrame("released");
+    });
+  }
+  if (groundDepth) {
+    scene.navigation.setCamera(
+      lookAt([0, 0, 80], [0, 0, -2], [0, 1, 0], { viewportCssPx: [128, 128] }),
+    );
+    const mesh = await scene.add(
+      tileset3d({
+        url: "/replacement/tileset.json",
+        // The fixture mesh is centered at [-25, 0, -12].
+        tilesetToScene: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 25, 0, 10, 1],
+      }),
+    ).ready;
+    await new Promise((resolve) => {
+      const unsubscribe = scene.onFrame((camera) => {
+        if (mesh.pick(camera, 64, 64)?.status !== "hit") return;
+        unsubscribe();
+        resolve();
+      });
+      scene.invalidate();
     });
   }
   if (footprint)
