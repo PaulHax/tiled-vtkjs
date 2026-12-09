@@ -7,6 +7,7 @@ import sharp from "sharp";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { meshAlphaFixture } from "../fixtures/meshAlpha";
 import { browserFor, closeBrowsers } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
 import { captureWebGpuFramePixels } from "./webgpuFramePixels";
@@ -37,7 +38,10 @@ beforeAll(async () => {
 <div id="view"></div><script type="module" src="meshAlphaPage.js"></script>`,
     "utf8",
   );
-  server = await startStaticServer({ "/fixture": fixtureDirectory });
+  server = await startStaticServer({
+    "/fixture": fixtureDirectory,
+    "/library": resolve("dist"),
+  });
   browser = await browserFor(
     process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
       ? "headless-gpu"
@@ -51,6 +55,27 @@ afterAll(async () => {
   if (fixtureDirectory)
     await rm(fixtureDirectory, { recursive: true, force: true });
 });
+
+const routeMeshes = async (page: Page, query: string, held?: Promise<void>) => {
+  const fixtures = await meshAlphaFixture(new URLSearchParams(query));
+  await page.route("**/mesh-alpha/**", async (route) => {
+    const name = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    const entry = fixtures.get(name);
+    if (!entry) return route.fulfill({ status: 404 });
+    if (name === "foreground.glb" && held) await held;
+    return route.fulfill({
+      body: entry.body,
+      contentType:
+        entry.kind === "json" ? "application/json" : "model/gltf-binary",
+    });
+  });
+};
+const meshAlphaUrl = (query: string) =>
+  server.origin + "/fixture/index.html?" + query;
+const openMeshAlpha = async (page: Page, query: string) => {
+  await routeMeshes(page, query);
+  await page.goto(meshAlphaUrl(query));
+};
 
 const patchMedian = (
   rgba: Uint8Array,
@@ -82,12 +107,39 @@ const drawOverlayOrders = (page: Page, red: number, blue: number) =>
           background: { overlayOrder: number },
         ): void;
       };
-      view.meshAppearance({ overlayOrder: red }, { overlayOrder: blue });
+      return view.meshAppearance({ overlayOrder: red }, { overlayOrder: blue });
     },
     { red, blue },
   );
 
 describe("vtk glTF alpha realization", () => {
+  it("publishes readiness after the held foreground paints", async () => {
+    const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      const query = "mode=OPAQUE";
+      await routeMeshes(page, query, held);
+      const request = page.waitForRequest("**/mesh-alpha/foreground.glb");
+      await page.goto(meshAlphaUrl(query), { waitUntil: "commit" });
+      await request;
+      expect(await page.locator("html").getAttribute("data-ready")).toBeNull();
+      release();
+      await page.locator("html[data-ready='true']").waitFor();
+      const png = await page.locator("canvas").screenshot();
+      const { data, info } = await sharp(png)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      expect(patchMedian(data, info.width, 72, 24)).toEqual([255, 0, 0]);
+    } finally {
+      release();
+      await page.close();
+    }
+  });
+
   it.each([10, 1_000])(
     "draws coplanar mesh overlays in order at %i m",
     async (distance) => {
@@ -96,11 +148,7 @@ describe("vtk glTF alpha realization", () => {
       });
       try {
         const frames = await captureWebGpuFramePixels(page, [{ x: 72, y: 24 }]);
-        await page.goto(
-          server.origin +
-            "/fixture/index.html?mode=APPEARANCE&distance=" +
-            distance,
-        );
+        await openMeshAlpha(page, "mode=APPEARANCE&distance=" + distance);
         await page.locator("html[data-ready='true']").waitFor();
 
         await drawOverlayOrders(page, 2, 1);
@@ -121,10 +169,7 @@ describe("vtk glTF alpha realization", () => {
         { x: 48, y: 24 },
         { x: 72, y: 24 },
       ]);
-      await page.goto(
-        server.origin +
-          "/fixture/index.html?mode=APPEARANCE&distance=300&marker=1",
-      );
+      await openMeshAlpha(page, "mode=APPEARANCE&distance=300&marker=1");
       await page.locator("html[data-ready='true']").waitFor();
 
       const expected = [
@@ -145,7 +190,7 @@ describe("vtk glTF alpha realization", () => {
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     try {
-      await page.goto(server.origin + "/fixture/index.html?mode=APPEARANCE");
+      await openMeshAlpha(page, "mode=APPEARANCE");
       await page.locator("html[data-ready='true']").waitFor();
       const draw = async (options: {
         opacity?: number;
@@ -215,13 +260,11 @@ describe("vtk glTF alpha realization", () => {
     const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
     try {
       const frames = await captureWebGpuFramePixels(page, [{ x: 72, y: 24 }]);
-      await page.goto(
-        server.origin + "/fixture/index.html?mode=APPEARANCE&greenFactor=1",
-      );
+      await openMeshAlpha(page, "mode=APPEARANCE&greenFactor=1");
       await page.locator("html[data-ready='true']").waitFor();
       const draw = (direction?: readonly [number, number, number]) =>
         page.evaluate((direction) => {
-          (
+          return (
             window as unknown as {
               meshAppearance(value: {
                 overlayOrder: number;
@@ -256,7 +299,7 @@ describe("vtk glTF alpha realization", () => {
   it("aligns a projective camera warp across rendered pixels and mesh picks", async () => {
     const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
     try {
-      await page.goto(server.origin + "/fixture/index.html?mode=WARP");
+      await openMeshAlpha(page, "mode=WARP");
       await page.locator("html[data-ready='true']").waitFor();
       const screenshot = await page.locator("canvas").screenshot();
       const { data, info } = await sharp(screenshot)
@@ -303,9 +346,7 @@ describe("vtk glTF alpha realization", () => {
         viewport: { width: 96, height: 48 },
       });
       try {
-        await page.goto(
-          server.origin + "/fixture/index.html?mode=PROJECTED&layers=" + layers,
-        );
+        await openMeshAlpha(page, "mode=PROJECTED&layers=" + layers);
         await page.locator("html[data-ready='true']").waitFor();
         const image = await page.locator("canvas").screenshot();
         const { data, info } = await sharp(image)
@@ -332,9 +373,7 @@ describe("vtk glTF alpha realization", () => {
         if (message.type() === "error") browserErrors.push(message.text());
       });
       try {
-        await page.goto(
-          `${server.origin}/fixture/index.html?mode=${alphaMode}`,
-        );
+        await openMeshAlpha(page, `mode=${alphaMode}`);
         try {
           await page
             .locator("html[data-ready='true']")
@@ -421,8 +460,9 @@ describe("vtk glTF alpha realization", () => {
         if (message.type() === "error") browserErrors.push(message.text());
       });
       try {
-        await page.goto(
-          `${server.origin}/fixture/index.html?mode=VERTEX_MASK&vertexAlpha=${vertexAlpha}&cutoff=${cutoff}`,
+        await openMeshAlpha(
+          page,
+          `mode=VERTEX_MASK&vertexAlpha=${vertexAlpha}&cutoff=${cutoff}`,
         );
         await page
           .locator("html[data-ready='true']")
@@ -491,7 +531,7 @@ describe("vtk glTF alpha realization", () => {
       if (message.type() === "error") browserErrors.push(message.text());
     });
     try {
-      await page.goto(`${server.origin}/fixture/index.html?mode=UNLIT`);
+      await openMeshAlpha(page, `mode=UNLIT`);
       await page
         .locator("html[data-ready='true']")
         .waitFor({ timeout: 10_000 });
