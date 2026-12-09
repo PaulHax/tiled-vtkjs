@@ -32,7 +32,10 @@ export type SceneNavigationOptions = {
 };
 
 type PointerGesture = (cssX: number, cssY: number) => SceneCamera;
-type ZoomGesture = (logDistanceRatio: number) => SceneCamera;
+export type ZoomFocusRange = readonly [minimum: number, maximum: number];
+type ZoomGesture = ((logDistanceRatio: number) => SceneCamera) & {
+  readonly limitRatio?: (logDistanceRatio: number) => number;
+};
 export type SceneExtent = {
   readonly center: Vec3;
   readonly radius: number;
@@ -47,7 +50,12 @@ export type SceneNavigation = {
   ): (fraction: number) => SceneCamera;
   beginPan(camera: SceneCamera, cssX: number, cssY: number): PointerGesture;
   beginOrbit(camera: SceneCamera, cssX: number, cssY: number): PointerGesture;
-  beginZoom(camera: SceneCamera, cssX: number, cssY: number): ZoomGesture;
+  beginZoom(
+    camera: SceneCamera,
+    cssX: number,
+    cssY: number,
+    focusRange?: ZoomFocusRange,
+  ): ZoomGesture;
 };
 
 const dot = (a: Vec3, b: Vec3): number =>
@@ -480,7 +488,7 @@ export const createSceneNavigation = ({
         return { ...camera, eye: nextEye, forward, up };
       };
     },
-    beginZoom(camera, x, y) {
+    beginZoom(camera, x, y, focusRange) {
       const target = pivotAt(camera, x, y);
       if (!target) return () => camera;
       const { pivot, picked } = target;
@@ -489,7 +497,21 @@ export const createSceneNavigation = ({
       if (!(distance > 0)) return () => camera;
       const axis = scale(offset, 1 / distance);
       const approach = Math.max(0.001, dot(axis, sceneUp(frame, pivot)));
-      const minimumDistance = Math.min(distance, clearance / approach);
+      const groundDistance = Math.min(distance, clearance / approach);
+      // The wheel's anchor can be off center. Convert camera depth to
+      // distance along that ray before applying the fitted zoom range.
+      const depthPerDistance = -dot(axis, camera.forward);
+      const limits =
+        focusRange && depthPerDistance > 0 ? focusRange : undefined;
+      const maximumDistance = limits
+        ? Math.min(maximumZoomDistance, limits[1] / depthPerDistance)
+        : maximumZoomDistance;
+      const minimumDistance = limits
+        ? Math.min(
+            maximumDistance,
+            Math.max(groundDistance, limits[0] / depthPerDistance),
+          )
+        : groundDistance;
       const at = (d: number) => add(pivot, scale(axis, d));
       // Dolly along the frozen grab ray. Re-levelling at each eye
       // position twists the image around an off-centre ray at globe scale.
@@ -501,13 +523,13 @@ export const createSceneNavigation = ({
           dot(sub(pivot, eye), camera.forward),
         ),
       });
-      return (logDistanceRatio) => {
+      const move = (logDistanceRatio: number) => {
         if (!Number.isFinite(logDistanceRatio) || logDistanceRatio === 0)
           return camera;
         const intended = clamp(
           distance * Math.exp(logDistanceRatio),
           minimumDistance,
-          maximumZoomDistance,
+          maximumDistance,
         );
         if (aboveGround(at(intended), picked)) return pose(at(intended));
         if (intended >= distance || !aboveGround(camera.eye, picked))
@@ -521,6 +543,12 @@ export const createSceneNavigation = ({
         }
         return pose(at(high));
       };
+      if (!limits) return move;
+      const lower = Math.log(minimumDistance / distance);
+      const upper = Math.log(maximumDistance / distance);
+      return Object.assign(move, {
+        limitRatio: (ratio: number) => clamp(ratio, lower, upper),
+      });
     },
     beginOrbit(camera, x, y) {
       // At planetary scale a ground-centred tilt sweeps the eye through
