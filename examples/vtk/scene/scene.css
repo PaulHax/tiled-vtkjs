@@ -666,7 +666,7 @@ dialog form {
   gap: 0.4rem;
 }
 
-#show-basemap {
+#basemap-controls input[type="checkbox"] {
   width: auto;
   height: auto;
   margin: 0;
