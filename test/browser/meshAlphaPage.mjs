@@ -1,16 +1,15 @@
-import { createProjectedImages } from "../../src/webgpu/projectedImages";
-import { createSceneHost } from "../../src/webgpu/sceneHost";
-import { lookAt, projectToCssPx } from "../../src/core/sceneCamera";
-import { occlusionFromPick } from "../../src/core/streamedMember";
-import { packMeshPages } from "../../src/tiles3d/meshPageData";
-import { pickSubmittedTriangles } from "../../src/tiles3d/meshPicking";
-import { createMeshPageLayer } from "../../src/tiles3d/webgpu/meshPageLayer";
+import { decodeAssets } from "tiled-vtkjs/assets";
+import {
+  createStreamingScene,
+  sceneFrameAt,
+  tileset3d,
+} from "tiled-vtkjs/scene";
+import { lookAt, projectToCssPx } from "tiled-vtkjs/webgpu";
 
 const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode");
 const distance = Number(params.get("distance") ?? 3);
 const marker = params.get("marker") === "1";
-const footprintScale = distance / 3;
 if (
   mode !== "MASK" &&
   mode !== "OPAQUE" &&
@@ -25,7 +24,6 @@ if (
 }
 
 const container = document.querySelector("#view");
-const host = createSceneHost({ container, translucency: "source-over" });
 const camera = lookAt([0, 0, distance], [0, 0, 0], [0, 1, 0], {
   viewportCssPx: [96, 48],
   verticalFov: 2 * Math.atan(1 / 3),
@@ -43,16 +41,17 @@ const camera = lookAt([0, 0, distance], [0, 0, 0], [0, 1, 0], {
       }
     : {}),
 });
-await host.ready();
-host.setCamera(camera);
 const adapterErrors = [];
-const projector = createProjectedImages(
-  host.device,
-  () => {},
-  (error) => adapterErrors.push(String(error)),
-);
+const scene = await createStreamingScene({
+  container,
+  frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
+  initialCamera: camera,
+  assets: decodeAssets({ base: new URL("/library/", location.href) }),
+  onError(error) {
+    adapterErrors.push(String(error));
+  },
+});
 if (mode === "PROJECTED") {
-  host.addLayer(projector.layer);
   const projections =
     params.get("layers") === "4"
       ? [
@@ -68,239 +67,94 @@ if (mode === "PROJECTED") {
     const paint = source.getContext("2d");
     paint.fillStyle = color;
     paint.fillRect(0, 0, 1, 1);
-    projector.add({
+    scene.addProjectedImage({
       source,
       worldToClip: [scale, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, shift, 0, 0, 1],
     });
   }
 }
-const sampler = {
-  magFilter: 9728,
-  minFilter: 9728,
-  wrapS: 33071,
-  wrapT: 33071,
-};
-const primitive = (
-  z,
-  color,
-  alphaMode,
-  texture,
-  unlit = false,
-  xRange = [-2, 2],
-  normalZ = 1,
-  halfHeight = 1,
-) => ({
-  kind: "mesh",
-  positions: new Float32Array([
-    xRange[0] * footprintScale,
-    -halfHeight * footprintScale,
-    z,
-    xRange[1] * footprintScale,
-    -halfHeight * footprintScale,
-    z,
-    xRange[1] * footprintScale,
-    halfHeight * footprintScale,
-    z,
-    xRange[0] * footprintScale,
-    halfHeight * footprintScale,
-    z,
-  ]),
-  normals: new Float32Array([
-    0,
-    0,
-    normalZ,
-    0,
-    0,
-    normalZ,
-    0,
-    0,
-    normalZ,
-    0,
-    0,
-    normalZ,
-  ]),
-  uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
-  indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
-  material: {
-    baseColorFactor: color,
-    ...(texture ? { baseColorTexture: texture } : {}),
-    raw: {
-      version: 1,
-      kind: "gltf-material",
-      alphaMode,
-      alphaCutoff: 0.5,
-      doubleSided: false,
-      unlit,
-      metallicFactor: 0,
-      roughnessFactor: 1,
-      emissiveFactor: [0, 0, 0],
-    },
-  },
-});
-const blue = [0, 0, 1, 1];
-const background = {
-  origin: [0, 0, 0],
-  primitives: [
-    marker
-      ? primitive(1, blue, "OPAQUE", undefined, true, [-0.2, 0.2], 1, 0.2)
-      : primitive(
-          mode === "APPEARANCE" ? 0 : -0.2,
-          blue,
-          "OPAQUE",
-          undefined,
-          true,
-        ),
-  ],
-  byteEstimate: { geometry: 0, textures: 0 },
-};
-const texture = {
-  kind: "rgba",
-  // A nonzero alpha below the authored cutoff catches reliance on vtk's
-  // built-in alpha==0 discard instead of glTF MASK semantics.
-  rgba: new Uint8Array([255, 0, 0, 64, 255, 0, 0, 255]),
-  width: 2,
-  height: 1,
-  colorSpace: "srgb",
-  sampler,
-};
-const vertexMaskPrimitives = () => {
-  const factorAlpha = 0.8;
-  const zero = params.get("vertexAlpha") === "zero";
-  const opaqueTexture = {
-    ...texture,
-    rgba: new Uint8Array([255, 0, 0, 255]),
-    width: 1,
-  };
-  return [zero ? 0 : 0.4999 / factorAlpha, zero ? 1 : 0.5001 / factorAlpha].map(
-    (alpha, side) => {
-      const result = primitive(
-        0,
-        [1, 1, 1, factorAlpha],
-        "MASK",
-        opaqueTexture,
-        true,
-        side === 0 ? [-2, 0] : [0, 2],
-      );
-      result.colors = new Float32Array(
-        Array.from({ length: 4 }, () => [1, 1, 1, alpha]).flat(),
-      );
-      result.material.raw.alphaCutoff = Number(params.get("cutoff") ?? 0.5);
-      return result;
-    },
-  );
-};
-const foreground = {
-  origin: [0, 0, 0],
-  primitives:
-    mode === "UNLIT"
-      ? [
-          primitive(0, [1, 0, 0, 1], "OPAQUE", undefined, true, [-2, 0], -1),
-          primitive(0, [1, 0, 0, 1], "OPAQUE", undefined, false, [0, 2], -1),
-        ]
-      : mode === "VERTEX_MASK"
-        ? vertexMaskPrimitives()
-        : mode === "WARP"
-          ? [primitive(0, [1, 0, 0, 1], "OPAQUE", undefined, true, [0, 2])]
-          : [
-              primitive(
-                0,
-                params.has("greenFactor") ? [0, 1, 0, 1] : [1, 1, 1, 1],
-                mode === "APPEARANCE" || mode === "PROJECTED" ? "OPAQUE" : mode,
-                texture,
-                true,
-              ),
-            ],
-  byteEstimate: {
-    geometry: 0,
-    textures: mode === "UNLIT" ? 0 : texture.rgba.byteLength,
-  },
-};
-const tiles = [background, foreground].map(({ primitives, origin }, i) =>
-  packMeshPages(primitives, origin, {
-    id: i === 0 ? "background" : "foreground",
-    depth: 0,
-  }),
-);
-const mountLayer = (wanted, projectedImages) => {
-  const member = createMeshPageLayer({
-    projectedImages,
-    device: host.device,
-    renderer: host.renderer,
-    resources: host.resources,
-    onReady() {
-      if (wanted.every(member.ready)) member.setTiles(wanted, wanted);
-    },
-    onError(error) {
-      adapterErrors.push(String(error));
-    },
+const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const mount = (name) =>
+  scene.add(
+    tileset3d({
+      url: "/mesh-alpha/" + name + ".json",
+      tilesetToScene: identity,
+      projectedImages: mode === "PROJECTED",
+    }),
+    name,
+  ).ready;
+const [background, foreground] = await Promise.all([
+  mount("background"),
+  mount("foreground"),
+]);
+const nextFrame = (accept = () => true) =>
+  new Promise((resolve) => {
+    const stop = scene.onFrame((view) => {
+      if (!adapterErrors.length && !accept(view)) return;
+      stop();
+      resolve(view);
+    });
+    scene.invalidate();
   });
-  host.addLayer(member);
-  member.setTiles(wanted, []);
-  return member;
-};
-const appearance = mode === "APPEARANCE";
-const layer = mountLayer(
-  appearance ? tiles.slice(0, 1) : tiles,
-  projector.views,
+const nearest = (queries) =>
+  queries.reduce(
+    (best, sample) =>
+      sample?.status === "hit" &&
+      (best?.status !== "hit" || sample.rayDepth < best.rayDepth)
+        ? sample
+        : best,
+    queries[0],
+  );
+const combined = (method, view, x, y) =>
+  nearest([background[method](view, x, y), foreground[method](view, x, y)]);
+
+const backgroundX = marker ? 48 : mode === "WARP" ? 55 : 24;
+const foregroundX = mode === "WARP" ? 78 : 72;
+const view = await nextFrame(
+  (view) =>
+    background.pick(view, backgroundX, 24)?.status === "hit" &&
+    foreground.pick(view, foregroundX, 24)?.status === "hit",
 );
-const foregroundLayer = appearance ? mountLayer(tiles.slice(1)) : layer;
-const render = () =>
-  host.render({ timestamp: performance.now(), intervalMs: null });
-do {
-  await new Promise(requestAnimationFrame);
-  render();
-} while (
+const paint = await scene.host.readColorPixels();
+const offset = (24 * paint.width + backgroundX) * 4;
+if (
   !adapterErrors.length &&
-  (foregroundLayer === layer
-    ? layer.drawnTiles().length < tiles.length
-    : !layer.drawnTiles().length || !foregroundLayer.drawnTiles().length)
-);
+  !paint.data.subarray(offset, offset + 3).some((channel) => channel > 0)
+) {
+  adapterErrors.push("Neither mesh painted the submitted witness pixel");
+}
+
 if (mode === "APPEARANCE") {
-  window.meshAppearance = (appearance, backgroundAppearance) => {
-    if (backgroundAppearance) layer.setAppearance(backgroundAppearance);
-    foregroundLayer.setAppearance(appearance);
-    render();
+  window.meshAppearance = async (appearance, backgroundAppearance) => {
+    if (backgroundAppearance)
+      background.setMeshAppearance(backgroundAppearance);
+    foreground.setMeshAppearance(appearance);
+    const updated = await nextFrame();
     return {
-      hit: pickSubmittedTriangles(
-        camera,
-        72,
-        24,
-        foregroundLayer.drawnTiles().map(({ pick }) => pick),
-      ),
-      opaque: foregroundLayer.opaqueMeshDepth(camera, 72, 24),
-      outsideOpaque: foregroundLayer.opaqueMeshDepth(camera, 96, 24),
+      hit: foreground.pick(updated, 72, 24),
+      opaque: foreground.opaqueMeshDepth(updated, 72, 24),
+      outsideOpaque: foreground.opaqueMeshDepth(updated, 96, 24),
     };
   };
 }
 if (mode === "MASK" || mode === "OPAQUE" || mode === "BLEND") {
   document.documentElement.dataset.opaqueDepth = JSON.stringify(
-    [24, 72].map((x) => layer.opaqueMeshDepth(camera, x, 24)),
+    [24, 72].map((x) => combined("opaqueMeshDepth", view, x, 24)),
   );
 }
 if (mode === "VERTEX_MASK") {
-  const samples = [24, 72].map((x) =>
-    pickSubmittedTriangles(
-      camera,
-      x,
-      24,
-      tiles.map(({ pick }) => pick),
-    ),
+  document.documentElement.dataset.picks = JSON.stringify(
+    [24, 72].map((x) => combined("pick", view, x, 24)),
   );
-  document.documentElement.dataset.picks = JSON.stringify(samples);
   document.documentElement.dataset.occlusion = JSON.stringify(
-    samples.map(occlusionFromPick),
+    [24, 72].map((x) => combined("occlusionDepth", view, x, 24)),
   );
 }
 if (mode === "WARP") {
-  const samplePoint = [0.3, 0, 0];
-  const pixel = projectToCssPx(camera, samplePoint);
+  const pixel = projectToCssPx(view, [0.3, 0, 0]);
   document.documentElement.dataset.warp = JSON.stringify({
     pixel,
-    pick: pickSubmittedTriangles(
-      camera,
-      ...pixel,
-      layer.drawnTiles().map(({ pick }) => pick),
-    ),
+    pick: combined("pick", view, ...pixel),
   });
 }
 document.documentElement.dataset.adapterErrors = JSON.stringify(adapterErrors);
