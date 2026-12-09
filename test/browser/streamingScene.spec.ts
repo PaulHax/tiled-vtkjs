@@ -6,14 +6,32 @@ import sharp from "sharp";
 import { build } from "vite";
 import { expect, it } from "vitest";
 
-import { terrainCoverageFixture } from "../fixtures/tilesetJson";
+import {
+  terrainCoverageFixture,
+  terrainFootprintFixture,
+} from "../fixtures/tilesetJson";
 import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
 import { startStaticServer } from "./server";
 
-it.each(["plain", "region", "projection", "coverage"])(
+const fixtures = [
+  "plain",
+  "region",
+  "projection",
+  "coverage",
+  "footprintMesh",
+  "footprintSplat",
+] as const;
+
+it.each(fixtures)(
   "renders the scene and applies the %s fixture",
   async (fixture) => {
     const region = fixture === "region";
+    const footprint =
+      fixture === "footprintMesh"
+        ? "mesh"
+        : fixture === "footprintSplat"
+          ? "splat"
+          : undefined;
     const directory = await mkdtemp(resolve(tmpdir(), "streaming-scene-"));
     try {
       await build({
@@ -35,6 +53,7 @@ it.each(["plain", "region", "projection", "coverage"])(
 <style>html,body{margin:0}main,canvas{width:128px;height:128px}</style>
 <main><canvas></canvas></main><output></output><button>Hide imagery</button><button data-west>Look west</button>
 <button data-project>Project</button><button data-update>Update</button><button data-release>Release</button>
+<button data-graze>Cover grazing view</button><button data-wheel>Wheel to splats</button>
 <script type="module" src="fixture.js"></script>`,
       );
       const server = await startStaticServer({
@@ -62,7 +81,7 @@ it.each(["plain", "region", "projection", "coverage"])(
           }));
         browser = launched;
         const page = await launched.newPage({
-          viewport: { width: 128, height: 156 },
+          viewport: { width: 128, height: footprint ? 300 : 156 },
         });
         const tile = await sharp({
           create: {
@@ -85,7 +104,7 @@ it.each(["plain", "region", "projection", "coverage"])(
             width: 1,
             height: 1,
             channels: 4,
-            background: { r: 128, g: 100, b: 0, alpha: 1 },
+            background: { r: 128, g: footprint ? 0 : 100, b: 0, alpha: 1 },
           },
         })
           .png()
@@ -98,8 +117,10 @@ it.each(["plain", "region", "projection", "coverage"])(
           if (z > 0 && x < 2 ** (z - 1)) outside.push(segments.join("/"));
           return route.fulfill({ body: elevation, contentType: "image/png" });
         });
-        if (fixture === "coverage") {
-          const tiles = terrainCoverageFixture();
+        if (fixture === "coverage" || footprint) {
+          const tiles = footprint
+            ? terrainFootprintFixture(footprint)
+            : terrainCoverageFixture();
           await page.route("**/replacement/**", (route) => {
             const key = new URL(route.request().url()).pathname
               .split("/")
@@ -153,6 +174,85 @@ it.each(["plain", "region", "projection", "coverage"])(
                 .toBuffer();
             expect([...(await pixel(left))]).toEqual(covered);
             expect([...(await pixel(95))]).toEqual([32, 220, 96]);
+          }
+        }
+        if (footprint) {
+          const paint = async (button: string, stage: string) => {
+            await page
+              .getByRole("button", { name: button, exact: true })
+              .click();
+            await page
+              .locator(`body:is([data-footprint="${stage}"],[data-error])`)
+              .waitFor({ state: "attached" });
+            expect(
+              await page.locator("body").getAttribute("data-error"),
+            ).toBeNull();
+            const png = await page.locator("canvas").screenshot();
+            const rgb = async (left: number) => {
+              const channels = await sharp(png)
+                .extract({ left, top: 64, width: 1, height: 1 })
+                .removeAlpha()
+                .raw()
+                .toBuffer();
+              return [channels[0]!, channels[1]!, channels[2]!] as const;
+            };
+            return { inside: await rgb(64), outside: await rgb(116) };
+          };
+          const baseline = await paint("Project", "plain-overhead");
+          const covered = await paint("Update", "covered-overhead");
+          const grazing = await paint("Look west", "plain-grazing");
+          const protectedRidge = await paint(
+            "Cover grazing view",
+            "covered-grazing",
+          );
+          const wheel =
+            footprint === "splat"
+              ? await paint("Wheel to splats", "wheeled")
+              : undefined;
+          const wheelResult = wheel
+            ? JSON.parse(
+                (await page.locator("body").getAttribute("data-wheel-result"))!,
+              )
+            : undefined;
+          const restored = await paint("Release", "restored");
+          const green = [32, 220, 96];
+          const expectRed = ([r, g, b]: readonly [number, number, number]) => {
+            expect.soft(r).toBeGreaterThan(175);
+            expect.soft(r - g).toBeGreaterThan(100);
+            expect.soft(r - b).toBeGreaterThan(100);
+          };
+          expect
+            .soft(baseline.inside, "terrain hides content above the site")
+            .toEqual(green);
+          expect.soft(baseline.outside).toEqual(green);
+          if (footprint === "mesh")
+            expect.soft(covered.inside).toEqual([255, 0, 0]);
+          else expectRed(covered.inside);
+          expect
+            .soft(covered.outside, "terrain beyond the footprint")
+            .toEqual(green);
+          expect
+            .soft(grazing.inside, "raised terrain ridge with coverage off")
+            .toEqual(green);
+          expect
+            .soft(
+              protectedRidge.inside,
+              "raised terrain ridge with coverage on",
+            )
+            .toEqual(green);
+          expect.soft(restored.inside).toEqual(green);
+          expect.soft(restored.outside).toEqual(green);
+          if (wheel && wheelResult) {
+            expectRed(wheel.inside);
+            expect
+              .soft(wheelResult.height, "eye above the picked splat")
+              .toBeGreaterThan(4.001);
+            expect
+              .soft(wheelResult.height, "eye below hidden terrain")
+              .toBeLessThan(4.99);
+            expect
+              .soft(wheelResult.hit?.[2], "wheel center still picks the splats")
+              .toBeCloseTo(4, 1);
           }
         }
         if (fixture === "projection") {

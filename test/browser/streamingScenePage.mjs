@@ -13,17 +13,30 @@ import {
   xyzImagery,
 } from "tiled-vtkjs/scene";
 
+import {
+  footprintTerrain,
+  mountFootprintFixture,
+} from "./streamingTerrainCoveragePage.mjs";
+
 const canvas = document.querySelector("canvas");
 try {
-  const region = new URL(location.href).searchParams.has("region");
+  const params = new URL(location.href).searchParams;
+  const region = params.has("region");
+  const footprint = params.has("footprintMesh")
+    ? "mesh"
+    : params.has("footprintSplat")
+      ? "splat"
+      : undefined;
   const frame = sceneFrameAt({ lon: 5, lat: 45, height: 0 });
   const scene = await createStreamingScene({
     canvas,
     assets: decodeAssets({ base: new URL("/library/", location.href) }),
     memory: {
-      cacheBytes: new URL(location.href).searchParams.has("coverage")
-        ? 4 * 1024 * 1024
-        : 128 * 1024,
+      cacheBytes: footprint
+        ? 32 * 1024 * 1024
+        : params.has("coverage")
+          ? 4 * 1024 * 1024
+          : 128 * 1024,
     },
     frame,
   });
@@ -33,22 +46,24 @@ try {
   });
   const surface = scene.add(
     globe({
-      ...(region
-        ? {
-            terrain: terrainRgb({
-              url: "/terrain/{z}/{x}/{y}.png",
-              tileSize: 1,
-              encoding: "terrarium",
-              maxZoom: 4,
-              coverage: {
-                west: 0,
-                south: -Math.PI / 2,
-                east: Math.PI,
-                north: Math.PI / 2,
-              },
-            }),
-          }
-        : {}),
+      ...(footprint
+        ? { terrain: footprintTerrain(frame) }
+        : region
+          ? {
+              terrain: terrainRgb({
+                url: "/terrain/{z}/{x}/{y}.png",
+                tileSize: 1,
+                encoding: "terrarium",
+                maxZoom: 4,
+                coverage: {
+                  west: 0,
+                  south: -Math.PI / 2,
+                  east: Math.PI,
+                  north: Math.PI / 2,
+                },
+              }),
+            }
+          : {}),
       imagery: [
         xyzImagery({
           url: "/imagery/{z}/{x}/{y}.png",
@@ -164,6 +179,8 @@ try {
       });
     };
   }
+  if (footprint)
+    await mountFootprintFixture(scene, surface, frame, canvas, footprint);
   document.body.dataset.ready =
     canvas === document.querySelector("canvas") ? "true" : "false";
 } catch (error) {

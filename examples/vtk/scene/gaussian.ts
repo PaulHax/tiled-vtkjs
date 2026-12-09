@@ -19,6 +19,7 @@ export const createGaussianSource = () => {
     endpoint: "/gaussian-city/tileset.json",
     location: { kind: "tiles-url" as const, value: GAUSSIAN_CITY.url },
     mapRegion: "jastrzebia-gora" as const,
+    replacesTerrain: true,
     attribution: GAUSSIAN_CITY,
   };
   return {

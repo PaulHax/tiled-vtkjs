@@ -42,7 +42,9 @@ const createSharedSplatLayer = (host: SceneHost, quality?: SplatQuality) => {
       const source: Source = { id, load: [], show: [], onReady, onError };
       sources.add(source);
       const belongs = (tile: SplatTilePages) => owners.get(tile) === source;
+      const coverage = layer.addTerrainCoverageSource(belongs);
       return {
+        terrainCoverage: { getTiles: coverage.getTiles, draw: coverage.draw },
         ready: layer.ready,
         retain: layer.retain,
         applyColors: layer.applyColors,
@@ -61,6 +63,7 @@ const createSharedSplatLayer = (host: SceneHost, quality?: SplatQuality) => {
           layer.pick(camera, x, y, belongs),
         release() {
           if (!sources.delete(source)) return;
+          coverage.release();
           if (sources.size) publish();
           else {
             shared.delete(host);

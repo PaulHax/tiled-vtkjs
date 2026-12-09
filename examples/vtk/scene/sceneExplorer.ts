@@ -107,6 +107,7 @@ type TilesSource = {
   readonly place?: Place;
   readonly prepare?: (signal: AbortSignal) => Promise<TilesSource>;
   readonly attribution?: GaussianDataset;
+  readonly replacesTerrain?: boolean;
   readonly fetchTileset?: TilesetOptions["fetchTileset"];
   readonly fetchContent?: TilesetOptions["fetchContent"];
   readonly location: DatasetLocation | null;
@@ -867,6 +868,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
                 : map.ecefToScene
               : localPlacement,
           maximumScreenSpaceErrorPx: Number(sse.value),
+          replacesTerrain: input.replacesTerrain,
           ...(input.fetchTileset ? { fetchTileset: input.fetchTileset } : {}),
           ...(input.fetchContent ? { fetchContent: input.fetchContent } : {}),
         }),

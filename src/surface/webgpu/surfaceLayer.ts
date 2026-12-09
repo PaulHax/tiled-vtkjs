@@ -1,4 +1,5 @@
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
+import type { TerrainCoverageBinding } from "../../webgpu/terrainCoverage";
 import type { Attribution } from "../../core/attribution";
 import type { Vec3 } from "../../core/geometry";
 import { boxIntersectsPlanes } from "../../core/orientedBox";
@@ -72,7 +73,7 @@ export type SurfaceLayerOptions = {
   readonly capMode?: "stretch" | "flat";
   readonly rasterLayers?: readonly RasterPageOptions[];
   readonly projectedImages?: ProjectedViews;
-  readonly terrainCoverage?: () => GPUTexture | undefined;
+  readonly terrainCoverage?: () => TerrainCoverageBinding | undefined;
   readonly capColor?: Rgba;
   readonly residentReferenceHeight?: (
     longitude: number,

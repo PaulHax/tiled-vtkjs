@@ -11,11 +11,18 @@ import {
 import {
   createSceneNavigation,
   createLocalSceneNavigation,
+  ellipsoidPivot,
   type SceneExtent,
 } from "../core/sceneNavigation";
 import type { Vec3 } from "../core/geometry";
-import type { SceneCamera } from "../core/sceneCamera";
-import type { SceneFrame } from "../core/sceneFrame";
+import { rayThroughCssPixel, type SceneCamera } from "../core/sceneCamera";
+import {
+  geodeticToScene,
+  sceneToGeodetic,
+  type SceneFrame,
+} from "../core/sceneFrame";
+import type { MemberPickResult } from "../core/streamedMember";
+import type { SurfaceHit } from "../surface/surfacePicking";
 import type { SurfaceLayer } from "../surface/webgpu/surfaceLayer";
 
 type Options = {
@@ -24,14 +31,113 @@ type Options = {
   readonly surface: () => SurfaceLayer | undefined;
   readonly camera: SceneCamera;
   readonly terrainClearance?: boolean;
+  readonly replacements?: () => Iterable<Replacement>;
   readonly pickAsset?: (
     camera: SceneCamera,
-    cssX: number,
-    cssY: number,
+    x: number,
+    y: number,
   ) => Vec3 | undefined;
   readonly schedulePaint: () => void;
   readonly beginInteraction: () => void;
   readonly endInteraction: () => void;
+};
+
+type Replacement = {
+  readonly replacementPick?: (
+    view: SceneCamera,
+    x: number,
+    y: number,
+  ) => MemberPickResult | null;
+  readonly replacementHeight: (point: Vec3) => number | undefined;
+};
+
+const replacementGround = (
+  frame: SceneFrame,
+  replacements: Iterable<Replacement>,
+  point: Vec3,
+  pivot?: Vec3,
+): number | undefined => {
+  let ground: number | undefined;
+  for (const member of replacements) {
+    const fallback = member.replacementHeight(point);
+    if (fallback === undefined) continue;
+    // Keep the picked elevation while the eye stays on that support level.
+    const height =
+      pivot && member.replacementHeight(pivot) === fallback
+        ? sceneToGeodetic(frame, pivot).height
+        : fallback;
+    ground = ground === undefined ? height : Math.max(ground, height);
+  }
+  return ground;
+};
+
+const nearestReplacement = (
+  replacements: Iterable<Replacement>,
+  view: SceneCamera,
+  x: number,
+  y: number,
+): Extract<MemberPickResult, { status: "hit" }> | undefined => {
+  let nearest: Extract<MemberPickResult, { status: "hit" }> | undefined;
+  for (const member of replacements) {
+    const result = member.replacementPick?.(view, x, y);
+    if (
+      result?.status === "hit" &&
+      (!nearest || result.rayDepth < nearest.rayDepth) &&
+      member.replacementHeight(result.scenePoint) !== undefined
+    )
+      nearest = result;
+  }
+  return nearest;
+};
+
+const surfacePivot = (view: SceneCamera, hit: SurfaceHit): Vec3 | undefined => {
+  // A coarse fallback can lie far below its curved surface.
+  const focal = Math.max(view.projection.fx, view.projection.fy);
+  if (hit.patch.errors.chordSag * focal <= hit.rayDepth) return hit.drawnPoint;
+};
+
+const pickNavigation = (
+  { frame, surface, pickAsset, replacements }: Options,
+  view: SceneCamera,
+  x: number,
+  y: number,
+): Vec3 | undefined => {
+  const layer = surface();
+  const shown = layer?.presentedFrame()?.camera;
+  if (
+    shown &&
+    (shown.eye !== view.eye ||
+      shown.forward !== view.forward ||
+      shown.up !== view.up ||
+      shown.projection !== view.projection)
+  )
+    return;
+
+  const terrain = layer?.pick(x, y);
+  const existing = pickAsset?.(view, x, y);
+  if (existing) return existing;
+
+  const members = [...(replacements?.() ?? [])];
+  if (!members.length) return terrain && surfacePivot(view, terrain);
+
+  const asset = nearestReplacement(members, view, x, y);
+  const hiddenHeight =
+    terrain && replacementGround(frame, members, terrain.drawnPoint);
+  if (
+    terrain &&
+    hiddenHeight === undefined &&
+    (!asset || terrain.rayDepth <= asset.rayDepth)
+  )
+    return surfacePivot(view, terrain);
+  if (asset) return asset.scenePoint;
+
+  // A hole in the picked geometry still uses the covering content's altitude.
+  const point =
+    terrain?.drawnPoint ??
+    ellipsoidPivot(frame, rayThroughCssPixel(view, x, y));
+  const height = hiddenHeight ?? replacementGround(frame, members, point);
+  if (height !== undefined)
+    return geodeticToScene(frame, { ...sceneToGeodetic(frame, point), height });
 };
 
 export const installGlobeNavigation = (options: Options) => {
@@ -43,28 +149,15 @@ export const installGlobeNavigation = (options: Options) => {
   const controller = createSceneNavigation({
     frame,
     groundHeight: options.terrainClearance
-      ? (point) => surface()?.referenceHeightAt(frame, point)
+      ? (point, pivot) =>
+          replacementGround(
+            frame,
+            options.replacements?.() ?? [],
+            point,
+            pivot,
+          ) ?? surface()?.referenceHeightAt(frame, point)
       : undefined,
-    pick(view, x, y) {
-      const layer = surface();
-      const shown = layer?.presentedFrame()?.camera;
-      if (
-        shown &&
-        (shown.eye !== view.eye ||
-          shown.forward !== view.forward ||
-          shown.up !== view.up ||
-          shown.projection !== view.projection)
-      )
-        return;
-      const asset = options.pickAsset?.(view, x, y);
-      if (asset) return asset;
-      const hit = layer?.pick(x, y);
-      const focal = Math.max(view.projection.fx, view.projection.fy);
-      // A coarse fallback can lie far below its curved surface.
-      if (hit && hit.patch.errors.chordSag * focal <= hit.rayDepth)
-        return hit.drawnPoint;
-      return undefined;
-    },
+    pick: (view, x, y) => pickNavigation(options, view, x, y),
   });
   const local = createLocalSceneNavigation();
   let mapped = true;

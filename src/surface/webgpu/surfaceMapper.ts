@@ -11,6 +11,7 @@ import {
   createProjectionBindings,
   type ProjectionDraws,
 } from "../../webgpu/projectedImages";
+import type { TerrainCoverageBinding } from "../../webgpu/terrainCoverage";
 import { MAX_RASTER_PAGES, RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
 
 /**
@@ -19,7 +20,7 @@ import { MAX_RASTER_PAGES, RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
  */
 export type SurfaceDrawState = {
   readonly projected?: ProjectionDraws;
-  readonly terrainCoverage?: () => GPUTexture | undefined;
+  readonly terrainCoverage?: () => TerrainCoverageBinding | undefined;
   readonly patches: GPUBuffer;
   readonly positions: GPUBuffer;
   readonly uvs: GPUBuffer;
@@ -76,6 +77,7 @@ const vertexShader = `
   output.params = record.params;
   output.patchIndex = patchIndex;
   //VTK::ProjectedImage::Position
+  //VTK::Surface::GroundPosition
   return output;
 }
 `;
@@ -161,6 +163,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const uvs = newStorageArray("surfaceUVs", "vec2f");
   const indices = newStorageArray("surfaceIndices", "u32");
   const clipping = newStorageArray("surfaceFootprints", "vec4f");
+  const coverageTransforms = newStorageArray("terrainTransforms", "vec4f");
   const projectedBindings = createProjectionBindings();
   const geometryBindings = [patches, positions, uvs, indices, clipping];
   const rasterBindings = new Map<number, WeakMap<GPUTexture, object>>();
@@ -171,11 +174,11 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   const coverageBinding = (texture: GPUTexture) => {
     const cached = masks.get(texture);
     if (cached) return cached;
-    const view = texture.createView();
+    const view = texture.createView({ dimension: "2d-array" });
     const binding = {
       getBindGroupLayoutEntry: () => ({
         visibility,
-        texture: { sampleType: "float" },
+        texture: { sampleType: "float", viewDimension: "2d-array" },
       }),
       getBindGroupEntry: () => ({ resource: view }),
       getBindGroupTime: () => time,
@@ -184,7 +187,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         index +
         ") @group(" +
         group +
-        ") var terrainCoverage: texture_2d<f32>;",
+        ") var terrainCoverage: texture_2d_array<f32>;",
     };
     masks.set(texture, binding);
     return binding;
@@ -320,12 +323,34 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
         );
       }
       if (model.hasCoverage) {
-        fragment.addBuiltinInput("vec4f", "@builtin(position) Position");
+        vertex.addOutput("vec3f", "groundPosition");
+        vertex.setCode(
+          vtkWebGPUShaderCache.substitute(
+            vertex.getCode(),
+            "//VTK::Surface::GroundPosition",
+            "output.groundPosition = offset + local;",
+          ).result,
+        );
         fragment.setCode(
           vtkWebGPUShaderCache.substitute(
             fragment.getCode(),
             "//VTK::Surface::TerrainCoverage",
-            "if (textureLoad(terrainCoverage, vec2i(input.Position.xy), 0).r > 0.0) { discard; }",
+            `
+  let footprintSize = vec2f(textureDimensions(terrainCoverage));
+  for (var region = 0u; region < arrayLength(&terrainTransforms) / 4u; region += 1u) {
+    let i = region * 4u;
+    let originOffset = (surfaceUBO.EyeHigh.xyz - terrainTransforms[i].xyz) +
+      (surfaceUBO.EyeLow.xyz - terrainTransforms[i + 1u].xyz);
+    let ground = input.groundPosition + originOffset;
+    let uv = vec2f(dot(terrainTransforms[i + 2u].xyz, ground),
+                   dot(terrainTransforms[i + 3u].xyz, ground)) + vec2f(0.5);
+    if (all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0))) {
+      if (textureLoad(terrainCoverage, vec2i(uv * footprintSize), i32(region), 0).r > 0.0) {
+        discard;
+      }
+    }
+  }
+`,
           ).result,
         );
       }
@@ -440,11 +465,14 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
           textures,
         }),
       ];
-    if (maskFits)
+    if (maskFits) {
+      bind(coverageTransforms, mask.transforms);
       model.additionalBindables = [
         ...model.additionalBindables,
-        coverageBinding(mask),
+        coverageTransforms,
+        coverageBinding(mask.texture),
       ];
+    }
     bind(clipping, state.clipping);
     bind(indices, state.indices);
     bind(patches, state.patches);

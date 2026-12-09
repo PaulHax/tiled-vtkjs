@@ -1,5 +1,3 @@
-import { multiply } from "../../core/mat4";
-import { projectionMatrix, viewRotationMatrix } from "../../core/sceneCamera";
 import type { TerrainCoverageDraw } from "../../webgpu/terrainCoverage";
 import type { MeshTexturePage } from "./meshTexturePages";
 import {
@@ -13,8 +11,8 @@ const shader =
   RANGE_STRUCT_WGSL +
   "\n" +
   [
-    "struct Camera { clip: mat4x4f, high: vec4f, low: vec4f };",
-    "@group(0) @binding(0) var<uniform> camera: Camera;",
+    "struct Footprint { east: vec4f, north: vec4f, high: vec4f, low: vec4f };",
+    "@group(0) @binding(0) var<uniform> footprint: Footprint;",
     "@group(0) @binding(1) var<storage, read> ranges: array<TileRange>;",
     "@group(1) @binding(0) var imageSampler: sampler;",
     "@group(1) @binding(1) var images: texture_2d_array<f32>;",
@@ -24,19 +22,15 @@ const shader =
     "@location(2) color: vec4f, @builtin(instance_index) index: u32) -> Vertex {",
     "  let r = ranges[index];",
     "  let local = vec3f(dot(r.rot0.xyz, point), dot(r.rot1.xyz, point), dot(r.rot2.xyz, point));",
-    "  let offset = (r.originHi.xyz - camera.high.xyz) + (r.originLo.xyz - camera.low.xyz);",
-    "  return Vertex(camera.clip * vec4f(local + offset, 1.0), uv, color.a * r.color.a, index);",
+    "  let offset = (r.originHi.xyz - footprint.high.xyz) + (r.originLo.xyz - footprint.low.xyz);",
+    "  let relative = local + offset;",
+    "  let clip = vec4f(dot(footprint.east.xyz, relative), dot(footprint.north.xyz, relative), 0.5, 1.0);",
+    "  return Vertex(clip, uv, color.a * r.color.a, index);",
     "}",
-    "@fragment fn fragment(input: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {",
+    "@fragment fn fragment(input: Vertex) -> @location(0) f32 {",
     "  let dx = dpdx(input.uv);",
     "  let dy = dpdy(input.uv);",
     "  let r = ranges[input.rangeIndex];",
-    "  let bayer = array<u32, 16>(0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);",
-    "  let pixel = vec2u(input.position.xy);",
-    "  let threshold = (f32(bayer[(pixel.y & 3u) * 4u + (pixel.x & 3u)]) + 0.5) / 16.0;",
-    "  let fade = r.originHi.w;",
-    "  if ((fade >= 0.0 && threshold >= fade) || (fade < 0.0 && threshold < 1.0 + fade)) { discard; }",
-    "  if (r.material.w < 0.5 && !front) { discard; }",
     "  var alpha = input.alpha;",
     "  if (r.material.z > 0.5) { alpha = 1.0; }",
     "  else if (r.originLo.w >= 0.0) {",
@@ -51,8 +45,8 @@ const shader =
 
 function meshCoverageResources(device: GPUDevice) {
   const uniform = device.createBuffer({
-    label: "terrain coverage camera",
-    size: 96,
+    label: "mesh footprint projection",
+    size: 64,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const module = device.createShaderModule({
@@ -85,17 +79,17 @@ function meshCoverageResources(device: GPUDevice) {
   });
   const byImage = new WeakMap<MeshTexturePage, GPUBindGroup>();
   const byStorage = new WeakMap<GPUBuffer, GPUBindGroup>();
-  const values = new Float32Array(24);
+  const values = new Float32Array(16);
 
   return {
     pipeline,
-    prepare(buffer: GPUBuffer, camera: Parameters<TerrainCoverageDraw>[1]) {
-      values.set(
-        multiply(projectionMatrix(camera), viewRotationMatrix(camera)),
-      );
-      camera.eye.forEach((value, i) => {
-        values[16 + i] = Math.fround(value);
-        values[20 + i] = value - values[16 + i]!;
+    prepare(buffer: GPUBuffer, projection: Parameters<TerrainCoverageDraw>[1]) {
+      const { origin, east, north, width, height } = projection;
+      origin.forEach((value, i) => {
+        values[i] = (2 * east[i]!) / width;
+        values[4 + i] = (2 * north[i]!) / height;
+        values[8 + i] = Math.fround(value);
+        values[12 + i] = value - values[8 + i]!;
       });
       device.queue.writeBuffer(uniform, 0, values);
       let group = byStorage.get(buffer);
@@ -139,14 +133,14 @@ export function createMeshTerrainCoverage(
   return {
     draw(
       pass: GPURenderPassEncoder,
-      camera: Parameters<TerrainCoverageDraw>[1],
+      projection: Parameters<TerrainCoverageDraw>[1],
       device: GPUDevice,
     ) {
       const mesh = storage();
       if (!mesh) return;
       resources ??= meshCoverageResources(device);
       pass.setPipeline(resources.pipeline);
-      pass.setBindGroup(0, resources.prepare(mesh.table(), camera));
+      pass.setBindGroup(0, resources.prepare(mesh.table(), projection));
       for (const slab of mesh.slabs()) {
         if (!slab.opaque.size && !slab.translucent.length) continue;
         pass.setVertexBuffer(0, slab.vertex);
