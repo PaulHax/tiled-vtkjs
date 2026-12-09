@@ -137,6 +137,15 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
         if (state.visible && state.mounted?.surface)
           return state.mounted.surface;
     },
+    *replacements() {
+      for (const { visible, mounted } of members) {
+        if (!visible || !mounted?.replacementHeight) continue;
+        yield {
+          replacementPick: mounted.replacementPick,
+          replacementHeight: mounted.replacementHeight,
+        };
+      }
+    },
     camera:
       options.initialCamera ??
       lookAt([0, 0, 800], [0, 0, 0], [0, 1, 0], {

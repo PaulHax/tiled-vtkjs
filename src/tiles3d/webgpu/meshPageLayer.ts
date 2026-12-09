@@ -1,3 +1,5 @@
+import type { Bounds } from "../../core/geometry";
+import type { SceneFrame } from "../../core/sceneFrame";
 import type { FrameContext, RenderLayer } from "../../core/renderLayer";
 import type { SceneCamera } from "../../core/sceneCamera";
 import {
@@ -39,6 +41,7 @@ type Options = {
   readonly appearance?: MeshAppearance;
   readonly projectedImages?: ProjectedViews;
   readonly terrainCoverage?: ReturnType<typeof createTerrainCoverage>;
+  readonly terrainFrame?: SceneFrame;
   readonly onReady: () => void;
   readonly onError?: (error: unknown) => void;
 };
@@ -61,6 +64,21 @@ export const meshTileBytes = (tile: MeshTilePages): number =>
         : 0),
     0,
   );
+
+const footprintBounds = ({ pick }: MeshTilePages): Bounds => {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity];
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+  for (const { positions, origin = pick.origin } of pick.primitives) {
+    for (let i = 0; i < positions.length; i += 3) {
+      for (const axis of [0, 1, 2] as const) {
+        const value = origin[axis] + positions[i + axis]!;
+        min[axis] = Math.min(min[axis], value);
+        max[axis] = Math.max(max[axis], value);
+      }
+    }
+  }
+  return { min, max };
+};
 
 let nextLayer = 0;
 
@@ -120,12 +138,25 @@ export const createMeshPageLayer = (options: Options) => {
   if (options.appearance) setAppearance(options.appearance);
   const coverage =
     options.terrainCoverage && createMeshTerrainCoverage(() => storage);
+  const footprints = new WeakMap<MeshTilePages, { bounds: Bounds }>();
+  const terrainTiles = () =>
+    opacity > 0
+      ? Array.from(visible, (tile) => {
+          let footprint = footprints.get(tile);
+          if (!footprint) {
+            footprint = { bounds: footprintBounds(tile) };
+            footprints.set(tile, footprint);
+          }
+          return footprint;
+        })
+      : [];
   const detachCoverage =
     coverage &&
-    options.terrainCoverage?.add(
-      coverage.draw,
-      () => opacity > 0 && visible.size > 0,
-    );
+    options.terrainCoverage?.add({
+      frame: options.terrainFrame,
+      draw: coverage.draw,
+      getTiles: terrainTiles,
+    });
 
   const drop = (tile: MeshTilePages, record: Tile) => {
     record.cancel?.();
@@ -267,6 +298,7 @@ export const createMeshPageLayer = (options: Options) => {
     },
     setAppearance,
     drawnTiles: () => (opacity > 0 ? [...visible] : []),
+    terrainTiles,
     opaqueMeshDepth(camera: SceneCamera, x: number, y: number) {
       const candidates =
         opacity === 1
@@ -382,6 +414,7 @@ export const createMeshPageLayer = (options: Options) => {
     ready(tile: MeshTilePages): boolean;
     retain(tile: MeshTilePages): void;
     drawnTiles(): readonly MeshTilePages[];
+    terrainTiles(): readonly { bounds: Bounds }[];
     opaqueMeshDepth(
       camera: SceneCamera,
       x: number,

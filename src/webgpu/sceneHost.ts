@@ -390,12 +390,10 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
                 })
                 .end();
             }
-            terrainCoverage.encode(
-              handle,
-              encoder,
-              [canvas.width, canvas.height],
-              node.getYInvertedTiledSizeAndOrigin(),
-            );
+            terrainCoverage.encode(handle, encoder, [
+              canvas.width,
+              canvas.height,
+            ]);
           }
         }
         opaque.traverse(node, renderView);
@@ -659,7 +657,6 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
       resources.endFrame();
       applyCamera(context.camera);
-      terrainCoverage.setCamera(context.camera);
       const ready = performance.now();
       renderWindow.render();
       const sent = performance.now();

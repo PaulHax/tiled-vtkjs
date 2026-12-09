@@ -18,6 +18,7 @@ import type { SceneCamera } from "../../core/sceneCamera";
 import type { MemberPickResult } from "../../core/streamedMember";
 import { pickGaussian } from "../gaussianPicking";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
+import { createSplatTerrainCoverage } from "./splatTerrainCoverage";
 
 import {
   SPLAT_PAGE_TUPLES,
@@ -160,6 +161,9 @@ export const createSplatPageLayer = (options: Options) => {
   actor.getProperty().setLighting(false);
   options.renderer.addActor(actor);
 
+  const coverageSources = new Set<
+    ReturnType<typeof createSplatTerrainCoverage>
+  >();
   const resident = new Map<SplatTilePages, Resident>();
   const waiting = new Map<SplatTilePages, number>();
   const failed = new WeakSet<SplatTilePages>();
@@ -197,6 +201,7 @@ export const createSplatPageLayer = (options: Options) => {
   };
 
   const release = () => {
+    for (const coverage of coverageSources) coverage.reset();
     actor.setVisibility(false);
     mapper.setPreparedPointPages(null);
     preparedPages = undefined;
@@ -407,6 +412,23 @@ export const createSplatPageLayer = (options: Options) => {
     },
     drawnTiles: () => drawn,
     visibleTiles,
+    addTerrainCoverageSource(includes: (tile: SplatTilePages) => boolean) {
+      const coverage = createSplatTerrainCoverage({
+        visible: () => visibleTiles().filter(includes),
+        storage: () => storage,
+        slots: (tile) => resident.get(tile)?.slots,
+        alphaCutoff,
+      });
+      coverageSources.add(coverage);
+      return {
+        getTiles: coverage.getTiles,
+        draw: coverage.draw,
+        release() {
+          coverageSources.delete(coverage);
+          coverage.release();
+        },
+      };
+    },
     applyColors(tile: SplatTilePages, updates: readonly SplatColorUpdate[]) {
       for (const { page, colors } of updates) {
         resources.uploads.enqueue({
@@ -643,6 +665,11 @@ export const createSplatPageLayer = (options: Options) => {
     retain(tile: SplatTilePages): void;
     drawnTiles(): readonly SplatTilePages[];
     visibleTiles(): readonly SplatTilePages[];
+    addTerrainCoverageSource(includes: (tile: SplatTilePages) => boolean): {
+      getTiles: ReturnType<typeof createSplatTerrainCoverage>["getTiles"];
+      draw: ReturnType<typeof createSplatTerrainCoverage>["draw"];
+      release(): void;
+    };
     pick(camera: SceneCamera, x: number, y: number): MemberPickResult | null;
     applyColors(
       tile: SplatTilePages,

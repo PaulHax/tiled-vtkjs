@@ -34,6 +34,9 @@ import {
   createSurfaceLayer,
   type SurfaceLayer,
 } from "../surface/webgpu/surfaceLayer";
+import type { MemberPickResult } from "../core/streamedMember";
+import type { SceneCamera } from "../core/sceneCamera";
+import type { Vec3 } from "../core/geometry";
 import type { Attribution } from "../core/attribution";
 
 export type MountedContent<Value> = StreamedWorkRegistration & {
@@ -45,6 +48,12 @@ export type MountedContent<Value> = StreamedWorkRegistration & {
   readonly googleCredits?: () => readonly (readonly string[])[] | undefined;
   readonly setPointBudget?: (points: number) => void;
   readonly resetCameraHistory?: () => void;
+  readonly replacementPick?: (
+    camera: SceneCamera,
+    cssX: number,
+    cssY: number,
+  ) => MemberPickResult | null;
+  readonly replacementHeight?: (point: Vec3) => number | undefined;
 };
 
 export type SceneContentContext = {
@@ -148,7 +157,7 @@ export const globe = ({
       device: host.device,
       resources: host.resources,
       projectedImages,
-      terrainCoverage: host.terrainCoverage.viewTexture,
+      terrainCoverage: host.terrainCoverage.binding,
       member: id,
       segments,
       capacity: maximumPatches,
@@ -310,6 +319,7 @@ export const mountTileset = (
       endpoint: url,
       revision: options.revision ?? url,
       tilesetToScene: options.tilesetToScene ?? ecefMatrix(frame),
+      terrainFrame: frame,
       wasm: assets.wasm,
       onError: options.onError ?? onError,
     },
@@ -323,6 +333,8 @@ export const mountTileset = (
     value: member,
     ignoredExtensions: member.ignoredExtensions,
     googleCredits: member.googleCredits,
+    replacementPick: member.replacementPick,
+    replacementHeight: member.replacementHeight,
     attributions: () => {
       const credits = member.attributionCredits();
       return attribution && member.stats().renderer.drawnTiles

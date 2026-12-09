@@ -1,5 +1,7 @@
 import { gzipSync } from "node:zlib";
 
+import { gaussianGlb } from "./gaussianGlb";
+
 type Vec3 = readonly [number, number, number];
 type Color = Vec3;
 
@@ -827,6 +829,36 @@ export const legacyTileFixtures = (): ReadonlyMap<string, JsonFixture> => {
     put(fixture.url, bodies[index]!);
   return out;
 };
+
+export function terrainFootprintFixture(
+  kind: "mesh" | "splat",
+): ReadonlyMap<string, JsonFixture> {
+  if (kind === "mesh") return terrainCoverageFixture();
+  const root = {
+    boundingVolume: sphere([-25, 0, 4], 12),
+    geometricError: 0,
+    refine: "REPLACE",
+    content: { uri: "splats.glb" },
+  };
+  const extension = "KHR_gaussian_splatting:";
+  const glb = gaussianGlb({
+    mutate(_json, arrays) {
+      // Default glTF Y-up, mapped to a horizontal row at scene height 4 m.
+      arrays.get("POSITION")!.set([-26.5, 4, 0, -25, 4, 0, -23.5, 4, 0]);
+      arrays.get(extension + "SCALE")!.fill(1.7);
+      arrays.get(extension + "OPACITY")!.fill(0.98);
+      const colors = arrays.get(extension + "SH_DEGREE_0_COEF_0")!;
+      for (let channel = 0; channel < colors.length; channel++) {
+        const value = channel % 3 === 0 ? 1 : 0;
+        colors[channel] = (value - 0.5) / 0.2820947917738781;
+      }
+    },
+  });
+  return new Map([
+    ["tileset.json", document(root, { version: "1.1" }, 0)],
+    ["splats.glb", { kind: "binary", body: Buffer.from(glb) }],
+  ]);
+}
 
 export function terrainCoverageFixture(): ReadonlyMap<string, JsonFixture> {
   const root = {

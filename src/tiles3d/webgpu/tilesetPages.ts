@@ -1,5 +1,11 @@
 import { pickVertexFeature, type GeometryFeatureIds } from "../featureMetadata";
 import type { PickedFeature } from "../../core/featureMetadata";
+import type { Bounds, Vec3 } from "../../core/geometry";
+import {
+  geodeticToScene,
+  sceneToGeodetic,
+  type SceneFrame,
+} from "../../core/sceneFrame";
 import type { SceneCamera } from "../../core/sceneCamera";
 import { occlusionFromPick } from "../../core/streamedMember";
 import { pickPointInTiles } from "../../core/pointPicking";
@@ -103,6 +109,7 @@ export const addPagedTileset = (
   options: PagedTilesetOptions &
     Pick<TilesetStreamOptions, "preparedRoot" | "requestProvider"> & {
       projectedImages?: ProjectedViews;
+      terrainFrame?: SceneFrame;
     },
   workers: DecodeWorkerPoolHandle,
   splatQuality?: SplatQuality,
@@ -124,6 +131,7 @@ export const addPagedTileset = (
     appearance: options.meshAppearance,
     projectedImages: options.projectedImages,
     terrainCoverage: options.replacesTerrain ? host.terrainCoverage : undefined,
+    terrainFrame: options.terrainFrame,
     onReady: () => member.changed(),
     onError,
   });
@@ -134,6 +142,12 @@ export const addPagedTileset = (
     onError,
     splatQuality,
   );
+  const detachSplatCoverage = options.replacesTerrain
+    ? host.terrainCoverage.add({
+        frame: options.terrainFrame,
+        ...splat.terrainCoverage,
+      })
+    : undefined;
   let planned: TilesetDrawSet | undefined;
   let pointPlan: {
     readonly load: ReturnType<typeof pointPages>;
@@ -209,6 +223,7 @@ export const addPagedTileset = (
     },
     dispose() {
       mesh.dispose();
+      detachSplatCoverage?.();
       splat.release();
       points.release();
     },
@@ -235,10 +250,17 @@ export const addPagedTileset = (
     },
     { id: options.id, active: options.active },
   );
-  const pick = (camera: SceneCamera, x: number, y: number) => {
+  const pickSurface = (camera: SceneCamera, x: number, y: number) => {
     const candidates = mesh.drawnTiles().map(({ pick }) => pick);
     const surface = pickSubmittedTriangles(camera, x, y, candidates);
     const gaussian = splat.pick(camera, x, y);
+    return gaussian?.status === "hit" &&
+      (surface?.status !== "hit" || gaussian.rayDepth < surface.rayDepth)
+      ? gaussian
+      : surface;
+  };
+  const pick = (camera: SceneCamera, x: number, y: number) => {
+    const meshOrSplat = pickSurface(camera, x, y);
     const drawnPoints = points.presented();
     const visiblePoints = drawnPoints.map(({ tile, count }) => ({
       origin: tile.data.origin,
@@ -262,15 +284,42 @@ export const addPagedTileset = (
     const point = visiblePoints.length
       ? pickPointInTiles(camera, x, y, visiblePoints, support)
       : null;
-    const meshOrSplat =
-      gaussian?.status === "hit" &&
-      (surface?.status !== "hit" || gaussian.rayDepth < surface.rayDepth)
-        ? gaussian
-        : surface;
     return point?.status === "hit" &&
       (meshOrSplat?.status !== "hit" || point.rayDepth < meshOrSplat.rayDepth)
       ? { ...point, ...(feature ? { feature } : {}) }
       : meshOrSplat;
+  };
+
+  const floorEstimates = new WeakMap<Bounds, number>();
+  const replacementHeight = (point: Vec3) => {
+    const frame = options.terrainFrame;
+    if (!options.replacesTerrain || !frame) return;
+    const eye = sceneToGeodetic(frame, point);
+    let floor: number | undefined;
+    for (const { bounds } of [
+      ...mesh.terrainTiles(),
+      ...splat.terrainCoverage.getTiles(),
+    ]) {
+      let height = floorEstimates.get(bounds);
+      if (height === undefined) {
+        const { min, max } = bounds;
+        height = sceneToGeodetic(frame, [
+          (min[0] + max[0]) * 0.5,
+          (min[1] + max[1]) * 0.5,
+          min[2],
+        ]).height;
+        floorEstimates.set(bounds, height);
+      }
+      const [x, y] = geodeticToScene(frame, { ...eye, height });
+      if (
+        x >= bounds.min[0] &&
+        x <= bounds.max[0] &&
+        y >= bounds.min[1] &&
+        y <= bounds.max[1]
+      )
+        floor = Math.min(floor ?? height, height);
+    }
+    return floor;
   };
 
   const ignoredExtensions = () =>
@@ -314,6 +363,8 @@ export const addPagedTileset = (
       errorTarget = value;
     },
     pick,
+    replacementPick: options.replacesTerrain ? pickSurface : undefined,
+    replacementHeight: options.replacesTerrain ? replacementHeight : undefined,
     /** Nearest depth-writing mesh surface, honoring supported MASK holes. */
     opaqueMeshDepth: mesh.opaqueMeshDepth,
     occlusionDepth: (camera: SceneCamera, x: number, y: number) =>
