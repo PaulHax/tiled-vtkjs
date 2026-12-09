@@ -30,7 +30,9 @@ const layer = createMeshPageLayer({
   device: host.device,
   renderer: host.renderer,
   resources: host.resources,
-  onReady() {},
+  onReady() {
+    if (tiles.every(layer.ready)) layer.setTiles(tiles, tiles);
+  },
   onError(error) {
     adapterErrors.push(String(error));
   },
@@ -161,7 +163,7 @@ const tiles = [background, foreground].map(({ primitives, origin }, i) =>
     depth: 0,
   }),
 );
-layer.setTiles(tiles, tiles);
+layer.setTiles(tiles, []);
 do {
   await new Promise(requestAnimationFrame);
   host.render({ timestamp: performance.now(), intervalMs: null });
