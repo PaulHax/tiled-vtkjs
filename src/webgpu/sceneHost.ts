@@ -172,7 +172,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let frame = 0;
   let deviceSeen: GPUDevice | null = null;
   let surfaceLayerMs = 0;
-  let resetRequested = false;
+  let resetRequested: "loss" | "explicit" | undefined;
 
   const scheduleRender = options.scheduleRender ?? (() => {});
   const resources = createResourcePipeline(
@@ -360,7 +360,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         releaseLayers();
         if (recoverable) {
           reduceBudgets();
-          resetRequested = true;
+          resetRequested ??= "loss";
           scheduleRender();
         }
       },
@@ -480,7 +480,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
     requestDeviceReset() {
-      resetRequested = true;
+      resetRequested = "explicit";
       scheduleRender();
     },
     async ready() {
@@ -488,11 +488,14 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       // Keep one initialization per view. A reset requested during this
       // initialization will be applied when the next tick calls ready.
       if (initialization) return initialization;
-      if (resetRequested) {
-        resetRequested = false;
+      const reset = resetRequested;
+      if (reset) {
+        resetRequested = undefined;
         releaseLayers();
         detachView();
-        configuration.finalize();
+        // The previous view and its replacement share native recovery's
+        // configuration initialization. An explicit reset needs a new device.
+        if (reset === "explicit") configuration.finalize();
         attachView();
       }
       if (view.getInitialized()) return;
