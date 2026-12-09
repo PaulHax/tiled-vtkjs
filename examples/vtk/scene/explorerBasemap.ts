@@ -194,35 +194,51 @@ export const createExplorerBasemap = async (
     onError,
   });
   const { host, navigation, invalidate: scheduleRender } = scene;
-  const registration = scene.add(
-    globe({
-      terrain: terrainRgb({
-        url: "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
-        encoding: "terrarium",
-        maxZoom: 12,
-        minimumHeight: -11_000 + geoid.minimumOffset,
-        maximumHeight: 8_850 + geoid.maximumOffset,
-        finestError: 3,
-        reference: { kind: "orthometric", geoidOffset: geoid.offsetAt },
-        sampleOverlay: sampleLuxembourgTerrain,
-        attribution: {
-          text: "Terrain Tiles",
-          url: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
-        },
+  const terrain = terrainRgb({
+    url: "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+    encoding: "terrarium",
+    maxZoom: 12,
+    minimumHeight: -11_000 + geoid.minimumOffset,
+    maximumHeight: 8_850 + geoid.maximumOffset,
+    finestError: 3,
+    reference: { kind: "orthometric", geoidOffset: geoid.offsetAt },
+    sampleOverlay: sampleLuxembourgTerrain,
+    attribution: {
+      text: "Terrain Tiles",
+      url: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
+    },
+  });
+  const mountBasemap = (withTerrain: boolean) =>
+    scene.add(
+      globe({
+        terrain: withTerrain ? terrain : undefined,
+        depth: withTerrain ? "occluding" : "backdrop",
+        imagery: [
+          { ...globalImagery, maximumTiles: 128 },
+          regionalSource(presets[region]),
+        ],
       }),
-      imagery: [
-        { ...globalImagery, maximumTiles: 128 },
-        regionalSource(preset),
-      ],
-    }),
-    "basemap",
-  );
-  registration.setVisible(basemapEnabled && georeferenced);
-  const { member, layer, setImagery } = await registration.ready;
+      withTerrain ? "basemap" : "basemap-flat",
+    );
+  const initial = mountBasemap(true);
+  initial.setVisible(basemapEnabled && georeferenced);
+  let current = {
+    handle: initial,
+    withTerrain: true,
+    content: await initial.ready,
+  };
+  type PendingBasemap = {
+    handle: typeof initial;
+    withTerrain: boolean;
+    content?: typeof current.content;
+  };
+  let pending: PendingBasemap | undefined;
   let paintCount = 0;
   let lastFrame = 0;
   let rendererName = "WebGPU";
   const toggle = document.querySelector<HTMLInputElement>("#show-basemap")!;
+  const terrainToggle =
+    document.querySelector<HTMLInputElement>("#show-terrain")!;
   const status = document.querySelector<HTMLOutputElement>("#basemap-status")!;
   const controls = document.querySelector<HTMLElement>("#basemap-controls")!;
   controls.hidden = !basemapEnabled;
@@ -258,6 +274,22 @@ export const createExplorerBasemap = async (
       .filter(Boolean)
       .join(" · ");
     if (!basemapEnabled || !toggle.checked || !georeferenced) return;
+    const replacement = pending?.content?.layer;
+    if (
+      pending?.content &&
+      replacement?.presentedFrame()?.entries.length &&
+      (replacement.attributions().length ||
+        !current.content.layer.attributions().length)
+    ) {
+      current.handle.release();
+      current = {
+        handle: pending.handle,
+        withTerrain: pending.withTerrain,
+        content: pending.content,
+      };
+      pending = undefined;
+    }
+    const { member } = current.content;
     status.setAttribute(
       "aria-busy",
       String(member.workInputs().work.operations > 0 || report.uploadsPending),
@@ -267,9 +299,12 @@ export const createExplorerBasemap = async (
       : "Loading basemap";
   });
   const syncBasemap = () => {
-    registration.setVisible(basemapEnabled && toggle.checked && georeferenced);
+    const visible = basemapEnabled && toggle.checked && georeferenced;
+    current.handle.setVisible(visible);
+    pending?.handle.setVisible(visible);
     toggle.disabled = !georeferenced;
-    credit.hidden = !basemapEnabled || !toggle.checked || !georeferenced;
+    terrainToggle.disabled = !visible;
+    credit.hidden = !visible;
     status.value = !georeferenced
       ? "Local coordinates"
       : toggle.checked
@@ -278,7 +313,33 @@ export const createExplorerBasemap = async (
     status.setAttribute("aria-busy", String(toggle.checked && georeferenced));
     scheduleRender();
   };
+  const syncTerrain = () => {
+    pending?.handle.release();
+    pending = undefined;
+    if (terrainToggle.checked === current.withTerrain) return;
+    const mountedRegion = region;
+    const withTerrain = terrainToggle.checked;
+    const next: PendingBasemap = {
+      handle: mountBasemap(withTerrain),
+      withTerrain,
+    };
+    pending = next;
+    void next.handle.ready.then(
+      (content) => {
+        if (pending !== next) return;
+        next.content = content;
+        if (mountedRegion !== region)
+          content.setImagery(1, regionalSource(presets[region]));
+      },
+      () => {
+        if (pending !== next) return;
+        pending = undefined;
+        terrainToggle.checked = current.withTerrain;
+      },
+    );
+  };
   toggle.addEventListener("change", syncBasemap);
+  terrainToggle.addEventListener("change", syncTerrain);
   syncBasemap();
 
   const setRegion = (next: MapRegion | null) => {
@@ -286,7 +347,9 @@ export const createExplorerBasemap = async (
     georeferenced = next !== null;
     if (next && next !== region) {
       region = next;
-      setImagery(1, regionalSource(presets[region]));
+      const source = regionalSource(presets[region]);
+      current.content.setImagery(1, source);
+      pending?.content?.setImagery(1, source);
     }
     if (needsSync) {
       onCoordinateMode(georeferenced);
@@ -347,8 +410,8 @@ export const createExplorerBasemap = async (
     renderPending: () => scene.stats().loop?.running ?? false,
     lastFrameMs: () => lastFrame,
     diagnostics: () => ({
-      residentBytes: layer.residentBytes(),
-      drawnPatches: layer.presentedFrame()?.entries.length ?? 0,
+      residentBytes: current.content.layer.residentBytes(),
+      drawnPatches: current.content.layer.presentedFrame()?.entries.length ?? 0,
     }),
     rendererName: () => rendererName,
     lookAt: lookAtExtent,
@@ -356,6 +419,7 @@ export const createExplorerBasemap = async (
     setRegion,
     dispose() {
       toggle.removeEventListener("change", syncBasemap);
+      terrainToggle.removeEventListener("change", syncTerrain);
       credit.remove();
       scene.dispose();
     },

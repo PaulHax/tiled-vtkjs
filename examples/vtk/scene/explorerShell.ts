@@ -31,6 +31,7 @@ export const renderExplorerShell = (preset: ExplorerPreset): void => {
       ${description ? `<p class="description">${description}</p>` : ""}
       <section id="basemap-controls" class="map-scenes" aria-label="Basemap controls" hidden>
         <label><input type="checkbox" id="show-basemap" checked /> Basemap</label>
+        <label><input type="checkbox" id="show-terrain" checked /> Terrain</label>
         <output id="basemap-status" role="status" aria-busy="true"></output>
       </section>
       <section id="frame-rate" class="frame-rate-card" aria-label="Frame rate"></section>

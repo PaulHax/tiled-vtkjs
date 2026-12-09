@@ -563,6 +563,69 @@ describe("the WebGPU demo with a basemap", () => {
     }
   });
 
+  it("toggles terrain while keeping the basemap and point cloud in view", async () => {
+    const page = await browser.newPage({ viewport });
+    const pointCenter = async () => {
+      const { data, info } = await captureCanvas(page);
+      let x = 0;
+      let y = 0;
+      let count = 0;
+      for (let i = 0; i < data.length; i += 3) {
+        if (data[i]! >= 100 || data[i + 1]! <= 175 || data[i + 2]! <= 185)
+          continue;
+        const pixel = i / 3;
+        x += pixel % info.width;
+        y += Math.floor(pixel / info.width);
+        count++;
+      }
+      expect(count).toBeGreaterThan(10);
+      return [x / count, y / count] as const;
+    };
+    try {
+      await addMapRoutes(page);
+      await routeCopc(
+        page,
+        HOSTED_POINT_CLOUDS[0]!.url,
+        await luxembourgCloud(),
+      );
+      await page.goto(server.origin);
+      const credit = imageryCredit(page);
+      const terrainCredit = credit.getByRole("link", {
+        name: "Terrain Tiles",
+        exact: true,
+      });
+      const terrain = page.getByRole("checkbox", {
+        name: "Terrain",
+        exact: true,
+      });
+      const basemap = page.getByRole("checkbox", {
+        name: "Basemap",
+        exact: true,
+      });
+      await terrainCredit.waitFor();
+      await waitForDrawnPoints(page);
+      await waitForSceneFrame(page);
+      expect(await terrain.isChecked()).toBe(true);
+      const before = await pointCenter();
+
+      await terrain.uncheck();
+      await terrainCredit.waitFor({ state: "detached" });
+      await waitForSceneFrame(page);
+      expect(await basemap.isChecked()).toBe(true);
+      expect((await coloredPixels(page)).aerialGreen).toBeGreaterThan(20_000);
+      const after = await pointCenter();
+      expect(
+        Math.hypot(after[0] - before[0], after[1] - before[1]),
+      ).toBeLessThan(2);
+
+      await terrain.check();
+      await terrainCredit.waitFor();
+      expect(await basemap.isChecked()).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("keeps imagery coverage during a Luxembourg pan with new responses held", async () => {
     const page = await browser.newPage({ viewport });
     let release = () => {};
