@@ -262,7 +262,7 @@ const checkBrowser = async (
     if (frustumEntry) pageUrl.searchParams.set("frustumEntry", "1");
     if (meshFaces) pageUrl.searchParams.set("meshFaces", meshFaces);
     if (pointCapacity) pageUrl.searchParams.set("pointCapacity", "1");
-    await page.goto(pageUrl.href);
+    await page.goto(pageUrl.href, { waitUntil: "commit" });
     if (hardware) {
       const adapter = await page.evaluate(async () => {
         const adapter = await navigator.gpu.requestAdapter();
@@ -290,7 +290,7 @@ const checkBrowser = async (
     if (triangleBudget) {
       await call("root");
       const otherLast = await call("budgetOtherLast");
-      await page.reload();
+      await page.reload({ waitUntil: "commit" });
       await page.locator("html[data-ready='true']").waitFor();
       await call("root");
       const otherFirst = await call("budgetOtherFirst");
