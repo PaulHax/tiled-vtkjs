@@ -219,6 +219,37 @@ const coloredPixels = async (page: Page) => {
   return counts;
 };
 
+const waitForPaintedValue = async <T>(
+  page: Page,
+  sample: () => Promise<T>,
+  matches: (value: T) => boolean,
+) => {
+  for (;;) {
+    const previous = await paintedFrame(page);
+    const value = await sample();
+    if (matches(value)) return value;
+    await waitForSceneFrame(page, previous, false);
+  }
+};
+
+const waitForPaintedColors = (
+  page: Page,
+  matches: (colors: Awaited<ReturnType<typeof coloredPixels>>) => boolean,
+) => waitForPaintedValue(page, () => coloredPixels(page), matches);
+
+const waitForPresentedBasemap = async (page: Page) => {
+  const status = page.locator("#basemap-status:empty");
+  await status.waitFor({ state: "attached" });
+  return status;
+};
+
+const waitForPaintedRelief = (page: Page) =>
+  waitForPaintedValue(
+    page,
+    async () => imageryReliefPx(await captureCanvas(page)),
+    (relief) => relief > 8,
+  );
+
 const projectedCopc = async (
   [east, north]: readonly [number, number],
   z: number,
@@ -395,35 +426,46 @@ describe("the WebGPU demo with a basemap", () => {
       await imageryCredit(page)
         .getByRole("link", { name: "Luxembourg aerial imagery", exact: true })
         .waitFor();
-      await waitForBasemap(page);
-      expect(await page.locator("#basemap-status").textContent()).toBe("");
+      const status = await waitForPresentedBasemap(page);
+      expect(await status.textContent()).toBe("");
       await waitForDrawnPoints(page);
 
       await page.locator("#viewer canvas").hover();
       const beforeZoom = await paintedFrame(page);
       await page.mouse.wheel(0, 850);
-      await waitForSceneFrame(page, beforeZoom);
-      expect(imageryReliefPx(await captureCanvas(page))).toBeGreaterThan(8);
+      await waitForSceneFrame(page, beforeZoom, false);
+      expect(await waitForPaintedRelief(page)).toBeGreaterThan(8);
 
       const visible = page.getByRole("checkbox", {
         name: "Visible",
         exact: true,
       });
-      const pointPixels = async () => {
+      const pointPixels = ({
+        data,
+      }: Awaited<ReturnType<typeof captureCanvas>>) => {
         // These colors are absent from the solid-color basemap fixtures.
-        const { data } = await captureCanvas(page);
         let count = 0;
         for (let i = 0; i < data.length; i += 3)
           if (data[i]! < 100 && data[i + 1]! > 175 && data[i + 2]! > 185)
             count++;
         return count;
       };
-      expect(await pointPixels()).toBeGreaterThan(10);
+      const withPoints = await waitForPaintedValue(
+        page,
+        () => captureCanvas(page),
+        (image) => pointPixels(image) > 10,
+      );
+      expect(pointPixels(withPoints)).toBeGreaterThan(10);
       const beforeHide = await paintedFrame(page);
       await visible.uncheck();
-      await waitForSceneFrame(page, beforeHide);
-      expect(await pointPixels()).toBe(0);
-      expect(imageryReliefPx(await captureCanvas(page))).toBeGreaterThan(8);
+      await waitForSceneFrame(page, beforeHide, false);
+      const withoutPoints = await waitForPaintedValue(
+        page,
+        () => captureCanvas(page),
+        (image) => pointPixels(image) === 0 && imageryReliefPx(image) > 8,
+      );
+      expect(pointPixels(withoutPoints)).toBe(0);
+      expect(imageryReliefPx(withoutPoints)).toBeGreaterThan(8);
     } finally {
       await page.close();
     }
@@ -471,8 +513,14 @@ describe("the WebGPU demo with a basemap", () => {
       await page
         .getByRole("checkbox", { name: "Visible", exact: true })
         .uncheck();
-      await waitForBasemap(page);
-      expect((await coloredPixels(page)).blue).toBeGreaterThan(200);
+      await imageryCredit(page)
+        .getByRole("link", { name: "Luxembourg aerial imagery", exact: true })
+        .waitFor();
+      const oldCoverage = await waitForPaintedColors(
+        page,
+        ({ blue }) => blue > 200,
+      );
+      expect(oldCoverage.blue).toBeGreaterThan(200);
       panning = true;
       const requested = page.waitForRequest(
         (request) => new URL(request.url()).hostname === "wmts1.geoportail.lu",
@@ -497,8 +545,12 @@ describe("the WebGPU demo with a basemap", () => {
       }
       const beforeRelease = await paintedFrame(page);
       release();
-      await waitForSceneFrame(page, beforeRelease);
-      expect((await coloredPixels(page)).orange).toBeGreaterThan(200);
+      await waitForSceneFrame(page, beforeRelease, false);
+      const replacement = await waitForPaintedColors(
+        page,
+        ({ orange }) => orange > 200,
+      );
+      expect(replacement.orange).toBeGreaterThan(200);
     } finally {
       release();
       await page.close();
@@ -541,19 +593,26 @@ describe("the WebGPU demo with a basemap", () => {
         .getByText(/^WebGPU/)
         .waitFor();
       await waitForDrawnPoints(page);
-      await waitForSceneFrame(page);
-      expect((await coloredPixels(page)).green).toBeGreaterThan(20_000);
+      const nearLuxembourg = ({
+        green,
+      }: Awaited<ReturnType<typeof coloredPixels>>) => green > 20_000;
+      const initial = await waitForPaintedColors(page, nearLuxembourg);
+      expect(initial.green).toBeGreaterThan(20_000);
       await page.locator("#viewer canvas").hover();
       const beforeWheel = await paintedFrame(page);
       await page.mouse.wheel(0, 10_000);
-      await waitForSceneFrame(page, beforeWheel);
-      const { backgroundCorners, blue } = await coloredPixels(page);
+      await waitForSceneFrame(page, beforeWheel, false);
+      const { backgroundCorners, blue } = await waitForPaintedColors(
+        page,
+        (colors) => colors.backgroundCorners === 4 && colors.blue > 50_000,
+      );
       expect(backgroundCorners).toBe(4);
       expect(blue).toBeGreaterThan(50_000);
       const beforeReset = await paintedFrame(page);
       await page.getByRole("button", { name: "Reset view" }).click();
-      await waitForSceneFrame(page, beforeReset);
-      expect((await coloredPixels(page)).green).toBeGreaterThan(20_000);
+      await waitForSceneFrame(page, beforeReset, false);
+      const returned = await waitForPaintedColors(page, nearLuxembourg);
+      expect(returned.green).toBeGreaterThan(20_000);
       await select.selectOption("points-url:" + HOSTED_POINT_CLOUDS[1]!.url);
       await select
         .locator("option:checked")
@@ -562,15 +621,18 @@ describe("the WebGPU demo with a basemap", () => {
       await imageryAttribution
         .getByRole("link", { name: "USGS aerial imagery", exact: true })
         .waitFor();
-      await waitForBasemap(page);
+      await waitForPresentedBasemap(page);
       await waitForDrawnPoints(page);
-      await waitForSceneFrame(page);
-      expect((await coloredPixels(page)).cyan).toBeGreaterThan(20_000);
+      const stadium = await waitForPaintedColors(
+        page,
+        ({ cyan }) => cyan > 20_000,
+      );
+      expect(stadium.cyan).toBeGreaterThan(20_000);
       await page.locator("#viewer canvas").hover();
       const beforeReliefZoom = await paintedFrame(page);
       await page.mouse.wheel(0, 1050);
-      await waitForSceneFrame(page, beforeReliefZoom);
-      expect(imageryReliefPx(await captureCanvas(page))).toBeGreaterThan(8);
+      await waitForSceneFrame(page, beforeReliefZoom, false);
+      expect(await waitForPaintedRelief(page)).toBeGreaterThan(8);
     } finally {
       await page.close();
     }
