@@ -204,7 +204,7 @@ const foreground = {
           : [
               primitive(
                 0,
-                [1, 1, 1, 1],
+                params.has("greenFactor") ? [0, 1, 0, 1] : [1, 1, 1, 1],
                 mode === "APPEARANCE" || mode === "PROJECTED" ? "OPAQUE" : mode,
                 texture,
                 true,

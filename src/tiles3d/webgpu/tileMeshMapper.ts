@@ -23,6 +23,14 @@ import {
   type ProjectionDraws,
 } from "../../webgpu/projectedImages";
 import type { MeshTexturePage } from "./meshTexturePages";
+import type { Vec3 } from "../../core/geometry";
+
+export type UntexturedLighting = {
+  readonly ambient: number;
+  readonly diffuse: number;
+  /** View-space direction for the untextured appearance. */
+  readonly direction: Vec3;
+};
 
 type VtkAPI = Record<string, any>;
 
@@ -84,6 +92,7 @@ const extendTileMeshMapper = (
       diffuse: 1,
       opacity: 1,
       textureBlend: 1,
+      untexturedLighting: undefined,
       overlayOrder: 0,
       projected: undefined,
     },
@@ -97,6 +106,7 @@ const extendTileMeshMapper = (
     "diffuse",
     "opacity",
     "textureBlend",
+    "untexturedLighting",
     "overlayOrder",
     "projected",
   ]);
@@ -172,18 +182,21 @@ const fragmentShader = `
   if (input.material.z > 0.5) { computedColor.a = 1.0; }
   if (input.material.x >= 0.0 && computedColor.a < input.material.x) { discard; }
   if (input.material.x >= 0.0) { computedColor.a = 1.0; }
+  var materialLight = 1.0;
   if (tileMeshUBO.Shading.z < 0.5 && input.material.y < 0.5) {
     // Head light, diffuse only.
     let n = normalize(input.normalVC);
     let nz = select(-n.z, n.z, input.frontFacing);
-    let k = tileMeshUBO.Shading.x + tileMeshUBO.Shading.y * max(0.0, nz);
-    computedColor = vec4f(computedColor.rgb * k, computedColor.a);
+    materialLight = tileMeshUBO.Shading.x + tileMeshUBO.Shading.y * max(0.0, nz);
   }
-  if (tileMeshUBO.Appearance.y < 1.0) {
-    let n = normalize(input.normalVC);
-    let shade = 0.25 + 0.65 * abs(dot(n, normalize(vec3f(0.3, 0.5, 1.0))));
-    computedColor = vec4f(mix(vec3f(shade), computedColor.rgb, tileMeshUBO.Appearance.y), computedColor.a);
+  let textured = computedColor.rgb * materialLight;
+  var baseColor = input.color.rgb * materialLight;
+  let direction = tileMeshUBO.UntexturedLight.xyz;
+  if (tileMeshUBO.Appearance.y < 1.0 && any(direction != vec3f(0.0))) {
+    let angle = abs(dot(normalize(input.normalVC), direction));
+    baseColor = vec3f(tileMeshUBO.Appearance.w + tileMeshUBO.UntexturedLight.w * angle);
   }
+  computedColor = vec4f(mix(baseColor, textured, tileMeshUBO.Appearance.y), computedColor.a);
   computedColor.a *= tileMeshUBO.Appearance.x;
   if (computedColor.a <= 0.0) { discard; }
   //VTK::ProjectedImage::Blend
@@ -334,6 +347,9 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
   const updateUniform = () => {
     const time = model.WebGPURenderer.getStabilizedTime();
     const renderable = model.renderable;
+    const untextured = renderable.getUntexturedLighting() as
+      | UntexturedLighting
+      | undefined;
     const key = [
       renderable.getShading(),
       renderable.getAmbient(),
@@ -341,6 +357,9 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
       renderable.getOpacity(),
       renderable.getTextureBlend(),
       renderable.getOverlayOrder(),
+      untextured?.direction,
+      untextured?.ambient,
+      untextured?.diffuse,
     ].join(":");
     if (time === centerTime && key === shadingKey) return;
     if (time !== centerTime) {
@@ -362,7 +381,14 @@ function vtkWebGPUTileMeshMapper(publicAPI: VtkAPI, model: VtkAPI) {
       appearance[1] = renderable.getTextureBlend();
       const order = renderable.getOverlayOrder();
       appearance[2] = (0.0001 * order) / (1 + order);
+      appearance[3] = untextured?.ambient ?? 0;
       model.UBO.setArray("Appearance", appearance);
+      model.UBO.setArray(
+        "UntexturedLight",
+        untextured
+          ? [...untextured.direction, untextured.diffuse]
+          : [0, 0, 0, 0],
+      );
       shadingKey = key;
     }
     model.UBO.sendIfNeeded(model.device);
@@ -467,6 +493,7 @@ const extendWebGPUTileMeshMapper = (
   model.UBO.addEntry("CenterLo", "vec4<f32>");
   model.UBO.addEntry("Shading", "vec4<f32>");
   model.UBO.addEntry("Appearance", "vec4<f32>");
+  model.UBO.addEntry("UntexturedLight", "vec4<f32>");
   vtkWebGPUTileMeshMapper(publicAPI, model);
 };
 

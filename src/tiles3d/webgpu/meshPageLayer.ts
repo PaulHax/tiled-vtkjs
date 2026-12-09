@@ -17,7 +17,11 @@ import {
 } from "../../webgpu/projectedImages";
 import type { createTerrainCoverage } from "../../webgpu/terrainCoverage";
 import { createMeshTerrainCoverage } from "./meshTerrainCoverage";
-import { newTileMeshActor, newTileMeshMapper } from "./tileMeshMapper";
+import {
+  newTileMeshActor,
+  newTileMeshMapper,
+  type UntexturedLighting,
+} from "./tileMeshMapper";
 import {
   createTileMeshStorage,
   VERTEX_STRIDE,
@@ -28,6 +32,7 @@ import {
 export type MeshAppearance = {
   readonly opacity?: number;
   readonly textureBlend?: number;
+  readonly untexturedLighting?: UntexturedLighting;
   readonly overlayOrder?: number;
 };
 
@@ -114,12 +119,27 @@ export const createMeshPageLayer = (options: Options) => {
   const setAppearance = ({
     opacity: alpha,
     textureBlend,
+    untexturedLighting,
     overlayOrder = 0,
   }: MeshAppearance = {}) => {
     const translucent = opacity < 1;
     opacity = unit(alpha);
     mapper.setOpacity(opacity);
     mapper.setTextureBlend(unit(textureBlend));
+    const length = untexturedLighting
+      ? Math.hypot(...untexturedLighting.direction)
+      : 0;
+    mapper.setUntexturedLighting(
+      untexturedLighting && length > 0 && Number.isFinite(length)
+        ? {
+            ambient: unit(untexturedLighting.ambient),
+            diffuse: unit(untexturedLighting.diffuse),
+            direction: untexturedLighting.direction.map(
+              (value) => value / length,
+            ),
+          }
+        : undefined,
+    );
     mapper.setOverlayOrder(
       Number.isFinite(overlayOrder) ? Math.max(0, overlayOrder) : 0,
     );

@@ -151,6 +151,11 @@ describe("vtk glTF alpha realization", () => {
         opacity?: number;
         textureBlend?: number;
         overlayOrder: number;
+        untexturedLighting?: {
+          ambient: number;
+          diffuse: number;
+          direction: [number, number, number];
+        };
       }) => {
         const hit = await page.evaluate((options) => {
           const apply = (
@@ -179,7 +184,15 @@ describe("vtk glTF alpha realization", () => {
       expect(partial.color[2]).toBeGreaterThan(80);
       expect(partial.hit?.status).toBe("hit");
       expect(partial.opaque).toEqual({ status: "clear" });
-      const shade = await draw({ textureBlend: 0, overlayOrder: 1 });
+      const shade = await draw({
+        textureBlend: 0,
+        overlayOrder: 1,
+        untexturedLighting: {
+          ambient: 0.25,
+          diffuse: 0.65,
+          direction: [0.3, 0.5, 1],
+        },
+      });
       expect(shade.color[0]).toBeGreaterThan(120);
       expect(shade.color[0]).toBeCloseTo(shade.color[2]);
       const hidden = await draw({ opacity: 0, overlayOrder: 1 });
@@ -191,6 +204,48 @@ describe("vtk glTF alpha realization", () => {
       expect(restored.hit?.status).toBe("hit");
       expect(restored.opaque).toEqual(opaque.opaque);
       expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("uses authored mesh color without an explicit untextured lighting preset", async () => {
+    const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
+    try {
+      const frames = await captureWebGpuFramePixels(page, [{ x: 72, y: 24 }]);
+      await page.goto(
+        server.origin + "/fixture/index.html?mode=APPEARANCE&greenFactor=1",
+      );
+      await page.locator("html[data-ready='true']").waitFor();
+      const draw = (direction?: readonly [number, number, number]) =>
+        page.evaluate((direction) => {
+          (
+            window as unknown as {
+              meshAppearance(value: {
+                overlayOrder: number;
+                textureBlend: number;
+                untexturedLighting?: {
+                  ambient: number;
+                  diffuse: number;
+                  direction: readonly [number, number, number];
+                };
+              }): void;
+            }
+          ).meshAppearance({
+            overlayOrder: 1,
+            textureBlend: 0,
+            untexturedLighting: direction
+              ? { ambient: 0.2, diffuse: 0.7, direction }
+              : undefined,
+          });
+        }, direction);
+      await draw();
+      expect.soft((await frames.read()).at(-1)?.pixels).toEqual([[0, 255, 0]]);
+      await draw([1, 0, 0]);
+      const [r, g, b] = (await frames.read()).at(-1)!.pixels[0]!;
+      expect.soft(r).toBeCloseTo(g!);
+      expect.soft(g).toBeCloseTo(b!);
+      expect.soft(r).toBeLessThan(80);
     } finally {
       await page.close();
     }
