@@ -2198,6 +2198,7 @@ describe("WebGPU decoded terrain", () => {
       );
       await page.goto(
         `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=flat`,
+        { waitUntil: "commit" },
       );
       await page.getByText("Terrain z16", { exact: true }).waitFor();
       await page
