@@ -2,13 +2,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
-import type { Browser } from "playwright";
+import type { Browser, Page } from "playwright";
 import sharp from "sharp";
 import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { browserFor, closeBrowsers } from "./browserSession";
 import { startStaticServer, type StaticServer } from "./server";
+import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
 let browser: Browser;
 let server: StaticServer;
@@ -72,7 +73,73 @@ const patchMedian = (
   ];
 };
 
+const drawOverlayOrders = (page: Page, red: number, blue: number) =>
+  page.evaluate(
+    ({ red, blue }) => {
+      const view = window as unknown as {
+        meshAppearance(
+          foreground: { overlayOrder: number },
+          background: { overlayOrder: number },
+        ): void;
+      };
+      view.meshAppearance({ overlayOrder: red }, { overlayOrder: blue });
+    },
+    { red, blue },
+  );
+
 describe("vtk glTF alpha realization", () => {
+  it.each([10, 1_000])(
+    "draws coplanar mesh overlays in order at %i m",
+    async (distance) => {
+      const page = await browser.newPage({
+        viewport: { width: 96, height: 48 },
+      });
+      try {
+        const frames = await captureWebGpuFramePixels(page, [{ x: 72, y: 24 }]);
+        await page.goto(
+          server.origin +
+            "/fixture/index.html?mode=APPEARANCE&distance=" +
+            distance,
+        );
+        await page.locator("html[data-ready='true']").waitFor();
+
+        await drawOverlayOrders(page, 2, 1);
+        expect((await frames.read()).at(-1)?.pixels).toEqual([[255, 0, 0]]);
+
+        await drawOverlayOrders(page, 1, 2);
+        expect((await frames.read()).at(-1)?.pixels).toEqual([[0, 0, 255]]);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
+  it("keeps a marker one meter in front of an ordered mesh overlay at 300 m", async () => {
+    const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
+    try {
+      const frames = await captureWebGpuFramePixels(page, [
+        { x: 48, y: 24 },
+        { x: 72, y: 24 },
+      ]);
+      await page.goto(
+        server.origin +
+          "/fixture/index.html?mode=APPEARANCE&distance=300&marker=1",
+      );
+      await page.locator("html[data-ready='true']").waitFor();
+
+      const expected = [
+        [0, 0, 255],
+        [255, 0, 0],
+      ];
+      await drawOverlayOrders(page, 0, 0);
+      expect((await frames.read()).at(-1)?.pixels).toEqual(expected);
+      await drawOverlayOrders(page, 1, 0);
+      expect((await frames.read()).at(-1)?.pixels).toEqual(expected);
+    } finally {
+      await page.close();
+    }
+  });
+
   it("applies live mesh opacity, texture blend, and order to coplanar layers", async () => {
     const page = await browser.newPage({ viewport: { width: 96, height: 48 } });
     const errors: string[] = [];
