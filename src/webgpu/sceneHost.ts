@@ -3,7 +3,6 @@ import "@kitware/vtk.js/Rendering/WebGPU/Profiles/Geometry";
 import "@kitware/vtk.js/Rendering/WebGPU/RenderWindow";
 import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
-import vtkWebGPUOpaquePass from "@kitware/vtk.js/Rendering/WebGPU/OpaquePass";
 import { createTerrainCoverage } from "./terrainCoverage";
 import vtkWebGPUForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
 import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
@@ -367,44 +366,24 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     const forward = vtkWebGPUForwardPass.newInstance(
       translucentPass ? { translucentPass } : {},
     );
-    const opaque = vtkWebGPUOpaquePass.newInstance();
-    forward.setOpaquePass({
-      ...opaque,
-      traverse(node, renderView) {
-        if (node.getRenderable() === renderer) {
+    forward.setPreOpaquePasses(renderer, [
+      {
+        traverse(_rendererNode, renderView) {
           const handle = device();
-          const encoder = renderView.getCommandEncoder();
           const canvas = renderView.getCanvas();
-          if (handle && encoder && canvas) {
-            if (clearPresentation) {
-              const [r, g, b, a = 1] = renderer.getBackground();
-              const target = renderView.getCurrentTexture();
-              encoder
-                .beginRenderPass({
-                  colorAttachments: [
-                    {
-                      view: target.createView(),
-                      loadOp: "clear",
-                      storeOp: "store",
-                      clearValue: [r, g, b, a],
-                    },
-                  ],
-                })
-                .end();
-            }
+          const encoder = renderView.getCommandEncoder();
+          if (handle && canvas && encoder) {
             terrainCoverage.encode(handle, encoder, [
               canvas.width,
               canvas.height,
             ]);
           }
-        }
-        opaque.traverse(node, renderView);
+        },
       },
-    });
+    ]);
     view.setRenderPasses([forward]);
     deleteTranslucentPass = () => {
       forward.delete();
-      opaque.delete();
       translucentPass?.delete();
     };
     view.setContainer(options.container);
@@ -456,6 +435,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       top > 0 ||
       left + imageWidth < width ||
       top + imageHeight < height;
+    void clearPresentation;
 
     renderer.setViewport(
       left / width,
