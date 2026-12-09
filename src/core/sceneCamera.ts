@@ -56,6 +56,7 @@ export type ImageWarp = readonly [
 type CameraProjection = Intrinsics & {
   /** Focal lengths and principal point are in CSS pixels within this rect. */
   readonly viewport: ImageViewport;
+  readonly calibrated?: true;
   readonly warp?: {
     readonly rows: ImageWarp;
     readonly inverse: ImageWarp;
@@ -204,6 +205,7 @@ const cameraProjection = (options: LookAtOptions): CameraProjection => {
   }
   return {
     viewport,
+    calibrated: true,
     fx: fx * sx,
     fy: fy * sy,
     cx: cx * sx,
@@ -212,6 +214,47 @@ const cameraProjection = (options: LookAtOptions): CameraProjection => {
       ? { warp: prepareWarp(calibration.ndcWarp, width / height) }
       : {}),
   };
+};
+
+export const resizeSceneCamera = (
+  camera: SceneCamera,
+  viewportCssPx: SceneCamera["viewportCssPx"],
+  devicePixelRatio: number,
+): SceneCamera => {
+  const [width, height] = viewportCssPx;
+  const [oldWidth, oldHeight] = camera.viewportCssPx;
+  const previous = camera.projection;
+  const sy = height / oldHeight;
+  let projection: CameraProjection;
+  if (previous.calibrated || previous.warp) {
+    const sx = width / oldWidth;
+    const [left, top, imageWidth, imageHeight] = previous.viewport;
+    projection = {
+      ...previous,
+      viewport: [left * sx, top * sy, imageWidth * sx, imageHeight * sy],
+      fx: previous.fx * sx,
+      fy: previous.fy * sy,
+      cx: previous.cx * sx,
+      cy: previous.cy * sy,
+      ...(previous.warp
+        ? {
+            warp: prepareWarp(
+              previous.warp.rows,
+              (imageWidth * sx) / (imageHeight * sy),
+            ),
+          }
+        : {}),
+    };
+  } else {
+    projection = {
+      viewport: [0, 0, width, height],
+      fx: previous.fx * sy,
+      fy: previous.fy * sy,
+      cx: width / 2,
+      cy: height / 2,
+    };
+  }
+  return { ...camera, viewportCssPx, devicePixelRatio, projection };
 };
 
 export const lookAt = (
