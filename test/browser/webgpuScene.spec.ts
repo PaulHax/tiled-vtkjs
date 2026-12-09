@@ -534,7 +534,9 @@ describe("WebGPU streamed meshes", () => {
         await page.route("**/mesh-fixture/model.gltf", (route) =>
           route.fulfill({ json: content }),
         );
-        await page.goto(`${server.origin}/webgpu/fixtures.html?scenario=mesh`);
+        await page.goto(`${server.origin}/webgpu/fixtures.html?scenario=mesh`, {
+          waitUntil: "commit",
+        });
         const ready = page.getByText("Mesh ready (1 tile)", { exact: true });
         const error = page.getByRole("alert");
         await ready.or(error).first().waitFor();
