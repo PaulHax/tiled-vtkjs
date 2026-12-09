@@ -38,7 +38,7 @@ export type MeshAppearance = {
 };
 
 type Options = {
-  readonly device: () => GPUDevice | null;
+  readonly device: () => GPUDevice | undefined;
   readonly resources: ResourcePipeline;
   readonly member: string;
   readonly renderer: {
@@ -361,7 +361,7 @@ export const createMeshPageLayer = (options: Options) => {
     terrainTiles,
     pickOpaque,
     opaqueMeshDepth: (camera: SceneCamera, x: number, y: number) =>
-      occlusionFromPick(pickOpaque(camera, x, y)) ?? undefined,
+      occlusionFromPick(pickOpaque(camera, x, y)),
     prepare() {
       const handle = options.device();
       if (!handle) return;
@@ -466,7 +466,7 @@ export const createMeshPageLayer = (options: Options) => {
       camera: SceneCamera,
       x: number,
       y: number,
-    ): MemberPickResult | null;
+    ): MemberPickResult | undefined;
     opaqueMeshDepth(
       camera: SceneCamera,
       x: number,

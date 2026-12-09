@@ -64,7 +64,7 @@ export type SurfaceLayerOptions = {
     addActor(actor: unknown): void;
     removeActor(actor: unknown): void;
   };
-  readonly device: () => GPUDevice | null;
+  readonly device: () => GPUDevice | undefined;
   readonly resources: ResourcePipeline;
   readonly segments: number;
   readonly capacity: number;

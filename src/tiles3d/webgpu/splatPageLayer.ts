@@ -49,7 +49,7 @@ type Options = {
     addActor(actor: unknown): void;
     removeActor(actor: unknown): void;
   };
-  readonly device: () => vtkWebGPUDevice | null;
+  readonly device: () => vtkWebGPUDevice | undefined;
   readonly resources: ResourcePipeline;
   readonly member?: (tile: SplatTilePages) => string | undefined;
   readonly initialPages?: number;

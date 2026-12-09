@@ -40,10 +40,10 @@ export type OcclusionResult =
 
 /** The one pick-to-occlusion projection every member shares. */
 export const occlusionFromPick = (
-  result: MemberPickResult | null,
-): OcclusionResult | null =>
-  result === null
-    ? null
+  result: MemberPickResult | undefined,
+): OcclusionResult | undefined =>
+  result === undefined
+    ? undefined
     : result.status === "hit"
       ? { status: "hit", rayDepth: result.rayDepth }
       : { status: "clear" };
