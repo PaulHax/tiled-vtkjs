@@ -1416,9 +1416,16 @@ describe("WebGPU decoded terrain", () => {
     const page = await browser.newPage({
       viewport: { width: 565, height: 850 },
     });
-    const { read: readFrames } = await captureWebGpuFramePixels(page, [
-      { x: 484, y: 300 },
-    ]);
+    const { read: readFrames, waitFor: waitForDetailed } =
+      await captureWebGpuFramePixels(page, [
+        { x: 484, y: 300 },
+        { x: 460, y: 300 },
+      ]);
+    const detail = [31, 160, 70] as const;
+    const detailStatus = page.getByText(
+      /^Presidio imagery z1[34](?: loading)?$/,
+    );
+    const anchor = geodeticFromDegrees(-122.473, 37.803, 0);
     const outsideBayArea = new Set<string>();
     const northwest = geodeticFromDegrees(-126, 41, 0);
     const southeast = geodeticFromDegrees(-119, 34, 0);
@@ -1505,10 +1512,14 @@ describe("WebGPU decoded terrain", () => {
         if (zoom >= 12)
           return route.fulfill({ body: imagery, contentType: "image/jpeg" });
         if (zoom >= 9) {
-          if (holdOverview) {
-            overviewRequested();
-            await held;
-          }
+          const center = tileContaining(
+            anchor.longitude,
+            anchor.latitude,
+            zoom,
+          );
+          const coversAnchor = center.x === x && center.y === y;
+          if (coversAnchor) overviewRequested();
+          if (coversAnchor || holdOverview) await held;
           return route.fulfill({ body: masked, contentType: "image/png" });
         }
         return route.fulfill({ body: overview, contentType: "image/jpeg" });
@@ -1523,7 +1534,7 @@ describe("WebGPU decoded terrain", () => {
       await page.goto(
         `${server.origin}/webgpu/fixtures.html?scenario=presidio`,
       );
-      await page.getByText(/^Presidio imagery z1[34]$/).waitFor();
+      await detailStatus.waitFor();
       await page
         .getByRole("link", { name: "USGS National Geospatial Program" })
         .waitFor();
@@ -1556,12 +1567,17 @@ describe("WebGPU decoded terrain", () => {
         width: 920,
         height: 600,
       });
-      await page.getByText(/^Presidio imagery z1[34]$/).waitFor();
+      await detailStatus.waitFor();
+      await waitForSurface(page);
+      await waitForDetailed([detail, detail]);
       holdOverview = true;
       await page.mouse.move(460, 300);
       await page.mouse.wheel(0, 1200);
       await requested;
       await page.getByText(/Altitude [6-8][0-9]{4}\./).waitFor();
+      await settled(page);
+      await waitForSurface(page);
+      await waitForDetailed([detail, detail]);
       const stillDetailed = await pixels(page);
       const [oldRed, oldGreen, oldBlue] = rgb(stillDetailed, 460, 300);
       expect(oldGreen).toBeGreaterThan(120);
@@ -1592,8 +1608,9 @@ describe("WebGPU decoded terrain", () => {
       const reversal = (await readFrames()).slice(beforeReversal);
       expect(reversal.length).toBeGreaterThanOrEqual(6);
       for (const {
-        pixels: [[red, green, blue]],
-      } of reversal as { pixels: [[number, number, number]] }[]) {
+        pixels: [anchorPixel],
+      } of reversal) {
+        const [red, green, blue] = anchorPixel!;
         expect(green).toBeGreaterThan(120);
         expect(red).toBeLessThan(50);
         expect(blue).toBeLessThan(100);
