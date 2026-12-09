@@ -346,7 +346,7 @@ export const createMeshPageLayer = (options: Options) => {
     terrainTiles,
     pickOpaque,
     opaqueMeshDepth: (camera: SceneCamera, x: number, y: number) =>
-      occlusionFromPick(pickOpaque(camera, x, y)),
+      occlusionFromPick(pickOpaque(camera, x, y)) ?? undefined,
     prepare() {
       const handle = options.device();
       if (!handle) return;
@@ -456,7 +456,7 @@ export const createMeshPageLayer = (options: Options) => {
       camera: SceneCamera,
       x: number,
       y: number,
-    ): OcclusionResult | null;
+    ): OcclusionResult | undefined;
     setAppearance(appearance: MeshAppearance): void;
   };
 };
