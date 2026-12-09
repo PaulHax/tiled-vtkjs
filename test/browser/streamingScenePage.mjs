@@ -24,6 +24,7 @@ try {
   const region = params.has("region");
   const backdropGround = params.has("backdropGround");
   const groundDepth = backdropGround || params.has("defaultGround");
+  const grazingGround = params.has("grazingGround");
   const coverageOpacity = params.has("coverageOpacity");
   const textureBudget =
     params.has("textureBudget16") || params.has("textureBudgetNative");
@@ -48,6 +49,12 @@ try {
           }
         : undefined,
     canvas,
+    initialCamera: grazingGround
+      ? lookAt([0, 0, 10], [20_000, 0, 0], [0, 0, 1], {
+          viewportCssPx: [128, 128],
+          verticalFov: 0.000128,
+        })
+      : undefined,
     assets: decodeAssets({ base: new URL("/library/", location.href) }),
     memory: {
       cacheBytes: footprint
@@ -55,7 +62,8 @@ try {
         : params.has("coverage") ||
             coverageOpacity ||
             textureBudget ||
-            groundDepth
+            groundDepth ||
+            grazingGround
           ? 4 * 1024 * 1024
           : 128 * 1024,
     },
@@ -67,7 +75,23 @@ try {
   });
   const surface = scene.add(
     globe({
-      ...(backdropGround ? { depth: "backdrop" } : {}),
+      ...(backdropGround || grazingGround ? { depth: "backdrop" } : {}),
+      ...(grazingGround
+        ? {
+            geometry: {
+              height(longitude, latitude) {
+                const location = { longitude, latitude, height: 0 };
+                const [east, north, seaLevel] = geodeticToScene(
+                  frame,
+                  location,
+                );
+                if (Math.hypot(east, north) > 25_000) return 0;
+                const unit = geodeticToScene(frame, { ...location, height: 1 });
+                return -seaLevel / (unit[2] - seaLevel);
+              },
+            },
+          }
+        : {}),
       ...(footprint
         ? { terrain: footprintTerrain(frame) }
         : region

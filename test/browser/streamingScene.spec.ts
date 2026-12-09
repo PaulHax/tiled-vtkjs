@@ -20,6 +20,7 @@ const fixtures = [
   "plain",
   "backdropGround",
   "defaultGround",
+  "grazingGround",
   "region",
   "projection",
   "closedProjectionFrame",
@@ -115,6 +116,10 @@ it.each(fixtures)(
               { x: 79, y: 49 },
             ])
           : undefined;
+        const grazingFrames =
+          fixture === "grazingGround"
+            ? await captureWebGpuFramePixels(page, [{ x: 63, y: 63 }])
+            : undefined;
         const projectionFrames = projectionSource
           ? await captureWebGpuFramePixels(page, [{ x: 63, y: 63 }])
           : undefined;
@@ -198,6 +203,10 @@ it.each(fixtures)(
         const credits = page
           .locator("output")
           .filter({ hasText: "Fixture imagery" });
+        if (grazingFrames) {
+          await grazingFrames.waitFor([[32, 220, 96]]);
+          return;
+        }
         await credits.waitFor();
         if (groundDepth) {
           if (hardware) {

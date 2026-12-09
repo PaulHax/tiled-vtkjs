@@ -39,6 +39,7 @@ import {
   describeFlatPatch,
   samplePatchHeights,
   patchReferenceHeight,
+  tessellatePatch,
   exaggerateHeight,
   type PatchOptions,
   type SurfacePatch,
@@ -471,6 +472,19 @@ export const createSurfaceMember = (
     describe:
       source?.describe ??
       ((tile) => {
+        if (options.geometry?.height) {
+          // Selection bounds must describe the sampled ground, including its displacement from the ellipsoid.
+          const { bounds, surfaceBounds, occludee, errors, geometricError } =
+            tessellatePatch(options.frame, tile, options.geometry);
+          return {
+            tile,
+            bounds,
+            surfaceBounds,
+            occludee,
+            errors,
+            geometricError,
+          };
+        }
         const details = describeFlatPatch(
           options.frame,
           tile,
