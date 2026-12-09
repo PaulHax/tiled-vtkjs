@@ -93,8 +93,7 @@ function markerGlb(
 function fixtureBinaryGlb(gltf: object, bytes: Buffer, alignment?: 4 | 8) {
   const json = Buffer.from(JSON.stringify(gltf));
   let jsonEnd = 20 + Math.ceil(json.length / 4) * 4;
-  if (alignment === 8 && (jsonEnd + 8 + bytes.length) % 8 !== 0)
-    jsonEnd += 4;
+  if (alignment === 8 && (jsonEnd + 8 + bytes.length) % 8 !== 0) jsonEnd += 4;
   const output = Buffer.alloc(jsonEnd + 8 + bytes.length, 0x20);
   output.write("glTF", 0, "ascii");
   output.writeUInt32LE(2, 4);
