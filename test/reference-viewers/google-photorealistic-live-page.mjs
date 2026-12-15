@@ -10,7 +10,7 @@ import { lookAt } from "tiled-vtkjs/webgpu";
 window.openGoogleLiveView = async (apiKey) => {
   const session = createGooglePhotorealisticSession();
   window.addEventListener("pagehide", () => session.dispose(), { once: true });
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container: document.querySelector("main"),
     frame: sceneFrameAt({ lon: -122.3997, lat: 37.7947, height: 0 }),
     initialCamera: lookAt([0, -650, 450], [0, 0, 40], [0, 0, 1], {
@@ -18,11 +18,12 @@ window.openGoogleLiveView = async (apiKey) => {
     }),
     assets: decodeAssets({ base: new URL("/dist/", location.href) }),
   });
-  const info = scene.host.adapterInfo();
+  await viewer.ready();
+  const info = viewer.host.adapterInfo();
   if (!info || info.isFallbackAdapter)
     throw new Error("Hardware WebGPU required");
-  window.addEventListener("pagehide", () => scene.dispose(), { once: true });
-  const handle = scene.add(
+  window.addEventListener("pagehide", () => viewer.dispose(), { once: true });
+  const handle = viewer.add(
     googlePhotorealisticTiles({
       apiKey,
       session,
@@ -32,5 +33,5 @@ window.openGoogleLiveView = async (apiKey) => {
   const member = await handle.ready;
   window.googleLiveViewReady = () =>
     (member.stats().tileset?.renderer.drawnTiles ?? 0) > 0 &&
-    scene.attributions().some(({ provider }) => provider === "google-maps");
+    viewer.attributions().some(({ provider }) => provider === "google-maps");
 };

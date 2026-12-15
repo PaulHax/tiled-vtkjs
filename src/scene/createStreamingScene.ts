@@ -37,7 +37,12 @@ export const sceneFrameAt = ({
 
 export type StreamingSceneOptions = Pick<
   SceneHostOptions,
-  "background" | "renderer" | "renderWindow" | "translucency"
+  | "background"
+  | "renderer"
+  | "renderWindow"
+  | "translucency"
+  | "pipelineCompileMode"
+  | "eyeDomeLighting"
 > & {
   readonly canvas?: HTMLCanvasElement;
   readonly container?: HTMLElement;
@@ -47,6 +52,7 @@ export type StreamingSceneOptions = Pick<
   readonly budgets?: Partial<DeviceBudgets["budgets"]>;
   readonly assets?: DecodeAssets;
   readonly splatQuality?: SplatQuality;
+  /** Reports content and render errors. Catch setup failures via `ready()`. */
   readonly onError?: (error: unknown) => void;
 };
 
@@ -56,19 +62,32 @@ export type StreamingSceneMember<Value> = {
   release(): void;
 };
 
-export const createStreamingScene = async (options: StreamingSceneOptions) => {
-  const container = options.container ?? options.canvas?.parentElement;
+/**
+ * Tiles can load and decode while WebGPU starts. Drawing waits for the device.
+ */
+export const createStreamingScene = (config: StreamingSceneOptions) => {
+  const container = config.container ?? config.canvas?.parentElement;
   if (!container)
     throw new Error(
       "A streaming scene requires a container or an attached canvas",
     );
-  const assets = options.assets ?? decodeAssets();
+  const assets = config.assets ?? decodeAssets();
   const members = new Set<{
     readonly close: () => void;
     readonly abort: AbortController;
     visible: boolean;
     mounted?: MountedContent<unknown>;
   }>();
+  const visibleWarnings = (
+    field: "ignoredExtensions" | "unsupportedStyleFeatures",
+  ) => {
+    const warnings = new Set<string>();
+    for (const { visible, mounted } of members) {
+      if (visible)
+        for (const warning of mounted?.[field]?.() ?? []) warnings.add(warning);
+    }
+    return [...warnings].sort();
+  };
   const frameListeners = new Set<
     (camera: SceneCamera, report: FrameReport) => void
   >();
@@ -91,61 +110,50 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
   const invalidate = () => loop?.invalidate();
   const host = createSceneHost({
     container,
-    canvas: options.canvas,
-    renderer: options.renderer,
-    renderWindow: options.renderWindow,
-    background: options.background,
-    translucency: options.translucency ?? "source-over",
-    cacheBytes: options.memory?.cacheBytes,
+    canvas: config.canvas,
+    renderer: config.renderer,
+    renderWindow: config.renderWindow,
+    background: config.background,
+    translucency: config.translucency ?? "source-over",
+    pipelineCompileMode: config.pipelineCompileMode,
+    eyeDomeLighting: config.eyeDomeLighting,
+    cacheBytes: config.memory?.cacheBytes,
+    budgets: config.budgets,
     scheduleRender: invalidate,
-    onError: options.onError,
+    onError: config.onError,
     onFrameCadence(timestamp, interval) {
       for (const listener of presentationListeners)
         listener(timestamp, interval);
     },
   });
-  try {
-    await host.ready();
-    const defaults = host.budgets();
-    if (defaults && (options.budgets || options.memory))
-      host.setBudgets({
-        ...defaults,
-        cacheBytes: options.memory?.cacheBytes ?? defaults.cacheBytes,
-        budgets: { ...defaults.budgets, ...options.budgets },
-      });
-  } catch (error) {
-    host.dispose();
-    throw error;
-  }
-
   const projectors = createProjectedImages(
     host.device,
     invalidate,
-    options.onError,
+    config.onError,
   );
   host.addLayer(projectors.layer);
   const viewport = () =>
     [
-      Math.max(1, (options.canvas ?? container).clientWidth),
-      Math.max(1, (options.canvas ?? container).clientHeight),
+      Math.max(1, (config.canvas ?? container).clientWidth),
+      Math.max(1, (config.canvas ?? container).clientHeight),
     ] as const;
   const camera = installGlobeNavigation({
-    container: options.canvas ?? container,
-    frame: options.frame,
+    container: config.canvas ?? container,
+    frame: config.frame,
     surface: () => {
       for (const state of members)
         if (state.visible && state.mounted?.surface)
           return state.mounted.surface;
     },
     replacementHeight: (point) =>
-      host.terrainCoverage.heightAt(options.frame, point),
+      host.terrainCoverage.heightAt(config.frame, point),
     *replacements() {
       for (const { visible, mounted } of members) {
         if (visible && mounted?.replacementPick) yield mounted.replacementPick;
       }
     },
     camera:
-      options.initialCamera ??
+      config.initialCamera ??
       lookAt([0, 0, 800], [0, 0, 0], [0, 1, 0], {
         viewportCssPx: viewport(),
         devicePixelRatio: window.devicePixelRatio,
@@ -167,7 +175,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
     camera.resizePerspective(viewport(), window.devicePixelRatio);
     invalidate();
   });
-  resize.observe(options.canvas ?? container);
+  resize.observe(config.canvas ?? container);
 
   const updateAttributions = () => {
     const seen = new Map<string, Attribution>();
@@ -215,12 +223,20 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
       updateAttributions();
       for (const listener of frameListeners) listener(camera.camera(), report);
     },
-    onError: options.onError,
+    onError: config.onError,
   });
+  const initialized = host.ready();
+  // Let ready() report setup errors once.
+  void initialized.catch(() => loop?.dispose());
   invalidate();
 
   return {
     host,
+    /**
+     * Wait for the device and resource budgets. Dispose on failure.
+     * Disposing before setup finishes raises `AbortError`.
+     */
+    ready: () => initialized,
     addProjectedImage: projectors.add,
     add<Value>(
       content: SceneContent<Value>,
@@ -248,11 +264,11 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
             id,
             host,
             projectedImages: projectors.views,
-            frame: options.frame,
+            frame: config.frame,
             assets,
-            splatQuality: options.splatQuality,
+            splatQuality: config.splatQuality,
             signal: abort.signal,
-            onError: options.onError,
+            onError: config.onError,
             tilesetWorkers: () =>
               (workers ??= new DecodeWorkerPool({
                 workerUrl: assets.tilesetWorker,
@@ -272,7 +288,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
       void ready.catch((error: unknown) => {
         if (!abort.signal.aborted) {
           state.close();
-          options.onError?.(error);
+          config.onError?.(error);
         }
       });
       return {
@@ -294,7 +310,7 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
       flyTo(target: GeographicPosition | SceneExtent) {
         if ("center" in target) return camera.flyTo(target);
         const center = geodeticToScene(
-          options.frame,
+          config.frame,
           geodeticFromDegrees(target.lon, target.lat, 0),
         );
         const { projection } = camera.camera();
@@ -323,18 +339,14 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
         host.resources.cache.bytes - host.resources.cache.maxBytes,
       ),
       cacheBytesByMember: host.resources.cache.bytesByMember(),
-      ignoredExtensions: [
-        ...new Set(
-          [...members].flatMap(({ mounted, visible }) =>
-            visible ? (mounted?.ignoredExtensions?.() ?? []) : [],
-          ),
-        ),
-      ].sort(),
+      ignoredExtensions: visibleWarnings("ignoredExtensions"),
+      unsupportedStyleFeatures: visibleWarnings("unsupportedStyleFeatures"),
       gpuBackingBytes: host.gpuBackingBytes(),
       requests: host.resources.requests.stats(),
       gpu: host.gpuTelemetry(),
       loop: loop?.stats(),
     }),
+    setEyeDomeLighting: host.setEyeDomeLighting,
     setBudgets(next: DeviceBudgets) {
       host.setBudgets(next);
       for (const state of members)
@@ -379,4 +391,4 @@ export const createStreamingScene = async (options: StreamingSceneOptions) => {
   };
 };
 
-export type StreamingScene = Awaited<ReturnType<typeof createStreamingScene>>;
+export type StreamingScene = ReturnType<typeof createStreamingScene>;

@@ -7,6 +7,8 @@ import {
   type Geodetic,
 } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
+import type { Mat4 } from "./mat4";
+import { dot } from "./vec3";
 
 /**
  * The scene frame: east, north, up at an origin on the WGS84 ellipsoid, in
@@ -24,8 +26,14 @@ export const createSceneFrame = (origin: Geodetic): SceneFrame => ({
   originEcef: geodeticToEcef(origin),
 });
 
-const dot = (a: Vec3, b: Vec3): number =>
-  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+/** Transform ECEF positions into the local frame. Columns are contiguous. */
+// prettier-ignore
+export const ecefToSceneMatrix = ({ east: eastward, north: northward, up, originEcef }: SceneFrame): Mat4 => [
+  eastward[0], northward[0], up[0], 0,
+  eastward[1], northward[1], up[1], 0,
+  eastward[2], northward[2], up[2], 0,
+  -dot(eastward, originEcef), -dot(northward, originEcef), -dot(up, originEcef), 1,
+];
 
 export const ecefDirectionToScene = (frame: SceneFrame, d: Vec3): Vec3 => [
   dot(frame.east, d),

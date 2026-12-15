@@ -1,10 +1,3 @@
-// Static pages plus a caching proxy shared by every viewer.
-//   /p/<scheme>/<host>/<path>   -> <scheme>://<host>/<path>
-//   /gaussian-city/<path>       -> the published Jastrzebia Gora tileset
-// Responses are stored once on disk and then served locally with a fixed
-// per-request latency and optional per-response throughput, so every viewer
-// sees the same network. /__bench/log returns and clears the request log;
-// /__bench/net?latency=MS&mbps=N changes the emulated network.
 import { createServer } from "node:http";
 import { createSecureServer } from "node:http2";
 import { createHash } from "node:crypto";
@@ -30,12 +23,61 @@ const types = {
   ".ktx2": "image/ktx2",
 };
 
+// Each active transfer gets an equal share.
+export function createSharedLink(mbps) {
+  const throughput = (mbps * 1e6) / 8 / 1000;
+  const active = new Set();
+  let lastItem = performance.now();
+  let timer;
+  let activeMs = 0;
+  let byteView = 0;
+  const advanceWidth = () => {
+    const timestamp = performance.now();
+    const elapsed = timestamp - lastItem;
+    lastItem = timestamp;
+    if (active.size) {
+      activeMs += elapsed;
+      const fraction = (elapsed * throughput) / active.size;
+      for (const transfer of active) transfer.remaining -= fraction;
+    }
+    for (const transfer of active)
+      if (transfer.remaining <= 0.5) {
+        active.delete(transfer);
+        transfer.done();
+      }
+    clearTimeout(timer);
+    if (!active.size) return;
+    let minimum = Infinity;
+    for (const transfer of active)
+      minimum = Math.min(minimum, transfer.remaining);
+    timer = setTimeout(
+      advanceWidth,
+      Math.max(0.5, (minimum * active.size) / throughput),
+    );
+  };
+  return {
+    mbps,
+    transfer: (dimension) =>
+      new Promise((done) => {
+        advanceWidth();
+        byteView += dimension;
+        active.add({ remaining: Math.max(1, dimension), done });
+        advanceWidth();
+      }),
+    stats() {
+      advanceWidth();
+      return { mbps, bytes: byteView, busyMs: activeMs };
+    },
+  };
+}
+
 export function createBenchServer({
   cacheDir,
   roots,
   latencyMs = 20,
   mbps = 0,
   offline = false,
+  link: anchor = null,
   beforeDelivery,
 }) {
   const net = { latencyMs, mbps };
@@ -149,10 +191,10 @@ export function createBenchServer({
     return inflightUpstream.get(url);
   };
 
-  const sendBody = async (request, response, entry, record) => {
+  const sendBody = async (request, reply, entry, record) => {
     if (net.latencyMs > 0)
       await new Promise((r) => setTimeout(r, net.latencyMs));
-    if (gone(response)) return;
+    if (gone(reply)) return;
     let body = entry.body;
     let status = entry.status;
     const headers = {
@@ -174,21 +216,30 @@ export function createBenchServer({
       status = 206;
     }
     headers["content-length"] = body.length;
-    response.writeHead(status, headers);
+    reply.writeHead(status, headers);
     record.status = status;
     record.bytes = body.length;
-    if (net.mbps > 0) {
+    if (anchor) {
+      const block = 16384;
+      for (let cursor = 0; cursor < body.length; cursor += block) {
+        const piece = body.subarray(cursor, cursor + block);
+        await anchor.transfer(piece.length);
+        if (gone(reply)) return;
+        reply.write(piece);
+      }
+      reply.end();
+    } else if (net.mbps > 0) {
       const chunk = 16384;
       const bytesPerMs = (net.mbps * 1e6) / 8 / 1000;
       for (let offset = 0; offset < body.length; offset += chunk) {
-        if (gone(response)) return;
-        response.write(body.subarray(offset, offset + chunk));
+        if (gone(reply)) return;
+        reply.write(body.subarray(offset, offset + chunk));
         await new Promise((r) =>
           setTimeout(r, Math.min(chunk, body.length - offset) / bytesPerMs),
         );
       }
-      response.end();
-    } else response.end(body);
+      reply.end();
+    } else reply.end(body);
   };
 
   const handler = (staticRoots) => async (request, response) => {
@@ -276,7 +327,7 @@ export function createBenchServer({
     response.writeHead(404);
     response.end();
   };
-  return { handler, net, roots, requests, waitForRequests };
+  return { handler, net, link: anchor, roots, requests, waitForRequests };
 }
 
 // HTTP/2 over TLS, so the browser is not limited to six connections per host

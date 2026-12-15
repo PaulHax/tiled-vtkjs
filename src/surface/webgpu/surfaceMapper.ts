@@ -22,32 +22,33 @@ import { RASTER_PAGE_SLOT_STRIDE } from "./rasterPage";
  * What one frame of the surface needs on the GPU. The surface layer owns the
  * buffers; this mapper only binds them and issues one instanced draw.
  */
-export type SurfaceDrawState = {
-  readonly projected?: ProjectionDraws;
-  readonly terrainCoverage?: () => TerrainCoverageBinding | undefined;
-  readonly patches: GPUBuffer;
-  readonly positions: GPUBuffer;
-  readonly uvs: GPUBuffer;
-  readonly clipping: GPUBuffer;
-  readonly indices: GPUBuffer;
-  readonly instanceCount: number;
+type SurfaceFrame = Readonly<{
+  projected?: ProjectionDraws;
+  terrainCoverage?: () => TerrainCoverageBinding | undefined;
+  patches: GPUBuffer;
+  positions: GPUBuffer;
+  clipping: GPUBuffer;
+  indices: GPUBuffer;
+  instanceCount: number;
   /** Interior cells per patch side; the ring adds one cell on each side. */
-  readonly segments: number;
-  readonly viewRotation: Float32Array;
-  readonly rasterTextures: readonly (readonly GPUTexture[])[];
-  readonly eyeHigh: readonly number[];
-  readonly eyeLow: readonly number[];
-  readonly time: number;
-  readonly capMode: "stretch" | "flat";
-  readonly depth: "occluding" | "backdrop";
-  readonly capColor: readonly [number, number, number, number];
-};
+  segments: number;
+  viewRotation: Float32Array;
+  rasterTextures: readonly (readonly GPUTexture[])[];
+  eyeHigh: readonly number[];
+  eyeLow: readonly number[];
+  time: number;
+  capMode: "stretch" | "flat";
+  depth: "occluding" | "backdrop";
+  capColor: readonly [number, number, number, number];
+}>;
 
-/** Offset, fallback colors, parameters, geometry slot, and raster cell transforms. */
-export const PATCH_RECORD_BYTES = 96 + MAX_RASTER_LAYERS * 3 * 16;
+/**
+ * Each instance stores the origin, colors, grid, clip and image parameters.
+ */
+export const PATCH_RECORD_BYTES = 128 + MAX_RASTER_LAYERS * 3 * 16;
 
-// Each instance is one patch. Its triangles are expanded from the vertex index,
-// so every patch shares one topology and no index or vertex buffers are bound.
+// Use integer cell offsets and the mesh diagonal to keep adjoining windows
+// aligned. The outer ring supplies skirts and polar caps.
 const vertexShader = `
 //VTK::Renderer::Dec
 //VTK::Mapper::Dec
@@ -64,18 +65,47 @@ const vertexShader = `
   let patchIndex = surfaceIndices[input.instanceId];
   let record = surfacePatches[patchIndex];
   let cells = surfaceUBO.Cells;
+  let segments = cells - 2u;
+  let side = cells + 1u;
   let cell = input.vertexId / 6u;
   let corner = input.vertexId % 6u;
   var dx = array<u32, 6>(0u, 1u, 1u, 0u, 1u, 0u);
   var dy = array<u32, 6>(0u, 0u, 1u, 0u, 1u, 1u);
   let column = cell % cells + dx[corner];
   let row = cell / cells + dy[corner];
-  let index = record.base.x + row * (cells + 1u) + column;
-  let local = surfacePositions[index].xyz;
+  let ci = clamp(column, 1u, segments + 1u) - 1u;
+  let cj = clamp(row, 1u, segments + 1u) - 1u;
+  let shift = record.grid.z;
+  let unit = f32(1u << shift);
+  let px = record.grid.x + ci;
+  let py = record.grid.y + cj;
+  let col = min(px >> shift, segments - 1u);
+  let cellRow = min(py >> shift, segments - 1u);
+  let u = f32(px - (col << shift)) / unit;
+  let w = f32(py - (cellRow << shift)) / unit;
+  let topLeft = record.base.x + (cellRow + 1u) * side + col + 1u;
+  let a = surfacePositions[topLeft].xyz;
+  let c = surfacePositions[topLeft + side + 1u].xyz;
+  var local: vec3f;
+  if (u >= w) {
+    local = (1.0 - u) * a + (u - w) * surfacePositions[topLeft + 1u].xyz + w * c;
+  } else {
+    local = (1.0 - w) * a + (w - u) * surfacePositions[topLeft + side].xyz + u * c;
+  }
+  var v = f32(cj) / f32(segments);
+  let capNorth = row == 0u && (record.grid.w & 1u) != 0u;
+  let capSouth = row == cells && (record.grid.w & 2u) != 0u;
+  if (capNorth || capSouth) {
+    let ring = record.base.x + select(0u, (side - 1u) * side, capSouth) + col + 1u;
+    local = mix(surfacePositions[ring].xyz, surfacePositions[ring + 1u].xyz, u);
+    v = select(-1.0, 2.0, capSouth);
+  } else if (column != ci + 1u || row != cj + 1u) {
+    local = local - record.skirt.xyz;
+  }
   let offset = (record.high.xyz - surfaceUBO.EyeHigh.xyz) + (record.low.xyz - surfaceUBO.EyeLow.xyz);
   let view = surfaceUBO.ViewRotation * vec4f(offset + local, 1.0);
   output.Position = rendererUBO.VCPCMatrix * view;
-  output.uv = surfaceUVs[index];
+  output.uv = vec2f(f32(ci) / f32(segments), v);
   output.colorA = record.colorA;
   output.colorB = record.colorB;
   output.params = record.params;
@@ -147,9 +177,9 @@ const extendSurfaceMapper = (
   vtkTiledSurfaceMapper(publicAPI, model);
 };
 
-export type TiledSurfaceMapper = {
-  setDrawState(state: SurfaceDrawState | null): boolean;
-  getDrawState(): SurfaceDrawState | null;
+type SurfaceMapper = {
+  setDrawState(state: SurfaceFrame | null): boolean;
+  getDrawState(): SurfaceFrame | null;
   modified(): void;
   delete(): void;
 };
@@ -157,7 +187,7 @@ export type TiledSurfaceMapper = {
 export const newSurfaceMapper = macro.newInstance(
   extendSurfaceMapper,
   "vtkTiledSurfaceMapper",
-) as unknown as () => TiledSurfaceMapper;
+) as unknown as () => SurfaceMapper;
 
 const wrap = (buffer: GPUBuffer) => ({ getHandle: () => buffer });
 
@@ -165,12 +195,11 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
   model.classHierarchy.push("vtkWebGPUTiledSurfaceMapper");
   const patches = newStorageArray("surfacePatches", "SurfacePatch");
   const positions = newStorageArray("surfacePositions", "vec4f");
-  const uvs = newStorageArray("surfaceUVs", "vec2f");
   const indices = newStorageArray("surfaceIndices", "u32");
   const clipping = newStorageArray("surfaceFootprints", "vec4f");
   const coverageTransforms = newStorageArray("terrainTransforms", "vec4f");
   const projectedBindings = createProjectionBindings();
-  const geometryBindings = [patches, positions, uvs, indices, clipping];
+  const meshBindings = [patches, positions, indices, clipping];
   const rasterBindings = new Map<number, WeakMap<GPUTexture, object>>();
   let rasterSampler: object | undefined;
   let masks = new WeakMap<GPUTexture, object>();
@@ -285,7 +314,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
           vtkWebGPUShaderCache.substitute(
             stage.getCode(),
             "//VTK::Surface::Dec",
-            `struct SurfacePatch { high: vec4f, low: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, images: array<vec4f, ${MAX_RASTER_LAYERS * 3}> };`,
+            `struct SurfacePatch { high: vec4f, low: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, grid: vec4u, skirt: vec4f, images: array<vec4f, ${MAX_RASTER_LAYERS * 3}> };`,
           ).result,
         );
       }
@@ -433,7 +462,7 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
   };
 
   publicAPI.opaquePass = (prepass: boolean) => {
-    const state: SurfaceDrawState | null = model.renderable.getDrawState();
+    const state: SurfaceFrame | null = model.renderable.getDrawState();
     if (!prepass || !model.device || !state || state.instanceCount === 0) {
       return;
     }
@@ -446,7 +475,7 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     model.projectedCount = textures?.length ?? 0;
     model.additionalBindables = state.rasterTextures.length
       ? [
-          ...geometryBindings,
+          ...meshBindings,
           getSampler(),
           ...state.rasterTextures.flatMap((pages, layer) =>
             pages.map((texture, page) =>
@@ -454,7 +483,7 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
             ),
           ),
         ]
-      : geometryBindings;
+      : meshBindings;
     if (state.projected && textures?.length)
       model.additionalBindables = [
         ...model.additionalBindables,
@@ -475,7 +504,6 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     bind(indices, state.indices);
     bind(patches, state.patches);
     bind(positions, state.positions);
-    bind(uvs, state.uvs);
     const cells = state.segments + 2;
     model.UBO.setArray("ViewRotation", state.viewRotation);
     model.UBO.setArray("EyeHigh", [...state.eyeHigh, 0]);
@@ -483,10 +511,9 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     model.UBO.setValue("Time", state.time);
     model.UBO.setArray("CapColor", [...state.capColor]);
     model.UBO.setValue("Cells", cells);
-    model.UBO.setValue(
-      "DepthScale",
-      state.depth === "backdrop" ? 0.0009765625 : 1,
-    );
+    // Reversed Z retains relative precision when scaled, leaving a 2^40 depth
+    // range ahead of the backdrop.
+    model.UBO.setValue("DepthScale", state.depth === "backdrop" ? 2 ** -40 : 1);
     model.UBO.setValue("CapMode", state.capMode === "flat" ? 1 : 0);
     model.UBO.sendIfNeeded(model.device);
     publicAPI.setNumberOfVertices(cells * cells * 6);

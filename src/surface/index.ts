@@ -8,10 +8,20 @@ export {
   type GeodeticRectangle,
   type TileId,
 } from "../core/webMercator";
-export type { RasterSource, RasterImage } from "./rasterImagery";
+export type {
+  DecodedImageryTile,
+  GeneratedImagerySource,
+  ImageryPainter,
+  ImagerySource,
+  ImageryTile,
+  PaintedImageryTile,
+} from "./imagery";
+export type { RasterSource } from "./rasterImagery";
 export type { SurfaceFootprint } from "./surfaceClipping";
 export {
   createSurfaceMember,
+  patchDraw,
+  type SurfaceDraw,
   type SurfaceDrawSet,
   type SurfaceGeometrySource,
   type SurfaceMember,
@@ -27,5 +37,6 @@ export {
 export type { SurfaceHit } from "./surfacePicking";
 export {
   createTerrainSurfaceSource,
+  sampleTerrainHeight,
   type TerrainSource,
 } from "./terrainHeight";

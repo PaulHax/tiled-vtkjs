@@ -1,5 +1,10 @@
+import { fallbackBudgets } from "../../core/deviceBudgets";
 import type { SceneCamera } from "../../core/sceneCamera";
 import type { SceneHost } from "../../webgpu/sceneHost";
+import {
+  shareLayerPerHost,
+  type HostLayerSources,
+} from "../../webgpu/sharedHostLayer";
 import type { SplatTilePages } from "../splatPageData";
 import { createSplatPageLayer, type SplatQuality } from "./splatPageLayer";
 
@@ -11,78 +16,38 @@ type Source = {
   readonly onError: (error: unknown) => void;
 };
 
-const createSharedSplatLayer = (host: SceneHost, quality?: SplatQuality) => {
-  const sources = new Set<Source>();
-  const owners = new WeakMap<SplatTilePages, Source>();
+const makeSplatLayer = (
+  viewHost: SceneHost,
+  {
+    sources: sourceList,
+    owners: resourceOwners,
+  }: HostLayerSources<SplatTilePages, Source>,
+  quality?: SplatQuality,
+) => {
   const layer = createSplatPageLayer({
-    renderer: host.renderer,
-    device: host.webGpuDevice,
-    resources: host.resources,
+    renderer: viewHost.renderer,
+    device: viewHost.webGpuDevice,
+    resources: viewHost.resources,
     quality,
-    maximumSplats: () => host.budgets()?.budgets.splats ?? 2_000_000,
-    member: (tile) => owners.get(tile)?.id,
-    onReady: (tile) => owners.get(tile)?.onReady(),
-    sameSource: (a, b) => owners.get(a) === owners.get(b),
+    motionCutoff: () => viewHost.interactionLimits()?.alphaCutoff ?? 0,
+    maximumSplats: () =>
+      viewHost.budgets()?.budgets.splats ?? fallbackBudgets.splats,
+    member: (tile) => resourceOwners.get(tile)?.id,
+    onReady: (tile) => resourceOwners.get(tile)?.onReady(),
+    sameSource: (a, b) => resourceOwners.get(a) === resourceOwners.get(b),
     onError(error) {
-      for (const source of sources) source.onError(error);
+      for (const source of sourceList) source.onError(error);
     },
   });
-  host.addLayer(layer);
   const publish = () =>
     layer.setTiles(
-      [...sources].flatMap(({ load }) => load),
-      [...sources].flatMap(({ show }) => show),
+      [...sourceList].flatMap(({ load }) => load),
+      [...sourceList].flatMap(({ show }) => show),
     );
-  return {
-    register(
-      id: string,
-      onReady: Source["onReady"],
-      onError: Source["onError"],
-    ) {
-      const source: Source = { id, load: [], show: [], onReady, onError };
-      sources.add(source);
-      const belongs = (tile: SplatTilePages) => owners.get(tile) === source;
-      const coverage = layer.addTerrainCoverageSource(belongs);
-      return {
-        terrainCoverage: {
-          getTiles: coverage.getTiles,
-          draw: coverage.draw,
-          top: coverage.top,
-        },
-        ready: layer.ready,
-        retain: layer.retain,
-        applyColors: layer.applyColors,
-        setTiles(
-          load: readonly SplatTilePages[],
-          show: readonly SplatTilePages[],
-        ) {
-          for (const tile of load) owners.set(tile, source);
-          for (const tile of show) owners.set(tile, source);
-          source.load = load;
-          source.show = show;
-          publish();
-        },
-        drawnTiles: () => layer.drawnTiles().filter(belongs),
-        pick: (camera: SceneCamera, x: number, y: number) =>
-          layer.pick(camera, x, y, belongs),
-        release() {
-          if (!sources.delete(source)) return;
-          coverage.release();
-          if (sources.size) publish();
-          else {
-            shared.delete(host);
-            host.removeLayer(layer);
-          }
-        },
-      };
-    },
-  };
+  return { layer, publish, owners: resourceOwners, left: publish };
 };
 
-const shared = new WeakMap<
-  SceneHost,
-  ReturnType<typeof createSharedSplatLayer>
->();
+const attachSplatLayer = shareLayerPerHost(makeSplatLayer);
 
 export const registerSplatSource = (
   host: SceneHost,
@@ -91,10 +56,39 @@ export const registerSplatSource = (
   onError: Source["onError"],
   quality?: SplatQuality,
 ) => {
-  let scene = shared.get(host);
-  if (!scene) {
-    scene = createSharedSplatLayer(host, quality);
-    shared.set(host, scene);
-  }
-  return scene.register(id, onReady, onError);
+  const inputSource: Source = { id, load: [], show: [], onReady, onError };
+  const { shared, belongs, leave } = attachSplatLayer(
+    host,
+    inputSource,
+    quality,
+  );
+  const { layer: mapLayer, publish, owners } = shared;
+  const coverage = mapLayer.addTerrainCoverageSource(belongs);
+  return {
+    terrainCoverage: {
+      getTiles: coverage.getTiles,
+      draw: coverage.draw,
+      top: coverage.top,
+    },
+    ready: mapLayer.ready,
+    retain: mapLayer.retain,
+    coverageCutoff: mapLayer.coverageCutoff,
+    applyColors: mapLayer.applyColors,
+    setTiles(
+      load: readonly SplatTilePages[],
+      display: readonly SplatTilePages[],
+    ) {
+      for (const mapTile of load) owners.set(mapTile, inputSource);
+      for (const mapTile of display) owners.set(mapTile, inputSource);
+      inputSource.load = load;
+      inputSource.show = display;
+      publish();
+    },
+    drawnTiles: () => mapLayer.drawnTiles().filter(belongs),
+    pick: (viewCamera: SceneCamera, tileX: number, tileY: number) =>
+      mapLayer.pick(viewCamera, tileX, tileY, belongs),
+    release() {
+      if (leave()) coverage.release();
+    },
+  };
 };

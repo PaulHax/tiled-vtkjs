@@ -3,10 +3,11 @@ import type { Vec3 } from "./geometry";
 /** WGS84 semi-major axis in meters. */
 export const WGS84_A = 6378137;
 /** WGS84 flattening. */
-export const WGS84_F = 1 / 298.257223563;
+const FLATTENING = 1 / 298.257223563;
 /** WGS84 semi-minor axis in meters. */
-export const WGS84_B = WGS84_A * (1 - WGS84_F);
-const E2 = WGS84_F * (2 - WGS84_F);
+export const WGS84_B = WGS84_A * (1 - FLATTENING);
+/** Squared first eccentricity of the WGS84 ellipsoid. */
+export const WGS84_E2 = FLATTENING * (2 - FLATTENING);
 
 /** Longitude and latitude in radians, height in meters above the WGS84 ellipsoid. */
 export type Geodetic = {
@@ -45,6 +46,13 @@ export const geodeticNormal = (longitude: number, latitude: number): Vec3 => {
   ];
 };
 
+const curvatureDenominator = (sinLatitude: number) =>
+  Math.sqrt(1 - WGS84_E2 * sinLatitude * sinLatitude);
+
+/** East-west radius of curvature in meters. Latitude is in radians. */
+export const primeVerticalRadius = (latitude: number): number =>
+  WGS84_A / curvatureDenominator(Math.sin(latitude));
+
 export const geodeticToEcef = ({
   longitude,
   latitude,
@@ -52,11 +60,12 @@ export const geodeticToEcef = ({
 }: Geodetic): Vec3 => {
   const sinLatitude = Math.sin(latitude);
   const cosLatitude = Math.cos(latitude);
-  const primeVertical = WGS84_A / Math.sqrt(1 - E2 * sinLatitude * sinLatitude);
+  const primeVertical = WGS84_A / curvatureDenominator(sinLatitude);
+  const horizontalRadius = (primeVertical + height) * cosLatitude;
   return [
-    (primeVertical + height) * cosLatitude * Math.cos(longitude),
-    (primeVertical + height) * cosLatitude * Math.sin(longitude),
-    (primeVertical * (1 - E2) + height) * sinLatitude,
+    horizontalRadius * Math.cos(longitude),
+    horizontalRadius * Math.sin(longitude),
+    (primeVertical * (1 - WGS84_E2) + height) * sinLatitude,
   ];
 };
 
@@ -68,25 +77,22 @@ export const geodeticToEcef = ({
 export const ecefToGeodetic = ([x, y, z]: Vec3): Geodetic => {
   const p = Math.hypot(x, y);
   const longitude = p === 0 ? 0 : Math.atan2(y, x);
-  let latitude = Math.atan2(z, p * (1 - E2));
+  let lat = Math.atan2(z, p * (1 - WGS84_E2));
   let height = 0;
   for (let iteration = 0; iteration < 10; iteration += 1) {
-    const sinLatitude = Math.sin(latitude);
-    const primeVertical =
-      WGS84_A / Math.sqrt(1 - E2 * sinLatitude * sinLatitude);
-    height =
-      p * Math.cos(latitude) +
-      z * sinLatitude -
-      WGS84_A * Math.sqrt(1 - E2 * sinLatitude * sinLatitude);
+    const sinLatitude = Math.sin(lat);
+    const root = curvatureDenominator(sinLatitude);
+    const primeVertical = WGS84_A / root;
+    height = p * Math.cos(lat) + z * sinLatitude - WGS84_A * root;
     const next = Math.atan2(
       z,
-      p * (1 - (E2 * primeVertical) / (primeVertical + height)),
+      p * (1 - (WGS84_E2 * primeVertical) / (primeVertical + height)),
     );
-    const settled = Math.abs(next - latitude) < 1e-15;
-    latitude = next;
+    const settled = Math.abs(next - lat) < 1e-15;
+    lat = next;
     if (settled) break;
   }
-  return { longitude, latitude, height };
+  return { longitude, latitude: lat, height };
 };
 
 export type EnuBasis = {

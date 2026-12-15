@@ -31,7 +31,7 @@ type DecodeWorkerRequestMessage = {
   managedMemory?: boolean;
 };
 
-export type DecodeMemoryRequestMessage = {
+type MemoryReservationRequest = {
   kind: "memory-request";
   jobId: number;
   requestId: number;
@@ -306,7 +306,7 @@ export class DecodeWorkerPool implements DecodeWorkerPoolHandle {
       "kind" in value &&
       value.kind === "memory-request"
     ) {
-      const message = value as DecodeMemoryRequestMessage;
+      const message = value as MemoryReservationRequest;
       const active = slot.active;
       if (!active || active.jobId !== message.jobId) return;
       const response: DecodeMemoryResponseMessage = {

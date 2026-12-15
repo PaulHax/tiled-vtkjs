@@ -107,6 +107,10 @@ export const startStaticServer = async (
     path: string,
     headers: IncomingHttpHeaders,
   ) => number | undefined,
+  hold?: (
+    filePath: string,
+    headers: IncomingHttpHeaders,
+  ) => Promise<void> | undefined,
 ): Promise<StaticServer> => {
   if (
     network !== undefined &&
@@ -157,6 +161,11 @@ export const startStaticServer = async (
       if (status) {
         response.writeHead(status, { "cache-control": "no-store" }).end();
         return;
+      }
+      const blocked = hold?.(urlPath, request.headers);
+      if (blocked) {
+        await blocked;
+        if (response.destroyed) return;
       }
       const path = locate(urlPath);
       if (path === null) {

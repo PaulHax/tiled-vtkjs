@@ -13,7 +13,7 @@ const run = async () => {
   });
   const quality = (window as Window & { readonly quality?: "exact" | 16 | 24 })
     .quality;
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container: document.querySelector<HTMLElement>("#view")!,
     frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
     initialCamera: camera,
@@ -33,7 +33,7 @@ const run = async () => {
     1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
   ] as const;
   const handles = (reversed ? ["b", "a"] : ["a", "b"]).map((name) =>
-    scene.add(
+    viewer.add(
       tileset3d({
         url: location.origin + "/overlap/" + name + "/tileset.json",
         tilesetToScene,
@@ -42,15 +42,15 @@ const run = async () => {
   );
   const members = await Promise.all(handles.map(({ ready }) => ready));
   await new Promise<void>((resolve) => {
-    const off = scene.onFrame(() => {
+    const off = viewer.onFrame(() => {
       if (!members.every((member) => member.stats().renderer.drawnSplats > 0))
         return;
       off();
       resolve();
     });
-    scene.invalidate();
+    viewer.invalidate();
   });
-  const { data, height, width } = await scene.host.readColorPixels();
+  const { data, height, width } = await viewer.host.readColorPixels();
   const center = 4 * (Math.floor(height / 2) * width + Math.floor(width / 2));
   const [x, y] = projectToCssPx(camera, [0.9, 0, 0])!;
   const faint =

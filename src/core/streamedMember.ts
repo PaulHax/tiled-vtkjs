@@ -2,7 +2,7 @@ import type { PickedFeature } from "./featureMetadata";
 import type { ScenePoint } from "./frames";
 import type { SceneCamera } from "./sceneCamera";
 
-export type OutstandingWork = {
+type PendingWork = {
   /** Logical queued or in-flight operations still needed for convergence. */
   readonly operations: number;
   /** Monotonic evidence that work completed, failed, was evicted, or admitted. */
@@ -10,10 +10,9 @@ export type OutstandingWork = {
 };
 
 export type StreamedWorkInputs = {
-  readonly work: OutstandingWork;
+  readonly work: PendingWork;
   readonly physicalTileOperations: number;
   readonly physicalHierarchyOperations: number;
-  readonly residentBytes: number;
 };
 
 export type MemberPickResult =

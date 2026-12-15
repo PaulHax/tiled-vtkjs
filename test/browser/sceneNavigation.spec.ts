@@ -1,12 +1,7 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
-import { chromium, type Browser, type Page } from "playwright";
+import type { Browser, Page } from "playwright";
 import sharp from "sharp";
-import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
-import { startStaticServer } from "./server";
+import { openFixturePage, type FixturePage } from "./fixturePage";
 
 type Point = readonly [x: number, y: number];
 type Chart = Record<"center" | "east" | "west" | "north" | "south", Point>;
@@ -32,41 +27,24 @@ const between = (value: number, low: number, high: number) =>
   value >= low && value <= high;
 
 let browser: Browser;
-let directory: string | undefined;
-let close: (() => Promise<void>) | undefined;
-let closeGpu: (() => Promise<void>) | undefined;
 let url: string;
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  directory = await mkdtemp(resolve(tmpdir(), "scene-map-gestures-"));
-  await build({
-    base: "./",
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: directory,
-      lib: {
-        entry: resolve("test/browser/sceneNavigationPage.mjs"),
-        fileName: "fixture",
-        formats: ["es"],
-      },
-    },
-  });
-  await writeFile(
-    resolve(directory, "index.html"),
-    `
+  servedPage = await openFixturePage({
+    name: "scene-map-gestures",
+    entry: "test/browser/sceneNavigationPage.ts",
+    html: {
+      "index.html": `
 <!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <style>html,body{margin:0}main,canvas{width:${width}px;height:${height}px}</style>
 <main><canvas></canvas></main><input aria-label="Other control" value="text">
 <script type="module" src="fixture.js"></script>`,
-  );
-  const server = await startStaticServer({ "/fixture": directory });
-  close = server.close;
-  url = new URL("fixture/index.html", server.origin).href;
+    },
+  });
+  browser = servedPage.browser;
+  url = servedPage.url("index.html");
   if (process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1") {
-    const gpu = await launchHeadlessGpu(chromium);
-    closeGpu = gpu.close;
-    browser = gpu.browser;
     const adapterPage = await browser.newPage();
     try {
       await adapterPage.goto(url);
@@ -85,27 +63,10 @@ beforeAll(async () => {
     } finally {
       await adapterPage.close();
     }
-  } else {
-    browser = await chromium.launch({
-      headless: true,
-      args: [
-        "--enable-unsafe-webgpu",
-        "--enable-features=Vulkan",
-        "--use-vulkan=swiftshader",
-        "--use-webgpu-adapter=swiftshader",
-        "--enable-unsafe-swiftshader",
-        "--use-angle=swiftshader",
-      ],
-    });
   }
 });
 
-afterAll(async () => {
-  await browser?.close();
-  await closeGpu?.();
-  await close?.();
-  if (directory) await rm(directory, { recursive: true, force: true });
-});
+afterAll(() => servedPage?.close());
 
 const paintedChart = async (page: Page): Promise<Chart | undefined> => {
   const screenshot = await page.locator("canvas").screenshot();

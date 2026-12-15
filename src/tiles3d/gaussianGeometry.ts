@@ -1,7 +1,7 @@
 import { invert, type Mat16 } from "../core/mat4";
 import type { DecodedGaussianPrimitive } from "./decode";
 
-export type GaussianShape = {
+type SplatShape = {
   scales: [number, number, number];
   /** Mapper convention, real component first. */
   rotation: [number, number, number, number];
@@ -116,7 +116,7 @@ export const transformedGaussianShape = (
   scales: ArrayLike<number>,
   quaternion: ArrayLike<number>,
   matrix: Mat16,
-): GaussianShape => {
+): SplatShape => {
   const qlength = Math.hypot(
     quaternion[0]!,
     quaternion[1]!,
@@ -233,22 +233,28 @@ export const transformedGaussianShape = (
   };
 };
 
-export const gaussianModelCamera = (
-  matrix: Mat16,
-  camera: readonly number[],
-): [number, number, number] => {
+/** Inverse mapping from scene to model. */
+export const invertPlacement = (matrix: Mat16): number[] => {
   const inverse = invert(matrix);
   if (!inverse)
     throw new Error(
       "Gaussian placement must be invertible for directional appearance",
     );
-  const x = camera[0]! - matrix[12]!,
-    y = camera[1]! - matrix[13]!,
-    z = camera[2]! - matrix[14]!;
+  return inverse;
+};
+
+export const gaussianModelCamera = (
+  matrix: Mat16,
+  viewCamera: readonly number[],
+): [number, number, number] => {
+  const inverseMatrix = invertPlacement(matrix);
+  const x = viewCamera[0]! - matrix[12]!,
+    y = viewCamera[1]! - matrix[13]!,
+    z = viewCamera[2]! - matrix[14]!;
   return [
-    inverse[0]! * x + inverse[4]! * y + inverse[8]! * z,
-    inverse[1]! * x + inverse[5]! * y + inverse[9]! * z,
-    inverse[2]! * x + inverse[6]! * y + inverse[10]! * z,
+    inverseMatrix[0]! * x + inverseMatrix[4]! * y + inverseMatrix[8]! * z,
+    inverseMatrix[1]! * x + inverseMatrix[5]! * y + inverseMatrix[9]! * z,
+    inverseMatrix[2]! * x + inverseMatrix[6]! * y + inverseMatrix[10]! * z,
   ];
 };
 

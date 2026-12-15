@@ -1,21 +1,7 @@
 import type { Vec3 } from "./geometry";
+import { cross, dot, subtract } from "./vec3";
 
 const TRIANGLE_EPSILON = 1e-10;
-
-const subtract = (left: Vec3, right: Vec3): Vec3 => [
-  left[0] - right[0],
-  left[1] - right[1],
-  left[2] - right[2],
-];
-
-const cross = (left: Vec3, right: Vec3): Vec3 => [
-  left[1] * right[2] - left[2] * right[1],
-  left[2] * right[0] - left[0] * right[2],
-  left[0] * right[1] - left[1] * right[0],
-];
-
-const dot = (left: Vec3, right: Vec3): number =>
-  left[0] * right[0] + left[1] * right[1] + left[2] * right[2];
 
 /**
  * Möller–Trumbore hit, keeping the barycentric coordinates.

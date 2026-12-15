@@ -1,5 +1,6 @@
 import { pickVertexFeature, type GeometryFeatureIds } from "../featureMetadata";
 import type { PickedFeature } from "../../core/featureMetadata";
+import { fallbackBudgets } from "../../core/deviceBudgets";
 import { type SceneFrame } from "../../core/sceneFrame";
 import type { SceneCamera } from "../../core/sceneCamera";
 import { occlusionFromPick } from "../../core/streamedMember";
@@ -9,10 +10,7 @@ import {
   pointPageBytes,
   type PointPageDraw,
 } from "../../webgpu/pointPageLayer";
-import {
-  DEFAULT_POINT_BUDGET,
-  registerPointSource,
-} from "../../webgpu/sharedPointLayer";
+import { registerPointSource } from "../../webgpu/sharedPointLayer";
 import type { ProjectedViews } from "../../webgpu/projectedImages";
 import type { SceneHost } from "../../webgpu/sceneHost";
 import type {
@@ -20,7 +18,7 @@ import type {
   DecodeWorkerPoolHandle,
 } from "../decode";
 import { pickSubmittedTriangles } from "../meshPicking";
-import { SPLAT_TUPLE_FLOATS } from "../splatPageData";
+import { splatTileCount, splatTileHarmonicDegree } from "../splatPageData";
 import {
   createTilesetStream,
   type TilesetDrawSet,
@@ -32,7 +30,11 @@ import {
   meshTileBytes,
   type MeshAppearance,
 } from "./meshPageLayer";
-import { SPLAT_RENDERER_PAGE_BYTES, type SplatQuality } from "./splatPageLayer";
+import {
+  SPLAT_RENDERER_PAGE_BYTES,
+  splatHarmonicsPageBytes,
+  type SplatQuality,
+} from "./splatPageLayer";
 import { registerSplatSource } from "./sharedSplatLayer";
 import { createTilesetSelection } from "../selection/tilesetSelection";
 
@@ -51,10 +53,13 @@ const selectionFor = (host: SceneHost) => {
       selection: createTilesetSelection(),
       budget: {
         get maxCount() {
-          return host.budgets()?.budgets.splats ?? 2_000_000;
+          return Math.min(
+            host.budgets()?.budgets.splats ?? fallbackBudgets.splats,
+            host.interactionLimits()?.maxSplats ?? Infinity,
+          );
         },
         get maxTriangles() {
-          return host.budgets()?.budgets.triangles ?? 4_000_000;
+          return host.budgets()?.budgets.triangles ?? fallbackBudgets.triangles;
         },
       },
     };
@@ -80,6 +85,7 @@ export type PagedTilesetOptions = Pick<
   | "allowedOrigins"
   | "restrictContentToRoot"
   | "requestRules"
+  | "splatHarmonicDegree"
 > & {
   readonly id: string;
   readonly active?: boolean;
@@ -170,11 +176,12 @@ export const addPagedTileset = (
   });
   const textureCapabilities = () => {
     const features = host.device()?.features;
+    if (!features) return undefined;
     const compressedFormats: CompressedTextureFormat[] = [];
-    if (features?.has("texture-compression-astc"))
+    if (features.has("texture-compression-astc"))
       compressedFormats.push("astc-4x4");
-    if (features?.has("texture-compression-bc")) compressedFormats.push("bc7");
-    if (features?.has("texture-compression-etc2"))
+    if (features.has("texture-compression-bc")) compressedFormats.push("bc7");
+    if (features.has("texture-compression-etc2"))
       compressedFormats.push("etc2-rgba8");
     return {
       capabilityKey: compressedFormats.join(",") || "webgpu-rgba",
@@ -189,7 +196,8 @@ export const addPagedTileset = (
     textureCapabilities,
     selection,
     budget,
-    maximumPoints: () => host.budgets()?.budgets.points ?? DEFAULT_POINT_BUDGET,
+    maximumPoints: () =>
+      host.budgets()?.budgets.points ?? fallbackBudgets.points,
     workers,
     onError,
     isReady: (tile) =>
@@ -198,7 +206,11 @@ export const addPagedTileset = (
       (!tile.points || tile.points.every(points.ready)),
     rendererBytes: ({ mesh, splat, points }) =>
       (mesh ? meshTileBytes(mesh) : 0) +
-      (splat ? splat.pages.length * SPLAT_RENDERER_PAGE_BYTES : 0) +
+      (splat
+        ? splat.pages.length *
+          (SPLAT_RENDERER_PAGE_BYTES +
+            splatHarmonicsPageBytes(splatTileHarmonicDegree(splat)))
+        : 0) +
       (points?.reduce(
         (bytes, tile) => bytes + pointPageBytes(tile.data.pointCount),
         0,
@@ -209,6 +221,7 @@ export const addPagedTileset = (
       pointTiles?.forEach(points.retain);
     },
     applyColors: splat.applyColors,
+    splatCoverageCutoff: splat.coverageCutoff,
   });
   const layer = {
     ...mesh,
@@ -384,13 +397,7 @@ export const addPagedTileset = (
             0,
           ),
           drawnSplats: splats.reduce(
-            (total, tile) =>
-              total +
-              tile.pages.reduce(
-                (count, page) =>
-                  count + page.tuples.length / SPLAT_TUPLE_FLOATS,
-                0,
-              ),
+            (total, mapTile) => total + splatTileCount(mapTile),
             0,
           ),
           drawnPoints: pointDraws.reduce(

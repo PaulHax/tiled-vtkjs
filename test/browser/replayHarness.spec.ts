@@ -13,7 +13,10 @@
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import type { InputRecording } from "../../examples/vtk/harness/inputRecorder";
+import {
+  INPUT_RECORDING_SCHEMA_VERSION,
+  type InputRecording,
+} from "../../examples/vtk/harness/inputRecorder";
 import {
   compareCameraTracks,
   MAX_REPLAY_SEPARATION,
@@ -95,7 +98,7 @@ describe("recorded-gesture replay harness", () => {
       capturedPoses = recording.poses;
       capturedFinalPose = await capture.readCamera();
 
-      expect(recording.schemaVersion).toBe(1);
+      expect(recording.schemaVersion).toBe(INPUT_RECORDING_SCHEMA_VERSION);
       expect(recording.viewer).toMatchObject(
         // The recorder reports the viewer it watched, which is what a replay
         // has to reproduce; a recording of a differently sized view aims its

@@ -4,6 +4,8 @@ import vtkPointGaussianMapper, {
 } from "@kitware/vtk.js/Rendering/Core/PointGaussianMapper";
 import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkWebGPUGaussianPageStorage, {
+  HARMONICS_TUPLE_BYTES,
+  packGaussianHarmonics,
   TUPLE_BYTES,
   TUPLE_FLOATS,
 } from "@kitware/vtk.js/Rendering/WebGPU/GaussianPageStorage";
@@ -18,24 +20,26 @@ import type { SceneCamera } from "../../core/sceneCamera";
 import type { MemberPickResult } from "../../core/streamedMember";
 import { pickGaussian } from "../gaussianPicking";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
-import { createSplatTerrainCoverage } from "./splatTerrainCoverage";
+import { fallbackBudgets } from "../../core/deviceBudgets";
+import { cutFadeProgress } from "../../webgpu/cutFade";
+import { createPageResidency } from "../../webgpu/pageResidency";
+import {
+  createSplatTerrainCoverage,
+  splatCoveragePipeline,
+} from "./splatTerrainCoverage";
 
 import {
+  harmonicsPerSplat,
   SPLAT_PAGE_TUPLES,
+  splatPageCount,
+  splatTileCount,
+  splatTileHarmonicDegree,
+  type HarmonicDegree,
   type SplatColorUpdate,
   type SplatTilePages,
 } from "../splatPageData";
 
 export type { SplatTilePages } from "../splatPageData";
-
-type Resident = {
-  readonly cacheKey: string;
-  readonly slots: number[];
-  readonly count: number;
-  written: number;
-  uploaded: boolean;
-  cancel?: () => void;
-};
 
 export type SplatQuality = {
   /** 16 by default. Use 24 for deep scenes or "exact" for full precision. */
@@ -58,6 +62,7 @@ type Options = {
   readonly onReady?: (tile: SplatTilePages) => void;
   readonly onError?: (error: unknown) => void;
   readonly quality?: SplatQuality;
+  readonly motionCutoff?: () => number;
   readonly sameSource?: (a: SplatTilePages, b: SplatTilePages) => boolean;
 };
 
@@ -72,10 +77,16 @@ type CutFade = {
   readonly start: number;
 };
 
-const FADE_MS = 250;
+const sameTiles = (
+  a: readonly SplatTilePages[],
+  b: readonly SplatTilePages[],
+) => a === b || (a.length === b.length && a.every((tile, i) => tile === b[i]));
+
+const countSplats = (tiles: readonly SplatTilePages[]) =>
+  tiles.reduce((total, tile) => total + splatTileCount(tile), 0);
 
 const progress = (fade: CutFade, timestamp: number) =>
-  Math.min(1, Math.max(0, (timestamp - fade.start) / FADE_MS));
+  cutFadeProgress(fade.start, timestamp);
 
 const opacityAt = ({ from, to }: RangeFade, amount: number) =>
   from + (to - from) * amount;
@@ -129,7 +140,44 @@ const quantizedRange = (
   return [low / 2, high * 2];
 };
 
+// Resort after the eye travels this fraction of the closest splat's distance.
+const MOTION_SORT_DISTANCE = 0.005;
+
 export const SPLAT_RENDERER_PAGE_BYTES = SPLAT_PAGE_TUPLES * TUPLE_BYTES;
+
+/** Coefficient bytes in one GPU page. */
+export const splatHarmonicsPageBytes = (shDegree: HarmonicDegree) =>
+  SPLAT_PAGE_TUPLES * HARMONICS_TUPLE_BYTES[shDegree];
+
+const DEFAULT_FRAME = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+/** Encode this page at the storage degree. */
+const packPageHarmonics = (
+  storagePage: SplatTilePages["pages"][number],
+  shDegree: 1 | 2 | 3,
+) => {
+  const count = splatPageCount(storagePage);
+  const { harmonics } = storagePage;
+  if (!harmonics) return new Int8Array(count * HARMONICS_TUPLE_BYTES[shDegree]);
+  const sourceStride = harmonicsPerSplat(harmonics.degree);
+  const pageStride = harmonicsPerSplat(shDegree);
+  if (sourceStride === pageStride)
+    return packGaussianHarmonics({
+      count,
+      degree: shDegree,
+      coefficients: harmonics.coefficients,
+    });
+  const coefficients = new Int8Array(count * pageStride);
+  for (let splat = 0; splat < count; splat += 1)
+    coefficients.set(
+      harmonics.coefficients.subarray(
+        splat * sourceStride,
+        splat * sourceStride + Math.min(sourceStride, pageStride),
+      ),
+      splat * pageStride,
+    );
+  return packGaussianHarmonics({ count, degree: shDegree, coefficients });
+};
 
 let layerSerial = 0;
 
@@ -138,9 +186,8 @@ export const createSplatPageLayer = (options: Options) => {
   const precision = options.quality?.keyBits ?? 16;
   const keyBits = precision === "exact" ? undefined : precision;
   const alphaCutoff = options.quality?.alphaCutoff ?? (keyBits ? 1 / 255 : 0);
-  const prefix = "splats:" + layerSerial++ + ":";
-  let serial = 0;
-  const pageBytes = SPLAT_RENDERER_PAGE_BYTES;
+  // Faint splats should leave terrain visible.
+  const coverageCutoff = Math.max(alphaCutoff, 0.5);
   const mapper = vtkPointGaussianMapper.newInstance({
     anisotropic: true,
     emissive: true,
@@ -164,13 +211,6 @@ export const createSplatPageLayer = (options: Options) => {
   const coverageSources = new Set<
     ReturnType<typeof createSplatTerrainCoverage>
   >();
-  const resident = new Map<SplatTilePages, Resident>();
-  const waiting = new Map<SplatTilePages, number>();
-  const failed = new WeakSet<SplatTilePages>();
-  let availableRevision = 0;
-  let storage:
-    | ReturnType<typeof vtkWebGPUGaussianPageStorage.newInstance>
-    | undefined;
   let sorter: GaussianDepthSorter | undefined;
   let preparedPages: PreparedPointPages | undefined;
   let fade: CutFade | undefined;
@@ -183,171 +223,135 @@ export const createSplatPageLayer = (options: Options) => {
         reported: boolean;
       }
     | undefined;
-  let wanted: ReadonlySet<SplatTilePages> = new Set();
   let requested: readonly SplatTilePages[] = [];
   let drawn: readonly SplatTilePages[] = [];
-  let maxPages = 0;
   let capacityFailure: string | undefined;
+  let shOrder: HarmonicDegree = 0;
 
-  const remove = (tile: SplatTilePages, entry: Resident) => {
-    entry.cancel?.();
-    for (const slot of entry.slots) storage?.releasePage(slot);
-    if (entry.slots.length) {
-      availableRevision += 1;
-      resources.invalidate();
-    }
-    resident.delete(tile);
-    resources.cache.remove(entry.cacheKey);
+  const fail = (cause: unknown) => options.onError?.(cause);
+
+  const makeResidency = () =>
+    createPageResidency({
+      resources,
+      prefix: "splats:" + layerSerial++ + ":",
+      id: (mapTile: SplatTilePages) => mapTile.id,
+      member: (mapTile) => options.member?.(mapTile),
+      onStaged: options.onStaged,
+      onReady: (mapTile) => options.onReady?.(mapTile),
+      onError: fail,
+      kind: "splat",
+      pageBytes: SPLAT_RENDERER_PAGE_BYTES,
+      chargedPageBytes: () =>
+        SPLAT_RENDERER_PAGE_BYTES + splatHarmonicsPageBytes(shOrder),
+      pageCount(mapTile) {
+        for (const page of mapTile.pages) {
+          const spanLength = splatPageCount(page);
+          if (
+            !Number.isInteger(spanLength) ||
+            spanLength < 1 ||
+            spanLength > SPLAT_PAGE_TUPLES
+          )
+            throw new RangeError(
+              `Splat page must contain between 1 and ${SPLAT_PAGE_TUPLES} tuples`,
+            );
+        }
+        return mapTile.pages.length;
+      },
+      pageOrigin: (mapTile, tileIndex) => mapTile.pages[tileIndex]!.origin,
+      createStorage(gpuDevice, pageLimit) {
+        const store = vtkWebGPUGaussianPageStorage.newInstance({
+          pageTupleCount: SPLAT_PAGE_TUPLES,
+          pageCount: Math.min(
+            pageLimit,
+            Math.max(1, options.initialPages ?? 4),
+          ),
+          harmonicDegree: shOrder,
+        });
+        store.attachDevice(gpuDevice);
+        sorter = createDepthSorter(gpuDevice, resources.invalidate);
+        return store;
+      },
+      writePage(store, mapTile, tileIndex, page) {
+        const tilePage = mapTile.pages[tileIndex]!;
+        store.writeTuples(page, 0, tilePage.tuples);
+        const degree = store.getHarmonicDegree();
+        if (!degree) return;
+        store.writeHarmonics(page, 0, packPageHarmonics(tilePage, degree));
+        store.setPageHarmonicsFrame(
+          page,
+          tilePage.harmonics?.frame ?? DEFAULT_FRAME,
+        );
+      },
+      presented: () => presented,
+      onDeviceChange: () => release(),
+    });
+
+  type Residency = ReturnType<typeof makeResidency>;
+  let pageList: Residency = makeResidency();
+  // Continue drawing from this storage while upgrading bands.
+  let retiredPages:
+    | {
+        readonly pages: Residency;
+        readonly sorters: readonly (GaussianDepthSorter | undefined)[];
+      }
+    | undefined;
+  const visibleResidency = () => retiredPages?.pages ?? pageList;
+
+  const releaseOldPages = () => {
+    if (!retiredPages) return;
+    for (const removed of retiredPages.sorters) removed?.release();
+    retiredPages.pages.release();
+    retiredPages = undefined;
+    for (const coveredArea of coverageSources) coveredArea.reset();
+  };
+
+  /** Abandon pending uploads without disturbing visible pages. */
+  const releasePendingPages = () => {
+    sorter?.release();
+    previousSorter?.release();
+    pageList.release();
+    previousSorter = undefined;
+    recovery = undefined;
+    sorter = undefined;
+    capacityFailure = undefined;
   };
 
   const release = () => {
+    releaseOldPages();
     for (const coverage of coverageSources) coverage.reset();
     actor.setVisibility(false);
     mapper.setPreparedPointPages(null);
     preparedPages = undefined;
     fade = undefined;
     presented = [];
-    for (const [tile, entry] of resident) remove(tile, entry);
-    sorter?.release();
-    previousSorter?.release();
-    storage?.delete();
-    previousSorter = undefined;
-    recovery = undefined;
-    sorter = undefined;
-    storage = undefined;
-    waiting.clear();
-    capacityFailure = undefined;
+    releasePendingPages();
     drawn = [];
   };
 
-  const fail = (error: unknown) => options.onError?.(error);
-
-  const stage = (tile: SplatTilePages, device: vtkWebGPUDevice) => {
-    const blockedAt = waiting.get(tile);
-    if (failed.has(tile) || blockedAt === availableRevision) return;
-    waiting.delete(tile);
-    let count = 0;
-    for (const { tuples } of tile.pages) {
-      const length = tuples.length / TUPLE_FLOATS;
-      if (!Number.isInteger(length) || length < 1 || length > SPLAT_PAGE_TUPLES)
-        throw new RangeError("Invalid Gaussian splat page length");
-      count += length;
+  // A higher degree changes page layout. Draw from the previous layout until
+  // all replacements are ready.
+  const setHarmonicDegree = (shDegree: HarmonicDegree) => {
+    shOrder = shDegree;
+    if (pageList.storage()) {
+      if (retiredPages || !preparedPages) releasePendingPages();
+      else {
+        retiredPages = { pages: pageList, sorters: [sorter, previousSorter] };
+        pageList = makeResidency();
+        sorter = undefined;
+        previousSorter = undefined;
+        recovery = undefined;
+        capacityFailure = undefined;
+      }
     }
-    const entry: Resident = {
-      cacheKey: prefix + tile.id + ":" + serial++,
-      slots: [],
-      count,
-      written: 0,
-      uploaded: false,
-    };
-    resident.set(tile, entry);
-    options.onStaged?.(tile);
-    const queuePage = () => {
-      entry.cancel = resources.uploads.enqueue({
-        priority: () => (wanted.has(tile) ? 1 : 0),
-        onError(error) {
-          failed.add(tile);
-          remove(tile, entry);
-          fail(error);
-        },
-        run() {
-          if (!storage) {
-            const handle = device.getHandle();
-            if (!handle)
-              throw new Error("The WebGPU splat device is unavailable");
-            maxPages = Math.floor(
-              Math.min(
-                handle.limits.maxBufferSize,
-                handle.limits.maxStorageBufferBindingSize,
-              ) / pageBytes,
-            );
-            storage = vtkWebGPUGaussianPageStorage.newInstance({
-              pageTupleCount: SPLAT_PAGE_TUPLES,
-              pageCount: Math.min(
-                maxPages,
-                Math.max(1, options.initialPages ?? 4),
-              ),
-            });
-            storage.attachDevice(device);
-            sorter = createDepthSorter(device, resources.invalidate);
-          }
-          if (!entry.slots.length && tile.pages.length) {
-            if (tile.pages.length > maxPages)
-              throw new RangeError(
-                "A Gaussian tile exceeds the device page capacity",
-              );
-            let capacity = storage.getAllocatedPageCount() + tile.pages.length;
-            if (capacity > maxPages) {
-              for (const [candidate, retained] of resident) {
-                if (wanted.has(candidate) || presented.includes(candidate))
-                  continue;
-                remove(candidate, retained);
-                capacity -= retained.slots.length;
-                if (capacity <= maxPages) break;
-              }
-            }
-            if (capacity > maxPages) {
-              resident.delete(tile);
-              waiting.set(tile, availableRevision);
-              if (blockedAt === undefined)
-                fail(
-                  new RangeError(
-                    "Splat page capacity " +
-                      maxPages +
-                      " cannot hold " +
-                      capacity +
-                      " pages",
-                  ),
-                );
-              return;
-            }
-            if (capacity > storage.getPageCount())
-              storage.grow(
-                Math.min(
-                  maxPages,
-                  Math.max(capacity, storage.getPageCount() * 2),
-                ),
-              );
-            for (const { origin } of tile.pages) {
-              const slot = storage.allocatePage()!;
-              entry.slots.push(slot);
-              storage.setPageOrigin(slot, origin);
-            }
-            resources.cache.add(
-              entry.cacheKey,
-              entry.slots.length * pageBytes,
-              tile.depth,
-              resources.frame,
-              () => remove(tile, entry),
-              options.member?.(tile),
-            );
-          }
-          if (entry.written < tile.pages.length) {
-            storage.writeTuples(
-              entry.slots[entry.written]!,
-              0,
-              tile.pages[entry.written]!.tuples,
-            );
-            entry.written += 1;
-          }
-          if (entry.written === tile.pages.length) {
-            entry.cancel = undefined;
-            entry.uploaded = true;
-            options.onReady?.(tile);
-            resources.invalidate();
-            return;
-          }
-          queuePage();
-        },
-      });
-    };
-    queuePage();
+    resources.invalidate();
   };
 
   const related = (a: SplatTilePages, b: SplatTilePages) =>
     (options.sameSource?.(a, b) ?? true) &&
     (a.id.startsWith(b.id + "/") || b.id.startsWith(a.id + "/"));
 
+  // All ranges share one easing curve. Region weights therefore still sum to
+  // one if a fade restarts midway, preserving transmittance.
   const replacementFade = (
     next: readonly SplatTilePages[],
     timestamp: number,
@@ -361,10 +365,9 @@ export const createSplatPageLayer = (options: Options) => {
       for (const tile of drawn) previous.set(tile, 1);
     }
     const retained = new Set(next);
-    const outgoing = drawn.flatMap((tile) => {
-      const opacity = previous.get(tile) ?? 0;
-      return opacity > 0 && !retained.has(tile) ? [{ tile, opacity }] : [];
-    });
+    const outgoing = [...previous].flatMap(([mapTile, opacity]) =>
+      opacity > 0 && !retained.has(mapTile) ? [{ tile: mapTile, opacity }] : [],
+    );
     const ranges = next.map((tile) => ({
       tile,
       from:
@@ -391,34 +394,70 @@ export const createSplatPageLayer = (options: Options) => {
     });
   };
 
+  const storageBytes = (residentPages: Residency) => {
+    const store = residentPages.storage();
+    return store
+      ? store.getByteLength() +
+          store.getHarmonicsPageByteLength() * store.getPageCount()
+      : 0;
+  };
+
+  const updateVisiblePages = (
+    viewCamera: SceneCamera,
+    timeMs: number,
+    sortThreshold: number,
+  ) => {
+    const amount = fade ? progress(fade, timeMs) : 1;
+    const deviceSort = preparedPages?.gpuSort;
+    if (preparedPages && deviceSort) {
+      const sortRange = deviceSort.keyBits
+        ? quantizedRange(presented, viewCamera.eye, deviceSort.distanceRange)
+        : undefined;
+      const sortChanged =
+        sortRange !== deviceSort.distanceRange ||
+        sortThreshold !== deviceSort.resortDistance;
+      if (fade || sortChanged) {
+        preparedPages = {
+          ...preparedPages,
+          gpuSort: sortChanged
+            ? {
+                ...deviceSort,
+                distanceRange: sortRange,
+                resortDistance: sortThreshold,
+              }
+            : deviceSort,
+          rangeOpacities: fade ? rangeOpacities(fade, amount) : undefined,
+        };
+        mapper.setPreparedPointPages(preparedPages);
+      }
+    }
+    if (fade && amount < 1) resources.invalidate();
+  };
+
   const layer = {
     pass: "splat",
     setTiles(load: readonly SplatTilePages[], show: readonly SplatTilePages[]) {
-      const next = new Set([...load, ...show]);
-      for (const tile of wanted) {
-        if (next.has(tile)) continue;
-        waiting.delete(tile);
-        const entry = resident.get(tile);
-        if (entry && !entry.uploaded) remove(tile, entry);
+      let degree = shOrder;
+      for (const tile of load) {
+        if (degree === 3) break;
+        const required = splatTileHarmonicDegree(tile);
+        if (required > degree) degree = required;
       }
-      wanted = next;
+      if (degree > shOrder) setHarmonicDegree(degree);
+      pageList.setTiles(load, show);
       requested = show;
     },
-    ready: (tile: SplatTilePages) => resident.get(tile)?.uploaded === true,
-    retain(tile: SplatTilePages) {
-      const entry = resident.get(tile);
-      if (entry?.uploaded)
-        resources.cache.markUsed(entry.cacheKey, resources.frame);
-    },
+    ready: (mapTile: SplatTilePages) => pageList.ready(mapTile),
+    retain: (mapTile: SplatTilePages) => pageList.retain(mapTile),
+    coverageCutoff,
     drawnTiles: () => drawn,
     visibleTiles,
     addTerrainCoverageSource(includes: (tile: SplatTilePages) => boolean) {
       const coverage = createSplatTerrainCoverage({
         visible: () => visibleTiles().filter(includes),
-        storage: () => storage,
-        slots: (tile) => resident.get(tile)?.slots,
-        // Leave terrain visible through faint halos and isolated translucent splats.
-        alphaCutoff: Math.max(alphaCutoff, 0.5),
+        storage: () => visibleResidency().storage(),
+        slots: (tile) => visibleResidency().record(tile)?.slots,
+        alphaCutoff: coverageCutoff,
       });
       coverageSources.add(coverage);
       return {
@@ -442,10 +481,12 @@ export const createSplatPageLayer = (options: Options) => {
                 target[index * TUPLE_FLOATS + 12 + channel] =
                   colors[index * 4 + channel]!;
             }
-            const state = resident.get(tile);
-            const slot = state?.slots[page];
-            if (slot !== undefined && state?.uploaded)
-              storage?.writeTuples(slot, 0, target);
+            for (const residency of [pageList, retiredPages?.pages]) {
+              const state = residency?.record(tile);
+              const slotIndex = state?.slots[page];
+              if (slotIndex !== undefined && state?.ready)
+                residency!.storage()?.writeTuples(slotIndex, 0, target);
+            }
           },
         });
       }
@@ -456,85 +497,65 @@ export const createSplatPageLayer = (options: Options) => {
       y: number,
       includes?: (tile: SplatTilePages) => boolean,
     ) {
-      let nearest: MemberPickResult | null = null;
-      for (const tile of visibleTiles()) {
-        if (includes && !includes(tile)) continue;
-        for (const page of tile.pages) {
-          const hit = pickGaussian(
-            camera,
-            x,
-            y,
-            page,
-            mapper.getLowpassMatrix(),
-            mapper.getBoundScale(),
-          );
-          if (
-            hit?.status === "hit" &&
-            (nearest?.status !== "hit" || hit.rayDepth < nearest.rayDepth)
-          )
-            nearest = hit;
-        }
-      }
-      return nearest;
+      const pages = visibleTiles().flatMap((tile) =>
+        includes && !includes(tile) ? [] : tile.pages,
+      );
+      if (!pages.length) return null;
+      const hit = pickGaussian(
+        camera,
+        x,
+        y,
+        pages,
+        mapper.getLowpassMatrix(),
+        mapper.getBoundScale(),
+      );
+      return hit?.status === "hit" ? hit : null;
     },
     prepare() {
       const device = options.device();
       if (!device) return;
-      if (storage?.getDevice() && storage.getDevice() !== device) release();
-      for (const tile of presented) {
-        const entry = resident.get(tile);
-        if (entry) resources.cache.markUsed(entry.cacheKey, resources.frame);
-      }
-      for (const tile of wanted) {
-        const entry = resident.get(tile);
-        if (entry) resources.cache.markUsed(entry.cacheKey, resources.frame);
-        else stage(tile, device);
-      }
+      const resource = device.getHandle();
+      if (coverageSources.size && resource) splatCoveragePipeline(resource);
+      const removed = retiredPages?.pages.storage()?.getDevice();
+      if (removed && removed !== device) release();
+      for (const mapTile of presented) retiredPages?.pages.retain(mapTile);
+      pageList.prepare(device);
     },
-    commit({ camera, timestamp }: FrameContext) {
-      if (!storage || !sorter) return;
-      const target = requested.every(layer.ready) ? requested : drawn;
-      const sameCut =
-        target === drawn ||
-        (target.length === drawn.length &&
-          target.every((tile, i) => tile === drawn[i]));
-      const amount = fade ? progress(fade, timestamp) : 1;
+    commit({ camera: viewCamera, timestamp: timeMs, moving }: FrameContext) {
+      mapper.setAlphaCutoff(
+        Math.max(alphaCutoff, options.motionCutoff?.() ?? 0),
+      );
+      const store = pageList.storage();
+      const maxPages = pageList.maxPages();
+      // The first still frame can use the last moving order.
+      const sortThreshold = moving ? MOTION_SORT_DISTANCE : 0;
+      const readyToDraw = requested.every(layer.ready);
+      const swap = retiredPages !== undefined && readyToDraw;
+      if (sortThreshold && preparedPages) resources.invalidate();
+      if (retiredPages && (!readyToDraw || !store || !sorter)) {
+        updateVisiblePages(viewCamera, timeMs, sortThreshold);
+        return;
+      }
+      if (!store || !sorter) return;
+      const destination = readyToDraw ? requested : drawn;
+      const sameCut = !swap && sameTiles(destination, drawn);
+      const amount = fade ? progress(fade, timeMs) : 1;
       if (
         sameCut &&
         !previousSorter &&
         !sorter.getFailure() &&
         (!fade || amount < 1)
       ) {
-        const gpuSort = preparedPages?.gpuSort;
-        if (preparedPages && gpuSort) {
-          const distanceRange = gpuSort.keyBits
-            ? quantizedRange(presented, camera.eye, gpuSort.distanceRange)
-            : undefined;
-          if (fade || distanceRange !== gpuSort.distanceRange) {
-            preparedPages = {
-              ...preparedPages,
-              gpuSort:
-                distanceRange === gpuSort.distanceRange
-                  ? gpuSort
-                  : { ...gpuSort, distanceRange },
-              rangeOpacities: fade ? rangeOpacities(fade, amount) : undefined,
-            };
-            mapper.setPreparedPointPages(preparedPages);
-          }
-        }
-        if (fade) resources.invalidate();
+        updateVisiblePages(viewCamera, timeMs, sortThreshold);
         return;
       }
       const budget = Math.min(
         (typeof options.maximumSplats === "function"
           ? options.maximumSplats()
-          : options.maximumSplats) ?? 2_000_000,
+          : options.maximumSplats) ?? fallbackBudgets.splats,
         maxPages * SPLAT_PAGE_TUPLES,
       );
-      const targetCount = target.reduce(
-        (total, tile) => total + resident.get(tile)!.count,
-        0,
-      );
+      const targetCount = countSplats(destination);
       if (targetCount > budget) {
         const message =
           "Splat sort capacity " +
@@ -550,28 +571,28 @@ export const createSplatPageLayer = (options: Options) => {
       }
       capacityFailure = undefined;
 
-      const nextFade = sameCut
-        ? amount < 1
-          ? fade
-          : undefined
-        : replacementFade(target, timestamp);
-      const visible = nextFade
-        ? nextFade.ranges.map(({ tile }) => tile)
-        : target;
+      // Old tiles are absent from the new storage, so a crossfade is
+      // impossible.
+      const fadeStep = swap
+        ? undefined
+        : sameCut
+          ? amount < 1
+            ? fade
+            : undefined
+          : replacementFade(destination, timeMs);
+      const visible = fadeStep
+        ? fadeStep.ranges.map(({ tile }) => tile)
+        : destination;
       if (targetCount) {
-        const buffer = storage.getBuffer()?.getHandle();
+        const buffer = store.getBuffer()?.getHandle();
         if (!buffer) return;
-        const count = visible.reduce(
-          (total, tile) => total + resident.get(tile)!.count,
-          0,
-        );
+        const count = fadeStep ? countSplats(visible) : targetCount;
         const sortCapacity = Math.max(budget, count);
         const failure = sorter.getFailure();
         if (failure) {
           if (
             recovery?.capacity === sortCapacity &&
-            recovery.tiles.length === target.length &&
-            recovery.tiles.every((tile, index) => tile === target[index])
+            sameTiles(recovery.tiles, destination)
           ) {
             if (!recovery.reported) {
               recovery.reported = true;
@@ -583,7 +604,11 @@ export const createSplatPageLayer = (options: Options) => {
           if (previousSorter) sorter.release();
           else previousSorter = sorter;
           sorter = createDepthSorter(device, resources.invalidate);
-          recovery = { tiles: target, capacity: sortCapacity, reported: false };
+          recovery = {
+            tiles: destination,
+            capacity: sortCapacity,
+            reported: false,
+          };
         }
         const rangeCapacity = Math.min(maxPages, sortCapacity);
         // A fade can retain two cuts. Keep their scratch reusable when the
@@ -612,8 +637,8 @@ export const createSplatPageLayer = (options: Options) => {
           return;
         const ranges: number[] = [];
         for (const tile of visible)
-          resident.get(tile)!.slots.forEach((slot, i) => {
-            ranges.push(slot, 0, tile.pages[i]!.tuples.length / TUPLE_FLOATS);
+          pageList.record(tile)!.slots.forEach((slot, i) => {
+            ranges.push(slot, 0, splatPageCount(tile.pages[i]!));
           });
         const gpuSort: PreparedPointPages["gpuSort"] = {
           preparedSorter: sorter,
@@ -622,18 +647,19 @@ export const createSplatPageLayer = (options: Options) => {
           distanceRange: keyBits
             ? quantizedRange(
                 visible,
-                camera.eye,
+                viewCamera.eye,
                 preparedPages?.gpuSort?.distanceRange,
               )
             : undefined,
+          resortDistance: sortThreshold,
           onFallback: (reason) => fail(new Error(reason)),
         };
         preparedPages = {
-          storage,
+          storage: store,
           ranges: Uint32Array.from(ranges),
           gpuSort,
-          rangeOpacities: nextFade
-            ? rangeOpacities(nextFade, progress(nextFade, timestamp))
+          rangeOpacities: fadeStep
+            ? rangeOpacities(fadeStep, progress(fadeStep, timeMs))
             : undefined,
         };
         mapper.setPreparedPointPages(preparedPages);
@@ -643,14 +669,24 @@ export const createSplatPageLayer = (options: Options) => {
       }
       previousSorter?.release();
       previousSorter = undefined;
-      fade = nextFade;
+      releaseOldPages();
+      fade = fadeStep;
       presented = visible;
       actor.setVisibility(targetCount > 0);
-      drawn = target;
+      drawn = destination;
       if (fade) resources.invalidate();
     },
     residentBytes: () =>
-      (storage?.getByteLength() ?? 0) + (sorter?.getScratchBytes() ?? 0),
+      storageBytes(pageList) +
+      (sorter?.getScratchBytes() ?? 0) +
+      (previousSorter?.getScratchBytes() ?? 0) +
+      (retiredPages
+        ? storageBytes(retiredPages.pages) +
+          retiredPages.sorters.reduce(
+            (total, removed) => total + (removed?.getScratchBytes() ?? 0),
+            0,
+          )
+        : 0),
     releaseGraphicsResources: release,
     dispose() {
       release();
@@ -665,6 +701,8 @@ export const createSplatPageLayer = (options: Options) => {
     ): void;
     ready(tile: SplatTilePages): boolean;
     retain(tile: SplatTilePages): void;
+    /** Incoming pages must use this terrain cutoff. */
+    readonly coverageCutoff: number;
     drawnTiles(): readonly SplatTilePages[];
     visibleTiles(): readonly SplatTilePages[];
     addTerrainCoverageSource(includes: (tile: SplatTilePages) => boolean): {

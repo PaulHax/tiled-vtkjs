@@ -1,12 +1,21 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { Getter } from "copc";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { CopcDecodeState, CopcNodeEntry } from "./copcTileSource";
+import {
+  createCopcTileSource,
+  type CopcDecodeState,
+  type CopcNodeEntry,
+  type CopcPageEntry,
+} from "./copcTileSource";
 import { createCopcWorkerTileSource } from "./copcWorkerTileSource";
 import type {
   CopcWorkerRequest,
   CopcWorkerResponse,
 } from "./copcWorkerProtocol";
-import { ROOT_KEY, keyFromString } from "./octree";
+import { ROOT_KEY, keyFromString, keyToString } from "./octree";
+import type { NodeInfo } from "./tileSource";
 
 class FakeWorker {
   readonly sent: CopcWorkerRequest[] = [];
@@ -146,6 +155,7 @@ const readRootPage = async (
     entries: ["0-0-0-0", ...CHILDREN].map(
       (key, index) => [key, entryAt(index * 10)] as const,
     ),
+    pages: [],
   });
   await nodesPromise;
 };
@@ -180,6 +190,7 @@ describe("COPC worker tile source", () => {
         },
       ],
       entries: [["0-0-0-0", entryAt(0)]],
+      pages: [],
     });
     expect(await nodesPromise).toHaveLength(1);
 
@@ -396,5 +407,183 @@ describe("COPC optional worker construction", () => {
     await expect(tile).resolves.toMatchObject({ pointCount: 2 });
     source.dispose?.();
     expect(hierarchy.terminated).toBe(true);
+  });
+});
+
+describe("COPC hierarchy requests", () => {
+  const fixture = fileURLToPath(
+    new URL("../../test/fixtures/multipage.copc.laz", import.meta.url),
+  );
+
+  const openHierarchy = async () => {
+    const file = readFileSync(fixture);
+    const direct = await createCopcTileSource({
+      source: Getter.file(fixture),
+    });
+    const pending: {
+      readonly begin: number;
+      readonly end: number;
+      readonly signal: AbortSignal;
+      readonly release: () => void;
+    }[] = [];
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) => {
+      const interval = (init.headers as Record<string, string>).Range!;
+      const [begin, stop] = interval.slice(6).split("-").map(Number) as [
+        number,
+        number,
+      ];
+      return new Promise<Response>((fulfill) => {
+        pending.push({
+          begin,
+          end: stop + 1,
+          signal: init.signal!,
+          release: () =>
+            fulfill(
+              new Response(file.subarray(begin, stop + 1), { status: 206 }),
+            ),
+        });
+      });
+    });
+
+    const tileHierarchy = new FakeWorker();
+    const pendingOpen = createCopcWorkerTileSource({
+      source: "https://example.test/multipage.copc.laz",
+      lazPerfWasmUrl: "https://example.test/laz-perf.wasm",
+      createWorker: () => tileHierarchy as unknown as Worker,
+      workers: 1,
+    });
+    tileHierarchy.respond({
+      type: "opened",
+      id: tileHierarchy.sent[0]!.id,
+      metadata: direct.metadata(),
+      state: direct.decodeState,
+    });
+    const fixtureSource = await pendingOpen;
+
+    const expectedRoot = await direct.nodes(ROOT_KEY);
+    const actualRoot = fixtureSource.nodes(ROOT_KEY);
+    tileHierarchy.respond({
+      type: "nodes",
+      id: tileHierarchy.sent.at(-1)!.id,
+      nodes: expectedRoot,
+      entries: expectedRoot.flatMap((node) =>
+        node.pageRef
+          ? []
+          : [[keyToString(node.key), direct.entry(node.key)!] as const],
+      ),
+      pages: expectedRoot.flatMap((node) =>
+        node.pageRef
+          ? [[keyToString(node.key), direct.page(node.key)!] as const]
+          : [],
+      ),
+    });
+    return {
+      source: fixtureSource,
+      direct,
+      hierarchy: tileHierarchy,
+      pending,
+      expectedRoot,
+      actualRoot: await actualRoot,
+    };
+  };
+
+  it("matches direct traversal in two reads while the worker decodes points", async () => {
+    const {
+      source: fixtureSource,
+      direct,
+      hierarchy,
+      pending,
+      expectedRoot,
+      actualRoot,
+    } = await openHierarchy();
+    const read = new Map<string, NodeInfo[]>([
+      [keyToString(ROOT_KEY), actualRoot],
+    ]);
+    const expectedValue = new Map<string, NodeInfo[]>([
+      [keyToString(ROOT_KEY), expectedRoot],
+    ]);
+
+    leaveInFlight(fixtureSource.loadTile(ROOT_KEY));
+    expect(fixtureSource.canRead!("hierarchy", ROOT_KEY)).toBe(false);
+    const initialRequestCount = hierarchy.sent.length;
+
+    let frontier = expectedRoot.filter((node) => node.pageRef);
+    expect(frontier.length).toBeGreaterThan(1);
+    const ranges: { begin: number; end: number }[] = [];
+    const covers = ({ pageOffset, pageLength }: CopcPageEntry) =>
+      ranges.some(
+        ({ begin, end }) =>
+          begin <= pageOffset && pageOffset + pageLength <= end,
+      );
+    while (frontier.length) {
+      pending.length = 0;
+      const reads = frontier.map((node) =>
+        fixtureSource.stagedNodes!(node.key)!.read(),
+      );
+      await drainMicrotasks();
+      expect(pending.length).toBeLessThanOrEqual(1);
+      ranges.push(...pending);
+      for (const node of frontier)
+        expect(covers(direct.page(node.key)!)).toBe(true);
+      pending.forEach(({ release }) => release());
+      const outputs = await Promise.all(reads);
+      const nextValue: NodeInfo[] = [];
+      for (const [index, node] of frontier.entries()) {
+        read.set(keyToString(node.key), outputs[index]!);
+        const baseline = await direct.nodes(node.key);
+        expectedValue.set(keyToString(node.key), baseline);
+        nextValue.push(...baseline.filter((child) => child.pageRef));
+      }
+      frontier = nextValue;
+    }
+    expect(read).toEqual(expectedValue);
+    // Each level fits one request, including the 60-byte gaps between pages.
+    expect(ranges).toHaveLength(2);
+    expect(hierarchy.sent).toHaveLength(initialRequestCount);
+    for (const infos of expectedValue.values())
+      for (const node of infos)
+        if (!node.pageRef && keyToString(node.key) !== keyToString(ROOT_KEY))
+          expect(fixtureSource.stagedTile!(node.key)).toBeDefined();
+    fixtureSource.dispose?.();
+  });
+
+  it("delivers a shared response to the remaining reader", async () => {
+    const { source, direct, pending, expectedRoot } = await openHierarchy();
+    const [first, second] = expectedRoot.filter((node) => node.pageRef);
+    const read = (keyName: NodeInfo["key"], controller: AbortController) =>
+      source.stagedNodes!(keyName)!.read(controller.signal);
+
+    const cancelled = new AbortController();
+    const retained = new AbortController();
+    const readCount = [
+      read(first!.key, cancelled),
+      read(second!.key, retained),
+    ];
+    await drainMicrotasks();
+    expect(pending).toHaveLength(1);
+    cancelled.abort();
+    await expect(readCount[0]).rejects.toMatchObject({ name: "AbortError" });
+    expect(pending[0]!.signal.aborted).toBe(false);
+    pending[0]!.release();
+    expect(await readCount[1]).toEqual(await direct.nodes(second!.key));
+    source.dispose?.();
+  });
+
+  it("cancels the request when its last reader leaves", async () => {
+    const { source, pending, expectedRoot } = await openHierarchy();
+    const [first, second] = expectedRoot.filter((node) => node.pageRef);
+    const controllers = [new AbortController(), new AbortController()];
+    const abandoned = [first!, second!].map((node, itemIndex) =>
+      source.stagedNodes!(node.key)!.read(controllers[itemIndex]!.signal),
+    );
+    await drainMicrotasks();
+    expect(pending).toHaveLength(1);
+    controllers[0]!.abort();
+    expect(pending[0]!.signal.aborted).toBe(false);
+    controllers[1]!.abort();
+    for (const loading of abandoned)
+      await expect(loading).rejects.toMatchObject({ name: "AbortError" });
+    expect(pending[0]!.signal.aborted).toBe(true);
+    source.dispose?.();
   });
 });

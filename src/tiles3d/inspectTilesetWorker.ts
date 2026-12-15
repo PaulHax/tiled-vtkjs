@@ -26,6 +26,7 @@ import {
   MAX_TILESET_TREE_DEPTH,
 } from "./tilesetLimits";
 import { TileDecodeError } from "./decode/types";
+import { requestPolicyChecks } from "../core/stream/requestPolicy";
 import {
   createTilesetRequestPolicy,
   resolveTilesetRequestUrl,
@@ -87,26 +88,9 @@ const versionOf = (value: unknown, path: string): string => {
   return version;
 };
 
-const httpUrl = (value: string, path: string, parent?: URL): URL => {
-  let url: URL;
-  try {
-    url = new URL(value, parent);
-  } catch {
-    throw new TilesetValidationError(path, "expected an HTTP(S) URL");
-  }
-  if (
-    !["http:", "https:"].includes(url.protocol) ||
-    url.username ||
-    url.password
-  ) {
-    throw new TilesetValidationError(
-      path,
-      "expected an HTTP(S) URL without embedded credentials",
-    );
-  }
-  url.hash = "";
-  return url;
-};
+const { httpUrl: parseHttpUrl } = requestPolicyChecks(
+  (_kind, filePath, detail) => new TilesetValidationError(filePath, detail),
+);
 
 const request = async (
   url: URL,
@@ -414,7 +398,7 @@ const scanTiles = (
       truncated = true;
       return;
     }
-    const url = httpUrl(uri, uriPath, documentUrl);
+    const url = parseHttpUrl(uri, uriPath, documentUrl);
     if (url.origin !== documentUrl.origin) {
       add("another content origin", uriPath);
       truncated = true;
@@ -524,7 +508,7 @@ const scanTiles = (
 export const inspectTilesetInWorker = async (
   href: string,
 ): Promise<TilesetInspection> => {
-  const url = httpUrl(href, "url");
+  const url = parseHttpUrl(href, "url");
   const response = await request(url);
   if (!response || response.status === 206) {
     void response?.body?.cancel().catch(() => {});

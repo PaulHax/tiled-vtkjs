@@ -13,7 +13,10 @@ import {
   waitForPublishedIdle,
 } from "../browserWaits.mjs";
 import { startChromeTrace } from "./chromeTrace.mjs";
-import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
+import {
+  launchBenchmarkGpu,
+  withMachineLock,
+} from "../../../browser/benchmarkGpu.ts";
 
 const [port, outDir, route, repsArg = "3", variantsJson] =
   process.argv.slice(2);

@@ -1,53 +1,34 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
-import { build } from "vite";
+import type { Browser } from "playwright";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
-import { browserFor, closeBrowsers } from "./browserSession";
-import { startStaticServer, type StaticServer } from "./server";
+import { openFixturePage, type FixturePage } from "./fixturePage";
+import type { StaticServer } from "./server";
 
-let directory: string;
 let server: StaticServer;
-let browser: Awaited<ReturnType<typeof browserFor>>;
+let chromiumInstance: Browser;
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  directory = await mkdtemp(resolve(tmpdir(), "point-view-"));
-  await build({
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: directory,
-      lib: {
-        entry: resolve("test/browser/pointViewPage.ts"),
-        fileName: "fixture",
-        formats: ["es"],
-      },
+  servedPage = await openFixturePage({
+    name: "point-view",
+    entry: "test/browser/pointViewPage.ts",
+    html: {
+      "index.html":
+        '<!doctype html><style>body{margin:0}#view{width:128px;height:128px}</style><div id="view"></div><output></output><script type="module" src="./fixture.js"></script>',
     },
   });
-  await writeFile(
-    resolve(directory, "index.html"),
-    '<!doctype html><style>body{margin:0}#view{width:128px;height:128px}</style><div id="view"></div><output></output><script type="module" src="./fixture.js"></script>',
-  );
-  server = await startStaticServer({ "/fixture": directory });
-  browser = await browserFor(
-    process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
-      ? "headless-gpu"
-      : "software",
-  );
+  ({ browser: chromiumInstance, server } = servedPage);
 });
 
-afterAll(async () => {
-  await closeBrowsers();
-  await server?.close();
-  if (directory) await rm(directory, { recursive: true, force: true });
-});
+afterAll(() => servedPage?.close());
 
 const evaluateView = async (
   throttled: boolean,
   residency?: number | "memory-cut",
 ) => {
-  const page = await browser.newPage({ viewport: { width: 128, height: 256 } });
+  const page = await chromiumInstance.newPage({
+    viewport: { width: 128, height: 256 },
+  });
   const failures: string[] = [];
   page.on("pageerror", (error) => failures.push(error.message));
   try {

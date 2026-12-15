@@ -83,13 +83,13 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/telesculptor-web/app" \
             python "$RUNNER_TEMP/telesculptor-web/tests/tools/generate_terrane_fixture.py" \
             "$RUNNER_TEMP/terrane-fixture"
-          node test/fixtures/compareTerraneFixture.mjs "$RUNNER_TEMP/terrane-fixture"
+          node test/fixtures/compareTerraneFixture.ts "$RUNNER_TEMP/terrane-fixture"
       - name: Install Chromium for independent 3D Tiles conformance
         run: npx playwright install --with-deps chromium
       - name: Prove implicit refinement and quadrant identity in CesiumJS
         run: npx vitest run --config vitest.browser.config.ts test/browser/cesiumImplicit.spec.ts
 
-  # Qualify the adapters and packed consumer against the exact required fork.
+  # Exercise the published package layout with the pinned vtk.js build.
   # Native VTK declarations are installed before the package's prepare script.
   example-chain:
     runs-on: ubuntu-latest
@@ -112,14 +112,18 @@ jobs:
       - name: Verify packed imports, workers and real VTK rendering
         run: npm run verify:package
       - name: Verify memory policy, texture realization and decoder codecs in Chromium
-        run: npx vitest run --config vitest.browser.config.ts test/browser/memoryPolicy.spec.ts test/browser/meshAlpha.spec.ts test/browser/tiles3dDecodeWorker.spec.ts test/browser/gaussianWorkers.spec.ts test/browser/gaussianTiles.spec.ts test/browser/gaussianAdapter.spec.ts test/browser/gaussianAlphaPass.spec.ts test/browser/gaussianPartialReplacement.spec.ts test/browser/explorerLifecycle.spec.ts
+        run: npx vitest run --config vitest.browser.config.ts test/browser/memoryPolicy.spec.ts test/browser/meshAlpha.spec.ts test/browser/tiles3dDecodeWorker.spec.ts test/browser/gaussianWorkers.spec.ts test/browser/gaussianTiles.spec.ts test/browser/explorerLifecycle.spec.ts
 
-      - name: Verify streamed Gaussian sorting and terrain imagery in WebGPU
+      - name: Check splat and imagery rendering
         run: >
           npx vitest run --config vitest.browser.config.ts
-          test/browser/webgpuScene.spec.ts test/browser/rasterTerrainHistory.spec.ts
-          test/browser/explorerBasemap.spec.ts
-          -t 'depth sorting|same imagery detail'
+          test/browser/webgpuScene.spec.ts
+          -t 'WebGPU streamed splats|WebGPU XYZ imagery'
+
+      - name: Verify terrain transitions and basemap controls
+        run: >
+          npx vitest run --config vitest.browser.config.ts
+          test/browser/rasterTerrainHistory.spec.ts test/browser/explorerBasemap.spec.ts
 
   release:
     needs: [test, example-chain]

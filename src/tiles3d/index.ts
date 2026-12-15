@@ -39,8 +39,6 @@ export {
 
 export {
   TilesetRequestError,
-  type TilesetOriginRule,
   type TilesetRequestOptions,
-  type TilesetRequestRules,
 } from "./requestPolicy";
-export { createEcefToEnuTransform, wgs84ToEcef } from "./rtc";
+export type { OriginRule, RequestRules } from "../core/stream/requestPolicy";

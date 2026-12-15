@@ -2,11 +2,14 @@ import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 import vtkPlaneSource from "@kitware/vtk.js/Filters/Sources/PlaneSource";
 import { createStreamingScene, globe, terrainRgb } from "../../src/scene/index";
-import type { RasterImage } from "../../src/surface/rasterImagery";
+import type { ImageryTile } from "../../src/surface/imagery";
 import { tessellatePatch } from "../../src/surface/surfacePatch";
 import { lookAt } from "../../src/core/sceneCamera";
 import { createSceneFrame, sceneToGeodetic } from "../../src/core/sceneFrame";
-import { createSurfaceMember } from "../../src/surface/surfaceMember";
+import {
+  createSurfaceMember,
+  patchDraw,
+} from "../../src/surface/surfaceMember";
 import { createTerrainSurfaceSource } from "../../src/surface/terrainHeight";
 import {
   mercatorYToLatitude,
@@ -115,9 +118,9 @@ const run = async () => {
   const color = [0.2, 0.2, 0.2, 1] as const;
   host.addMember(member, layer, ({ drawn, rasterLayers }) => {
     layer.setEntries(
-      drawn.map((patch) => ({
-        id: tileKey(patch.tile),
-        patch,
+      drawn.map((draw) => ({
+        ...draw,
+        id: tileKey(draw.tile),
         colorA: color,
         colorB: color,
         split: 1,
@@ -205,14 +208,14 @@ const rasterFrames = async (lookAtSky: boolean) => {
   const patch = tessellatePatch(frame, globeTile, { segments: 16 });
   const color = [0, 0, 0, 1] as const;
   const entry = {
+    ...patchDraw(patch),
     id: tileKey(globeTile),
-    patch,
     colorA: color,
     colorB: color,
     checks: 0,
     split: 0,
   };
-  const image = (red: number, blue: number): RasterImage => ({
+  const bitmap = (red: number, blue: number): ImageryTile => ({
     tile: globeTile,
     size: 1,
     pixels: new Uint8Array([red, 0, blue, 255]),
@@ -226,7 +229,7 @@ const rasterFrames = async (lookAtSky: boolean) => {
     host.addLayer(layer);
     host.setCamera(camera(1000));
     await host.ready();
-    const original = image(240, 0);
+    const original = bitmap(240, 0);
     layer.setEntries([entry], [[original]]);
     host.render({ timestamp: 0, intervalMs: null });
     host.render({ timestamp: 500, intervalMs: null });
@@ -245,7 +248,7 @@ const rasterFrames = async (lookAtSky: boolean) => {
       host.render({ timestamp: 1500, intervalMs: null });
       return { before, sky, resumed: await sample() };
     }
-    layer.setEntries([entry], [[image(0, 240)]]);
+    layer.setEntries([entry], [[bitmap(0, 240)]]);
     host.render({ timestamp: 1000, intervalMs: null });
     const start = await sample();
     host.render({ timestamp: 1125, intervalMs: null });
@@ -270,13 +273,13 @@ const lateTerrainNeighbor = async () => {
       verticalFov: 2 * Math.atan(0.4),
     });
   const errors: string[] = [];
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container: document.querySelector<HTMLElement>("#view")!,
     frame: join,
     initialCamera: localCamera(-180),
     onError: (error) => errors.push(String(error)),
   });
-  const { layer } = await scene.add(
+  const { layer } = await viewer.add(
     globe({
       terrain: terrainRgb({
         url: "/join-dem/{z}/{x}/{y}.png",
@@ -295,13 +298,13 @@ const lateTerrainNeighbor = async () => {
   const eastId = tileKey({ ...globeTile, x: globeTile.x + 1 });
   const painted = (ids: readonly string[], act = () => {}) =>
     new Promise<void>((resolve, reject) => {
-      const off = scene.onFrame((_camera, report) => {
+      const off = viewer.onFrame((_camera, report) => {
         const patches = layer.presentedFrame()?.entries;
         if (
           !errors.length &&
           (report.uploadsPending ||
             report.uploadJobs > 0 ||
-            scene.stats().requests.pending ||
+            viewer.stats().requests.pending ||
             !ids.every((id) =>
               patches?.some(({ patch }) => tileKey(patch.tile) === id),
             ))
@@ -312,7 +315,7 @@ const lateTerrainNeighbor = async () => {
         else resolve();
       });
       act();
-      scene.invalidate();
+      viewer.invalidate();
     });
   try {
     await painted([westId]);
@@ -322,26 +325,26 @@ const lateTerrainNeighbor = async () => {
     ).releaseEastTerrain!;
     await releaseEast();
     await painted([westId, eastId], () =>
-      scene.navigation.setCamera(localCamera(0)),
+      viewer.navigation.setCamera(localCamera(0)),
     );
     await painted([westId, eastId]);
     const westAfter = layer.referenceHeightAt(join, [-1, 0, 0]);
     const eastAfter = layer.referenceHeightAt(join, [1, 0, 0]);
     return { westBefore, westAfter, eastAfter };
   } finally {
-    scene.dispose();
+    viewer.dispose();
   }
 };
 
 const offscreenClearance = async () => {
   const errors: string[] = [];
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container: document.querySelector<HTMLElement>("#view")!,
     frame,
     initialCamera: camera(500),
     onError: (error) => errors.push(String(error)),
   });
-  const { layer } = await scene.add(
+  const { layer } = await viewer.add(
     globe({
       terrain: terrainRgb({
         url: "/clearance-dem/{z}/{x}/{y}.png",
@@ -358,14 +361,14 @@ const offscreenClearance = async () => {
   ).ready;
   const painted = (ready: () => boolean, act = () => {}) =>
     new Promise<void>((resolve, reject) => {
-      const off = scene.onFrame(() => {
+      const off = viewer.onFrame(() => {
         if (!errors.length && !ready()) return;
         off();
         if (errors.length) reject(new Error(errors.join("\n")));
         else resolve();
       });
       act();
-      scene.invalidate();
+      viewer.invalidate();
     });
   const overhead = () => layer.referenceHeightAt(frame, [0, 0, 0]) === 192;
   try {
@@ -373,18 +376,21 @@ const offscreenClearance = async () => {
     await painted(
       () => layer.pick(64, 64) === undefined,
       () =>
-        scene.navigation.setCamera(
+        viewer.navigation.setCamera(
           lookAt([0, 0, 500], [0, 0, 1000], [0, 1, 0], {
             viewportCssPx: viewport,
           }),
         ),
     );
     const sky = layer.pick(64, 64) === undefined;
-    scene.navigation.fit({ center: [0, 0, 0], radius: 1 });
-    const height = sceneToGeodetic(frame, scene.navigation.camera().eye).height;
+    viewer.navigation.fit({ center: [0, 0, 0], radius: 1 });
+    const height = sceneToGeodetic(
+      frame,
+      viewer.navigation.camera().eye,
+    ).height;
     return { sky, height };
   } finally {
-    scene.dispose();
+    viewer.dispose();
   }
 };
 

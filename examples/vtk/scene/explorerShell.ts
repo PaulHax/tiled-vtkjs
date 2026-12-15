@@ -32,6 +32,14 @@ export const renderExplorerShell = (preset: ExplorerPreset): void => {
       <section id="basemap-controls" class="map-scenes" aria-label="Basemap controls" hidden>
         <label><input type="checkbox" id="show-basemap" checked /> Basemap</label>
         <label><input type="checkbox" id="show-terrain" checked /> Terrain</label>
+        <label>Map style
+          <select id="basemap-style">
+            <option value="satellite">Satellite</option>
+            <option value="positron">OpenFreeMap Positron</option>
+            <option value="carto-positron">CARTO Positron</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="eye-dome-lighting" /> Eye-dome lighting</label>
         <output id="basemap-status" role="status" aria-busy="true"></output>
       </section>
       <section id="frame-rate" class="frame-rate-card" aria-label="Frame rate"></section>

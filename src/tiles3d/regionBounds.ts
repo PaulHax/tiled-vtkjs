@@ -1,4 +1,4 @@
-import { WGS84_A, WGS84_B } from "../core/ellipsoid";
+import { primeVerticalRadius, WGS84_E2 } from "../core/ellipsoid";
 import type { TilesetBox } from "./tilesetSource";
 
 type Interval = readonly [lower: number, upper: number];
@@ -20,10 +20,6 @@ const sineBounds = (lower: number, upper: number): Interval => {
   ];
 };
 
-const eccentricitySquared = 1 - (WGS84_B / WGS84_A) ** 2;
-const primeVertical = (latitude: number) =>
-  WGS84_A / Math.sqrt(1 - eccentricitySquared * Math.sin(latitude) ** 2);
-
 /** Conservative EPSG:4978 bounds for a curved, possibly date-line-spanning region. */
 export const regionBounds = ([west, south, east, north, low, high]: readonly [
   number,
@@ -41,14 +37,17 @@ export const regionBounds = ([west, south, east, north, low, high]: readonly [
     south <= 0 && north >= 0 ? 0 : Math.min(Math.abs(south), Math.abs(north));
   const farEquator = Math.max(Math.abs(south), Math.abs(north));
   const cosLat = [Math.cos(farEquator), Math.cos(nearEquator)] as const;
-  const nMin = primeVertical(nearEquator);
-  const nMax = primeVertical(farEquator);
-  const radial = multiply([nMin + low, nMax + high], cosLat);
-  const polar = 1 - eccentricitySquared;
+  const minRadius = primeVerticalRadius(nearEquator);
+  const maxRadius = primeVerticalRadius(farEquator);
+  const radial = multiply([minRadius + low, maxRadius + high], cosLat);
+  const polarFactor = 1 - WGS84_E2;
   const xyz = [
     multiply(radial, cosLon),
     multiply(radial, sinLon),
-    multiply([polar * nMin + low, polar * nMax + high], sinLat),
+    multiply(
+      [polarFactor * minRadius + low, polarFactor * maxRadius + high],
+      sinLat,
+    ),
   ] as const;
   const center = ([a, b]: Interval) => a / 2 + b / 2;
   // Leave room for the trigonometric evaluations and geocentric conversion.

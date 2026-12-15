@@ -9,7 +9,11 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Copc, Getter, type Hierarchy } from "copc";
 
-import { createCopcTileSource, decodeCopcTile } from "./copcTileSource";
+import {
+  createCopcTileSource,
+  decodeCopcTile,
+  type RangeGetter,
+} from "./copcTileSource";
 import { ROOT_KEY, keyFromString, keyToString } from "./octree";
 import type { TileSource } from "./tileSource";
 
@@ -59,34 +63,6 @@ vi.mock("copc", async (importOriginal) => {
     ...actual,
     Copc: {
       ...actual.Copc,
-      create: async (source: never) => {
-        const a = asset();
-        if (a === null) return actual.Copc.create(source);
-        if (a.readSourceAtOpen !== undefined) {
-          await (
-            source as unknown as (
-              begin: number,
-              end: number,
-            ) => Promise<Uint8Array>
-          )(a.readSourceAtOpen.begin, a.readSourceAtOpen.end);
-        }
-        const nodes = Object.values(a.nodes);
-        return {
-          header: {
-            pointCount: nodes.reduce((sum, n) => sum + n.pointCount, 0),
-            pointDataRecordFormat: a.pointDataRecordFormat,
-            // A data extent well inside the octree cube below, which is what a
-            // real survey looks like and what makes the two distinguishable.
-            min: [1, 2, 3],
-            max: [21, 12, 7],
-          },
-          info: {
-            cube: [0, 0, 0, 64, 64, 64],
-            spacing: 1,
-            rootHierarchyPage: { pageOffset: 0, pageLength: 0 },
-          },
-        };
-      },
       loadHierarchyPage: async (source: never, page: never) => {
         stub.pageLoads += 1;
         const a = asset();
@@ -142,6 +118,33 @@ vi.mock("copc", async (importOriginal) => {
           },
         };
       },
+    },
+  };
+});
+
+vi.mock("./copcOpen", async (importOriginal) => {
+  const observedValue = await importOriginal<typeof import("./copcOpen")>();
+  return {
+    openCopc: async (read: RangeGetter) => {
+      const asset = stub.asset;
+      if (!asset) return observedValue.openCopc(read);
+      const range = asset.readSourceAtOpen;
+      if (range) await read(range.begin, range.end);
+      const nodes = Object.values(asset.nodes);
+      return {
+        header: {
+          pointCount: nodes.reduce((sum, node) => sum + node.pointCount, 0),
+          pointDataRecordFormat: asset.pointDataRecordFormat,
+          // The survey occupies only part of the root cube.
+          min: [1, 2, 3],
+          max: [21, 12, 7],
+        },
+        info: {
+          cube: [0, 0, 0, 64, 64, 64],
+          spacing: 1,
+          rootHierarchyPage: { pageOffset: 0, pageLength: 0 },
+        },
+      };
     },
   };
 });
@@ -321,6 +324,28 @@ describe("createCopcTileSource", () => {
       (axis) => bounds!.max[axis]! - bounds!.min[axis]!,
     );
     expect(Math.min(...spans)).toBeLessThan(cubeSide);
+  });
+
+  it("jumps from the header to the root hierarchy", async () => {
+    const fixturePath = fileURLToPath(
+      new URL("../../test/fixtures/multipage.copc.laz", import.meta.url),
+    );
+    const read = Getter.file(fixturePath);
+    const readCount: [number, number][] = [];
+    const { info } = await Copc.create(fixturePath);
+    await createCopcTileSource({
+      source: (begin, stop) => {
+        readCount.push([begin, stop]);
+        return read(begin, stop);
+      },
+    });
+    const { pageOffset: offsetInPage, pageLength } = info.rootHierarchyPage;
+    expect(readCount.slice(0, 2)).toEqual([
+      [0, 65536],
+      [offsetInPage, offsetInPage + pageLength],
+    ]);
+    // The third request samples RGB precision at the root.
+    expect(readCount).toHaveLength(3);
   });
 
   it("reads the root hierarchy page once, however early it is wanted", async () => {

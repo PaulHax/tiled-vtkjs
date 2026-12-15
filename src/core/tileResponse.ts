@@ -39,3 +39,17 @@ export const readTileTransport = async <T>(
     throw cause;
   }
 };
+
+/** Distinguish HTTP errors from failures while fetching or reading the body. */
+export const readTileBody = async <T>(
+  href: string,
+  caption: string,
+  abortSignal: AbortSignal,
+  readBody: (response: Response) => Promise<T>,
+): Promise<T> => {
+  const reply = await readTileTransport(href, () =>
+    fetch(href, { signal: abortSignal }),
+  );
+  if (!reply.ok) throw new TileResponseError(caption, reply.status);
+  return readTileTransport(href, () => readBody(reply));
+};

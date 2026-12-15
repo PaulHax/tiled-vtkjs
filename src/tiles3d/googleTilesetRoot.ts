@@ -9,14 +9,14 @@ import {
 import {
   createTilesetRequestPolicy,
   fetchTilesetRequest,
-  type TilesetRequestRules,
 } from "./requestPolicy";
+import type { RequestRules } from "../core/stream/requestPolicy";
 import {
   readTilesetDocumentBytes,
   TilesetValidationError,
 } from "./tilesetSource";
 
-export const googleRequestRules = (apiKey: string): TilesetRequestRules => ({
+export const googleRequestRules = (apiKey: string): RequestRules => ({
   [GOOGLE_TILESET_ORIGIN]: { query: { key: apiKey } },
 });
 

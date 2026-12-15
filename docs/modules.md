@@ -1,8 +1,7 @@
-# Module and worker contracts
+# Choosing a module
 
-One package includes the renderer-free `core`, `surface`, `points` and
-`tiles3d` modules, the `webgpu` host and the public `scene` composition.
-The `assets` subpath resolves hosted decoder workers and codec files.
+Start with `/scene` for a WebGPU viewer. Use the data modules to work
+with terrain, maps, point clouds and tilesets independently of vtk.js.
 
 | Subpath           | Responsibility                                  |
 | ----------------- | ----------------------------------------------- |
@@ -10,6 +9,7 @@ The `assets` subpath resolves hosted decoder workers and codec files.
 | `/core`           | Geometry, cameras and streamed-member contracts |
 | `/surface`        | Renderer-free terrain and imagery               |
 | `/surface/webgpu` | Surface rendering and picking                   |
+| `/vector`         | MapLibre styling and vector tile decoding       |
 | `/webgpu`         | vtk.js WebGPU host and frame loop               |
 | `/scene`          | Streaming scene and content factories           |
 | `/points`         | Point sources and decoder integration           |
@@ -18,10 +18,8 @@ The `assets` subpath resolves hosted decoder workers and codec files.
 
 ## Migrate from the vtk.js adapters
 
-The streaming scene requires a browser with WebGPU. Build the vtk.js fork at
-commit `6165f84aec9ec83f523992cfb8291b913c474f8a` identified in
-[`vtkjs-fork.env`](../vtkjs-fork.env) and make its ESM build available as
-`@kitware/vtk.js` in the consuming application.
+In a WebGPU app, install the ESM build of the
+[pinned revision](../vtkjs-fork.env) as `@kitware/vtk.js`.
 
 Create a scene with `createStreamingScene` from `tiled-vtkjs/scene` and
 register each data source with `scene.add(...)`.
@@ -38,24 +36,169 @@ streaming scene. See [Workers and assets](#workers-and-assets).
 
 ## WebGPU scene
 
-Use `createStreamingScene` with a canvas and a WGS84-derived `SceneFrame`.
-The scene owns the frame loop and accepts content from `globe`, `tileset3d`
-and `copcPointCloud`. A member handle provides `ready`, `setVisible` and
-`release`. Use `scene.stats()` and `scene.setBudgets()` for resource policy.
+Create a scene with a canvas and a WGS84 `SceneFrame`. Add `globe`,
+`tileset3d` or `copcPointCloud` immediately. Selection and requests can
+start during device setup. Uploads and 3D Tiles texture negotiation wait
+for the GPU.
 
-For lower-level integrations, `createSceneHost` can use an application
-renderer and render window. Drive `host.render(tick)` from `createFrameLoop`.
-Before rendering through a different frame scheduler, await `host.ready()`
-once and track the in-flight count with `host.gpuTelemetry()`. Install
-`createSurfaceMember` from `/surface` and `createSurfaceLayer` from
-`/surface/webgpu` with `host.addMember`. The layer owns GPU resources and
-exposes picking and clearance against its presented frame. Its `stats()`
-reports selected and presented patch counts and any capacity excess. Clearance has no
-elevation to use where terrain has never loaded.
+Await `scene.ready()` for device limits, then read `scene.host.budgets()`.
+Monitor demand with `scene.stats()` and adjust capacity with
+`scene.setBudgets()`. Each member provides `ready`, `setVisible` and
+`release`. Always dispose the scene, including after startup errors.
 
-Give orthometric terrain sources a geoid offset function. Surface geometry
-and imagery keep their CPU data for picking and device recreation. The
-surface cache tracks retained data and GPU allocation together.
+### Custom rendering
+
+Give `createSceneHost` your renderer and render window. With
+`createFrameLoop`, invalidations drive selection even while
+`host.render(tick)` returns `null` during setup. A custom scheduler can
+await `host.ready()` and track frames in flight via `host.gpuTelemetry()`.
+
+Pair `createSurfaceMember` with `createSurfaceLayer` in `host.addMember`.
+The layer manages GPU storage. Its `stats()` reports patch capacity,
+selection and display counts. Picking and clearance follow the visible
+surface. Clearance requires elevation data.
+
+### Terrain
+
+A `SurfaceDraw` identifies a tile, mesh window, bounds and skirt depth.
+Siblings share their parent's mesh up to the finest elevation level.
+At `maximumZoom`, a tile may use its own geometry.
+
+Visible leaves request imagery and geometry together. Elevation requests
+favor the root and visible ancestors spaced four levels apart, counting
+back from the finest level. Offscreen leaves keep a drawable window
+without issuing requests.
+
+While elevation is missing, `provisional(tile, from)` uses the frame
+origin height or samples the loaded ancestor above the gap. An ancestor
+update rebuilds that patch. With a complete chain, prefer the geometry
+tile, then the leaf, then the closest loaded ancestor. All can carry imagery.
+
+Refinement uses the geometry tile's error. For `describe`, the
+`HeightEnvelope` covers the underlying patch plus the data error,
+bounded by the source height range.
+
+To draw a whole patch manually, add an ID and colors to `patchDraw(patch)`
+and pass the resulting `SurfaceEntry` to `setEntries`. Picks report both
+tile and patch. For the finest available height, import `sampleTerrainHeight`
+from `tiled-vtkjs/surface`. Pass the source, longitude and latitude in
+radians, then the abort signal. Heights are meters above the ellipsoid.
+
+### Configure rendering
+
+- `pipelineCompileMode` defaults to `"sync"`. Choose `"async"` to skip
+  unfinished pipelines at startup. Frames report `pipelinesPending` and
+  redraw as compilation finishes. After the first complete frame, new
+  variants compile synchronously until device replacement.
+  `host.readColorPixels()` waits for a complete frame.
+- `eyeDomeLighting` shades depth edges in opaque clouds, terrain and
+  meshes. Defaults are `strength: 1`, `radius: 1` canvas pixel and
+  `neighbourCount: 8`. Use `setEyeDomeLighting` on the scene or host.
+  Pass `undefined` to turn it off.
+- `host.setInteractionLimits({ maxSplats, maxPatches, alphaCutoff })`
+  limits refinement and trims faint splat edges without changing canvas
+  size or cache capacity. Call it without arguments to restore detail.
+
+## Add a vector map
+
+Append `vectorBasemap` to the globe imagery list. Later entries paint
+over earlier ones. Remove the style background to reveal imagery below.
+
+```ts
+import { vectorBasemap, globe } from "tiled-vtkjs/scene";
+
+const style = "https://tiles.openfreemap.org/styles/positron";
+const map = vectorBasemap({ style });
+scene.add(globe({ imagery: [map] }));
+```
+
+The globe resolves `ready` after style compilation. Workers decode and
+tessellate tiles. The GPU paints backgrounds, fills and lines into imagery
+pages, reusing the finest available data beyond the source zoom limit.
+Raster and vector maps share budgets, fallback, fades and device recovery.
+
+A style URL permits requests to its own origin. List other TileJSON, tile,
+glyph and sprite origins in `allowedOrigins`. Set per-origin headers and
+query parameters in `requestRules`. Requests omit credentials and block
+redirects.
+
+Raster options apply to vector maps. Defaults are `tileSize: 512`,
+`maxZoom: 22`, `maximumTiles: 128` and `texelUnits: "device"`.
+Use `targetTexelSize` to set density.
+
+Read credits with `scene.attributions()`. Check a style with `inspectStyle`
+before mounting. For unsupported paths and reasons, use `onUnsupported`
+or `scene.stats().unsupportedStyleFeatures`. Custom surfaces can import
+`loadStyle` and `createVectorImagery` from `/vector`.
+
+### Style support
+
+| Style layer  | Paint                                                                                                                                      | Layout                                                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `background` | `background-opacity`, `background-color`                                                                                                   | `visibility`                                                                  |
+| `fill`       | `fill-opacity`, `fill-color`, `fill-antialias`, `fill-outline-color`, `fill-translate`                                                     | `visibility`                                                                  |
+| `line`       | `line-width`, `line-color`, `line-opacity`, `line-dasharray`                                                                               | `line-cap`, `line-join`, `line-miter-limit`, `line-round-limit`, `visibility` |
+| `symbol`     | `text-color`, `text-halo-color`, `text-halo-width`, `text-halo-blur`, `icon-color`, `icon-halo-color`, `icon-halo-width`, `icon-halo-blur` | See Place text and icons                                                      |
+
+Supply one vector source with `tiles` or a TileJSON `url`. Filters and
+zoom-dependent paint support expressions and legacy functions. Dash
+arrays accept up to four lengths. Leave other properties at defaults.
+
+### Place text and icons
+
+Set `labels: false` to omit symbols. Labels use the visible tiles' paint
+zoom. Covering the terrain anchor with opaque geometry hides the entire
+label. Line text stays upright as the view rotates. Fades last 300 ms.
+
+Placement follows camera and tile changes at most once every 300 ms.
+It reuses layouts and visits nearby cells in each layer's zoom range.
+The frame budget is about 2 ms, with extra time to finish a feature.
+`stats().settled` includes placement, glyphs and sprites.
+
+Visible symbols follow the style's origin policy. For a font stack
+returning 404 or 204, each glyph comes from the first font that supplies
+it. Missing text or icons trigger `onError` and stay hidden.
+
+The globe's `ready` result provides one `labels` entry per vector layer.
+Use `stats()` and `residentBytes()` to monitor it. Each atlas starts at
+1 MiB. At 16 MiB the glyph atlas can rebuild from visible labels to free
+space. Overflow calls `onError`.
+
+Choose `point`, `line` or `line-center` for `symbol-placement`.
+
+- Set spacing and draw order with `symbol-spacing` and `symbol-sort-key`.
+- Choose text with `text-field`, `text-transform`, `text-font` and `text-size`.
+- Control wrapping and shaping with `text-letter-spacing`, `text-line-height`,
+  `text-max-width`, `text-max-angle` and `text-justify`.
+- Position text with `text-anchor`, `text-offset`, `text-keep-upright` and
+  `text-rotation-alignment`.
+- For icons, set `icon-image`, `icon-anchor`, `icon-offset`, `icon-size` and
+  `icon-rotation-alignment`.
+- Text collision settings are `text-padding`, `text-allow-overlap`,
+  `text-ignore-placement` and `text-optional`. Icons have their own
+  `icon-padding`, `icon-allow-overlap`, `icon-ignore-placement` and `icon-optional`.
+
+### Limits
+
+- Replace a style by mounting a new globe. Additional sources produce
+  warnings and their layers stay hidden.
+- Server glyphs follow logical order. Shaping, bidirectional layout,
+  local CJK rendering, variable anchors, writing mode, text pitch and
+  icon text fit are unavailable. SDF icons take the style color and
+  halo. Other icons use sprite colors.
+- Line segments join within one data tile. Data zoom sets text fields,
+  fonts, transforms, symbol order, line caps, joins and limits. Layout
+  changes above the source zoom limit produce warnings.
+- Feature-dependent fill and line paint evaluates with empty properties
+  and reports a warning. Antialiased fills use a one-pixel border in
+  the outline or fill color.
+- The nearest ground sets Mercator zoom for the entire tile. Quarter
+  levels trigger a repaint within the upload budget. Whole levels
+  change source data. Keep the old image until the replacement arrives.
+  `farImageryFalloff` reduces detail toward the horizon.
+- Unsupported styles include line gaps, blur, offsets, viewport-relative
+  fill translation, patterns, circles, raster layers, hillshade and
+  extrusions.
 
 ## Format services and lifetime
 
@@ -186,11 +329,8 @@ the number of root requests, capped at two.
 Set retained tile storage with the scene's memory option.
 
 ```js
-const scene = await createStreamingScene({
-  container,
-  frame,
-  memory: { cacheBytes: 512 * 1024 ** 2 },
-});
+const memory = { cacheBytes: 512 * 1024 ** 2 };
+const scene = createStreamingScene({ container, frame, memory });
 ```
 
 Each view owns its resource pipeline and cache. The cache accounts for

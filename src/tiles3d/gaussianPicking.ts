@@ -9,16 +9,16 @@ import {
   type SceneCamera,
 } from "../core/sceneCamera";
 import type { MemberPickResult } from "../core/streamedMember";
+import { dot } from "../core/vec3";
 import { SPLAT_TUPLE_FLOATS } from "./splatPageData";
 
-const dot = ([x, y, z]: Vec3, [a, b, c]: Vec3) => x * a + y * b + z * c;
 const VISIBLE_ALPHA = 1 / 255;
 
 export const pickGaussian = (
   camera: SceneCamera,
   cssX: number,
   cssY: number,
-  page: { readonly origin: Vec3; readonly tuples: Float32Array },
+  pages: readonly { readonly origin: Vec3; readonly tuples: Float32Array }[],
   lowpass: readonly number[],
   boundScale: number,
 ): MemberPickResult | null => {
@@ -43,93 +43,95 @@ export const pickGaussian = (
   const normW = Math.hypot(...rowW);
   const ray = rayThroughCssPixel(camera, cssX, cssY);
   const alongRay = dot(forward, ray.direction);
-  const origin: Vec3 = [
-    page.origin[0] - eye[0],
-    page.origin[1] - eye[1],
-    page.origin[2] - eye[2],
-  ];
   const blurX = (lowpass[0]! * width * width) / 4;
   const blurY = (lowpass[2]! * height * height) / 4;
   const blurXY = (-lowpass[1]! * width * height) / 4;
   const blur = Math.sqrt(Math.max(blurX, blurY, 0));
-  const { tuples } = page;
+
   let depth = Infinity;
   let distancePx = Infinity;
-  for (
-    let position = 0;
-    position < tuples.length;
-    position += SPLAT_TUPLE_FLOATS
-  ) {
-    const scaleOffset = position + 4;
-    const rotation = position + 8;
-    const alpha = tuples[position + 3]!;
-    if (alpha < VISIBLE_ALPHA) continue;
-    const point: Vec3 = [
-      tuples[position]! + origin[0],
-      tuples[position + 1]! + origin[1],
-      tuples[position + 2]! + origin[2],
-    ];
-    const z = dot(point, forward);
-    if (!(z < depth)) continue;
-    const clipW = dot(point, rowW) + viewProj[15]!;
-    const clipZ = dot(point, rowZ) + viewProj[14]!;
-    if (!(clipW > 0 && clipZ >= 0 && clipZ <= clipW)) continue;
-    const x = (dot(point, rowX) + viewProj[12]!) / clipW;
-    const y = (dot(point, rowY) + viewProj[13]!) / clipW;
-    const dx = cssX - left - ((x + 1) * width) / 2;
-    const dy = cssY - top - ((1 - y) * height) / 2;
+  // One projection and depth limit cover every visible page.
+  for (const { origin, tuples } of pages) {
+    const ox = origin[0] - eye[0];
+    const oy = origin[1] - eye[1];
+    const oz = origin[2] - eye[2];
+    for (
+      let position = 0;
+      position < tuples.length;
+      position += SPLAT_TUPLE_FLOATS
+    ) {
+      const scaleOffset = position + 4;
+      const rotationOffset = position + 8;
+      const alpha = tuples[position + 3]!;
+      if (alpha < VISIBLE_ALPHA) continue;
+      const px = tuples[position]! + ox;
+      const py = tuples[position + 1]! + oy;
+      const pz = tuples[position + 2]! + oz;
+      const z = px * forward[0] + py * forward[1] + pz * forward[2];
+      if (!(z < depth)) continue;
+      const clipW = px * rowW[0] + py * rowW[1] + pz * rowW[2] + viewProj[15]!;
+      const clipZ = px * rowZ[0] + py * rowZ[1] + pz * rowZ[2] + viewProj[14]!;
+      if (!(clipW > 0 && clipZ >= 0 && clipZ <= clipW)) continue;
+      const x =
+        (px * rowX[0] + py * rowX[1] + pz * rowX[2] + viewProj[12]!) / clipW;
+      const y =
+        (px * rowY[0] + py * rowY[1] + pz * rowY[2] + viewProj[13]!) / clipW;
+      const dx = cssX - left - ((x + 1) * width) / 2;
+      const dy = cssY - top - ((1 - y) * height) / 2;
 
-    // Use the renderer's projective Jacobian and its offscreen guard.
-    const safeX = Math.max(-1.3, Math.min(1.3, x));
-    const safeY = Math.max(-1.3, Math.min(1.3, y));
-    const pixelX = width / (2 * clipW);
-    const pixelY = height / (2 * clipW);
-    const scaleX = tuples[scaleOffset]!;
-    const scaleY = tuples[scaleOffset + 1]!;
-    const scaleZ = tuples[scaleOffset + 2]!;
-    const radius =
-      Math.max(scaleX, scaleY, scaleZ) *
-      Math.max(
-        pixelX * (normX + Math.abs(safeX) * normW),
-        pixelY * (normY + Math.abs(safeY) * normW),
-      );
-    const support = Math.SQRT2 * boundScale * (radius + blur);
-    if (Math.abs(dx) > support || Math.abs(dy) > support) continue;
+      // Match the renderer's projection derivative and guard band.
+      const clampedX = Math.max(-1.3, Math.min(1.3, x));
+      const clampedY = Math.max(-1.3, Math.min(1.3, y));
+      const pixelX = width / (2 * clipW);
+      const pixelY = height / (2 * clipW);
+      const scaleX = tuples[scaleOffset]!;
+      const scaleY = tuples[scaleOffset + 1]!;
+      const scaleZ = tuples[scaleOffset + 2]!;
+      const radius =
+        Math.max(scaleX, scaleY, scaleZ) *
+        Math.max(
+          pixelX * (normX + Math.abs(clampedX) * normW),
+          pixelY * (normY + Math.abs(clampedY) * normW),
+        );
+      const support = Math.SQRT2 * boundScale * (radius + blur);
+      if (Math.abs(dx) > support || Math.abs(dy) > support) continue;
 
-    const qw = tuples[rotation]!;
-    const qx = tuples[rotation + 1]!;
-    const qy = tuples[rotation + 2]!;
-    const qz = tuples[rotation + 3]!;
-    const qLength = Math.hypot(qw, qx, qy, qz);
-    const w = qLength ? qw / qLength : 1;
-    const a = qLength ? qx / qLength : 0;
-    const b = qLength ? qy / qLength : 0;
-    const c = qLength ? qz / qLength : 0;
-    const axes: readonly Vec3[] = [
-      [1 - 2 * (b * b + c * c), 2 * (a * b + w * c), 2 * (a * c - w * b)],
-      [2 * (a * b - w * c), 1 - 2 * (a * a + c * c), 2 * (b * c + w * a)],
-      [2 * (a * c + w * b), 2 * (b * c - w * a), 1 - 2 * (a * a + b * b)],
-    ];
-    let xx = blurX;
-    let xy = blurXY;
-    let yy = blurY;
-    for (let j = 0; j < 3; j += 1) {
-      const axis = axes[j]!;
-      const scale = tuples[scaleOffset + j]!;
-      const depthRate = dot(axis, rowW);
-      const u = scale * pixelX * (dot(axis, rowX) - safeX * depthRate);
-      const v = scale * pixelY * (safeY * depthRate - dot(axis, rowY));
-      xx += u * u;
-      xy += u * v;
-      yy += v * v;
+      const qw = tuples[rotationOffset]!;
+      const qx = tuples[rotationOffset + 1]!;
+      const qy = tuples[rotationOffset + 2]!;
+      const qz = tuples[rotationOffset + 3]!;
+      const quaternionLength = Math.hypot(qw, qx, qy, qz);
+      const w = quaternionLength ? qw / quaternionLength : 1;
+      const a = quaternionLength ? qx / quaternionLength : 0;
+      const b = quaternionLength ? qy / quaternionLength : 0;
+      const c = quaternionLength ? qz / quaternionLength : 0;
+      const axes: readonly Vec3[] = [
+        [1 - 2 * (b * b + c * c), 2 * (a * b + w * c), 2 * (a * c - w * b)],
+        [2 * (a * b - w * c), 1 - 2 * (a * a + c * c), 2 * (b * c + w * a)],
+        [2 * (a * c + w * b), 2 * (b * c - w * a), 1 - 2 * (a * a + b * b)],
+      ];
+      let xx = blurX;
+      let xy = blurXY;
+      let yy = blurY;
+      for (let j = 0; j < 3; j += 1) {
+        const axis = axes[j]!;
+        const scale = tuples[scaleOffset + j]!;
+        const depthRate = dot(axis, rowW);
+        const u = scale * pixelX * (dot(axis, rowX) - clampedX * depthRate);
+        const v = scale * pixelY * (clampedY * depthRate - dot(axis, rowY));
+        xx += u * u;
+        xy += u * v;
+        yy += v * v;
+      }
+      const determinant = xx * yy - xy * xy;
+      if (!(determinant > 0)) continue;
+      const distanceSquared =
+        (yy * dx * dx - 2 * xy * dx * dy + xx * dy * dy) / determinant;
+      if (!(alpha * Math.exp(-0.5 * distanceSquared) >= VISIBLE_ALPHA))
+        continue;
+      depth = z;
+      distancePx = Math.hypot(dx, dy);
     }
-    const determinant = xx * yy - xy * xy;
-    if (!(determinant > 0)) continue;
-    const normalized =
-      (yy * dx * dx - 2 * xy * dx * dy + xx * dy * dy) / determinant;
-    if (!(alpha * Math.exp(-0.5 * normalized) >= VISIBLE_ALPHA)) continue;
-    depth = z;
-    distancePx = Math.hypot(dx, dy);
   }
   if (!Number.isFinite(depth)) return { status: "miss" };
   const rayDepth = depth / alongRay;

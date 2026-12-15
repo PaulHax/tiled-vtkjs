@@ -5,7 +5,7 @@
  */
 
 /** Cubic ease-out; slope 3 at the start, 0 at the end. */
-export const easeOut = (t: number): number => {
+const cubicEaseOut = (t: number): number => {
   const clamped = Math.min(1, Math.max(0, t));
   return 1 - (1 - clamped) ** 3;
 };
@@ -21,26 +21,11 @@ export const easedValueAt = (ease: EasedValue, now: number): number =>
   ease.durationMs <= 0
     ? ease.to
     : ease.from +
-      (ease.to - ease.from) * easeOut((now - ease.startedAt) / ease.durationMs);
+      (ease.to - ease.from) *
+        cubicEaseOut((now - ease.startedAt) / ease.durationMs);
 
 export const easeActive = (ease: EasedValue, now: number): boolean =>
   now < ease.startedAt + ease.durationMs;
-
-/**
- * Starts a new ease toward `target` from wherever the previous one is at
- * `now`, so repeated wheel notches accumulate into one continuous motion.
- */
-export const retargetEase = (
-  previous: EasedValue | null,
-  target: number,
-  now: number,
-  durationMs: number,
-): EasedValue => ({
-  from: previous ? easedValueAt(previous, now) : 0,
-  to: target,
-  startedAt: now,
-  durationMs,
-});
 
 export type PointerSample = {
   readonly t: number;
@@ -48,20 +33,20 @@ export type PointerSample = {
   readonly y: number;
 };
 
-export type InertiaOptions = {
+type InertiaSettings = Readonly<{
   /** Pointer history used for the release velocity. */
-  readonly windowMs?: number;
+  windowMs?: number;
   /** Speed cap in CSS pixels per second. */
-  readonly maxSpeed?: number;
+  maxSpeed?: number;
   /** Deceleration in CSS pixels per second squared. */
-  readonly deceleration?: number;
+  deceleration?: number;
   /** Below this release speed, in CSS pixels per second, no glide starts. */
-  readonly minSpeed?: number;
-  readonly dragDistance?: number;
-};
+  minSpeed?: number;
+  dragDistance?: number;
+}>;
 
 /** Defaults follow MapLibre's pan inertia. */
-export const INERTIA_DEFAULTS = {
+const DEFAULT_INERTIA = {
   windowMs: 160,
   maxSpeed: 1400,
   deceleration: 2500 * 0.3,
@@ -86,10 +71,10 @@ export type Inertia = {
 export const inertiaFromSamples = (
   samples: readonly PointerSample[],
   now: number,
-  options: InertiaOptions = {},
+  options: InertiaSettings = {},
 ): Inertia | null => {
   const { windowMs, maxSpeed, deceleration, minSpeed } = {
-    ...INERTIA_DEFAULTS,
+    ...DEFAULT_INERTIA,
     ...options,
   };
   const recent = samples.filter((sample) => now - sample.t <= windowMs);

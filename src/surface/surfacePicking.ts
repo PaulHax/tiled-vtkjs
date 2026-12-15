@@ -20,15 +20,23 @@ import {
   type SurfaceClipLayout,
   type SurfaceClipRange,
 } from "./surfaceClipping";
-import { tileKey } from "../core/webMercator";
+import { tileKey, type TileId } from "../core/webMercator";
+import { dot } from "../core/vec3";
+import { patchWindow, windowCells } from "./surfaceGround";
+import type { SurfaceDraw } from "./surfaceMember";
 import type { SurfacePatch } from "./surfacePatch";
 
 export type SurfaceHit = {
+  /** Tile under the pointer. */
+  readonly tile: TileId;
+  /** Grid supplying the triangle. */
   readonly patch: SurfacePatch;
   readonly scenePoint: ScenePoint;
   readonly drawnPoint: ScenePoint;
   readonly rayDepth: number;
 };
+
+type DrawHit = Pick<SurfaceDraw, "tile" | "patch" | "bounds">;
 
 const pointAt = (positions: Float64Array, index: number): Vec3 => [
   positions[index * 3]!,
@@ -37,6 +45,7 @@ const pointAt = (positions: Float64Array, index: number): Vec3 => [
 ];
 
 const rowsPerBand = 4;
+const edgeTolerance = 1e-9;
 const pickBands = new WeakMap<Float64Array, OrientedBox[]>();
 
 const bandsForPatch = (patch: SurfacePatch): OrientedBox[] => {
@@ -60,15 +69,18 @@ const bandsForPatch = (patch: SurfacePatch): OrientedBox[] => {
 
 const pickSurfaceRay = (
   ray: Ray,
-  patches: Iterable<SurfacePatch>,
+  draws: Iterable<DrawHit>,
   minimumDepth: number,
   maximumDepth = Number.POSITIVE_INFINITY,
   clipping?: SurfaceClipLayout,
 ): SurfaceHit | undefined => {
   let nearest = maximumDepth;
-  let selected: SurfacePatch | undefined;
+  let chosen: DrawHit | undefined;
   let nearestHasData = false;
   let canonicalPoint: Vec3 | undefined;
+  // Use the shader's window-relative UVs.
+  let scaleFactor = 1;
+  let window = { x: 0, y: 0 };
   const test = (
     patch: SurfacePatch,
     i: number,
@@ -85,17 +97,40 @@ const pickSurfaceRay = (
       pointAt(drawn, j),
       pointAt(drawn, k),
     );
-    if (!hit || hit.depth < minimumDepth || hit.depth >= nearest) return;
-    nearest = hit.depth;
-    const uv = (axis: number) => {
-      const a = patch.uvs[i * 2 + axis]!;
-      const b = patch.uvs[j * 2 + axis]!;
-      const c = patch.uvs[k * 2 + axis]!;
-      return Math.fround(a + hit.u * (b - a) + hit.v * (c - a));
+    if (!hit || hit.depth < minimumDepth || hit.depth >= nearest) return false;
+    const elementStride = patch.segments + 3;
+    const uv = (axis: number, cursor: number) => {
+      const at = (itemIndex: number) =>
+        ((axis
+          ? Math.floor(itemIndex / elementStride)
+          : itemIndex % elementStride) -
+          1) *
+          scaleFactor -
+        cursor;
+      const first = at(i);
+      return (
+        (first + hit.u * (at(j) - first) + hit.v * (at(k) - first)) /
+        patch.segments
+      );
     };
+    const u = uv(0, window.x);
+    const v = uv(1, window.y);
+    // Adjacent windows can round in opposite directions.
+    if (
+      u < -edgeTolerance ||
+      u > 1 + edgeTolerance ||
+      v < -edgeTolerance ||
+      v > 1 + edgeTolerance
+    )
+      return false;
+    nearest = hit.depth;
     nearestHasData =
       hasData &&
-      !(clipping && range && isSurfaceClipped(clipping, range, uv(0), uv(1)));
+      !(
+        clipping &&
+        range &&
+        isSurfaceClipped(clipping, range, Math.fround(u), Math.fround(v))
+      );
     canonicalPoint = undefined;
     if (nearestHasData && patch.renderedPositions) {
       const a = pointAt(patch.scenePositions, i);
@@ -108,54 +143,73 @@ const pickSurfaceRay = (
         a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]),
       ];
     }
+    return true;
   };
-  for (const patch of patches) {
-    if (!boxIntersectsRay(patch.surfaceBounds, ray, nearest)) continue;
-    const previous = nearest;
-    const stride = patch.segments + 3;
-    const range = clipping?.ranges.get(tileKey(patch.tile));
+  for (const draw of draws) {
+    const { patch: surfacePatch, tile: mapTile } = draw;
+    if (!boxIntersectsRay(draw.bounds, ray, nearest)) continue;
+    const edges = surfacePatch.segments;
+    const stride = edges + 3;
+    const interval = clipping?.ranges.get(tileKey(mapTile));
+    const area = patchWindow(surfacePatch.tile, mapTile, edges);
+    const cells = windowCells(area, edges);
+    scaleFactor = 2 ** area.shift;
+    window = area;
     // The outer ring covers seams and missing polar data. Only the interior
     // grid has ground samples. Match the diagonal used by the surface mapper.
-    const bands = patch.segments > rowsPerBand ? bandsForPatch(patch) : null;
-    for (let first = 1; first <= patch.segments; first += rowsPerBand) {
-      if (
-        bands &&
-        !boxIntersectsRay(bands[(first - 1) / rowsPerBand]!, ray, nearest)
-      )
+    const bands = edges > rowsPerBand ? bandsForPatch(surfacePatch) : null;
+    let hitTile = false;
+    for (
+      let currentRow = cells.firstRow + 1;
+      currentRow <= cells.endRow;
+      currentRow += 1
+    ) {
+      const band = Math.floor((currentRow - 1) / rowsPerBand);
+      if (bands && !boxIntersectsRay(bands[band]!, ray, nearest)) {
+        currentRow = Math.min(cells.endRow, (band + 1) * rowsPerBand);
         continue;
-      const last = Math.min(first + rowsPerBand - 1, patch.segments);
-      for (let row = first; row <= last; row += 1) {
-        for (let col = 1; col <= patch.segments; col += 1) {
-          const i = row * stride + col;
-          const mask = patch.validHeights;
-          const cell = (row - 1) * (patch.segments + 1) + col - 1;
-          const following = cell + patch.segments + 1;
-          const diagonal = !mask || Boolean(mask[cell] && mask[following + 1]);
+      }
+      for (
+        let column = cells.firstColumn + 1;
+        column <= cells.endColumn;
+        column += 1
+      ) {
+        const i = currentRow * stride + column;
+        const mask = surfacePatch.validHeights;
+        const gridCell = (currentRow - 1) * (edges + 1) + column - 1;
+        const following = gridCell + edges + 1;
+        const diagonal =
+          !mask || Boolean(mask[gridCell] && mask[following + 1]);
+        if (
           test(
-            patch,
+            surfacePatch,
             i,
             i + 1,
             i + stride + 1,
-            diagonal && (!mask || Boolean(mask[cell + 1])),
-            range,
-          );
+            diagonal && (!mask || Boolean(mask[gridCell + 1])),
+            interval,
+          )
+        )
+          hitTile = true;
+        if (
           test(
-            patch,
+            surfacePatch,
             i,
             i + stride + 1,
             i + stride,
             diagonal && (!mask || Boolean(mask[following])),
-            range,
-          );
-        }
+            interval,
+          )
+        )
+          hitTile = true;
       }
     }
-    if (nearest < previous) selected = patch;
+    if (hitTile) chosen = draw;
   }
   // The rendered ellipsoid fills a no-data hole, but that fallback is not a
   // height sample. A removed footprint also cannot give a ground pick on
   // the other side of the globe.
-  if (!selected || !nearestHasData) return undefined;
+  if (!chosen || !nearestHasData) return undefined;
   const [x, y, z] = ray.origin;
   const [dx, dy, dz] = ray.direction;
   const drawnPoint = scenePoint(
@@ -164,7 +218,8 @@ const pickSurfaceRay = (
     z + dz * nearest,
   );
   return {
-    patch: selected,
+    tile: chosen.tile,
+    patch: chosen.patch,
     rayDepth: nearest,
     scenePoint: canonicalPoint ? scenePoint(...canonicalPoint) : drawnPoint,
     drawnPoint,
@@ -174,7 +229,7 @@ const pickSurfaceRay = (
 /** Pick the nearest ground triangle of the patches submitted for this camera. */
 export const pickSurface = (
   camera: SceneCamera,
-  patches: Iterable<SurfacePatch>,
+  draws: Iterable<DrawHit>,
   cssX: number,
   cssY: number,
   clipping?: SurfaceClipLayout,
@@ -183,20 +238,18 @@ export const pickSurface = (
   const ray = rayThroughCssPixel(camera, cssX, cssY);
   return pickSurfaceRay(
     ray,
-    patches,
+    draws,
     rayNearDepth(camera, ray),
     undefined,
     clipping,
   );
 };
 
-const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-
 /** Vertical clearance uses the visible, exaggerated surface at the query's lon/lat. */
 export const surfaceHeightAt = (
   frame: SceneFrame,
   point: Vec3,
-  patches: readonly SurfacePatch[],
+  draws: readonly DrawHit[],
   clipping?: SurfaceClipLayout,
 ): number | undefined => {
   const up = sceneUp(frame, point);
@@ -204,10 +257,10 @@ export const surfaceHeightAt = (
   const along = dot(point, up);
   let above = 0;
   for (const {
-    surfaceBounds: { center, axes, halfExtents },
-  } of patches) {
+    bounds: { center: midpoint, axes, halfExtents },
+  } of draws) {
     const support =
-      dot(center, up) -
+      dot(midpoint, up) -
       along +
       Math.abs(dot(axes[0], up)) * halfExtents[0] +
       Math.abs(dot(axes[1], up)) * halfExtents[1] +
@@ -221,12 +274,12 @@ export const surfaceHeightAt = (
     point[2] + offset * up[2],
   ];
   const limit = WGS84_B + sceneToGeodetic(frame, point).height + offset;
-  const hit = pickSurfaceRay(
+  const intersection = pickSurfaceRay(
     { origin, direction },
-    patches,
+    draws,
     0,
     limit,
     clipping,
   );
-  return hit && sceneToGeodetic(frame, hit.drawnPoint).height;
+  return intersection && sceneToGeodetic(frame, intersection.drawnPoint).height;
 };

@@ -34,9 +34,6 @@ const DEFAULT_PRESENTATION: FixedPointPresentation = {
 const DEFAULT_AUTO_MIN_DIAMETER_CSS_PX = 1.5;
 const DEFAULT_AUTO_MAX_DIAMETER_CSS_PX = 4;
 
-/** What Auto draws before a selection has measured any spacing. */
-export const INITIAL_AUTO_DIAMETER_CSS_PX = DEFAULT_POINT_DIAMETER_CSS_PX;
-
 type PresentationCheck =
   | { readonly presentation: NormalizedPresentation }
   | { readonly error: string };
@@ -92,17 +89,6 @@ export const normalizePresentation = (
   if ("error" in checked) throw new Error(checked.error);
   return checked.presentation;
 };
-
-export const samePresentation = (
-  left: NormalizedPresentation,
-  right: NormalizedPresentation,
-): boolean =>
-  left.mode === "fixed"
-    ? right.mode === "fixed" && left.diameterCssPx === right.diameterCssPx
-    : right.mode === "auto" &&
-      left.userScale === right.userScale &&
-      left.minDiameterCssPx === right.minDiameterCssPx &&
-      left.maxDiameterCssPx === right.maxDiameterCssPx;
 
 /** The Auto diameter: the spacing clamped to the bounds, then scaled. */
 export const autoDiameterCssPx = (

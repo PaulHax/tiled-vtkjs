@@ -42,6 +42,14 @@ export const createTileData = <T>(options: {
   return {
     get: (key: string) => records.get(key),
     use,
+    /** Protect these entries from eviction in the calling frame. */
+    retainer(propertyNames: readonly string[]) {
+      const ids = propertyNames.map((lookupKey) => prefix + lookupKey);
+      return () => {
+        const { frame } = options.resources;
+        for (const id of ids) cache.markUsed(id, frame);
+      };
+    },
     state(key: string) {
       if (records.has(key)) return "ready" as const;
       if (failed.has(key)) return "failed" as const;

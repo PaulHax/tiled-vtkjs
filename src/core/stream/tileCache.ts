@@ -8,12 +8,12 @@
  * uses stays resident and the excess is reported instead.
  */
 
-export type TileCacheOptions = {
+type TileCacheConfig = {
   readonly maxBytes: number;
   readonly onEvict?: (id: string) => void;
 };
 
-export type TileCache = {
+type TileStore = {
   add(
     id: string,
     bytes: number,
@@ -52,7 +52,7 @@ const evictionOrder = (a: Entry, b: Entry): number =>
   a.usedFrame - b.usedFrame ||
   (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
-export const createTileCache = (options: TileCacheOptions): TileCache => {
+export const createTileCache = (options: TileCacheConfig): TileStore => {
   let maxBytes = options.maxBytes;
   if (!(maxBytes >= 0)) throw new RangeError("maxBytes must be >= 0");
   const entries = new Map<string, Entry>();
@@ -65,7 +65,7 @@ export const createTileCache = (options: TileCacheOptions): TileCache => {
     bytes -= entry.bytes;
   };
 
-  const cache: TileCache = {
+  const cache: TileStore = {
     add(id, size, depth, frame, onEvict, member) {
       const existing = entries.get(id);
       if (existing) {

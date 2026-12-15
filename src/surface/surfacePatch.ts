@@ -24,34 +24,26 @@ export type HeightSampler = (
   latitude: number,
 ) => number | undefined;
 
-export type PatchErrors = {
+type PatchErrorBounds = Readonly<{
   /** The source's own error at this level. */
-  readonly data: number;
+  data: number;
   /** How far the grid's chords fall below the ellipsoid between vertices. */
-  readonly chordSag: number;
+  chordSag: number;
   /** One f32 step at the patch's half extent, covering vertex and offset rounding. */
-  readonly precision: number;
-};
+  precision: number;
+}>;
 
 /**
- * One drawable quadtree patch. The grid has `segments` cells per side inside
- * the tile plus a one-vertex ring around it. Ring vertices on an ordinary edge
- * drop below the edge as a skirt. On the world's north or south edge they move
- * to the pole instead, so the same ring closes the polar cap. Their `v`
- * coordinate falls outside [0, 1] there, which marks cap fragments and, once
- * clamped, stretches the edge row of imagery over the cap.
+ * Surround the shared grid with a vertex ring for skirts and polar caps.
+ * Windows touching a pole include the cap row.
  */
 export type SurfacePatch = {
   readonly tile: TileId;
-  /** Coarser elevation grid sampled by a temporarily subdivided patch. */
-  readonly elevationAncestor?: TileId;
   readonly segments: number;
   /** Scene-frame origin in doubles. Vertex offsets are relative to it. */
   readonly origin: Vec3;
   /** Packed xyzw f32 offsets from `origin`, `(segments + 3)^2` vertices. */
   readonly offsets: Float32Array;
-  /** Packed uv; v runs from the tile's north edge (0) to its south edge (1). */
-  readonly uvs: Float32Array;
   /** Packed xyz scene positions in doubles, ring included. */
   readonly scenePositions: Float64Array;
   /** Drawn coordinates when exaggeration displaces the canonical grid. */
@@ -68,7 +60,7 @@ export type SurfacePatch = {
   readonly occludee: Occludee | undefined;
   /** Height used to shrink the horizon ellipsoid, even for whole-world patches. */
   readonly horizonMinimumHeight?: number;
-  readonly errors: PatchErrors;
+  readonly errors: PatchErrorBounds;
   readonly geometricError: number;
 };
 
@@ -96,7 +88,6 @@ export type PatchOptions = {
 };
 
 export const DEFAULT_SEGMENTS = 32;
-export const CAP_V = -1;
 
 /** One f32 step at magnitude `x`. */
 export const f32Step = (x: number): number =>
@@ -133,7 +124,7 @@ const patchGrid = (tile: TileId, segments: number) => {
 
 // The skirt only has to hide gaps between neighbors whose errors differ, so
 // it scales with this level's error, as in CesiumJS.
-const patchSkirtDepth = (dataError: number, sag: number) =>
+export const patchSkirtDepth = (dataError: number, sag: number) =>
   Math.min(1000, 4 * Math.max(dataError, sag, 0.01));
 
 const patchErrors = (data: number, sag: number, halfExtent: number) => {
@@ -203,7 +194,6 @@ export const tessellatePatch = (
     exaggeration && exaggeration.scale !== 1
       ? new Float64Array(ecef.length)
       : undefined;
-  const uvs = new Float32Array(side * side * 2);
   let minimumHeight = Infinity;
   for (let j = 0; j < side; j += 1) {
     for (let i = 0; i < side; i += 1) {
@@ -219,13 +209,10 @@ export const tessellatePatch = (
           ? 0
           : exaggerateHeight(original, exaggeration);
       let skirt = 0;
-      let v = (cj - 1) / n;
       if (ring && j === 0 && capNorth) {
         latitude = Math.PI / 2;
-        v = CAP_V;
       } else if (ring && j === side - 1 && capSouth) {
         latitude = -Math.PI / 2;
-        v = 1 - CAP_V;
       } else if (ring) {
         skirt = skirtDepth;
       }
@@ -240,8 +227,6 @@ export const tessellatePatch = (
         ),
         k * 3,
       );
-      uvs[k * 2] = (ci - 1) / n;
-      uvs[k * 2 + 1] = v;
     }
   }
 
@@ -309,7 +294,6 @@ export const tessellatePatch = (
     segments: n,
     origin,
     offsets,
-    uvs,
     scenePositions: canonical ?? scenePositions,
     renderedPositions: canonical ? scenePositions : undefined,
     heights: surfaceHeights,
@@ -506,7 +490,3 @@ export const describeFlatPatch = (
 /** Vertices per patch, ring included. */
 export const patchVertexCount = (segments: number): number =>
   (segments + 3) ** 2;
-
-/** Triangle-list vertices per patch when cells are expanded procedurally. */
-export const patchDrawVertexCount = (segments: number): number =>
-  (segments + 2) ** 2 * 6;

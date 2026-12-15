@@ -7,8 +7,13 @@ import {
 export type LoadStage<T> = {
   readonly lane: RequestLane;
   readonly canStart?: () => boolean;
+  /** Use this origin for concurrency limits. */
   readonly url?: string;
-  readonly run: (signal: AbortSignal) => LoadResult<T> | Promise<LoadResult<T>>;
+  /** Report the actual request URL if resource timing uses a different key. */
+  readonly run: (
+    abortSignal: AbortSignal,
+    reportUrl: (url: string) => void,
+  ) => LoadResult<T> | Promise<LoadResult<T>>;
 };
 
 type LoadResult<T> = { readonly value: T } | { readonly next: LoadStage<T> };
@@ -23,20 +28,22 @@ export const loadStages = <T>(
   const run = async (stage: LoadStage<T>): Promise<T> => {
     if (canceled)
       throw new DOMException("Streaming request canceled", "AbortError");
-    const lane = stage.lane;
     const url = stage.url
       ? new URL(stage.url, globalThis.location?.href)
       : undefined;
     const origin = url?.origin;
     ticket = queue.enqueue(
       {
-        lane,
+        lane: stage.lane,
         canStart: stage.canStart,
         origin,
         priority,
         run: async (signal) => {
-          const result = await stage.run(signal);
-          if (url) queue.noteProtocol(url.href);
+          let timingUrl = url?.href;
+          const result = await stage.run(signal, (requestUrl) => {
+            timingUrl = requestUrl;
+          });
+          if (origin && timingUrl) queue.noteProtocol(origin, timingUrl);
           return result;
         },
       },

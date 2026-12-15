@@ -24,7 +24,7 @@ export type TileVolume = {
 };
 
 /** An oriented box (or a sphere's enclosing box) in a local frame. */
-export type LocalBox = {
+type LocalBounds = {
   readonly center: readonly [number, number, number];
   /** Three column vectors (x, y, z half axes), flattened. */
   readonly halfAxes: readonly number[];
@@ -35,7 +35,7 @@ export type LocalBox = {
  * rotation-invariant extent: pass its radius as uniform half axes.
  */
 export const createTileVolume = (
-  box: LocalBox,
+  box: LocalBounds,
   matrix: ArrayLike<number>,
   sphere = false,
 ): TileVolume => {

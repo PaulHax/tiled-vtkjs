@@ -73,10 +73,17 @@ export type StagedTileRead = {
   ): Promise<(signal?: AbortSignal) => Promise<TileData>>;
 };
 
+/** Fetch child metadata without reserving a decoder. */
+export type StagedNodesRead = {
+  readonly url?: string;
+  read(abortSignal?: AbortSignal): Promise<NodeInfo[]>;
+};
+
 /** A source of octree point-cloud tiles. */
 export type TileSource = {
   canRead?(kind: "hierarchy" | "tile", key: VoxelKey): boolean;
   stagedTile?(key: VoxelKey): StagedTileRead | undefined;
+  stagedNodes?(lookupKey: VoxelKey): StagedNodesRead | undefined;
 
   /** Dataset metadata, resolved when the source was created. */
   metadata(): TileSourceMetadata;

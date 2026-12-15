@@ -9,18 +9,18 @@ import vtkWebGPUPointPageStorage, {
 import type { FrameContext, RenderLayer } from "../core/renderLayer";
 import type { ResourcePipeline } from "../core/stream/resourcePipeline";
 import type { PointTileData } from "../core/pointTileData";
+import { cutFadeProgress } from "./cutFade";
+import { createPageResidency, pageCapacity } from "./pageResidency";
 
-const pageTuples = 4096;
-const pageBytes = pageTuples * TUPLE_BYTES;
-const pagesFor = (points: number) => Math.ceil(points / pageTuples);
+const POINTS_PER_PAGE = 4096;
+const pageBytes = POINTS_PER_PAGE * TUPLE_BYTES;
+const pagesNeeded = (points: number) => Math.ceil(points / POINTS_PER_PAGE);
 
-export const pointPageBytes = (points: number) => pagesFor(points) * pageBytes;
+export const pointPageBytes = (points: number) =>
+  pagesNeeded(points) * pageBytes;
 
-export const pointPageByteLimit = ({ limits }: GPUDevice) =>
-  Math.floor(
-    Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) /
-      pageBytes,
-  ) * pageBytes;
+export const pointPageByteLimit = (gpuDevice: GPUDevice) =>
+  pageCapacity(gpuDevice, pageBytes) * pageBytes;
 
 export const pointGpuTupleBytes = TUPLE_BYTES;
 
@@ -37,14 +37,6 @@ export type PointPageDraw = {
   readonly count: number;
   readonly diameterCssPx: number;
   readonly worldSize: number;
-};
-
-type Resident = {
-  readonly key: string;
-  readonly pages: number[];
-  readonly counts: number[];
-  ready: boolean;
-  cancel?: () => void;
 };
 
 type Options = {
@@ -75,202 +67,86 @@ export const createPointPageLayer = (options: Options) => {
   actor.getProperty().setLighting(false);
   options.renderer.addActor(actor);
 
-  const prefix = "points:" + nextLayer++ + ":";
-  let next = 0;
-  let storage:
-    | ReturnType<typeof vtkWebGPUPointPageStorage.newInstance>
-    | undefined;
-  let maxPages = 0;
-  const records = new Map<PointPageTile, Resident>();
-  const waiting = new Map<PointPageTile, number>();
-  const failed = new WeakSet<PointPageTile>();
-  let capacityVersion = 0;
-  let demand = new Set<PointPageTile>();
-  let requested: readonly PointPageDraw[] = [];
-  let presented: readonly PointPageDraw[] = [];
-  let pixelRatio = 0;
-  const appearance = new Map<PointPageTile, number>();
+  let requestedDraws: readonly PointPageDraw[] = [];
+  let visibleDraws: readonly PointPageDraw[] = [];
+  let lastPixelRatio = 0;
+  const fadeStarts = new Map<PointPageTile, number>();
 
-  const release = (tile: PointPageTile, record: Resident) => {
-    record.cancel?.();
-    for (const page of record.pages) storage?.releasePage(page);
-    if (record.pages.length) {
-      capacityVersion += 1;
-      resources.invalidate();
-    }
-    records.delete(tile);
-    resources.cache.remove(record.key);
-  };
+  const pageList = createPageResidency({
+    resources,
+    prefix: "points:" + nextLayer++ + ":",
+    id: (mapTile: PointPageTile) => mapTile.key,
+    member: (mapTile) => mapTile.member,
+    onReady: options.onReady,
+    onError: (cause, mapTile) => options.onError?.(cause, mapTile),
+    kind: "point",
+    pageBytes,
+    pageCount: (tile) => pagesNeeded(tile.data.pointCount),
+    pageOrigin: (mapTile) => [...mapTile.data.origin],
+    createStorage(gpuDevice, pageLimit) {
+      const store = vtkWebGPUPointPageStorage.newInstance({
+        pageTupleCount: POINTS_PER_PAGE,
+        pageCount: Math.min(8, pageLimit),
+      });
+      store.attachDevice(gpuDevice);
+      return store;
+    },
+    writePage(store, { data: payload }, itemIndex, page) {
+      const count = Math.min(
+        POINTS_PER_PAGE,
+        payload.pointCount - itemIndex * POINTS_PER_PAGE,
+      );
+      const start = itemIndex * POINTS_PER_PAGE * 3;
+      const stop = start + count * 3;
+      store.writeTuples(
+        page,
+        0,
+        packPointTuples({
+          count,
+          positions: payload.positions.subarray(start, stop),
+          colors: payload.rgb?.subarray(start, stop),
+          colorComponents: 3,
+        }),
+      );
+    },
+    presented: () => visibleDraws.map(({ tile }) => tile),
+    onDeviceChange: () => reset(),
+  });
+
   const reset = () => {
     actor.setVisibility(false);
     mapper.setPreparedPointPages(null);
-    for (const [tile, entry] of records) release(tile, entry);
-    storage?.delete();
-    storage = undefined;
-    waiting.clear();
-    presented = [];
-    appearance.clear();
-  };
-
-  const stage = (tile: PointPageTile, device: vtkWebGPUDevice) => {
-    const blockedAt = waiting.get(tile);
-    if (blockedAt === capacityVersion || failed.has(tile)) return;
-    waiting.delete(tile);
-    const entry: Resident = {
-      key: prefix + tile.key + ":" + next++,
-      pages: [],
-      counts: [],
-      ready: false,
-    };
-    records.set(tile, entry);
-    const { origin, positions, rgb, pointCount } = tile.data;
-    const required = pagesFor(pointCount);
-    const queue = () => {
-      entry.cancel = resources.uploads.enqueue({
-        priority: () => 1,
-        onError(error) {
-          failed.add(tile);
-          release(tile, entry);
-          options.onError?.(error, tile);
-        },
-        run() {
-          if (!storage) {
-            const gpu = device.getHandle();
-            if (!gpu) throw new Error("WebGPU point device is unavailable");
-            maxPages = pointPageByteLimit(gpu) / pageBytes;
-            storage = vtkWebGPUPointPageStorage.newInstance({
-              pageTupleCount: pageTuples,
-              pageCount: Math.min(8, maxPages),
-            });
-            storage.attachDevice(device);
-          }
-          if (!entry.pages.length && required) {
-            if (required > maxPages)
-              throw new RangeError(
-                "Point node exceeds the device page capacity",
-              );
-            let pagesNeeded = storage.getAllocatedPageCount() + required;
-            if (pagesNeeded > maxPages) {
-              for (const [candidate, record] of records) {
-                if (
-                  demand.has(candidate) ||
-                  presented.some(({ tile }) => tile === candidate)
-                )
-                  continue;
-                release(candidate, record);
-                pagesNeeded -= record.pages.length;
-                if (pagesNeeded <= maxPages) break;
-              }
-            }
-            if (pagesNeeded > maxPages) {
-              waiting.set(tile, capacityVersion);
-              records.delete(tile);
-              if (blockedAt === undefined)
-                options.onError?.(
-                  new RangeError(
-                    "Point page capacity " +
-                      maxPages +
-                      " cannot hold " +
-                      pagesNeeded +
-                      " pages",
-                  ),
-                  tile,
-                );
-              return;
-            }
-            if (pagesNeeded > storage.getPageCount())
-              storage.grow(
-                Math.min(
-                  maxPages,
-                  Math.max(pagesNeeded, storage.getPageCount() * 2),
-                ),
-              );
-            for (let n = 0; n < required; n += 1) {
-              const page = storage.allocatePage()!;
-              storage.setPageOrigin(page, [...origin]);
-              entry.pages.push(page);
-            }
-            resources.cache.add(
-              entry.key,
-              pointPageBytes(pointCount),
-              tile.depth,
-              resources.frame,
-              () => release(tile, entry),
-              tile.member,
-            );
-          }
-          const index = entry.counts.length;
-          const first = index * pageTuples;
-          const count = Math.min(pageTuples, pointCount - first);
-          if (count > 0) {
-            const start = first * 3;
-            const end = start + count * 3;
-            storage.writeTuples(
-              entry.pages[index]!,
-              0,
-              packPointTuples({
-                count,
-                positions: positions.subarray(start, end),
-                colors: rgb?.subarray(start, end),
-                colorComponents: 3,
-              }),
-            );
-            entry.counts.push(count);
-          }
-          if (entry.counts.length < required) queue();
-          else {
-            entry.cancel = undefined;
-            entry.ready = true;
-            options.onReady(tile);
-            resources.invalidate();
-          }
-        },
-      });
-    };
-    queue();
+    pageList.release();
+    visibleDraws = [];
+    fadeStarts.clear();
   };
 
   const layer = {
     pass: "opaque",
     setTiles(load: readonly PointPageTile[], draw: readonly PointPageDraw[]) {
-      const keep = new Set([...load, ...draw.map(({ tile }) => tile)]);
-      for (const tile of demand) {
-        if (keep.has(tile)) continue;
-        const entry = records.get(tile);
-        if (entry && !entry.ready) release(tile, entry);
-        waiting.delete(tile);
-      }
-      demand = keep;
-      requested = draw;
+      pageList.setTiles(
+        load,
+        draw.map(({ tile: mapTile }) => mapTile),
+      );
+      requestedDraws = draw;
     },
-    ready: (tile: PointPageTile) => records.get(tile)?.ready ?? false,
-    retain(tile: PointPageTile) {
-      const entry = records.get(tile);
-      if (entry?.ready) resources.cache.markUsed(entry.key, resources.frame);
-    },
-    presented: () => presented,
+    ready: pageList.ready,
+    retain: pageList.retain,
+    presented: () => visibleDraws,
     prepare() {
       const device = options.device();
-      if (!device) return;
-      if (storage?.getDevice() && storage.getDevice() !== device) reset();
-      for (const { tile } of presented) {
-        const entry = records.get(tile);
-        if (entry) resources.cache.markUsed(entry.key, resources.frame);
-      }
-      for (const tile of demand) {
-        const entry = records.get(tile);
-        if (entry) resources.cache.markUsed(entry.key, resources.frame);
-        else stage(tile, device);
-      }
+      if (device) pageList.prepare(device);
     },
     commit({ camera, timestamp }: FrameContext) {
-      if (!storage || !requested.every(({ tile }) => layer.ready(tile))) return;
+      const store = pageList.storage();
+      if (!store || !requestedDraws.every(({ tile }) => layer.ready(tile)))
+        return;
       if (
-        !appearance.size &&
-        pixelRatio === camera.devicePixelRatio &&
-        requested.length === presented.length &&
-        requested.every((entry, i) => {
-          const prior = presented[i]!;
+        !fadeStarts.size &&
+        lastPixelRatio === camera.devicePixelRatio &&
+        requestedDraws.length === visibleDraws.length &&
+        requestedDraws.every((entry, i) => {
+          const prior = visibleDraws[i]!;
           return (
             entry.tile === prior.tile &&
             entry.count === prior.count &&
@@ -282,48 +158,49 @@ export const createPointPageLayer = (options: Options) => {
         return;
       const ranges: number[] = [];
       const attributes: number[] = [];
-      pixelRatio = camera.devicePixelRatio;
-      const next = new Set(requested.map(({ tile }) => tile));
-      for (const tile of appearance.keys())
-        if (!next.has(tile)) appearance.delete(tile);
-      const prior = new Map(
-        presented.map((entry) => [entry.tile, entry.count]),
-      );
-      for (const { tile, count, diameterCssPx, worldSize } of requested) {
-        if (presented.length && !prior.has(tile) && !appearance.has(tile))
-          appearance.set(tile, timestamp);
-        const start = appearance.get(tile);
+      lastPixelRatio = camera.devicePixelRatio;
+      const next = new Set(requestedDraws.map(({ tile }) => tile));
+      for (const tile of fadeStarts.keys())
+        if (!next.has(tile)) fadeStarts.delete(tile);
+      const previousTiles = new Set(visibleDraws.map(({ tile }) => tile));
+      for (const { tile, count, diameterCssPx, worldSize } of requestedDraws) {
+        if (
+          visibleDraws.length &&
+          !previousTiles.has(tile) &&
+          !fadeStarts.has(tile)
+        )
+          fadeStarts.set(tile, timestamp);
+        const start = fadeStarts.get(tile);
         const fade =
-          start === undefined ? 1 : Math.min(1, (timestamp - start) / 250);
-        if (fade === 1) appearance.delete(tile);
-        const entry = records.get(tile)!;
-        let remaining = count;
-        for (const [i, page] of entry.pages.entries()) {
-          const length = Math.min(entry.counts[i]!, remaining);
-          if (!length) break;
+          start === undefined ? 1 : cutFadeProgress(start, timestamp);
+        if (fade === 1) fadeStarts.delete(tile);
+        let remaining = Math.min(count, tile.data.pointCount);
+        for (const page of pageList.record(tile)!.slots) {
+          if (remaining <= 0) break;
+          const length = Math.min(POINTS_PER_PAGE, remaining);
           remaining -= length;
           ranges.push(page, 0, length);
-          attributes.push(diameterCssPx * pixelRatio, worldSize, fade);
+          attributes.push(diameterCssPx * lastPixelRatio, worldSize, fade);
         }
       }
       actor.setVisibility(ranges.length > 0);
       mapper.setPreparedPointPages(
         ranges.length
           ? {
-              storage,
+              storage: store,
               ranges: Uint32Array.from(ranges),
               rangeAttributes: Float32Array.from(attributes),
             }
           : null,
       );
-      presented = requested;
-      if (appearance.size) resources.invalidate();
+      visibleDraws = requestedDraws;
+      if (fadeStarts.size) resources.invalidate();
     },
-    residentBytes: () => storage?.getByteLength() ?? 0,
+    residentBytes: () => pageList.storage()?.getByteLength() ?? 0,
     residentBytesFor(source: (tile: PointPageTile) => boolean) {
       let bytes = 0;
-      for (const [tile, entry] of records) {
-        if (source(tile)) bytes += entry.pages.length * pageBytes;
+      for (const [mapTile, { slots }] of pageList.records()) {
+        if (source(mapTile)) bytes += slots.length * pageBytes;
       }
       return bytes;
     },

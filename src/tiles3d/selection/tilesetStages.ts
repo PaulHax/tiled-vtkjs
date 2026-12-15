@@ -1,3 +1,4 @@
+import type { RequestTransportInit } from "../../core/stream/requestPolicy";
 import { featureBuffers } from "../featureMetadata";
 import type { Attribution } from "../../core/attribution";
 import { copyrightNames } from "../tilesetAttribution";
@@ -19,14 +20,16 @@ import {
   type TextureCapabilities,
 } from "../decode/types";
 import type { MeshTilePages } from "../meshPageData";
-import { checkGoogleTileSession } from "../googleTileTransport";
 import {
-  fetchTilesetRequest,
+  fetchTilesetResponse,
   resolveTilesetRequestUrl,
-  TilesetRequestError,
   type TilesetRequestPolicy,
 } from "../requestPolicy";
-import { SPLAT_TUPLE_FLOATS, type SplatTilePages } from "../splatPageData";
+import {
+  splatTileCount,
+  type HarmonicDegree,
+  type SplatTilePages,
+} from "../splatPageData";
 import { MAX_SUBTREE_BYTES, type ParsedSubtree } from "../subtree";
 import {
   readTilesetDocumentBytes,
@@ -36,6 +39,7 @@ import {
   type TileContentReference,
   type TilesetContentFetch,
   type TilesetFetch,
+  type TilesetFetchResponse,
   type TilesetTile,
 } from "../tilesetSource";
 import { MAX_TILESET_CONTENT_BYTES } from "../tilesetLimits";
@@ -47,16 +51,16 @@ import {
   type TilesetDocument,
 } from "./tilesetDocuments";
 
-export type TilesetPointTile = {
-  readonly key: string;
-  readonly id: string;
-  readonly depth: number;
-  readonly member: string;
-  readonly data: PointTileData;
-};
+type PointTile = Readonly<{
+  key: string;
+  id: string;
+  depth: number;
+  member: string;
+  data: PointTileData;
+}>;
 
 export type TilesetPageTile = {
-  readonly points?: readonly TilesetPointTile[];
+  readonly points?: readonly PointTile[];
   readonly mesh?: MeshTilePages;
   readonly splat?: SplatTilePages;
   readonly ignoredExtensions?: readonly string[];
@@ -100,14 +104,21 @@ type StageOptions = {
   readonly workers: DecodeWorkerPoolHandle;
   readonly tilesetToScene: readonly number[];
   readonly geometricErrorScale?: GeometricErrorScale;
-  readonly textureCapabilities?: () => TextureCapabilities;
+  readonly textureCapabilities?: () => TextureCapabilities | undefined;
   readonly eye: () => Vec3 | undefined;
+  readonly splatCoverageCutoff: number;
+  readonly splatHarmonicDegree?: HarmonicDegree;
   readonly wasm?: DecodeTileRequest["wasm"];
   readonly fetchTileset?: TilesetFetch;
   readonly fetchContent?: TilesetContentFetch;
   readonly fetchSubtree?: TilesetContentFetch;
   readonly policy: () => TilesetRequestPolicy;
   readonly onUnauthorized: (key: string) => void;
+};
+
+const RGBA_CAPABILITIES: TextureCapabilities = {
+  capabilityKey: "webgpu-rgba",
+  compressedFormats: [],
 };
 
 const schedulingOrigin = (reference: string, base: string): string => {
@@ -180,81 +191,69 @@ export const createTilesetStages = (options: StageOptions) => {
     pickMetadata: options.pickMetadata,
     accumulatedTransform: placement,
     tilesetToScene: model,
-    textureCapabilities: options.textureCapabilities?.() ?? {
-      capabilityKey: "webgpu-rgba",
-      compressedFormats: [],
-    },
+    textureCapabilities: textureSupport() ?? RGBA_CAPABILITIES,
     wasm: options.wasm,
   });
 
-  const load = async <
-    T extends {
-      readonly ok: boolean;
-      readonly status: number;
-      readonly body?: ReadableStream<Uint8Array> | null;
-      arrayBuffer?(): Promise<ArrayBuffer>;
-      readonly headers?: BufferedResponse["headers"];
-    },
-  >(
+  const load = async <T extends TilesetFetchResponse>(
     key: string,
     url: string,
     label: string,
-    fetcher: (url: string, init: RequestInit) => Promise<T>,
+    decoder: (
+      resourceUrl: string,
+      init: RequestTransportInit & { readonly signal: AbortSignal },
+    ) => Promise<T>,
     signal: AbortSignal,
+    requested: (resourceUrl: string) => void,
   ): Promise<T> => {
     const usedPolicy = options.policy();
-    const response = await fetchTilesetRequest(
-      usedPolicy,
-      url,
-      fetcher,
-      signal,
-    ).catch((error: unknown) => {
-      if (error instanceof TilesetRequestError && error.kind === "network") {
-        throw new TileTransportError(label + " request failed");
-      }
-      throw error;
-    });
-    if (!response.ok) {
-      if (usedPolicy.provider === "google-maps" && response.arrayBuffer)
-        await checkGoogleTileSession(
-          url,
-          response as BufferedResponse & { status: number },
-          signal,
-        );
-      void response.body?.cancel().catch(() => {});
-      if (authStatus(response.status)) {
+    try {
+      return await fetchTilesetResponse(usedPolicy, url, label, signal, {
+        fetcher: (href, init) => {
+          requested(href);
+          return decoder(href, { ...init, signal });
+        },
+      });
+    } catch (cause) {
+      if (cause instanceof TileResponseError && authStatus(cause.status)) {
         if (usedPolicy !== options.policy())
-          return load(key, url, label, fetcher, signal);
+          return load(key, url, label, decoder, signal, requested);
         options.onUnauthorized(key);
       }
-      throw new TileResponseError(label, response.status);
+      throw cause;
     }
-    return response;
   };
 
   const canStart = () => options.workers.hasCapacity?.() ?? true;
+  const textureSupport = () =>
+    options.textureCapabilities
+      ? options.textureCapabilities()
+      : RGBA_CAPABILITIES;
+  // Only image-bearing content depends on device format support.
+  const canDecodeTextures = () => textureSupport() !== undefined && canStart();
 
   const stages = {
     root(key: string, url: string): LoadStage<PreparedTileset> {
       return {
         lane: "network",
         url,
-        async run(signal) {
+        async run(abortSignal, requested) {
           const reader = options.fetchTileset ?? globalThis.fetch;
           const response = await load(
             key,
             url,
             "3D tileset",
-            (href, init) => reader(href, { ...init, signal }),
-            signal,
+            reader,
+            abortSignal,
+            requested,
           );
           if (!response.body && typeof response.arrayBuffer !== "function")
             throw new TilesetValidationError(
               "tileset",
               "response must provide bytes",
             );
-          const content = await readBody("tileset", signal, () =>
-            readTilesetDocumentBytes(response, signal),
+          const content = await readBody("tileset", abortSignal, () =>
+            readTilesetDocumentBytes(response, abortSignal),
           );
           return {
             next: {
@@ -288,7 +287,7 @@ export const createTilesetStages = (options: StageOptions) => {
       return {
         lane: "network",
         url: schedulingOrigin(reference.uri, document.url),
-        async run(signal) {
+        async run(abortSignal, requested) {
           const url = resolveTilesetRequestUrl(
             options.policy(),
             reference.uri,
@@ -300,16 +299,17 @@ export const createTilesetStages = (options: StageOptions) => {
             key,
             url,
             "3D tile",
-            (href, init) => fetcher(href, { ...init, signal }),
-            signal,
+            fetcher,
+            abortSignal,
+            requested,
           );
-          const content = await readBody(reference.path, signal, () =>
-            responseBytes(response, signal, reference.path),
+          const content = await readBody(reference.path, abortSignal, () =>
+            responseBytes(response, abortSignal, reference.path),
           );
           return {
             next: {
               lane: "decode",
-              canStart,
+              canStart: canDecodeTextures,
               async run(signal) {
                 const depth = tile.id.split("/").length - 1;
                 const pending = request(
@@ -339,6 +339,8 @@ export const createTilesetStages = (options: StageOptions) => {
                       id,
                       depth,
                       eye: options.eye() ?? [0, 0, 0],
+                      coverageCutoff: options.splatCoverageCutoff,
+                      harmonicDegree: options.splatHarmonicDegree,
                     },
                   },
                   signal,
@@ -398,12 +400,7 @@ export const createTilesetStages = (options: StageOptions) => {
                     (total, primitive) => total + primitive.indices.length / 3,
                     0,
                   ) ?? 0;
-                const splats =
-                  splat?.pages.reduce(
-                    (total, page) =>
-                      total + page.tuples.length / SPLAT_TUPLE_FLOATS,
-                    0,
-                  ) ?? 0;
+                const gaussians = splat ? splatTileCount(splat) : 0;
                 const points = pointTiles.reduce(
                   (total, tile) => total + tile.data.pointCount,
                   0,
@@ -458,7 +455,7 @@ export const createTilesetStages = (options: StageOptions) => {
                 return {
                   value: {
                     triangles,
-                    splats,
+                    splats: gaussians,
                     points,
                     bytes,
                     unsupportedMetadata: result.unsupportedMetadata,
@@ -487,7 +484,7 @@ export const createTilesetStages = (options: StageOptions) => {
       return {
         lane: "network",
         url: schedulingOrigin(data.url, document.url),
-        async run(signal) {
+        async run(abortSignal, requested) {
           const path = descriptor.subtreePath;
           const url = resolveTilesetRequestUrl(
             options.policy(),
@@ -500,11 +497,12 @@ export const createTilesetStages = (options: StageOptions) => {
             key,
             url,
             "3D Tiles subtree",
-            (href, init) => fetcher(href, { ...init, signal }),
-            signal,
+            fetcher,
+            abortSignal,
+            requested,
           );
-          const content = await readBody(path, signal, () =>
-            responseBytes(response, signal, path, MAX_SUBTREE_BYTES),
+          const content = await readBody(path, abortSignal, () =>
+            responseBytes(response, abortSignal, path, MAX_SUBTREE_BYTES),
           );
           return {
             next: {

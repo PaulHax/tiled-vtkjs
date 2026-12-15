@@ -10,16 +10,15 @@ during benchmarks.
 The scripts use the Windows Chrome CDP bridge. The benchmark launcher checks
 the GPU renderer before collecting timings.
 
-## City and pacing routes
+## Measuring frame intervals
 
-Build the probe-enabled explorer with `peers/build-native.mjs` for current
-pacing and long-task captures. The drivers observe the explorer's displayed
-idle state and preserve the configured gesture and observation windows.
+Run `peers/build-native.mjs` to instrument frames and long tasks. Missing
+files or insertion points stop the build with the probe name. Drivers
+sample the visible idle indicator throughout gestures and holds.
 
-The older city route diagnostics and variant flags depend on their matching
-historical explorer builds. Their output contains governor and renderer
-statistics specific to those builds. Analyze each run with the corresponding
-Python scripts, which use NumPy, Pillow and Matplotlib.
+- `--diagnose-point-cache` lists cache owners and exposes pending nodes
+  via `__pointAdmission()`.
+- `--diagnose-uploads` groups pending uploads by source file.
 
 ## Peer routes
 
@@ -41,20 +40,50 @@ The driver locks each viewer run independently. Use `--native-dist` to select
 a separate probe build for startup, point history or other recorded variants. Run the scorer on the folder
 containing the refs/ and route/ outputs.
 
-## Selection and surface gates
+### Simulating bandwidth and latency
 
-Run the selection matrix with the reference viewer packages installed.
+`--net cold` delays each request by 100 ms. The default `--link per-response`
+gives each response 40 Mbit/s. With `--link shared`, all active transfers
+from both servers and the dataset cache divide that capacity equally.
+These routes end in `-shared`.
 
-    SELECTION_GATE_OUT=<output-dir> flock -s "$TILED_VTKJS_MACHINE_LOCK" npx vitest run test/selection/gateG1.test.ts
+Amsterdam fetches live 3DBAG and AHN data, including COPC ranges. For offline
+runs, fill `--dataset-cache DIR` once with `--dataset-cache-mode record`.
+Discard the recording times. Replay enforces the same network limits and
+stops on missing entries.
 
-The gate compares B-all, B-skip, and B-adaptive against the actual reference
-traversal and against A using common seeds 1 through 30. It reports paired
-quartiles, median and worst seed for zoom and pan at 8, 16 and 25 slots.
-The display bars are zero holes, zero root-only frames and at most three
-regressions in each qualifying run. The 15% comparison is suspended pending
-review. The output includes the raw matrix, summaries and per-frame traces
-of the three specified B-skip outliers. A pairing is omitted when either
-cut fails to reach the ideal within the recorded tail.
+Set `CACHE` to the recorded directory, `BUILD` to the `--diagnose-point-cache`
+build and `OUT` to the results directory.
+
+    node "$bench/run.mjs" --viewers native --scene amsterdam \
+      --mode startup --link shared --net cold --dataset-cache "$CACHE" \
+      --width 900 --height 720 --dpr 2 --capture 0 \
+      --native-dist "$BUILD" --out "$OUT"
+
+### Comparing runs
+
+Check `network` first. Match each `SETTINGS` line to `settings` or
+`settingsAtEnd` in `run.json`. These snapshots include URL, viewport, pixel
+ratio, layers, memory limits and dataset budgets.
+
+Startup `milestones` count milliseconds from navigation.
+
+- `firstAllLayerPaint` requires visible content from the basemap and each
+  enabled dataset.
+- `pointsCovered` also requires a drawn ancestor for every requested point
+  node. Coarse ancestors can satisfy this immediately. Without
+  `--diagnose-point-cache`, this value stays null.
+
+`score.py` summarizes paint and animation intervals through p99 for motion
+(`gesturePaint`) and still views (`holdPaint`).
+
+Collect new baselines for Amsterdam and city runs. The explorer uses
+different Amsterdam data than the retired timing page. Check `SETTINGS`
+for the city error target. The explorer ignores `splatQuality`, `sse` and
+`depthSort`. Only harness pages honor `benchmarkSse` and those omit the
+basemap. The reports lack per-tile stage timings.
+
+## Surface tile counts
 
 For the surface count, use the peer page build and cached terrain route.
 

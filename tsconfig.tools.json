@@ -7,8 +7,26 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
+    "lib": ["ES2024", "DOM"],
     "allowJs": true,
-    "types": ["node", "@webgpu/types"]
+    "types": ["node", "@webgpu/types", "vite/client"],
+    "paths": {
+      "tiled-vtkjs/core": ["./src/core/index.ts"],
+      "tiled-vtkjs/webgpu": ["./src/webgpu/index.ts"],
+      "tiled-vtkjs/scene": ["./src/scene/index.ts"],
+      "tiled-vtkjs/assets": ["./src/assets/index.ts"],
+      "tiled-vtkjs/surface": ["./src/surface/index.ts"],
+      "tiled-vtkjs/surface/webgpu": ["./src/surface/webgpu/index.ts"],
+      "tiled-vtkjs/points": ["./src/points/index.ts"],
+      "tiled-vtkjs/tiles3d": ["./src/tiles3d/index.ts"]
+    }
   },
-  "include": ["test/browser", "test/selection", "test/types", "scripts", "src"]
+  "include": [
+    "test/browser",
+    "test/fixtures",
+    "test/selection",
+    "test/types",
+    "scripts",
+    "src"
+  ]
 }

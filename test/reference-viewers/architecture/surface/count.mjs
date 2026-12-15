@@ -2,7 +2,10 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
 import { createServer } from "vite";
-import { launchBenchmarkGpu, withMachineLock } from "../hardware.mjs";
+import {
+  launchBenchmarkGpu,
+  withMachineLock,
+} from "../../../browser/benchmarkGpu.ts";
 import { createBenchServer, listen } from "../peers/server.mjs";
 import { makeTrack } from "../peers/track.mjs";
 

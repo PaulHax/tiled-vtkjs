@@ -1,7 +1,7 @@
 import type { DecodedPrimitive, DecodedTileContent } from "./types";
 import { featureBuffers } from "../featureMetadata";
 
-export type ContentBuffers = {
+type TileBuffers = {
   readonly geometry: ReadonlySet<ArrayBuffer>;
   readonly textures: ReadonlySet<ArrayBuffer>;
 };
@@ -12,7 +12,7 @@ export type ContentBuffers = {
  */
 export const collectContentBuffers = (
   primitives: readonly DecodedPrimitive[],
-): ContentBuffers => {
+): TileBuffers => {
   const geometry = new Set<ArrayBuffer>();
   const textures = new Set<ArrayBuffer>();
   for (const primitive of primitives) {
@@ -117,7 +117,12 @@ export const buildTransferList = (
           ];
         },
       ) ?? []),
-      ...(content.splatPages?.pages.map(({ tuples }) => tuples.buffer) ?? []),
+      ...(content.splatPages?.pages.flatMap(
+        ({ tuples: pointTuples, harmonics }) =>
+          harmonics
+            ? [pointTuples.buffer, harmonics.coefficients.buffer]
+            : [pointTuples.buffer],
+      ) ?? []),
       ...(content.splatColors?.map(({ colors }) => colors.buffer) ?? []),
       ...(content.tileset ? [content.tileset.nodes.buffer] : []),
       ...(content.subtree

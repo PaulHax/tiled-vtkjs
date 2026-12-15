@@ -4,7 +4,6 @@ import {
   autoDiameterCssPx,
   checkPresentation,
   normalizePresentation,
-  samePresentation,
 } from "./pointPresentation";
 
 describe("checkPresentation", () => {
@@ -36,20 +35,6 @@ describe("checkPresentation", () => {
     expect(() =>
       normalizePresentation({ mode: "auto", userScale: Number.NaN }),
     ).toThrow(/userScale/);
-  });
-
-  it("compares normalized contracts field by field", () => {
-    const auto = {
-      mode: "auto",
-      userScale: 1,
-      minDiameterCssPx: 1.5,
-      maxDiameterCssPx: 4,
-    } as const;
-    expect(samePresentation(auto, { ...auto })).toBe(true);
-    expect(samePresentation(auto, { ...auto, userScale: 2 })).toBe(false);
-    expect(samePresentation(auto, normalizePresentation(undefined))).toBe(
-      false,
-    );
   });
 });
 

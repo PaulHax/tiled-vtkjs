@@ -1,4 +1,5 @@
-import type { Vec3 } from "../core/geometry";
+import { LITTLE_ENDIAN } from "../core/byteOrder";
+import type { Bounds, Vec3 } from "../core/geometry";
 import type { SubmittedMeshTile, SubmittedMeshPrimitive } from "./meshPicking";
 import type {
   DecodedMaterial,
@@ -15,6 +16,8 @@ export type MeshPagePrimitive = {
   readonly indices: Uint32Array<ArrayBuffer>;
   readonly material: DecodedMaterial;
   readonly vertexColors: boolean;
+  /** Scene bounds relative to the primitive origin. */
+  readonly bounds: Bounds;
 };
 
 export type MeshTilePages = {
@@ -28,7 +31,7 @@ export type MeshTilePages = {
 const clampedByte = (value: number) =>
   Math.round(Math.min(1, Math.max(0, value)) * 255);
 
-const normalsFor = (positions: Float32Array, indices: Uint32Array) => {
+const computeNormals = (positions: Float32Array, indices: Uint32Array) => {
   const normals = new Float32Array(positions.length);
   for (let i = 0; i < indices.length; i += 3) {
     const a = indices[i]! * 3;
@@ -43,62 +46,155 @@ const normalsFor = (positions: Float32Array, indices: Uint32Array) => {
     const nx = uy * vz - uz * vy;
     const ny = uz * vx - ux * vz;
     const nz = ux * vy - uy * vx;
-    for (const p of [a, b, c]) {
-      normals[p] = normals[p]! + nx;
-      normals[p + 1] = normals[p + 1]! + ny;
-      normals[p + 2] = normals[p + 2]! + nz;
-    }
+    normals[a] = normals[a]! + nx;
+    normals[a + 1] = normals[a + 1]! + ny;
+    normals[a + 2] = normals[a + 2]! + nz;
+    normals[b] = normals[b]! + nx;
+    normals[b + 1] = normals[b + 1]! + ny;
+    normals[b + 2] = normals[b + 2]! + nz;
+    normals[c] = normals[c]! + nx;
+    normals[c + 1] = normals[c + 1]! + ny;
+    normals[c + 2] = normals[c + 2]! + nz;
   }
   return normals;
 };
 
-const pack = (mesh: DecodedMeshPrimitive): MeshPagePrimitive => {
+const sequentialIndices = (count: number) => {
+  const indexData = new Uint32Array(count);
+  for (let itemIndex = 0; itemIndex < count; itemIndex += 1)
+    indexData[itemIndex] = itemIndex;
+  return indexData;
+};
+
+const VERTEX_STRIDE = MESH_VERTEX_STRIDE / 4;
+
+const positionBounds = (
+  vertexPositions: Float32Array,
+  baseOrigin: Vec3,
+): Bounds => {
+  const lowerLimit: [number, number, number] = [Infinity, Infinity, Infinity];
+  const upperLimit: [number, number, number] = [
+    -Infinity,
+    -Infinity,
+    -Infinity,
+  ];
+  for (let i = 0; i < vertexPositions.length; i += 3) {
+    for (const axis of [0, 1, 2] as const) {
+      const inputValue = baseOrigin[axis] + vertexPositions[i + axis]!;
+      lowerLimit[axis] = Math.min(lowerLimit[axis], inputValue);
+      upperLimit[axis] = Math.max(upperLimit[axis], inputValue);
+    }
+  }
+  return { min: lowerLimit, max: upperLimit };
+};
+
+/** Exclude blended primitives. A fully blended tile has no bounds here. */
+export const meshFootprintBounds = (
+  mapTile: MeshTilePages,
+): Bounds | undefined => {
+  const lowerLimit: [number, number, number] = [Infinity, Infinity, Infinity];
+  const upperLimit: [number, number, number] = [
+    -Infinity,
+    -Infinity,
+    -Infinity,
+  ];
+  let isOpaque = false;
+  for (const {
+    material: surfaceMaterial,
+    bounds: extent,
+  } of mapTile.primitives) {
+    if (surfaceMaterial.raw.alphaMode === "BLEND") continue;
+    isOpaque = true;
+    for (const axis of [0, 1, 2] as const) {
+      lowerLimit[axis] = Math.min(lowerLimit[axis], extent.min[axis]);
+      upperLimit[axis] = Math.max(upperLimit[axis], extent.max[axis]);
+    }
+  }
+  if (isOpaque) return { min: lowerLimit, max: upperLimit };
+};
+
+const packPrimitive = (
+  mesh: DecodedMeshPrimitive,
+  origin: Vec3,
+): MeshPagePrimitive => {
   const count = mesh.positions.length / 3;
   const source = mesh.indices;
   const indices =
     source instanceof Uint32Array && source.buffer instanceof ArrayBuffer
       ? new Uint32Array(source.buffer, source.byteOffset, source.length)
       : source
-        ? Uint32Array.from(source)
-        : Uint32Array.from({ length: count }, (_, index) => index);
-  const normals = mesh.normals ?? normalsFor(mesh.positions, indices);
+        ? new Uint32Array(source)
+        : sequentialIndices(count);
+  const normals = mesh.normals ?? computeNormals(mesh.positions, indices);
+  const { positions: vertexPositions, uvs, colors: palette } = mesh;
+  const colorComponents = (palette?.length ?? 0) / count;
+  const isOpaque = mesh.material.raw.alphaMode === "OPAQUE";
+  const factors = [0, 1, 2, 3].map((first) =>
+    palette && !(first === 3 && isOpaque)
+      ? mesh.material.baseColorFactor[first]!
+      : 1,
+  );
+  const normalByte = (p: number, dataLength: number) =>
+    Math.round(Math.min(1, Math.max(-1, normals[p]! / dataLength)) * 127);
+  const colorByte = (i: number, first: number) =>
+    clampedByte(
+      (first < colorComponents
+        ? (palette?.[i * colorComponents + first] ?? 1)
+        : 1) * factors[first]!,
+    );
   const vertices = new Uint8Array(count * MESH_VERTEX_STRIDE);
-  const packed = new DataView(vertices.buffer);
-  const colorComponents = (mesh.colors?.length ?? 0) / count;
-  for (let i = 0; i < count; i += 1) {
+  const floats = LITTLE_ENDIAN ? new Float32Array(vertices.buffer) : undefined;
+  const portable = floats ? undefined : new DataView(vertices.buffer);
+  const signed = new Int8Array(vertices.buffer);
+  for (let i = 0; i < count; i++) {
     const offset = i * MESH_VERTEX_STRIDE;
-    const p = i * 3;
-    const x = normals[p]!;
-    const y = normals[p + 1]!;
-    const z = normals[p + 2]!;
-    const length = Math.hypot(x, y, z) || 1;
-    for (let a = 0; a < 3; a += 1) {
-      packed.setFloat32(offset + a * 4, mesh.positions[p + a]!, true);
-      packed.setInt8(
-        offset + 12 + a,
-        Math.round(Math.min(1, Math.max(-1, normals[p + a]! / length)) * 127),
-      );
+    const position = i * 3;
+    const length =
+      Math.hypot(
+        normals[position]!,
+        normals[position + 1]!,
+        normals[position + 2]!,
+      ) || 1;
+    if (floats) {
+      const start = i * VERTEX_STRIDE;
+      floats[start] = vertexPositions[position]!;
+      floats[start + 1] = vertexPositions[position + 1]!;
+      floats[start + 2] = vertexPositions[position + 2]!;
+      floats[start + 4] = uvs?.[i * 2] ?? 0;
+      floats[start + 5] = uvs?.[i * 2 + 1] ?? 0;
+    } else {
+      for (let axis = 0; axis < 3; axis++)
+        portable!.setFloat32(
+          offset + axis * 4,
+          vertexPositions[position + axis]!,
+          true,
+        );
+      for (let axis = 0; axis < 2; axis++)
+        portable!.setFloat32(
+          offset + 16 + axis * 4,
+          uvs?.[i * 2 + axis] ?? 0,
+          true,
+        );
     }
-    for (let a = 0; a < 2; a += 1) {
-      const uv = mesh.uvs?.[i * 2 + a] ?? 0;
-      packed.setFloat32(offset + 16 + a * 4, uv, true);
-    }
-    for (let a = 0; a < 4; a += 1) {
-      const color =
-        a < colorComponents ? (mesh.colors?.[i * colorComponents + a] ?? 1) : 1;
-      const fixedAlpha = a === 3 && mesh.material.raw.alphaMode === "OPAQUE";
-      const factor =
-        mesh.colors && !fixedAlpha ? mesh.material.baseColorFactor[a]! : 1;
-      packed.setUint8(offset + 24 + a, clampedByte(color * factor));
-    }
+    for (let axis = 0; axis < 3; axis++)
+      signed[offset + 12 + axis] = normalByte(position + axis, length);
+    for (let channel = 0; channel < 4; channel++)
+      vertices[offset + 24 + channel] = colorByte(i, channel);
   }
   return {
     vertices,
     indices,
     material: mesh.material,
     vertexColors: !!mesh.colors,
+    bounds: positionBounds(vertexPositions, mesh.origin ?? origin),
     ...(mesh.origin ? { origin: mesh.origin } : {}),
   };
+};
+
+const alphaChannel = (pixelColor: Uint8Array, pixelData: number) => {
+  const alpha = new Uint8Array(pixelData);
+  for (let i = 0; i < pixelData; i += 1) alpha[i] = pixelColor[i * 4 + 3]!;
+  return alpha;
 };
 
 const pickData = ({
@@ -131,10 +227,7 @@ const pickData = ({
     width: source.width,
     height: source.height,
     sampler: source.sampler,
-    alpha: Uint8Array.from(
-      { length: source.width * source.height },
-      (_, i) => source.rgba[i * 4 + 3]!,
-    ),
+    alpha: alphaChannel(source.rgba, source.width * source.height),
   };
   return {
     ...geometry,
@@ -227,7 +320,7 @@ export const packMeshPages = (
     ...tile,
     origin,
     primitives: meshes.map((mesh) => {
-      const packed = pack(mesh);
+      const packed = packPrimitive(mesh, origin);
       const size = resampleSize(packed.material);
       if (!size) return packed;
       const baseColorTexture =

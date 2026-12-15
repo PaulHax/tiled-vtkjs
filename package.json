@@ -31,49 +31,54 @@
     "docs",
     "!src/**/*.test.ts",
     "test/fixtures/tiles3d-source-contract.json",
+    "THIRD_PARTY_NOTICES.md",
     "vtkjs-fork.env"
   ],
   "type": "module",
   "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
+      "types": "./dist/types/index.d.ts",
       "import": "./dist/index.js"
     },
     "./core": {
-      "types": "./dist/core/index.d.ts",
+      "types": "./dist/types/core/index.d.ts",
       "import": "./dist/core.js"
     },
     "./webgpu": {
-      "types": "./dist/webgpu/index.d.ts",
+      "types": "./dist/types/webgpu/index.d.ts",
       "import": "./dist/webgpu.js"
     },
     "./scene": {
-      "types": "./dist/scene/index.d.ts",
+      "types": "./dist/types/scene/index.d.ts",
       "import": "./dist/scene.js"
     },
     "./surface": {
-      "types": "./dist/surface/index.d.ts",
+      "types": "./dist/types/surface/index.d.ts",
       "import": "./dist/surface.js"
     },
     "./surface/webgpu": {
-      "types": "./dist/surface/webgpu/index.d.ts",
+      "types": "./dist/types/surface/webgpu/index.d.ts",
       "import": "./dist/surface-webgpu.js"
     },
+    "./vector": {
+      "types": "./dist/types/vector/index.d.ts",
+      "import": "./dist/vector.js"
+    },
     "./assets": {
-      "types": "./dist/assets/index.d.ts",
+      "types": "./dist/types/assets/index.d.ts",
       "import": "./dist/assets.js"
     },
     "./points": {
-      "types": "./dist/points/index.d.ts",
+      "types": "./dist/types/points/index.d.ts",
       "import": "./dist/points.js"
     },
     "./points/copc-worker": {
-      "types": "./dist/points/copcWorker.d.ts",
+      "types": "./dist/types/points/copcWorker.d.ts",
       "import": "./dist/copcWorker.js"
     },
     "./tiles3d": {
-      "types": "./dist/tiles3d/index.d.ts",
+      "types": "./dist/types/tiles3d/index.d.ts",
       "import": "./dist/tiles3d.js"
     },
     "./tiles3d/decode-worker": {
@@ -97,14 +102,15 @@
     "test:perf": "npm run example:build && vitest run --config vitest.perf.config.ts",
     "bench:replay": "npm run build && npm run example:build && TILED_VTKJS_BROWSER_GPU=1 vitest run --config vitest.perf.config.ts test/browser/replay.perf.spec.ts",
     "test:presidio": "npm run test:browser -- test/browser/webgpuScene.spec.ts -t \"geographically aligned z14|regional imagery\"",
-    "bench:analyze": "node scripts/analyzeReplay.mjs",
-    "trace:analyze": "node scripts/analyzeTrace.mjs",
-    "fixture:tiles3d": "node scripts/generateTiles3dFixture.mjs",
-    "fixture:meshopt": "node scripts/generateMeshoptFixtures.mjs",
-    "verify:chain": "node scripts/verifyChain.mjs",
+    "bench:analyze": "node scripts/analyzeReplay.ts",
+    "trace:analyze": "node scripts/analyzeTrace.ts",
+    "fixture:tiles3d": "node scripts/generateTiles3dFixture.ts",
+    "fixture:meshopt": "node scripts/generateMeshoptFixtures.ts",
+    "fixture:vector": "node scripts/generateVectorFixtures.ts",
+    "verify:chain": "node scripts/verifyChain.ts",
     "prepare": "npm run build && node .husky/install.mjs",
-    "verify:boundaries": "node scripts/checkBoundaries.mjs",
-    "verify:package": "node scripts/verifyPackage.mjs"
+    "verify:boundaries": "node scripts/checkBoundaries.ts",
+    "verify:package": "node scripts/verifyPackage.ts"
   },
   "dependencies": {
     "@adobe/spz": "0.2.3",
@@ -113,8 +119,11 @@
     "@loaders.gl/gltf": "4.4.4",
     "@loaders.gl/textures": "4.4.4",
     "@loaders.gl/worker-utils": "4.4.4",
+    "@maplibre/maplibre-gl-style-spec": "26.11.0",
     "@types/emscripten": "1.41.6",
+    "@types/geojson": "7946.0.16",
     "copc": "^0.0.8",
+    "earcut": "3.2.4",
     "ktx-parse": "0.7.1",
     "laz-perf": "^0.0.7"
   },
@@ -125,6 +134,7 @@
     "@gltf-transform/core": "^4.4.2",
     "@gltf-transform/extensions": "^4.4.2",
     "@gltf-transform/functions": "^4.4.2",
+    "@mapbox/vector-tile": "^3.0.0",
     "@semantic-release/github": "^11.0.0",
     "@semantic-release/npm": "^13.1.0",
     "@types/node": "^26.1.1",
@@ -134,9 +144,11 @@
     "gltf-validator": "^2.0.0-dev.3.10",
     "husky": "^9.1.7",
     "ktx2-encoder": "^0.6.0",
+    "maplibre-gl": "6.19.0",
     "meshoptimizer": "^0.19.0",
     "oxfmt": "^0.61.0",
     "oxlint": "^1.76.0",
+    "pbf": "^5.2.1",
     "playwright": "^1.62.0",
     "semantic-release": "^25.0.0",
     "sharp": "^0.34.4",

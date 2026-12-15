@@ -5,13 +5,13 @@
 
 import { finiteAbove, finiteAtLeast } from "./numeric";
 
-export type LruCacheOptions<K = unknown, V = unknown> = {
+type CachePolicy<K = unknown, V = unknown> = {
   /** Maximum total bytes retained. Must be > 0. */
   maxBytes: number;
   onEvict?: (key: K, value: V) => void;
 };
 
-export type LruCache<K, V> = {
+type ByteCache<K, V> = {
   /** Look up and mark as most recently used. */
   get(key: K): V | undefined;
   /**
@@ -38,8 +38,8 @@ type Entry<V> = {
 };
 
 export const createLruCache = <K, V>(
-  options: LruCacheOptions<K, V>,
-): LruCache<K, V> => {
+  options: CachePolicy<K, V>,
+): ByteCache<K, V> => {
   const { maxBytes } = options;
   finiteAbove("maxBytes", maxBytes, 0);
 

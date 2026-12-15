@@ -18,10 +18,10 @@ import { hashAssetCorpus } from "./asset-corpus.mjs";
 import { initialBenchmarkPose } from "./driver.mjs";
 import { createFixtures } from "./fixtures.mjs";
 import { foregroundFraction } from "./visual.mjs";
-import { launchHeadlessGpu } from "./headless-gpu.mjs";
+import { launchHeadlessGpu } from "../browser/headlessGpu.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, "../..");
+const repository = resolve(here, "../..");
 const { values } = parseArgs({
   options: {
     manifest: { type: "string" },
@@ -53,7 +53,7 @@ const pass = preparingAssets
           ? "hardware"
           : "smoke";
 const output = resolve(
-  repo,
+  repository,
   values.out ?? "artifacts/reference-viewers/" + pass,
 );
 if (settledReference && !values.checkpoints)
@@ -68,7 +68,7 @@ const repeats = Number(values.repeats);
 if (!Number.isSafeInteger(repeats) || repeats < 1)
   throw new Error("--repeats must be a positive integer");
 await mkdir(output, { recursive: true });
-const manifestPath = values.manifest && resolve(repo, values.manifest);
+const manifestPath = values.manifest && resolve(repository, values.manifest);
 const manifest = manifestPath
   ? JSON.parse(await readFile(manifestPath, "utf8"))
   : await createFixtures(resolve(output, "fixtures"), here);
@@ -78,8 +78,8 @@ if (!manifestPath)
     JSON.stringify(manifest, null, 2) + "\n",
   );
 const vtkDist = resolve(
-  repo,
-  values["vtk-dist"] ?? resolve(repo, "examples/vtk/dist"),
+  repository,
+  values["vtk-dist"] ?? resolve(repository, "examples/vtk/dist"),
 );
 const assetRoot = resolve(
   manifestPath ? dirname(manifestPath) : output,
@@ -366,60 +366,49 @@ try {
       "/laz-perf.wasm",
     ].map((prefix) => [prefix, fileServer.origin]),
   );
-  const includeWebGPU = tests.some(
-    (test) => test.viewer === "tiled-vtkjs-webgpu",
+  const vtkModule = await realpath(
+    resolve(
+      process.env.VTK_JS_DIR ??
+        resolve(repository, "node_modules/@kitware/vtk.js"),
+    ),
   );
-  const vtkJs = includeWebGPU
-    ? await realpath(
-        resolve(
-          process.env.VTK_JS_DIR ??
-            resolve(repo, "node_modules/@kitware/vtk.js"),
-        ),
-      )
-    : undefined;
   server = await createServer({
     root: here,
     configFile: false,
-    resolve: vtkJs
-      ? {
-          alias: [
-            {
-              find: "tiled-vtkjs/core",
-              replacement: resolve(repo, "dist/core.js"),
-            },
-            {
-              find: "tiled-vtkjs/webgpu",
-              replacement: resolve(repo, "dist/webgpu.js"),
-            },
-            {
-              find: "tiled-vtkjs/surface/webgpu",
-              replacement: resolve(repo, "dist/surface-webgpu.js"),
-            },
-            {
-              find: "tiled-vtkjs/surface",
-              replacement: resolve(repo, "dist/surface.js"),
-            },
-            {
-              find: /^@kitware\/vtk\.js\/(.+)$/,
-              replacement: `${vtkJs}/$1.js`,
-            },
-          ],
-        }
-      : undefined,
+    resolve: {
+      alias: [
+        {
+          find: "tiled-vtkjs/core",
+          replacement: resolve(repository, "dist/core.js"),
+        },
+        {
+          find: "tiled-vtkjs/webgpu",
+          replacement: resolve(repository, "dist/webgpu.js"),
+        },
+        {
+          find: "tiled-vtkjs/surface/webgpu",
+          replacement: resolve(repository, "dist/surface-webgpu.js"),
+        },
+        {
+          find: "tiled-vtkjs/surface",
+          replacement: resolve(repository, "dist/surface.js"),
+        },
+        {
+          find: /^@kitware\/vtk\.js\/(.+)$/,
+          replacement: `${vtkModule}/$1.js`,
+        },
+      ],
+    },
     cacheDir: resolve(here, "node_modules/.vite"),
     optimizeDeps: {
       // Local vtk.js and tiled-vtkjs artifacts keep the same paths after rebuilds.
-      force: includeWebGPU,
+      force: true,
       noDiscovery: true,
       include: [
-        ...(vtkJs
-          ? [
-              "tiled-vtkjs/core",
-              "tiled-vtkjs/webgpu",
-              "tiled-vtkjs/surface",
-              "tiled-vtkjs/surface/webgpu",
-            ]
-          : []),
+        "tiled-vtkjs/core",
+        "tiled-vtkjs/webgpu",
+        "tiled-vtkjs/surface",
+        "tiled-vtkjs/surface/webgpu",
         "ol/Map.js",
         "ol/View.js",
         "ol/source/GeoTIFF.js",
@@ -441,7 +430,7 @@ try {
       hmr: false,
       watch: null,
       proxy,
-      fs: vtkJs ? { allow: [repo, vtkJs] } : undefined,
+      fs: { allow: [repository, vtkModule] },
     },
   });
   await server.listen();
@@ -457,14 +446,10 @@ try {
         "--use-angle=swiftshader",
         "--enable-unsafe-swiftshader",
         "--disable-dev-shm-usage",
-        ...(includeWebGPU
-          ? [
-              "--enable-unsafe-webgpu",
-              "--enable-features=Vulkan",
-              "--use-vulkan=swiftshader",
-              "--use-webgpu-adapter=swiftshader",
-            ]
-          : []),
+        "--enable-unsafe-webgpu",
+        "--enable-features=Vulkan",
+        "--use-vulkan=swiftshader",
+        "--use-webgpu-adapter=swiftshader",
       ],
     });
   }
@@ -590,7 +575,6 @@ try {
         );
         if (vtk) {
           entry.searchParams.set("harness", "1");
-          if (values.trace) entry.searchParams.set("benchmarkTrace", "1");
           if (settledReference && test.referenceSplatLimit !== undefined)
             entry.searchParams.set(
               "referenceSplatLimit",
@@ -650,7 +634,6 @@ try {
             coverage: values.coverage,
             checkpoints: values.checkpoints,
             settledReference,
-            trace: values.trace,
           },
         );
         await page.waitForFunction(
@@ -684,7 +667,7 @@ try {
           values.gpu &&
           (!environment.gpu ||
             isSoftwareRenderer(environment.gpu) ||
-            (test.viewer === "tiled-vtkjs-webgpu" &&
+            (test.viewer.startsWith("tiled-vtkjs") &&
               environment.webgpu?.isFallbackAdapter !== false))
         )
           throw new Error(
@@ -714,6 +697,13 @@ try {
           record.initial = await screenshot("initial");
         if (values.checkpoints && !test.route)
           throw new Error("Checkpoint capture requires a recorded route");
+        if (values.trace && vtk)
+          await page.evaluate(() => {
+            const { telemetry } = globalThis.pointCloudScene;
+            telemetry.clear();
+            telemetry.start();
+            telemetry.mark("route-start");
+          });
         if (test.route) {
           phase = "route";
           const frames = settledReference
@@ -799,14 +789,11 @@ try {
         }
         if (values.trace && vtk) {
           record.detailTrace = await page.evaluate(() => ({
-            events: performance
-              .getEntriesByType("mark")
-              .filter(({ name }) => name.startsWith("tile-detail:"))
-              .map(({ name, startTime, detail }) => ({
-                stage: name.slice("tile-detail:".length),
-                at: startTime,
-                ...detail,
-              })),
+            telemetry: (() => {
+              const { telemetry } = globalThis.pointCloudScene;
+              telemetry.stop();
+              return telemetry.trace();
+            })(),
             requests: performance
               .getEntriesByType("resource")
               .filter(({ name }) => new URL(name).pathname.startsWith("/data/"))

@@ -10,7 +10,9 @@ import { TileResponseError, TileTransportError } from "../core/tileResponse";
  * coordinates. Coordinates stay in the file's CRS.
  */
 
-import { Copc, type Hierarchy } from "copc";
+import { Copc, Hierarchy } from "copc";
+
+import { openCopc } from "./copcOpen";
 
 import {
   ROOT_KEY,
@@ -166,14 +168,8 @@ const headerBounds = ({ min, max }: Copc["header"]): Bounds | undefined => {
 };
 
 /**
- * `Copc.loadPointDataView` and `Copc.loadHierarchyPage` take no AbortSignal,
- * so this wrapper closes over one and hands it to every byte-range read. The
- * built-in HTTP getter cancels both an in-flight fetch and its retry delay; a
- * custom getter can honor the optional third argument too. Cancellation is
- * also checked around each copc call and, for tiles, every
- * `ABORT_CHECK_STRIDE` decoded points. The controller still counts physical
- * operations rather than logical requests because custom getters may treat
- * cancellation as advisory and decoding already under way remains synchronous.
+ * copc has no cancellation hook. Forward aborts to range reads and check
+ * between batches of decoded points. Synchronous work retains its slot.
  */
 const abortableGetter = (
   getter: RangeGetter,
@@ -247,6 +243,61 @@ export type CopcTileSource = TileSource & {
   readonly decodeState: CopcDecodeState;
   /** The entry of a node that a hierarchy read of this source described. */
   entry(key: VoxelKey): CopcNodeEntry | undefined;
+  /** Location of a child page already discovered in this file. */
+  page(lookupKey: VoxelKey): CopcPageEntry | undefined;
+};
+
+export type CopcPageEntry = Hierarchy.Page;
+
+type HierarchyChunk = Readonly<{
+  infos: NodeInfo[];
+  nodes: readonly (readonly [string, CopcNodeEntry])[];
+  pages: readonly (readonly [string, CopcPageEntry])[];
+}>;
+
+/** List point nodes first, then placeholders for pages still to load. */
+export const describeCopcHierarchyPage = (
+  pointCloud: Copc,
+  branchData: Hierarchy.Subtree,
+): HierarchyChunk => {
+  const rootCube = rootCubeOf(pointCloud);
+  const geometry = (id: string) => {
+    const key = keyFromString(id);
+    return {
+      key,
+      bounds: nodeBounds(rootCube, key),
+      spacing: pointSpacing(pointCloud.info.spacing, key.level),
+    };
+  };
+  const tileInfo: NodeInfo[] = [];
+  const treeNodes: (readonly [string, CopcNodeEntry])[] = [];
+  const pageList: (readonly [string, CopcPageEntry])[] = [];
+  for (const [id, node] of Object.entries(branchData.nodes)) {
+    if (!node) continue;
+    treeNodes.push([id, node]);
+    tileInfo.push({ ...geometry(id), pointCount: node.pointCount });
+  }
+  for (const [id, page] of Object.entries(branchData.pages)) {
+    if (!page) continue;
+    pageList.push([id, page]);
+    tileInfo.push({ ...geometry(id), pointCount: 0, pageRef: true });
+  }
+  return { infos: tileInfo, nodes: treeNodes, pages: pageList };
+};
+
+export const readCopcHierarchyPage = async (
+  readValue: RangeGetter,
+  { pageOffset, pageLength }: CopcPageEntry,
+  abortSignal?: AbortSignal,
+): Promise<Hierarchy.Subtree> => {
+  abortSignal?.throwIfAborted();
+  const bytes = await readValue(
+    pageOffset,
+    pageOffset + pageLength,
+    abortSignal,
+  );
+  abortSignal?.throwIfAborted();
+  return Hierarchy.parse(bytes);
 };
 
 type LazPerf = CopcTileSourceOptions["lazPerf"];
@@ -331,39 +382,24 @@ export const createCopcTileSource = async (
 ): Promise<CopcTileSource> => {
   const getter = rangeGetterOf(options.source);
 
-  const copc = await Copc.create(getter);
+  const pointCloud = await openCopc(getter);
   const metadata: TileSourceMetadata = {
-    pointCount: copc.header.pointCount,
+    pointCount: pointCloud.header.pointCount,
     // Use the LAS data extent when the header supplies it. The octree's
     // enclosing cube can place the center far above a wide, flat survey.
-    bounds: headerBounds(copc.header),
+    bounds: headerBounds(pointCloud.header),
   };
-  const rootCube = rootCubeOf(copc);
 
   const nodeMap = new Map<string, Hierarchy.Node>();
   const pageMap = new Map<string, Hierarchy.Page>();
 
-  /** Derive a node or page position from its octree key. */
-  const geometry = (key: VoxelKey) => ({
-    bounds: nodeBounds(rootCube, key),
-    spacing: pointSpacing(copc.info.spacing, key.level),
-  });
-
   const describeSubtree = (subtree: Hierarchy.Subtree): NodeInfo[] => {
-    const infos: NodeInfo[] = [];
-    for (const [nodeKey, node] of Object.entries(subtree.nodes)) {
-      if (node === undefined) continue;
-      nodeMap.set(nodeKey, node);
-      const key = keyFromString(nodeKey);
-      infos.push({ key, pointCount: node.pointCount, ...geometry(key) });
-    }
-    for (const [pageKey, subPage] of Object.entries(subtree.pages)) {
-      if (subPage === undefined) continue;
-      pageMap.set(pageKey, subPage);
-      const key = keyFromString(pageKey);
-      infos.push({ key, pointCount: 0, ...geometry(key), pageRef: true });
-    }
-    return infos;
+    const storagePage = describeCopcHierarchyPage(pointCloud, subtree);
+    for (const [lookupKey, node] of storagePage.nodes)
+      nodeMap.set(lookupKey, node);
+    for (const [lookupKey, subPage] of storagePage.pages)
+      pageMap.set(lookupKey, subPage);
+    return storagePage.infos;
   };
 
   /**
@@ -378,10 +414,10 @@ export const createCopcTileSource = async (
    */
   const rootKeyString = keyToString(ROOT_KEY);
   const rootPageInfos = describeSubtree(
-    await Copc.loadHierarchyPage(getter, copc.info.rootHierarchyPage),
+    await Copc.loadHierarchyPage(getter, pointCloud.info.rootHierarchyPage),
   );
 
-  const hasRgb = RGB_POINT_FORMATS.has(copc.header.pointDataRecordFormat);
+  const hasRgb = RGB_POINT_FORMATS.has(pointCloud.header.pointDataRecordFormat);
   /**
    * The root node's decoded points, held from the RGB sample until the first
    * read of the root tile takes them.
@@ -396,7 +432,7 @@ export const createCopcTileSource = async (
   const rootNode = nodeMap.get(rootKeyString);
   if (hasRgb && rootNode !== undefined && rootNode.pointCount > 0) {
     try {
-      rootView = await Copc.loadPointDataView(getter, copc, rootNode, {
+      rootView = await Copc.loadPointDataView(getter, pointCloud, rootNode, {
         lazPerf: options.lazPerf,
       });
       rgbShift = rgbShiftOf(rootView);
@@ -410,12 +446,13 @@ export const createCopcTileSource = async (
     }
   }
 
-  const decodeState: CopcDecodeState = { copc, rgbShift };
+  const decodeState: CopcDecodeState = { copc: pointCloud, rgbShift };
 
   return {
     metadata: () => metadata,
     decodeState,
     entry: (key) => nodeMap.get(keyToString(key)),
+    page: (lookupKey) => pageMap.get(keyToString(lookupKey)),
 
     async nodes(key: VoxelKey, opts?: LoadOptions): Promise<NodeInfo[]> {
       const keyString = keyToString(key);
@@ -431,13 +468,7 @@ export const createCopcTileSource = async (
         throw new Error(`No hierarchy page rooted at ${keyString}`);
       }
 
-      const subtree = await Copc.loadHierarchyPage(
-        abortableGetter(getter, signal),
-        page,
-      );
-      signal?.throwIfAborted();
-
-      return describeSubtree(subtree);
+      return describeSubtree(await readCopcHierarchyPage(getter, page, signal));
     },
 
     async loadTile(key: VoxelKey, opts?: LoadOptions): Promise<TileData> {
@@ -450,7 +481,7 @@ export const createCopcTileSource = async (
       opts?.memory?.resize(
         Math.max(
           opts.memory.bytes(),
-          node.pointCount * (copc.header.pointDataRecordLength + 30) +
+          node.pointCount * (pointCloud.header.pointDataRecordLength + 30) +
             node.pointDataLength * 2,
         ),
       );

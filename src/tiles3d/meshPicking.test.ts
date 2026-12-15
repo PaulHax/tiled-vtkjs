@@ -1,12 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { lookAt } from "../core/sceneCamera";
-import {
-  createMeshPickSet,
-  pickSubmittedTriangles,
-  type SubmittedMeshTile,
-} from "./meshPicking";
-import { createVerticalExaggerationTransform } from "./rtc";
+import { pickSubmittedTriangles, type SubmittedMeshTile } from "./meshPicking";
 
 const view = lookAt([0, 0, -5], [0, 0, 0], [0, 1, 0], {
   viewportCssPx: [100, 100],
@@ -133,9 +128,9 @@ describe("submitted mesh picking", () => {
     // Terrain drawn at 3x vertical exaggeration. The cursor lands on the
     // exaggerated surface, where the ray lands. The control point stores
     // the real elevation before applying the display scale.
-    const exaggeration = createVerticalExaggerationTransform(3, 0);
+    const heightScale = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1];
     const composed = pickSubmittedTriangles(view, 50, 50, [tile("source", 1)], {
-      drawn: Array.from(exaggeration) as never,
+      drawn: heightScale,
       scene: null,
     });
     const baked = pickSubmittedTriangles(view, 50, 50, [tile("baked", 3)]);
@@ -151,50 +146,6 @@ describe("submitted mesh picking", () => {
     expect(
       (composed as unknown as { scenePoint: number[] }).scenePoint[2],
     ).toBeCloseTo(1);
-  });
-
-  it("reports the unexaggerated point through the pick set's placement", () => {
-    const set = createMeshPickSet();
-    set.replaceDrawn([tile("terrain", 1)]);
-    set.setPlacement({
-      drawn: Array.from(createVerticalExaggerationTransform(4, 0)) as never,
-      scene: null,
-    });
-    const hit = set.pick(view, 50, 50) as unknown as { scenePoint: number[] };
-    expect(hit.scenePoint[2]).toBeCloseTo(1);
-    // Occlusion still compares in drawn space: 4x lifts the surface toward the
-    // camera, so it must occlude at the drawn depth, not the stored one.
-    expect(set.occlusionDepth(view, 50, 50)).toEqual({
-      status: "hit",
-      rayDepth: 9,
-    });
-  });
-
-  it("tracks refinement swaps using only the exact submitted draw set", () => {
-    const set = createMeshPickSet();
-    set.replaceDrawn([tile("parent", 1)]);
-    expect(set.pick(view, 50, 50)).toMatchObject({ rayDepth: 6 });
-    set.replaceDrawn([tile("child", 0)]);
-    expect(set.pick(view, 50, 50)).toMatchObject({ rayDepth: 5 });
-    set.replaceDrawn([]);
-    expect(set.pick(view, 50, 50)).toEqual({ status: "miss" });
-  });
-
-  it("reports unavailable for invalid queries and mirrors hits as occlusion depth", () => {
-    const set = createMeshPickSet();
-    set.replaceDrawn([tile("mesh", 0)]);
-    const invalid = { ...view, projection: { ...view.projection, fy: 0 } };
-    expect(set.pick(invalid, 50, 50)).toBeUndefined();
-    expect(set.occlusionDepth(invalid, 50, 50)).toBeUndefined();
-    expect(set.occlusionDepth(view, 50, 50)).toEqual({
-      status: "hit",
-      rayDepth: 5,
-    });
-    set.replaceDrawn([]);
-    expect(set.occlusionDepth(view, 50, 50)).toEqual({ status: "clear" });
-    set.dispose();
-    expect(set.pick(view, 50, 50)).toBeUndefined();
-    expect(set.occlusionDepth(view, 50, 50)).toBeUndefined();
   });
 
   it("uses a conservative projected tile-bounds prefilter", () => {

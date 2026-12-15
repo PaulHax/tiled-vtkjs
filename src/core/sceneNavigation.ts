@@ -16,6 +16,7 @@ import {
   sceneUp,
   type SceneFrame,
 } from "./sceneFrame";
+import { add, cross, dot, length, normalize, scale, subtract } from "./vec3";
 
 export type SceneNavigationOptions = {
   readonly frame: SceneFrame;
@@ -58,22 +59,10 @@ export type SceneNavigation = {
   ): ZoomGesture;
 };
 
-const dot = (a: Vec3, b: Vec3): number =>
-  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Vec3, b: Vec3): Vec3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const scale = (a: Vec3, k: number): Vec3 => [a[0] * k, a[1] * k, a[2] * k];
-const length = (a: Vec3): number => Math.hypot(...a);
-const unit = (a: Vec3): Vec3 => scale(a, 1 / length(a));
 const clamp = (x: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, x));
 const without = (a: Vec3, axis: Vec3): Vec3 =>
-  sub(a, scale(axis, dot(a, axis)));
+  subtract(a, scale(axis, dot(a, axis)));
 
 const rotate = (v: Vec3, axis: Vec3, angle: number): Vec3 => {
   const cosine = Math.cos(angle);
@@ -130,7 +119,7 @@ export const ellipsoidPivot = (frame: SceneFrame, ray: Ray): Vec3 => {
   const { origin, direction } = scaledEllipsoidRay(frame, ray);
   const depth = ellipsoidDepth(origin, direction);
   if (depth !== undefined) return onRay(ray, depth);
-  const nearest = unit(
+  const closest = normalize(
     add(
       origin,
       scale(
@@ -140,9 +129,9 @@ export const ellipsoidPivot = (frame: SceneFrame, ray: Ray): Vec3 => {
     ),
   );
   return ecefToScene(frame, [
-    nearest[0] * WGS84_A,
-    nearest[1] * WGS84_A,
-    nearest[2] * WGS84_B,
+    closest[0] * WGS84_A,
+    closest[1] * WGS84_A,
+    closest[2] * WGS84_B,
   ]);
 };
 
@@ -158,20 +147,20 @@ const panOnPlane = (
   startX: number,
   startY: number,
 ): PointerGesture => {
-  const planeDepth = dot(sub(pivot, camera.eye), normal);
+  const planeDistance = dot(subtract(pivot, camera.eye), normal);
   const intersection = (x: number, y: number) => {
     const ray = navigationRay(camera, x, y);
     if (!ray) return;
     const slope = dot(ray.direction, normal);
     if (Math.abs(slope) < 1e-6) return undefined;
-    const depth = planeDepth / slope;
+    const depth = planeDistance / slope;
     return depth > 0 ? onRay(ray, depth) : undefined;
   };
   const start = intersection(startX, startY);
   return (x, y) => {
     const end = intersection(x, y);
     return start && end
-      ? { ...camera, eye: add(camera.eye, sub(start, end)) }
+      ? { ...camera, eye: add(camera.eye, subtract(start, end)) }
       : camera;
   };
 };
@@ -189,7 +178,7 @@ const horizonDirection = (ray: Vec3, inward: Vec3, limit: number): Vec3 => {
   if (length(side) < 1e-12) return inward;
   return add(
     scale(inward, Math.cos(softened)),
-    scale(unit(side), Math.sin(softened)),
+    scale(normalize(side), Math.sin(softened)),
   );
 };
 
@@ -208,11 +197,11 @@ const levelView = (
   elevation: number,
 ): { forward: Vec3; up: Vec3 } => {
   const projected = without(baseline, vertical);
-  const rightBaseline = unit(
+  const initialRight = normalize(
     length(projected) > 1e-8 ? projected : cross(ray, vertical),
   );
-  const horizontal = cross(vertical, rightBaseline);
-  const a = dot(ray, rightBaseline);
+  const horizontal = cross(vertical, initialRight);
+  const a = dot(ray, initialRight);
   const b = dot(ray, horizontal);
   let yaw = 0;
   // Damping preserves a continuous heading near nadir, where azimuth
@@ -226,7 +215,7 @@ const levelView = (
       0.12,
     );
   }
-  const right = rotate(rightBaseline, vertical, yaw);
+  const right = rotate(initialRight, vertical, yaw);
   const heading = cross(vertical, right);
   const pitch = clamp(
     Math.atan2(dot(ray, vertical), dot(ray, heading)) - elevation,
@@ -256,7 +245,7 @@ const interpolateDirection = (
     );
   return dot(from, to) > 0
     ? from
-    : rotate(from, unit(without(across, from)), Math.PI * fraction);
+    : rotate(from, normalize(without(across, from)), Math.PI * fraction);
 };
 
 const basisAt = (frame: SceneFrame, point: Geodetic) => {
@@ -340,24 +329,27 @@ export const createSceneNavigation = ({
     fit(camera, target, tilt = 0) {
       const place = fitPosition(camera, target);
       const overhead = fitted(camera, place);
-      const focusDistance = length(sub(overhead.eye, target.center));
-      if (tilt === 0) return { ...overhead, focusDistance };
+      const eyeToFocus = length(subtract(overhead.eye, target.center));
+      if (tilt === 0) return { ...overhead, focusDistance: eyeToFocus };
       if (!Number.isFinite(tilt) || tilt < 0 || tilt >= Math.PI / 2)
         throw new RangeError("fit tilt must be between nadir and the horizon");
-      const distance = focusDistance;
       const forward = add(
         scale(overhead.forward, Math.cos(tilt)),
         scale(overhead.up, Math.sin(tilt)),
       );
-      const eye = clearedEye(sub(target.center, scale(forward, distance)));
-      const direction = unit(sub(target.center, eye));
+      const eye = clearedEye(
+        subtract(target.center, scale(forward, eyeToFocus)),
+      );
+      const toTarget = subtract(target.center, eye);
+      const distance = length(toTarget);
+      const direction = scale(toTarget, 1 / distance);
       const right = cross(overhead.forward, overhead.up);
       return {
         ...camera,
         eye,
         forward: direction,
-        focusDistance: length(sub(target.center, eye)),
-        up: unit(cross(right, direction)),
+        focusDistance: distance,
+        up: normalize(cross(right, direction)),
       };
     },
     beginFlyTo(camera, target) {
@@ -374,7 +366,7 @@ export const createSceneNavigation = ({
           const final = fitted(camera, to);
           return {
             ...final,
-            focusDistance: length(sub(final.eye, target.center)),
+            focusDistance: length(subtract(final.eye, target.center)),
           };
         }
         const t = fraction * fraction * (3 - 2 * fraction);
@@ -411,7 +403,7 @@ export const createSceneNavigation = ({
         );
         const projectedUp = without(interpolatedUp, forward);
         const projectedNorth = without(north, forward);
-        const up = unit(
+        const up = normalize(
           length(projectedUp) > 1e-8
             ? projectedUp
             : length(projectedNorth) > 1e-8
@@ -458,7 +450,7 @@ export const createSceneNavigation = ({
         );
         return depth === undefined
           ? undefined
-          : unit(add(eye, scale(direction, depth)));
+          : normalize(add(eye, scale(direction, depth)));
       };
       const destination = spherePoint(initial);
       if (!destination) return inPlane;
@@ -492,10 +484,10 @@ export const createSceneNavigation = ({
       const target = pivotAt(camera, x, y);
       if (!target) return () => camera;
       const { pivot, picked } = target;
-      const offset = sub(camera.eye, pivot);
-      const distance = length(offset);
+      const cursor = subtract(camera.eye, pivot);
+      const distance = length(cursor);
       if (!(distance > 0)) return () => camera;
-      const axis = scale(offset, 1 / distance);
+      const axis = scale(cursor, 1 / distance);
       const approach = Math.max(0.001, dot(axis, sceneUp(frame, pivot)));
       const groundDistance = Math.min(distance, clearance / approach);
       // The wheel's anchor can be off center. Convert camera depth to
@@ -520,7 +512,7 @@ export const createSceneNavigation = ({
         eye,
         focusDistance: Math.max(
           camera.near,
-          dot(sub(pivot, eye), camera.forward),
+          dot(subtract(pivot, eye), camera.forward),
         ),
       });
       const move = (logDistanceRatio: number) => {
@@ -554,23 +546,23 @@ export const createSceneNavigation = ({
       // At planetary scale a ground-centred tilt sweeps the eye through
       // the globe. Rotate the whole pose about the Earth instead.
       const center = ecefToScene(frame, [0, 0, 0]);
-      const planetOffset = sub(camera.eye, center);
-      if (length(planetOffset) * viewTangent(camera) >= WGS84_A) {
-        const offset = planetOffset;
-        const axis = unit(offset);
+      const earthOffset = subtract(camera.eye, center);
+      if (length(earthOffset) * viewTangent(camera) >= WGS84_A) {
+        const offset = earthOffset;
+        const dimension = normalize(offset);
         const right = cross(camera.forward, camera.up);
-        const tangent = without(right, axis);
-        const pitchAxis = unit(
-          length(tangent) > 1e-8 ? tangent : cross(camera.up, axis),
+        const tangent = without(right, dimension);
+        const tiltAxis = normalize(
+          length(tangent) > 1e-8 ? tangent : cross(camera.up, dimension),
         );
-        const yawAxis = cross(axis, pitchAxis);
+        const yawAxis = cross(dimension, tiltAxis);
         return (nextX, nextY) => {
           if (nextX === x && nextY === y) return camera;
           const azimuth =
             ((x - nextX) / camera.projection.viewport[2]) * 2 * Math.PI;
           const tilt = ((y - nextY) / camera.projection.viewport[3]) * Math.PI;
           const orbit = (direction: Vec3) =>
-            rotate(rotate(direction, pitchAxis, tilt), yawAxis, azimuth);
+            rotate(rotate(direction, tiltAxis, tilt), yawAxis, azimuth);
           return {
             ...camera,
             eye: add(center, orbit(offset)),
@@ -588,11 +580,11 @@ export const createSceneNavigation = ({
         picked ?? (depth === undefined ? undefined : onRay(pointerRay, depth));
       if (!pivot) return () => camera;
       const normal = sceneUp(frame, pivot);
-      const offset = sub(camera.eye, pivot);
-      if (!(length(offset) > 0)) return () => camera;
+      const cursor = subtract(camera.eye, pivot);
+      if (!(length(cursor) > 0)) return () => camera;
       const cameraRight = cross(camera.forward, camera.up);
       const tangentRight = without(cameraRight, normal);
-      const orbitRight = unit(
+      const orbitRight = normalize(
         length(tangentRight) > 1e-8
           ? tangentRight
           : cross(camera.forward, normal),
@@ -615,7 +607,7 @@ export const createSceneNavigation = ({
         const orbitEye = (angle: number) =>
           add(
             pivot,
-            rotate(rotate(offset, orbitRight, angle), normal, azimuth),
+            rotate(rotate(cursor, orbitRight, angle), normal, azimuth),
           );
         let eye = orbitEye(tilt);
         if (!aboveGround(eye, picked)) {
@@ -634,7 +626,7 @@ export const createSceneNavigation = ({
           ...levelView(
             rotate(orbitRight, normal, azimuth),
             sceneUp(frame, eye),
-            unit(sub(pivot, eye)),
+            normalize(subtract(pivot, eye)),
             pointerRight,
             pointerPitch,
           ),
@@ -660,11 +652,11 @@ export const createLocalSceneNavigation = (): Omit<
         camera.near * 2,
         (1.05 * extent.radius) / Math.sin(Math.atan(viewTangent(camera))),
       );
-      const forward = unit([-0.6, -0.7, -0.45]);
-      const up = unit(without(worldUp, forward));
+      const forward = normalize([-0.6, -0.7, -0.45]);
+      const up = normalize(without(worldUp, forward));
       return {
         ...camera,
-        eye: sub(extent.center, scale(forward, distance)),
+        eye: subtract(extent.center, scale(forward, distance)),
         focusDistance: distance,
         forward,
         up,
@@ -680,16 +672,16 @@ export const createLocalSceneNavigation = (): Omit<
       return (sx, sy) => {
         const end = point(sx, sy);
         return anchor && end
-          ? { ...camera, eye: add(camera.eye, sub(anchor, end)) }
+          ? { ...camera, eye: add(camera.eye, subtract(anchor, end)) }
           : camera;
       };
     },
     beginOrbit(camera, x, y) {
       const target = add(camera.eye, scale(camera.forward, focus(camera)));
-      const offset = sub(camera.eye, target);
-      const distance = length(offset);
-      const azimuth = Math.atan2(offset[1], offset[0]);
-      const pitch = Math.asin(clamp(offset[2] / distance, -1, 1));
+      const cursor = subtract(camera.eye, target);
+      const distance = length(cursor);
+      const azimuth = Math.atan2(cursor[1], cursor[0]);
+      const pitch = Math.asin(clamp(cursor[2] / distance, -1, 1));
       return (sx, sy) => {
         const yaw =
           azimuth - (2 * Math.PI * (sx - x)) / camera.viewportCssPx[0];
@@ -708,7 +700,7 @@ export const createLocalSceneNavigation = (): Omit<
           ...camera,
           eye: add(target, scale(radial, distance)),
           forward,
-          up: unit(without(worldUp, forward)),
+          up: normalize(without(worldUp, forward)),
         };
       };
     },

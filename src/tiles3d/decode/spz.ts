@@ -116,13 +116,6 @@ export const decodeSpzGaussian = async (
               header.shDegree,
             );
           }
-          if (header.antialiased) {
-            throw new TileUnsupportedGaussianProfileError(
-              input.tileUri,
-              "SPZ antialiased",
-              true,
-            );
-          }
           result = {
             kind: "gaussian",
             positions: new Float32Array(input.count * 3),

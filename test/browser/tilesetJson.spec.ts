@@ -1,11 +1,9 @@
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Browser, Page } from "playwright";
 import type { TilesetInspection } from "tiled-vtkjs/tiles3d";
-import { build } from "vite";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
 import {
@@ -40,6 +38,7 @@ import {
   tilesetMetadata,
 } from "../fixtures/tilesetMetadata";
 import { browserFor, closeBrowsers } from "./browserSession";
+import { buildFixturePage } from "./fixturePage";
 import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
 type Point = readonly [number, number, number];
@@ -177,26 +176,9 @@ let server: Server;
 let browser: Browser;
 
 beforeAll(async () => {
-  scratch = await mkdtemp(join(tmpdir(), "tileset-json-browser-"));
-  const vtk = resolve("node_modules/@kitware/vtk.js");
-  await build({
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: scratch,
-      target: "esnext",
-      lib: {
-        entry: resolve("test/browser/tilesetJsonPage.mjs"),
-        fileName: "fixture",
-        formats: ["es"],
-      },
-    },
-    resolve: {
-      alias: [
-        { find: /^@kitware\/vtk\.js\/(.+)$/, replacement: vtk + "/$1.js" },
-        { find: "@kitware/vtk.js", replacement: join(vtk, "index.js") },
-      ],
-    },
+  scratch = await buildFixturePage({
+    name: "tileset-json-browser",
+    entry: "test/browser/tilesetJsonPage.ts",
   });
   for (const [path, fixture] of [
     ...(await pointTilesFixtures()),

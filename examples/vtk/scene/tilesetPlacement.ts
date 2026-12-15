@@ -1,5 +1,5 @@
 import { IDENTITY, multiply, transformPoint } from "../../../src/core/mat4";
-import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
+import { ecefToEnuAt } from "./places";
 import {
   encloseTilesetVolume,
   type TilesetTile,
@@ -39,10 +39,8 @@ export const tilesetPlacement = (root: TilesetTile, georeferenced = false) => {
   const placement = globalRegion ? IDENTITY : root.worldTransform;
   const ecefCenter = transformPoint(placement, bounds.center);
   const location = georeferenced ? geodeticAnchor(ecefCenter) : null;
-  const tilesetToScene = location
-    ? createEcefToEnuTransform(...location)
-    : [...IDENTITY];
-  const matrix = multiply(tilesetToScene, placement);
+  const tilesetTransform = location ? ecefToEnuAt(...location) : [...IDENTITY];
+  const matrix = multiply(tilesetTransform, placement);
   const center = transformPoint(matrix, bounds.center);
   const low: Point = [Infinity, Infinity, Infinity];
   const high: Point = [-Infinity, -Infinity, -Infinity];
@@ -67,7 +65,7 @@ export const tilesetPlacement = (root: TilesetTile, georeferenced = false) => {
   const radius =
     Math.hypot(...high.map((value, axis) => value - low[axis]!)) / 2;
   return {
-    tilesetToScene,
+    tilesetToScene: tilesetTransform,
     location,
     center,
     radius: Math.max(radius, 1),

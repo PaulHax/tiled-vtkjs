@@ -1,10 +1,11 @@
 import type { SplatQuality } from "../tiles3d/webgpu/splatPageLayer";
 import type { DecodeAssets } from "../assets/index";
 import { IDENTITY, multiply, type Mat16 } from "../core/mat4";
+import type { ImagerySource } from "../surface/imagery";
 import type { RasterSource } from "../surface/rasterImagery";
 import {
   createSceneFrame,
-  ecefToScene,
+  ecefToSceneMatrix,
   type SceneFrame,
 } from "../core/sceneFrame";
 import { geodeticFromDegrees } from "../core/ellipsoid";
@@ -30,6 +31,7 @@ import {
 } from "../tiles3d/webgpu/tilesetPages";
 import type { ProjectedViews } from "../webgpu/projectedImages";
 import type { SceneHost } from "../webgpu/sceneHost";
+import { imageryPageOptions } from "../surface/webgpu/rasterPage";
 import {
   createSurfaceLayer,
   type SurfaceLayer,
@@ -37,6 +39,8 @@ import {
 import type { MemberPickResult } from "../core/streamedMember";
 import type { SceneCamera } from "../core/sceneCamera";
 import type { Attribution } from "../core/attribution";
+import type { LoadedVectorBasemap, VectorBasemap } from "./vectorBasemap";
+import { createLabelLayer, type LabelLayer } from "../vector/webgpu/labelLayer";
 
 export type MountedContent<Value> = StreamedWorkRegistration & {
   readonly value: Value;
@@ -44,6 +48,8 @@ export type MountedContent<Value> = StreamedWorkRegistration & {
   readonly engine?: SelectionEngine;
   readonly attributions?: () => readonly Attribution[];
   readonly ignoredExtensions?: () => readonly string[];
+  /** Each skipped style feature includes its path and reason. */
+  readonly unsupportedStyleFeatures?: () => readonly string[];
   readonly googleCredits?: () => readonly (readonly string[])[] | undefined;
   readonly setPointBudget?: (points: number) => void;
   readonly resetCameraHistory?: () => void;
@@ -123,13 +129,18 @@ export const terrainRgb = ({
 
 export type GlobeOptions = Omit<
   SurfaceMemberOptions,
-  "frame" | "source" | "rasterLayers" | "member"
+  "frame" | "source" | "rasterLayers" | "releaseImagery" | "member"
 > & {
   /** "backdrop" draws the surface behind all other scene content. Use it for a ground that stands in for missing elevation. */
   readonly depth?: "occluding" | "backdrop";
   readonly terrain?: TerrainSource;
-  readonly imagery?: readonly RasterSource[];
+  /** Place the base layer first and overlays last. */
+  readonly imagery?: readonly (ImagerySource | VectorBasemap)[];
 };
+
+const isVectorMap = (
+  item: ImagerySource | VectorBasemap,
+): item is VectorBasemap => item.kind === "vector-basemap";
 
 export const globe = ({
   depth = "occluding",
@@ -138,50 +149,62 @@ export const globe = ({
   maximumPatches = 384,
   geometry,
   ...options
-}: GlobeOptions) => ({
-  mount({ frame, host, projectedImages, id, onError }: SceneContentContext) {
+}: GlobeOptions) => {
+  const mountSurface = (
+    {
+      frame: frameState,
+      host: viewHost,
+      projectedImages,
+      id: identifier,
+      onError,
+    }: SceneContentContext,
+    imageryLayer: readonly ImagerySource[],
+    basemaps: readonly LoadedVectorBasemap[],
+  ) => {
+    const reportError = options.onError ?? onError;
     const segments = geometry?.segments ?? terrain?.segments ?? 32;
     const source =
-      terrain && createTerrainSurfaceSource(frame, { ...terrain, segments });
-    const member = createSurfaceMember(host.memberContext(), {
+      terrain &&
+      createTerrainSurfaceSource(frameState, { ...terrain, segments });
+    const member = createSurfaceMember(viewHost.memberContext(), {
       ...options,
-      onError: options.onError ?? onError,
-      frame,
-      member: id,
+      onError: reportError,
+      frame: frameState,
+      member: identifier,
       geometry: { ...geometry, segments },
       source,
-      rasterLayers: imagery,
+      rasterLayers: imageryLayer,
+      releaseImagery: (layerIndex, payload) =>
+        layer.releaseImagery(layerIndex, payload),
       maximumPatches,
     });
     const layer = createSurfaceLayer({
       depth,
-      renderer: host.renderer,
-      device: host.device,
-      resources: host.resources,
+      renderer: viewHost.renderer,
+      device: viewHost.device,
+      resources: viewHost.resources,
       projectedImages,
-      terrainCoverage: host.terrainCoverage.binding,
-      replacementHeight: (point) => host.terrainCoverage.heightAt(frame, point),
-      onError: options.onError ?? onError,
-      member: id,
+      terrainCoverage: viewHost.terrainCoverage.binding,
+      replacementHeight: (point) =>
+        viewHost.terrainCoverage.heightAt(frameState, point),
+      onError: reportError,
+      member: identifier,
       segments,
       capacity: maximumPatches,
       capMode: "stretch",
       referenceHeight: source?.referenceHeight,
       residentReferenceHeight: member.residentReferenceHeight,
-      rasterLayers: imagery.map(({ tileSize, maximumTiles }) => ({
-        tileSize,
-        capacity: maximumTiles,
-      })),
+      rasterLayers: imageryLayer.map(imageryPageOptions),
     });
     const color = [0.14, 0.22, 0.27, 1] as const;
-    const registration = host.addMember(
+    const registration = viewHost.addMember(
       member,
       layer,
       ({ drawn, rasterLayers }) =>
         layer.setEntries(
-          drawn.map((patch) => ({
-            id: tileKey(patch.tile),
-            patch,
+          drawn.map((draw) => ({
+            ...draw,
+            id: tileKey(draw.tile),
             colorA: color,
             colorB: color,
             split: 1,
@@ -189,16 +212,54 @@ export const globe = ({
           })),
           rasterLayers,
         ),
-      { id },
+      { id: identifier },
+    );
+    const labelLayers = basemaps.flatMap(
+      ({ source: inputSource, labels: captions }): LabelLayer[] => {
+        const imageryIndex = imageryLayer.indexOf(inputSource);
+        if (
+          !captions ||
+          imageryIndex < 0 ||
+          !inputSource.style.layers.some(({ type }) => type === "symbol")
+        )
+          return [];
+        const labelLayer = createLabelLayer({
+          style: inputSource.style,
+          surface: layer,
+          imageryIndex,
+          frame: frameState,
+          device: viewHost.device,
+          resources: viewHost.resources,
+          onError: reportError,
+        });
+        viewHost.addLayer(labelLayer);
+        return [labelLayer];
+      },
+    );
+    const unsupportedFeatures = basemaps.flatMap(
+      ({ unsupported: unsupportedFeatures }) =>
+        unsupportedFeatures.map(({ path, reason }) => `${path}: ${reason}`),
     );
     return {
       ...registration,
+      setActive(active: boolean) {
+        registration.setActive(active);
+        for (const labelLayer of labelLayers) labelLayer.setVisible(active);
+      },
+      release() {
+        for (const labelLayer of labelLayers) viewHost.removeLayer(labelLayer);
+        registration.release();
+        for (const { source: inputSource } of basemaps) inputSource.dispose();
+      },
+      unsupportedStyleFeatures: () => unsupportedFeatures,
       surface: layer,
       engine: member.engine,
       resetCameraHistory: member.resetCameraHistory,
       value: {
         member,
         layer,
+        /** Configured basemap symbols. */
+        labels: labelLayers,
         setImagery(index: number, source: RasterSource) {
           member.setRasterSource(index, source);
         },
@@ -211,23 +272,45 @@ export const globe = ({
           : credits;
       },
     };
-  },
-});
-
-const column = (frame: SceneFrame, axis: number) => [
-  frame.east[axis]!,
-  frame.north[axis]!,
-  frame.up[axis]!,
-  0,
-];
-
-const ecefMatrix = (frame: SceneFrame) => [
-  ...column(frame, 0),
-  ...column(frame, 1),
-  ...column(frame, 2),
-  ...ecefToScene(frame, [0, 0, 0]),
-  1,
-];
+  };
+  const loadBasemaps = async (
+    context: SceneContentContext,
+    styles: readonly VectorBasemap[],
+  ) => {
+    // Wait for every load so a failed layer cannot strand another layer's workers.
+    const results = await Promise.allSettled(
+      styles.map(async (style) => style.load(context.signal)),
+    );
+    const basemaps = results.flatMap((result) =>
+      result.status === "fulfilled" ? [result.value] : [],
+    );
+    try {
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
+      context.signal.throwIfAborted();
+      let next = 0;
+      const sources = imagery.map((entry) =>
+        isVectorMap(entry) ? basemaps[next++]!.source : entry,
+      );
+      return mountSurface(context, sources, basemaps);
+    } catch (error) {
+      for (const { source } of basemaps) source.dispose();
+      throw error;
+    }
+  };
+  return {
+    mount(ctx: SceneContentContext) {
+      const styles = imagery.filter(isVectorMap);
+      return styles.length
+        ? loadBasemaps(ctx, styles)
+        : mountSurface(
+            ctx,
+            imagery.filter((entry) => !isVectorMap(entry)),
+            [],
+          );
+    },
+  };
+};
 
 const rdAnchors = [
   [92_600, 436_500, 4.4802686, 51.9134896, 43.603, -0.715364, 0.999936159],
@@ -256,7 +339,7 @@ const rdMatrix = (frame: SceneFrame): Mat16 => {
   const [ux, uy, uz] = local.up;
   const [ox, oy, oz] = local.originEcef;
   return multiply(
-    ecefMatrix(frame),
+    ecefToSceneMatrix(frame),
     multiply(
       [ex, ey, ez, 0, nx, ny, nz, 0, ux, uy, uz, 0, ox, oy, oz, 1],
       [
@@ -322,7 +405,7 @@ export const mountTileset = (
       id,
       endpoint: url,
       revision: options.revision ?? url,
-      tilesetToScene: options.tilesetToScene ?? ecefMatrix(frame),
+      tilesetToScene: options.tilesetToScene ?? ecefToSceneMatrix(frame),
       terrainFrame: frame,
       wasm: assets.wasm,
       onError: options.onError ?? onError,
@@ -392,7 +475,7 @@ export const copcPointCloud = ({
         placement && "crs" in placement
           ? placement.crs === "EPSG:28992"
             ? rdMatrix(frame)
-            : ecefMatrix(frame)
+            : ecefToSceneMatrix(frame)
           : (placement ?? IDENTITY);
       const member = addPagedPointCloud(host, {
         id,

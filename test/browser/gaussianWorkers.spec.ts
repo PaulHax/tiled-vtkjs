@@ -167,7 +167,7 @@ describe("packaged Gaussian workers", () => {
       }, server.origin);
       expect(result).toMatchObject({
         kinds: ["gaussian", "mesh"],
-        positions: [0.125, 0.25, 0.5, 1, 2, 3, -1, -2, -3],
+        positions: [0.125, 0.375, 0.625, 2, 1, 3, -2, -1, -3],
         rotations: [0, 0, 0, 1],
         degree: 3,
         coefficientValues: 3 * 16 * 3,

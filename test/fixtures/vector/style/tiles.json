@@ -1,0 +1,8 @@
+{
+  "tilejson": "3.0.0",
+  "tiles": ["../{z}/{x}/{y}.mvt"],
+  "minzoom": 0,
+  "maxzoom": 14,
+  "bounds": [-180, -85.05113, 180, 85.05113],
+  "attribution": "<a href=\"https://synthetic.invalid/\" target=\"_blank\">Synthetic Tiles</a> &copy; Fixture Data"
+}

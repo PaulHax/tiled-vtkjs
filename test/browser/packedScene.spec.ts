@@ -1,17 +1,17 @@
 import { expect, it } from "vitest";
-import { verifyPackedPackage } from "../../scripts/verifyPackage.mjs";
+import { verifyPackedPackage } from "../../scripts/verifyPackage.ts";
 
 it("consumes the packed public API and refines two held mesh tiles under a 72 KiB shared cache", async () => {
   const result = await verifyPackedPackage();
   expect(result.browser?.waiting?.pixels.mesh).toEqual([0, 255, 0, 255]);
   expect(result.browser?.refined?.pixels.mesh).toEqual([0, 0, 255, 255]);
-  expect(result.browser?.refined?.picks.mesh.status).toBe("hit");
+  expect(result.browser?.refined?.picks.mesh?.status).toBe("hit");
 }, 120_000);
 
 it("refines after a transient error while the tileset is hidden", async () => {
   const result = await verifyPackedPackage({ hiddenFailure: true });
   expect(result.browser?.refined?.pixels.mesh).toEqual([0, 0, 255, 255]);
-  expect(result.browser?.refined?.picks.mesh.status).toBe("hit");
+  expect(result.browser?.refined?.picks.mesh?.status).toBe("hit");
 }, 120_000);
 
 it("keeps a budgeted cut while another visible root cost is unknown", async () => {
@@ -19,7 +19,7 @@ it("keeps a budgeted cut while another visible root cost is unknown", async () =
   const last = result.browser?.budgetHistory?.otherLast;
   const first = result.browser?.budgetHistory?.otherFirst;
   for (const history of [first, last]) {
-    expect(history?.during.picks.mesh.status).toBe("hit");
+    expect(history?.during.picks.mesh?.status).toBe("hit");
     expect(history?.during.pixels.mesh).toEqual([0, 255, 0, 255]);
     expect(history?.after.pixels.mesh).toEqual([0, 255, 0, 255]);
     expect(history?.after.mesh.renderer.drawnTriangles).toBe(2);
@@ -31,7 +31,7 @@ it.each(["empty", "failed"])(
   async (terminalChild) => {
     const result = await verifyPackedPackage({ terminalChild });
     expect(result.browser?.refined?.pixels.mesh).toEqual([0, 0, 255, 255]);
-    expect(result.browser?.refined?.picks.mesh.status).toBe("hit");
+    expect(result.browser?.refined?.picks.mesh?.status).toBe("hit");
   },
   120_000,
 );
@@ -70,7 +70,7 @@ it("reports the effective point cut at physical page capacity and keeps its exis
   expect(browser?.capacity?.pixels.point).toEqual([255, 0, 0, 255]);
   expect(browser?.capacity?.point.memoryLimited).toBe(true);
   expect(browser?.capacity?.point.pointBudget).toBeLessThan(
-    browser?.capacity?.point.requestedPointBudget,
+    browser!.capacity!.point.requestedPointBudget,
   );
   expect(browser?.capacity?.extra.renderer.drawnPoints).toBe(0);
 }, 120_000);

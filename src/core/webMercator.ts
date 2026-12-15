@@ -58,16 +58,17 @@ export const tileParent = ({ z, x, y }: TileId): TileId | undefined =>
 
 export const tileKey = ({ z, x, y }: TileId): string => `${z}/${x}/${y}`;
 
-export function* tileAncestorKeys(tile: TileId): Iterable<string> {
-  for (let parent = tileParent(tile); parent; parent = tileParent(parent))
-    yield tileKey(parent);
-}
+export const parseTileKey = (identifier: string): TileId => {
+  const [z, x, y] = identifier.split("/");
+  return { z: Number(z), x: Number(x), y: Number(y) };
+};
 
-export const tileContains = (parent: TileId, tile: TileId): boolean => {
-  const scale = 2 ** (tile.z - parent.z);
-  return (
-    scale >= 1 &&
-    Math.floor(tile.x / scale) === parent.x &&
-    Math.floor(tile.y / scale) === parent.y
-  );
+export const keyAtZoom = (mapTile: TileId, upperBound: number): TileId => {
+  if (mapTile.z <= upperBound) return mapTile;
+  const divisor = 2 ** (mapTile.z - upperBound);
+  return {
+    z: upperBound,
+    x: Math.floor(mapTile.x / divisor),
+    y: Math.floor(mapTile.y / divisor),
+  };
 };

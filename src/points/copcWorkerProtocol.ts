@@ -1,4 +1,8 @@
-import type { CopcDecodeState, CopcNodeEntry } from "./copcTileSource";
+import type {
+  CopcDecodeState,
+  CopcNodeEntry,
+  CopcPageEntry,
+} from "./copcTileSource";
 import type { NodeInfo, TileData, TileSourceMetadata } from "./tileSource";
 import type { VoxelKey } from "./octree";
 
@@ -50,6 +54,8 @@ export type CopcWorkerResponse =
       readonly nodes: NodeInfo[];
       /** The file location of every node, as opposed to page, in `nodes`. */
       readonly entries: readonly (readonly [string, CopcNodeEntry])[];
+      /** Byte ranges keyed by child page ID. */
+      readonly pages: readonly (readonly [string, CopcPageEntry])[];
     }
   | { readonly type: "tile"; readonly id: number; readonly tile: TileData }
   | {

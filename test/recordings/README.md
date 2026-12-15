@@ -53,6 +53,13 @@ Capture on real hardware. The recorder itself is passive — it never calls
 gesture behaves, but a gesture performed against a software rasteriser is a
 gesture performed against a stalling page.
 
+## Replaying older gestures
+
+Version 1 files for Luxembourg and Rotterdam target the vtk.js interactor.
+The explorer follows a different path for those inputs, so `bench:replay`
+requires a new recording. Reference viewers can reuse the original poses and
+wheel bursts.
+
 ## Replaying them
 
 ```bash

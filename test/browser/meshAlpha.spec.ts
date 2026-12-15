@@ -1,60 +1,33 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 import type { Browser, Page } from "playwright";
 import sharp from "sharp";
-import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { meshAlphaFixture } from "../fixtures/meshAlpha";
-import { browserFor, closeBrowsers } from "./browserSession";
-import { startStaticServer, type StaticServer } from "./server";
+import { openFixturePage, type FixturePage } from "./fixturePage";
+import type { StaticServer } from "./server";
 import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
 let browser: Browser;
 let server: StaticServer;
-let fixtureDirectory = "";
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  fixtureDirectory = await mkdtemp(resolve(tmpdir(), "mesh-alpha-browser-"));
-  await build({
-    build: {
-      emptyOutDir: true,
-      lib: {
-        entry: resolve("test/browser/meshAlphaPage.mjs"),
-        fileName: "meshAlphaPage",
-        formats: ["es"],
-      },
-      outDir: fixtureDirectory,
-    },
-    configFile: false,
-    logLevel: "silent",
-  });
-  await writeFile(
-    resolve(fixtureDirectory, "index.html"),
-    `<!doctype html><link rel="icon" href="data:,">
+  servedPage = await openFixturePage({
+    name: "mesh-alpha-browser",
+    entry: "test/browser/meshAlphaPage.ts",
+    html: {
+      "index.html": `<!doctype html><link rel="icon" href="data:,">
 <style>html,body,#view{margin:0;width:96px;height:48px;overflow:hidden}</style>
-<div id="view"></div><script type="module" src="meshAlphaPage.js"></script>`,
-    "utf8",
-  );
-  server = await startStaticServer({
-    "/fixture": fixtureDirectory,
-    "/library": resolve("dist"),
+<div id="view"></div><script type="module" src="fixture.js"></script>`,
+    },
+    mounts: { "/library": resolve("dist") },
   });
-  browser = await browserFor(
-    process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
-      ? "headless-gpu"
-      : "software",
-  );
+  ({ browser, server } = servedPage);
 }, 60_000);
 
-afterAll(async () => {
-  await closeBrowsers();
-  await server?.close();
-  if (fixtureDirectory)
-    await rm(fixtureDirectory, { recursive: true, force: true });
-});
+afterAll(() => servedPage?.close());
 
 const routeMeshes = async (page: Page, query: string, held?: Promise<void>) => {
   const fixtures = await meshAlphaFixture(new URLSearchParams(query));

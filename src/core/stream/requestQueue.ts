@@ -23,14 +23,14 @@ export type RequestTicket<T> = {
   cancel(): void;
 };
 
-export type RequestQueueOptions = {
-  readonly networkSlots?: number;
-  readonly decodeSlots: number;
-  readonly sortSlots?: number;
-  readonly timeoutMs?: number;
-  readonly unwantedGraceMs?: number;
-  readonly now?: () => number;
-};
+type QueueConfig = Readonly<{
+  networkSlots?: number;
+  decodeSlots: number;
+  sortSlots?: number;
+  timeoutMs?: number;
+  unwantedGraceMs?: number;
+  now?: () => number;
+}>;
 
 type RequestState = "queued" | "running" | "settled";
 type Entry<T = unknown> = {
@@ -44,6 +44,7 @@ type Entry<T = unknown> = {
   unwantedAt: number | null;
   wakeAt: number;
   failures: number;
+  sampledPriority: number;
 };
 
 class RequestTimeoutError extends TileTransportError {
@@ -55,9 +56,10 @@ class RequestTimeoutError extends TileTransportError {
 
 const canceled = () =>
   new DOMException("Streaming request canceled", "AbortError");
+const HTTP1_CONNECTION_LIMIT = 6;
 const http1 = /^http\/1(?:\.[01])?$/i;
 
-export const createRequestQueue = (options: RequestQueueOptions) => {
+export const createRequestQueue = (options: QueueConfig) => {
   const limits = {
     network: options.networkSlots ?? 16,
     decode: options.decodeSlots,
@@ -173,9 +175,11 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
     if (wake !== undefined) clearTimeout(wake);
     wake = undefined;
     const time = now();
+    const candidates: Entry[] = [];
     let nextWake = Infinity;
     for (const entry of jobs) {
-      const wanted = entry.job.priority() >= 0;
+      entry.sampledPriority = entry.job.priority();
+      const wanted = entry.sampledPriority >= 0;
       if (
         entry.state === "queued" &&
         !wanted &&
@@ -193,6 +197,7 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
       }
       if (entry.state === "queued") {
         if (entry.wakeAt > time) nextWake = Math.min(nextWake, entry.wakeAt);
+        else if (wanted) candidates.push(entry);
         nextWake = Math.min(nextWake, unwantedDeadline);
         continue;
       }
@@ -208,31 +213,21 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
       nextWake = Math.min(nextWake, expires, unwantedDeadline);
     }
 
-    for (;;) {
-      let best: Entry | undefined;
-      let rank = -1;
-      for (const entry of jobs) {
-        if (entry.state !== "queued" || entry.wakeAt > time) continue;
-        if (slots[entry.job.lane] >= limits[entry.job.lane]) continue;
-        if (entry.job.canStart && !entry.job.canStart()) continue;
-        const origin = originOf(entry);
-        if (
-          origin &&
-          (originCounts.get(origin) ?? 0) >= 6 &&
-          (http1Origins.has(origin) || http1.test(entry.job.protocol ?? ""))
-        )
-          continue;
-        const priority = entry.job.priority();
-        if (priority >= 0 && priority > rank) {
-          best = entry;
-          rank = priority;
-        }
-      }
-      if (!best) break;
-      start(best, time);
-      if (best.job.lane === "network")
-        nextWake = Math.min(nextWake, time + timeoutMs);
-      if (best.job.canStart) {
+    candidates.sort((a, b) => b.sampledPriority - a.sampledPriority);
+    for (const item of candidates) {
+      const { lane, protocol } = item.job;
+      if (item.state !== "queued" || slots[lane] >= limits[lane]) continue;
+      if (item.job.canStart && !item.job.canStart()) continue;
+      const baseOrigin = originOf(item);
+      if (
+        baseOrigin &&
+        (originCounts.get(baseOrigin) ?? 0) >= HTTP1_CONNECTION_LIMIT &&
+        (http1Origins.has(baseOrigin) || http1.test(protocol ?? ""))
+      )
+        continue;
+      start(item, time);
+      if (lane === "network") nextWake = Math.min(nextWake, time + timeoutMs);
+      if (item.job.canStart) {
         // Let this job claim its worker before another admission checks capacity.
         schedule();
         break;
@@ -259,6 +254,7 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
         startedAt: 0,
         unwantedAt: previous?.unwantedAt ?? null,
         failures: 0,
+        sampledPriority: -1,
       };
       if (closed) reject(entry, canceled());
       else {
@@ -282,12 +278,13 @@ export const createRequestQueue = (options: RequestQueueOptions) => {
     enqueue,
     pump,
     networkMs: () => networkMs,
-    noteProtocol(url: string) {
-      const timing = performance.getEntriesByName(url, "resource").at(-1) as
-        | PerformanceResourceTiming
-        | undefined;
-      if (timing && http1.test(timing.nextHopProtocol))
-        http1Origins.add(new URL(url).origin);
+    /** Remember HTTP/1.x origins for subsequent scheduling passes. */
+    noteProtocol(origin: string, requestUrl: string) {
+      const timings = performance
+        .getEntriesByName(requestUrl, "resource")
+        .at(-1) as PerformanceResourceTiming | undefined;
+      if (timings && http1.test(timings.nextHopProtocol))
+        http1Origins.add(origin);
     },
     stats: () => ({ active: { ...slots }, pending: jobs.size }),
     dispose() {

@@ -12,6 +12,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { HOSTED_POINT_CLOUDS } from "../../examples/vtk/scene/sceneCatalog";
 import { GAUSSIAN_CITY } from "../../examples/vtk/scene/gaussian";
 import { AMSTERDAM } from "../../examples/vtk/scene/places";
+import { FREEMAN_ANCHOR, FREEMAN_URL } from "../../examples/vtk/scene/freeman";
+import {
+  FREEMAN_ALLEY_FLOOR,
+  freemanAlleyB3dm,
+  freemanAlleyTileset,
+} from "../fixtures/freemanAlley";
 import { globeAssets } from "../../examples/vtk/webgpu/globeAssets";
 import { geodeticFromDegrees } from "../../src/core/ellipsoid";
 import { startStaticServer, type StaticServer } from "./server";
@@ -20,27 +26,29 @@ import {
   type CanvasFramePixels,
 } from "./webgpuFramePixels";
 
-let browser: Browser;
-let server: StaticServer;
+let chromiumInstance: Browser;
+let httpServer: StaticServer;
 const cors = { "access-control-allow-origin": "*" };
-const viewport = { width: 1060, height: 740 };
+const viewRect = { width: 1060, height: 740 };
 
 beforeAll(async () => {
-  server = await startStaticServer({
+  httpServer = await startStaticServer({
     "/fixtures": resolve("test/fixtures"),
     "/": resolve(process.env.TILED_VTKJS_EXPLORER_DIST ?? "examples/vtk/dist"),
   });
-  browser = await browserFor("software");
+  chromiumInstance = await browserFor("software");
 });
 
 afterAll(async () => {
   await closeBrowsers();
-  await server?.close();
+  await httpServer?.close();
 });
 
 const terrainDirectory =
   "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
 const autzenLocation = [-123.06874946, 44.05625002] as const;
+/** Keep terrain visibly above sea level. */
+const groundHeight = 250;
 
 const addTerrainRoutes = async (page: Page) => {
   const encodeHeight = (height: number) => {
@@ -51,9 +59,13 @@ const addTerrainRoutes = async (page: Page) => {
     sharp(pixels, { raw: { width: 256, height: 256, channels: 3 } })
       .png()
       .toBuffer();
-  const uniform = (height: number) =>
+  const uniformBuffer = (height: number) =>
     png(Buffer.alloc(256 * 256 * 3, encodeHeight(height)));
-  const [seaLevel, luxembourg] = await Promise.all([uniform(0), uniform(470)]);
+  const [seaLevel, luxembourg, anchorTile] = await Promise.all([
+    uniformBuffer(0),
+    uniformBuffer(470),
+    uniformBuffer(groundHeight),
+  ]);
   const autzenTiles = new Map<string, Promise<Buffer>>();
   await page.route(terrainDirectory + "/**", (route) => {
     const [zoom, x, y] = new URL(route.request().url()).pathname
@@ -68,6 +80,11 @@ const addTerrainRoutes = async (page: Page) => {
     let body: Buffer | Promise<Buffer> = seaLevel;
     if (Math.abs(longitude - 6) < 1 && Math.abs(latitude - 49.8) < 1)
       body = luxembourg;
+    if (
+      Math.abs(longitude - FREEMAN_ANCHOR[0]) < 1 &&
+      Math.abs(latitude - FREEMAN_ANCHOR[1]) < 1
+    )
+      body = anchorTile;
     if (
       Math.abs(longitude - autzenLocation[0]) < 1 &&
       Math.abs(latitude - autzenLocation[1]) < 1
@@ -362,7 +379,7 @@ const projectedCopc = async (
   return data;
 };
 
-const routeCopc = (
+const serveCopc = (
   page: Page,
   url: string,
   copc: Buffer,
@@ -392,6 +409,58 @@ const routeCopc = (
       },
     });
   });
+
+const mapFixtures = resolve("test/fixtures/vector");
+
+/** Match each style host to its own fixture format. */
+const routeVectorStyles = async (page: Page) => {
+  const startServer = (
+    intercept: Parameters<Parameters<Page["route"]>[1]>[0],
+    fixturePath?: string,
+  ) =>
+    fixturePath
+      ? readFile(resolve(mapFixtures, fixturePath)).then(
+          (responseBody) =>
+            intercept.fulfill({ body: responseBody, headers: cors }),
+          () => intercept.fulfill({ status: 404, headers: cors }),
+        )
+      : intercept.fulfill({ status: 404, headers: cors });
+  await page.route("https://tiles.openfreemap.org/**", (intercept) => {
+    const filePath = decodeURIComponent(
+      new URL(intercept.request().url()).pathname,
+    );
+    return startServer(
+      intercept,
+      filePath === "/styles/positron"
+        ? "style/positron.json"
+        : filePath === "/styles/tiles.json"
+          ? "style/tiles.json"
+          : filePath.startsWith("/sprite/") || filePath.startsWith("/glyphs/")
+            ? filePath.slice(1)
+            : /^\/\d+\/\d+\/\d+\.mvt$/.test(filePath)
+              ? "omt-z14.mvt"
+              : undefined,
+    );
+  });
+  await page.route("https://basemaps.cartocdn.com/**", (intercept) => {
+    const filePath = decodeURIComponent(
+      new URL(intercept.request().url()).pathname,
+    );
+    const fieldName = filePath.split("/").at(-1)!;
+    return startServer(
+      intercept,
+      filePath === "/gl/positron-gl-style/style.json"
+        ? "carto/style.json"
+        : filePath.startsWith("/gl/glyphs/")
+          ? filePath.slice("/gl/".length)
+          : fieldName.startsWith("sprite")
+            ? "carto/" + fieldName
+            : fieldName.endsWith(".mvt")
+              ? "carto/14/2621/6331.mvt"
+              : undefined,
+    );
+  });
+};
 
 const imageryCredit = (page: Page) =>
   page.getByRole("complementary", { name: "Imagery attribution" });
@@ -503,32 +572,119 @@ const imageryReliefPx = ({
   );
 };
 
-describe("the WebGPU demo with a basemap", () => {
-  it("drapes Luxembourg aerial imagery over relief while displaying the point cloud", async () => {
-    const page = await browser.newPage({ viewport });
+const trackAdapterRequests = (page: Page, hold: boolean) =>
+  page.addInitScript((hold) => {
+    const graphics = navigator.gpu;
+    const pendingRequest = graphics.requestAdapter.bind(graphics);
+    let freeResources = () => {};
+    const disposed = hold
+      ? new Promise<void>((resolve) => {
+          freeResources = resolve;
+        })
+      : Promise.resolve();
+    const snapshot = window as unknown as {
+      adapterRequests: number;
+      releaseAdapter: () => void;
+    };
+    snapshot.adapterRequests = 0;
+    snapshot.releaseAdapter = () => freeResources();
+    graphics.requestAdapter = async (config) => {
+      snapshot.adapterRequests += 1;
+      await disposed;
+      return pendingRequest(config);
+    };
+  }, hold);
+
+const adapterRequests = (tab: Page) =>
+  tab.evaluate(
+    () => (window as unknown as { adapterRequests: number }).adapterRequests,
+  );
+
+describe("viewer initialization", () => {
+  it("selects the adapter once", async () => {
+    const tab = await chromiumInstance.newPage({ viewport: viewRect });
     try {
-      await addMapRoutes(page);
-      await addReliefImagery(page, "luxembourg");
-      await routeCopc(
-        page,
+      await trackAdapterRequests(tab, false);
+      await addMapRoutes(tab);
+      await serveCopc(
+        tab,
         HOSTED_POINT_CLOUDS[0]!.url,
         await luxembourgCloud(),
       );
-      await page.goto(server.origin);
-      await imageryCredit(page)
+      await tab.goto(httpServer.origin);
+      await waitForBasemap(tab);
+      expect(await adapterRequests(tab)).toBe(1);
+    } finally {
+      await tab.close();
+    }
+  });
+
+  it("fetches imagery while choosing the adapter", async () => {
+    const tab = await chromiumInstance.newPage({ viewport: viewRect });
+    try {
+      await trackAdapterRequests(tab, true);
+      await addMapRoutes(tab);
+      await serveCopc(
+        tab,
+        HOSTED_POINT_CLOUDS[0]!.url,
+        await luxembourgCloud(),
+      );
+      let imageryRequests!: () => void;
+      const imageryLayer = new Promise<void>((resolve) => {
+        imageryRequests = resolve;
+      });
+      await tab.route(
+        (resourceUrl) =>
+          /tiles\.maps\.eox\.at|wmts1\.geoportail\.lu/.test(
+            resourceUrl.hostname,
+          ),
+        (intercept) => {
+          imageryRequests();
+          return intercept.fallback();
+        },
+      );
+      await tab.goto(httpServer.origin);
+      await imageryLayer;
+      expect(await adapterRequests(tab)).toBe(1);
+
+      await tab.evaluate(() =>
+        (window as unknown as { releaseAdapter: () => void }).releaseAdapter(),
+      );
+      const status = await waitForPresentedBasemap(tab);
+      expect(await status.textContent()).toBe("");
+      expect(await adapterRequests(tab)).toBe(1);
+    } finally {
+      await tab.close();
+    }
+  });
+});
+
+describe("the WebGPU demo with a basemap", () => {
+  it("drapes Luxembourg aerial imagery over relief while displaying the point cloud", async () => {
+    const tab = await chromiumInstance.newPage({ viewport: viewRect });
+    try {
+      await addMapRoutes(tab);
+      await addReliefImagery(tab, "luxembourg");
+      await serveCopc(
+        tab,
+        HOSTED_POINT_CLOUDS[0]!.url,
+        await luxembourgCloud(),
+      );
+      await tab.goto(httpServer.origin);
+      await imageryCredit(tab)
         .getByRole("link", { name: "Luxembourg aerial imagery", exact: true })
         .waitFor();
-      const status = await waitForPresentedBasemap(page);
+      const status = await waitForPresentedBasemap(tab);
       expect(await status.textContent()).toBe("");
-      await waitForDrawnPoints(page);
+      await waitForDrawnPoints(tab);
 
-      await page.locator("#viewer canvas").hover();
-      const beforeZoom = await paintedFrame(page);
-      await page.mouse.wheel(0, 850);
-      await waitForSceneFrame(page, beforeZoom, false);
-      expect(await waitForPaintedRelief(page)).toBeGreaterThan(8);
+      await tab.locator("#viewer canvas").hover();
+      const beforeZoom = await paintedFrame(tab);
+      await tab.mouse.wheel(0, 850);
+      await waitForSceneFrame(tab, beforeZoom, false);
+      expect(await waitForPaintedRelief(tab)).toBeGreaterThan(8);
 
-      const visible = page.getByRole("checkbox", {
+      const visible = tab.getByRole("checkbox", {
         name: "Visible",
         exact: true,
       });
@@ -542,29 +698,21 @@ describe("the WebGPU demo with a basemap", () => {
             count++;
         return count;
       };
-      const withPoints = await waitForPaintedValue(
-        page,
-        () => captureCanvas(page),
-        (image) => pointPixels(image) > 10,
-      );
-      expect(pointPixels(withPoints)).toBeGreaterThan(10);
-      const beforeHide = await paintedFrame(page);
+      await waitForSceneFrame(tab);
+      expect(pointPixels(await captureCanvas(tab))).toBeGreaterThan(10);
+      const beforeHide = await paintedFrame(tab);
       await visible.uncheck();
-      await waitForSceneFrame(page, beforeHide, false);
-      const withoutPoints = await waitForPaintedValue(
-        page,
-        () => captureCanvas(page),
-        (image) => pointPixels(image) === 0 && imageryReliefPx(image) > 8,
-      );
+      await waitForSceneFrame(tab, beforeHide);
+      const withoutPoints = await captureCanvas(tab);
       expect(pointPixels(withoutPoints)).toBe(0);
       expect(imageryReliefPx(withoutPoints)).toBeGreaterThan(8);
     } finally {
-      await page.close();
+      await tab.close();
     }
   });
 
   it("toggles terrain while keeping the basemap and point cloud in view", async () => {
-    const page = await browser.newPage({ viewport });
+    const page = await chromiumInstance.newPage({ viewport: viewRect });
     const pointCenter = async () => {
       const { data, info } = await captureCanvas(page);
       let x = 0;
@@ -583,12 +731,12 @@ describe("the WebGPU demo with a basemap", () => {
     };
     try {
       await addMapRoutes(page);
-      await routeCopc(
+      await serveCopc(
         page,
         HOSTED_POINT_CLOUDS[0]!.url,
         await luxembourgCloud(),
       );
-      await page.goto(server.origin);
+      await page.goto(httpServer.origin);
       const credit = imageryCredit(page);
       const terrainCredit = credit.getByRole("link", {
         name: "Terrain Tiles",
@@ -626,15 +774,92 @@ describe("the WebGPU demo with a basemap", () => {
     }
   });
 
+  it("switches between both Positron styles and satellite imagery", async () => {
+    const tab = await chromiumInstance.newPage({ viewport: viewRect });
+    const reportedErrors: string[] = [];
+    tab.on("pageerror", (cause) => reportedErrors.push(cause.message));
+    const mapStyle = tab.getByRole("combobox", { name: "Style" });
+    const attribution = imageryCredit(tab);
+    const pixelsOf = async (shade: readonly [number, number, number]) => {
+      const { data: testData } = await captureCanvas(tab);
+      let found = 0;
+      for (let index = 0; index < testData.length; index += 3)
+        if (
+          shade.every((value, c) => Math.abs(testData[index + c]! - value) <= 3)
+        )
+          found++;
+      return found;
+    };
+    const visibleLayer = async (
+      attributions: readonly string[],
+      shade: readonly [number, number, number],
+    ) => {
+      for (const fieldName of attributions)
+        await attribution.getByText(fieldName, { exact: true }).waitFor();
+      await waitForPresentedBasemap(tab);
+      return waitForPaintedValue(
+        tab,
+        () => pixelsOf(shade),
+        (total) => total > 5_000,
+      );
+    };
+    const readStableBytes = async () => {
+      const stableFrame = tab.locator('#viewer[data-scene-pending="false"]');
+      await stableFrame.waitFor({ state: "attached" });
+      return Number(await stableFrame.getAttribute("data-basemap-bytes"));
+    };
+    const orthophoto = [41, 155, 53] as const;
+    const lightMapLand = [240, 241, 238] as const;
+    const cartoLandPixels = [246, 245, 242] as const;
+    try {
+      await addMapRoutes(tab);
+      await routeVectorStyles(tab);
+      await serveCopc(
+        tab,
+        HOSTED_POINT_CLOUDS[0]!.url,
+        await luxembourgCloud(),
+      );
+      await tab.goto(httpServer.origin);
+      await waitForDrawnPoints(tab);
+      await visibleLayer(["Luxembourg aerial imagery"], orthophoto);
+      const aerialBytes = await readStableBytes();
+
+      await mapStyle.selectOption("positron");
+      await visibleLayer(["Synthetic Tiles"], lightMapLand);
+      await attribution
+        .getByText("Luxembourg aerial imagery", { exact: true })
+        .waitFor({ state: "detached" });
+      expect(await pixelsOf(orthophoto)).toBeLessThan(1_000);
+
+      await mapStyle.selectOption("carto-positron");
+      await visibleLayer(["Synthetic CARTO Schema"], cartoLandPixels);
+      await attribution
+        .getByText("Synthetic Tiles", { exact: true })
+        .waitFor({ state: "detached" });
+      expect(await pixelsOf(lightMapLand)).toBeLessThan(1_000);
+
+      await mapStyle.selectOption("satellite");
+      await visibleLayer(["Luxembourg aerial imagery"], orthophoto);
+      await attribution
+        .getByText("Synthetic CARTO Schema", { exact: true })
+        .waitFor({ state: "detached" });
+      expect(await pixelsOf(cartoLandPixels)).toBeLessThan(1_000);
+      expect(await readStableBytes()).toBe(aerialBytes);
+      expect(reportedErrors).toEqual([]);
+    } finally {
+      await tab.close();
+    }
+  });
+
   it("keeps imagery coverage during a Luxembourg pan with new responses held", async () => {
-    const page = await browser.newPage({ viewport });
+    const page = await chromiumInstance.newPage({ viewport: viewRect });
     let release = () => {};
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
     try {
       await addMapRoutes(page);
-      await routeCopc(
+      await serveCopc(
         page,
         HOSTED_POINT_CLOUDS[0]!.url,
         await luxembourgCloud(),
@@ -665,7 +890,7 @@ describe("the WebGPU demo with a basemap", () => {
           headers: cors,
         });
       });
-      await page.goto(server.origin);
+      await page.goto(httpServer.origin);
       await page
         .getByRole("checkbox", { name: "Visible", exact: true })
         .uncheck();
@@ -704,19 +929,19 @@ describe("the WebGPU demo with a basemap", () => {
   });
 
   it("switches from the original Luxembourg preset to Autzen and drapes imagery over streamed relief", async () => {
-    const page = await browser.newPage({ viewport });
+    const page = await chromiumInstance.newPage({ viewport: viewRect });
     try {
       await addMapRoutes(page);
       await addReliefImagery(page, "autzen");
       await Promise.all([
-        routeCopc(page, HOSTED_POINT_CLOUDS[0]!.url, await luxembourgCloud()),
-        routeCopc(
+        serveCopc(page, HOSTED_POINT_CLOUDS[0]!.url, await luxembourgCloud()),
+        serveCopc(
           page,
           HOSTED_POINT_CLOUDS[1]!.url,
           await projectedCopc([637291, 851210], 409),
         ),
       ]);
-      await page.goto(server.origin);
+      await page.goto(httpServer.origin);
       const imageryAttribution = imageryCredit(page);
       const globalProvider = imageryAttribution.getByRole("link", {
         name: "EOX IT Services GmbH",
@@ -787,15 +1012,12 @@ describe("the WebGPU demo with a basemap", () => {
   it.each(["url", "data"])(
     "opens a hosted stadium link on its own imagery before point data arrives (%s)",
     async (parameter) => {
-      const page = await browser.newPage({ viewport });
+      const page = await chromiumInstance.newPage({ viewport: viewRect });
       const url = HOSTED_POINT_CLOUDS[1]!.url;
-      let release!: () => void;
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const { promise: held, resolve: release } = Promise.withResolvers<void>();
       try {
         await addMapRoutes(page);
-        await routeCopc(
+        await serveCopc(
           page,
           url,
           await projectedCopc([637291, 851210], 409),
@@ -808,7 +1030,9 @@ describe("the WebGPU demo with a basemap", () => {
         );
         const value = parameter === "data" ? "points-url:" + url : url;
         await page.goto(
-          server.origin + "/?" + new URLSearchParams({ [parameter]: value }),
+          httpServer.origin +
+            "/?" +
+            new URLSearchParams({ [parameter]: value }),
           {
             waitUntil: "domcontentloaded",
           },
@@ -828,7 +1052,7 @@ describe("the WebGPU demo with a basemap", () => {
   );
 
   it("keeps a local file usable without putting it at an invented map location", async () => {
-    const page = await browser.newPage({ viewport });
+    const page = await chromiumInstance.newPage({ viewport: viewRect });
     const mapRequests: string[] = [];
     page.on("request", (request) => {
       const url = request.url();
@@ -841,7 +1065,7 @@ describe("the WebGPU demo with a basemap", () => {
     });
     try {
       await addMapRoutes(page);
-      await page.goto(server.origin + "/?url=/fixtures/fixture.copc.laz");
+      await page.goto(httpServer.origin + "/?url=/fixtures/fixture.copc.laz");
       const status = page.locator("#basemap-status");
       await status.getByText("Local coordinates").waitFor();
       await waitForDrawnPoints(page);
@@ -862,13 +1086,13 @@ describe("the WebGPU demo with a basemap", () => {
   });
 
   it("fits an unloaded local tileset from the mapped dataset view", async () => {
-    const page = await browser.newPage({ viewport });
+    const page = await chromiumInstance.newPage({ viewport: viewRect });
     try {
       await addMapRoutes(page);
       const copc = HOSTED_POINT_CLOUDS[0]!.url;
-      await routeCopc(page, copc, await luxembourgCloud());
+      await serveCopc(page, copc, await luxembourgCloud());
 
-      const tileset = server.origin + "/local-mesh/tileset.json";
+      const tileset = httpServer.origin + "/local-mesh/tileset.json";
       const mesh = globeAssets().get("/globe-assets/mesh/roof.gltf")!;
       await page.route(tileset, (route) =>
         route.fulfill({
@@ -887,10 +1111,10 @@ describe("the WebGPU demo with a basemap", () => {
           },
         }),
       );
-      await page.route(server.origin + "/local-mesh/roof.gltf", (route) =>
+      await page.route(httpServer.origin + "/local-mesh/roof.gltf", (route) =>
         route.fulfill({ body: mesh, contentType: "model/gltf+json" }),
       );
-      const url = new URL(server.origin);
+      const url = new URL(httpServer.origin);
       url.searchParams.append("data", "points-url:" + copc);
       url.searchParams.append("data", "tiles-url:" + tileset);
       await page.goto(url.href);
@@ -916,7 +1140,7 @@ describe("the WebGPU demo with a basemap", () => {
   });
 
   it("draws the Amsterdam building and COPC presets over the aerial basemap", async () => {
-    const page = await browser.newPage({ viewport });
+    const page = await chromiumInstance.newPage({ viewport: viewRect });
     try {
       await addMapRoutes(page);
       const assets = globeAssets(
@@ -937,12 +1161,14 @@ describe("the WebGPU demo with a basemap", () => {
         });
       });
       const [east, north] = AMSTERDAM.rdOrigin;
-      await routeCopc(
+      await serveCopc(
         page,
         "**/C_25GN1.copc.laz",
         await projectedCopc([east - 140, north], 10),
       );
-      await page.goto(server.origin + "/combined/index.html?place=Amsterdam");
+      await page.goto(
+        httpServer.origin + "/combined/index.html?place=Amsterdam",
+      );
       const cards = page.locator("#dataset-list > details");
       await cards.nth(1).locator("summary small").click();
       await imageryCredit(page)
@@ -975,7 +1201,7 @@ describe("the WebGPU demo with a basemap", () => {
   });
 
   it("draws the paged Polish Gaussian preset and returns from the globe view", async () => {
-    const page = await browser.newPage({ viewport });
+    const page = await chromiumInstance.newPage({ viewport: viewRect });
     try {
       const waitForColors = await observePaintedColors(page);
       await addMapRoutes(page);
@@ -992,7 +1218,7 @@ describe("the WebGPU demo with a basemap", () => {
               : "application/octet-stream",
         });
       });
-      const url = new URL("/", server.origin);
+      const url = new URL("/", httpServer.origin);
       url.searchParams.set("url", "/fixtures/fixture.copc.laz");
       await page.goto(url.href);
       await page
@@ -1011,6 +1237,7 @@ describe("the WebGPU demo with a basemap", () => {
       await page.locator("#viewer canvas").hover();
       await page.mouse.wheel(0, 5_500);
       await waitForColors({ blue: 50_000 }, { green: 20_000, cyan: 200 });
+      await waitForSceneFrame(page);
       const { blue, uncoveredGlobePixels, southernPixels, backgroundCorners } =
         await coloredPixels(page);
       expect(blue).toBeGreaterThan(50_000);
@@ -1021,6 +1248,95 @@ describe("the WebGPU demo with a basemap", () => {
       await waitForColors(rendered);
     } finally {
       await page.close();
+    }
+  });
+});
+
+describe("Freeman Alley alignment", () => {
+  const routeFreeman = (tab: Page) =>
+    tab.route("https://int.nyt.com/**", (intercept) =>
+      intercept.request().url() === FREEMAN_URL
+        ? intercept.fulfill({
+            json: freemanAlleyTileset("alley.b3dm"),
+            headers: cors,
+          })
+        : intercept.fulfill({ body: freemanAlleyB3dm(), headers: cors }),
+    );
+  const alleyPixels = async (tab: Page) => {
+    const { data: testData, info } = await captureCanvas(tab);
+    const [r, g, second] = FREEMAN_ALLEY_FLOOR;
+    let lowerBound = 0;
+    let clear = 0;
+    for (let index = 0; index < testData.length; index += 3) {
+      if (
+        testData[index] === r &&
+        testData[index + 1] === g &&
+        testData[index + 2] === second
+      )
+        lowerBound++;
+      const pixel = index / 3;
+      const pixelX = pixel % info.width;
+      const pixelY = Math.floor(pixel / info.width);
+      if (
+        Math.abs(pixelX - info.width / 2) < info.width / 4 &&
+        Math.abs(pixelY - info.height / 2) < info.height / 4 &&
+        testData[index]! + testData[index + 1]! + testData[index + 2]! < 25
+      )
+        clear++;
+    }
+    return { floor: lowerBound / (info.width * info.height), clear };
+  };
+  const expectAlleyOnGround = async (tab: Page) => {
+    const { floor, clear } = await alleyPixels(tab);
+    expect(floor).toBeGreaterThan(0.01);
+    expect(clear).toBe(0);
+    await tab.locator("#viewer canvas").hover();
+    const beforeZoom = await paintedFrame(tab);
+    await tab.mouse.wheel(0, -20_000);
+    await waitForSceneFrame(tab, beforeZoom);
+    expect((await alleyPixels(tab)).floor).toBeGreaterThan(0.9);
+  };
+  const openAlley = async (tab: Page) => {
+    await addMapRoutes(tab);
+    await routeFreeman(tab);
+    await tab.goto(
+      httpServer.origin +
+        "/mesh/index.html?" +
+        new URLSearchParams({ tiles: FREEMAN_URL }),
+    );
+    await waitForPresentedBasemap(tab);
+  };
+  it("anchors the scan to terrain while zooming to street level", async () => {
+    const tab = await chromiumInstance.newPage({ viewport: viewRect });
+    try {
+      await openAlley(tab);
+      await imageryCredit(tab)
+        .getByRole("link", { name: "Terrain Tiles", exact: true })
+        .waitFor();
+      await waitForSceneFrame(tab);
+      await expectAlleyOnGround(tab);
+    } finally {
+      await tab.close();
+    }
+  });
+
+  it("anchors the scan to a flat map while zooming to street level", async () => {
+    const tab = await chromiumInstance.newPage({ viewport: viewRect });
+    try {
+      await openAlley(tab);
+      const terrainCredit = imageryCredit(tab).getByRole("link", {
+        name: "Terrain Tiles",
+        exact: true,
+      });
+      await terrainCredit.waitFor();
+      await tab
+        .getByRole("checkbox", { name: "Terrain", exact: true })
+        .uncheck();
+      await terrainCredit.waitFor({ state: "detached" });
+      await waitForSceneFrame(tab);
+      await expectAlleyOnGround(tab);
+    } finally {
+      await tab.close();
     }
   });
 });

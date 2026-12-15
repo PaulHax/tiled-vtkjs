@@ -9,7 +9,11 @@
  */
 
 import type { Mat4 } from "../../../src/core/mat4";
-import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
+import { geodeticFromDegrees } from "../../../src/core/ellipsoid";
+import {
+  createSceneFrame,
+  ecefToSceneMatrix,
+} from "../../../src/core/sceneFrame";
 import { PLACE_LABELS } from "./sceneCatalog";
 
 /** 3DBAG LoD2.2, CC BY 4.0, no key, CORS-enabled. */
@@ -88,28 +92,18 @@ export const AMSTERDAM = PLACES.find(
   (place) => place.label === PLACE_LABELS.amsterdam,
 )!;
 
+/** Local east-north-up frame at the given geodetic origin. */
+export const ecefToEnuAt = (lon: number, lat: number, height: number): Mat4 =>
+  ecefToSceneMatrix(createSceneFrame(geodeticFromDegrees(lon, lat, height)));
+
 /**
  * ECEF to the place's ENU scene frame: the mesh member's placement, and the
  * frame tile content lands in. Content-axis correction is internal.
  */
 export const ecefToEnu = (place: Place): Mat4 =>
-  createEcefToEnuTransform(
-    place.longitude,
-    place.latitude,
-    place.napZeroHeight,
-  );
+  ecefToEnuAt(place.longitude, place.latitude, place.napZeroHeight);
 
-/**
- * RD New (x, y, NAP z) to the same ENU frame — the point cloud's model matrix.
- *
- * RD is conformal, so locally it is a rotation by the meridian convergence and
- * a uniform scale, which is exactly the similarity the LOD controller's
- * screen-space error math requires. What the similarity cannot carry is the
- * curvature the mesh keeps: the cloud is flat where the mesh bends away, so
- * ground and buildings separate by d²/2R — 17 cm a kilometre out, a metre at
- * three. The demo flies the origin, where that is invisible; a survey tool
- * would place both members in a projected frame instead.
- */
+/** A uniform local scale keeps the RD New approximation compatible with screen-space error. */
 export const rdToScene = (place: Place): number[] => {
   const [x0, y0] = place.rdOrigin;
   const scale = 1 / place.gridScale;

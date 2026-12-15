@@ -1,19 +1,3 @@
-/**
- * What a page has to offer before it can be measured.
- *
- * The harness is observation: telemetry, gesture capture and replay, and the
- * automation surface a benchmark drives. None of it belongs in the code being
- * measured, so instead of the explorer reaching into a recorder, the explorer
- * hands over a handle and the harness does the rest. That inverts the
- * dependency — nothing under `scene/` imports anything under `harness/` — and
- * it is why the whole harness can be a dynamic import that an unmeasured
- * session never loads.
- *
- * Everything here is a getter rather than a snapshot: a handle is built once,
- * at start-up, and read repeatedly for the life of the page, so a scene whose
- * datasets change while the harness is attached stays described by it.
- */
-
 import type { MemberStats } from "../scene/diagnostics";
 import type { SceneCamera, Vec3 } from "../../../src/webgpu";
 import type { createExplorerBasemap } from "../scene/explorerBasemap";

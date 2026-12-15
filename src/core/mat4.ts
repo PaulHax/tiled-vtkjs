@@ -4,7 +4,6 @@
  * where it enters the library, and trusted after that.
  */
 
-import { finitePositive } from "./numeric";
 import type { Vec3 } from "./geometry";
 
 /** Column-major 4x4 matrix. */
@@ -146,59 +145,6 @@ export const translatedMatrix = (base: Mat16, origin: Vec3): Mat4 => {
       base[12 + row]!;
   }
   return out;
-};
-
-/** Element-wise equality, treating null as its own value. */
-export const sameMatrix = (a: Mat16 | null, b: Mat16 | null): boolean => {
-  if (a === null || b === null) return a === null && b === null;
-  if (a.length !== b.length) return false;
-  for (let index = 0; index < a.length; index += 1) {
-    if (a[index] !== b[index]) return false;
-  }
-  return true;
-};
-
-/**
- * The uniform scale of a similarity transform: finite, an affine bottom row,
- * and orthogonal columns of equal length. Null when the matrix is not one.
- */
-export const similarityScale = (m: Mat16): number | null => {
-  if (m.length !== 16) return null;
-  for (let index = 0; index < 16; index += 1) {
-    if (!Number.isFinite(m[index]!)) return null;
-  }
-  if (
-    Math.abs(m[3]!) > 1e-9 ||
-    Math.abs(m[7]!) > 1e-9 ||
-    Math.abs(m[11]!) > 1e-9 ||
-    Math.abs(m[15]! - 1) > 1e-9
-  ) {
-    return null;
-  }
-  const columns: Vec3[] = [
-    [m[0]!, m[1]!, m[2]!],
-    [m[4]!, m[5]!, m[6]!],
-    [m[8]!, m[9]!, m[10]!],
-  ];
-  const lengths = columns.map((column) => Math.hypot(...column));
-  const scale = lengths[0]!;
-  const tolerance = Math.max(1e-9, scale * 1e-6);
-  if (
-    !finitePositive(scale) ||
-    lengths.some((length) => Math.abs(length - scale) > tolerance)
-  ) {
-    return null;
-  }
-  for (let left = 0; left < 3; left += 1) {
-    for (let right = left + 1; right < 3; right += 1) {
-      const dot = columns[left]!.reduce(
-        (sum, value, axis) => sum + value * columns[right]![axis]!,
-        0,
-      );
-      if (Math.abs(dot) > scale * tolerance) return null;
-    }
-  }
-  return scale;
 };
 
 /** Determinant of the linear (upper-left 3x3) part. */

@@ -3,7 +3,8 @@ import {
   RESERVED_SURFACE_TEXTURE_SLOTS,
   SURFACE_TEXTURE_SLOTS,
 } from "../../webgpu/surfaceTextureSlots";
-import type { RasterImage } from "../rasterImagery";
+import type { ImageryPainter, ImagerySource, ImageryTile } from "../imagery";
+import { OVERVIEW_ZOOM } from "../overlayPyramid";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import { tileKey, tileParent, type TileId } from "../../core/webMercator";
 import {
@@ -16,12 +17,25 @@ export type RasterPageOptions = {
   readonly tileSize: number;
   readonly capacity?: number;
   readonly slotsPerPage?: number;
+  /** Build a painter for each device. */
+  readonly painter?: (gpuDevice: GPUDevice) => ImageryPainter;
 };
+
+export const imageryPageOptions = (
+  inputSource: ImagerySource,
+): RasterPageOptions => ({
+  tileSize: inputSource.tileSize,
+  capacity: inputSource.maximumTiles,
+  painter:
+    inputSource.kind === "generated"
+      ? (device) => inputSource.painter(device)
+      : undefined,
+});
 
 export const RASTER_PAGE_SLOT_STRIDE = 256;
 
 type ImageBinding = {
-  readonly image: RasterImage;
+  readonly image: ImageryTile;
   readonly page: number;
   readonly slot: number;
   used: number;
@@ -85,27 +99,35 @@ export const createRasterPages = (
   let bytes = 4;
   const cachePrefix = "surface-raster:" + nextRasterCache++ + ":";
   const layers = options.map(
-    ({ tileSize, capacity: requestedTileCapacity = 256 }, layer) => {
-      const { slots, reserved } = layout[layer]!;
+    (
+      {
+        tileSize,
+        capacity: requestedTileCapacity = 256,
+        painter: createPainter,
+      },
+      mapLayer,
+    ) => {
+      const { slots, reserved } = layout[mapLayer]!;
+      const painter = createPainter?.(device);
       const limit = Math.min(reserved * slots, requestedTileCapacity);
       const pages: (TilePage | undefined)[] = Array.from({ length: reserved });
-      const images = new Map<RasterImage, ImageBinding>();
+      const bitmaps = new Map<ImageryTile, ImageBinding>();
       let upload: (() => void) | undefined;
-      let backlog: readonly RasterImage[] = [];
+      let pendingWork: readonly ImageryTile[] = [];
       let cursor = 0;
       let room = 0;
-      let demand: readonly RasterImage[] = [];
+      let requiredTiles: readonly ImageryTile[] = [];
       const available = new Map<string, ImageBinding>();
       let dirty = false;
       let blocked = false;
-      let pinned = new Set<RasterImage>();
+      let retained = new Set<ImageryTile>();
 
       const reusableSlots = (frame: number): number => {
         let count = 0;
         for (const [index, page] of pages.entries())
           count += page?.free.length ?? Math.min(slots, limit - index * slots);
-        for (const binding of images.values())
-          if (binding.used < frame - 1 && !pinned.has(binding.image))
+        for (const binding of bitmaps.values())
+          if (binding.used < frame - 1 && !retained.has(binding.image))
             count += 1;
         return count;
       };
@@ -127,7 +149,7 @@ export const createRasterPages = (
         const page: TilePage = {
           texture,
           free: Array.from({ length: depth }, (_, i) => depth - 1 - i),
-          key: cachePrefix + layer + ":" + index,
+          key: cachePrefix + mapLayer + ":" + index,
           bytes: depth * rasterTileBytes(tileSize),
         };
         bytes += page.bytes;
@@ -140,8 +162,8 @@ export const createRasterPages = (
           () => {
             if (pages[index] !== page) return;
             pages[index] = undefined;
-            for (const [image, binding] of images)
-              if (binding.page === index) images.delete(image);
+            for (const [image, binding] of bitmaps)
+              if (binding.page === index) bitmaps.delete(image);
             bytes -= page.bytes;
             dirty = true;
             // The active frame's bind group may still include this unused page.
@@ -154,14 +176,17 @@ export const createRasterPages = (
         return index;
       };
 
-      const insert = (image: RasterImage, frame: number) => {
+      const addEntry = (
+        bitmap: ImageryTile,
+        frameState: number,
+        evictable = (binding: ImageBinding) => binding.used < frameState - 1,
+      ) => {
         let page = pages.findIndex((item) => Boolean(item?.free.length));
-        if (page < 0) page = allocate(frame);
+        if (page < 0) page = allocate(frameState);
         if (page < 0) {
           let oldest: ImageBinding | undefined;
-          for (const binding of images.values()) {
-            if (binding.used >= frame - 1 || pinned.has(binding.image))
-              continue;
+          for (const binding of bitmaps.values()) {
+            if (!evictable(binding) || retained.has(binding.image)) continue;
             if (
               !oldest ||
               binding.used < oldest.used ||
@@ -174,50 +199,65 @@ export const createRasterPages = (
             blocked = true;
             return;
           }
-          images.delete(oldest.image);
+          bitmaps.delete(oldest.image);
           page = oldest.page;
           pages[page]!.free.push(oldest.slot);
         }
         const target = pages[page]!;
         const slot = target.free.pop()!;
-        device.queue.writeTexture(
-          { texture: target.texture, origin: [0, 0, slot] },
-          image.pixels as Uint8Array<ArrayBuffer>,
-          { bytesPerRow: tileSize * 4 },
-          [tileSize, tileSize, 1],
-        );
+        if (bitmap.pixels) {
+          device.queue.writeTexture(
+            { texture: target.texture, origin: [0, 0, slot] },
+            bitmap.pixels as Uint8Array<ArrayBuffer>,
+            { bytesPerRow: tileSize * 4 },
+            [tileSize, tileSize, 1],
+          );
+        } else {
+          if (!painter) throw new Error("Generated imagery requires a painter");
+          encoder ??= device.createCommandEncoder({
+            label: "upload surface imagery",
+          });
+          painter.paint(
+            encoder,
+            target.texture.createView({
+              dimension: "2d",
+              baseArrayLayer: slot,
+              arrayLayerCount: 1,
+              baseMipLevel: 0,
+              mipLevelCount: 1,
+            }),
+            bitmap,
+          );
+        }
         if (target.texture.mipLevelCount > 1) {
           encoder ??= device.createCommandEncoder({
-            label: "surface raster mipmaps",
+            label: "upload surface imagery",
           });
           encodeRasterMipmaps(device, target.texture, slot, encoder);
         }
-        images.set(image, { image, page, slot, used: frame });
+        bitmaps.set(bitmap, { image: bitmap, page, slot, used: frameState });
         dirty = true;
       };
 
       const uploadNext = () => {
-        if (upload || room <= 0 || cursor === backlog.length) return;
+        if (upload || room <= 0 || cursor === pendingWork.length) return;
         upload = resources.uploads.enqueue({
-          priority: () => 1 / (2 + backlog[cursor]!.tile.z),
+          priority: () => 1 / (2 + pendingWork[cursor]!.tile.z),
           run() {
             upload = undefined;
             room -= 1;
-            insert(backlog[cursor++]!, resources.frame);
+            addEntry(pendingWork[cursor++]!, resources.frame);
             uploadNext();
           },
         });
       };
 
       const neededUploads = (
-        next: readonly RasterImage[],
+        entriesByTile: ReadonlyMap<string, ImageryTile>,
         tiles: readonly TileId[],
       ) => {
-        const byTile = new Map(
-          next.map((image) => [tileKey(image.tile), image]),
-        );
         const visited = new Set<string>();
-        const needed = new Set<RasterImage>();
+        const required = new Set<ImageryTile>();
         for (const tile of tiles) {
           for (
             let level: TileId | undefined = tile;
@@ -227,33 +267,83 @@ export const createRasterPages = (
             const key = tileKey(level);
             if (visited.has(key)) break;
             visited.add(key);
-            const image = byTile.get(key);
+            const image = entriesByTile.get(key);
             if (!image || image.size !== tileSize) continue;
             // An ancestor cannot improve a patch already covered by a resident image.
-            if (images.has(image)) break;
-            needed.add(image);
+            if (bitmaps.has(image)) break;
+            required.add(image);
           }
         }
-        return [...needed].sort((a, b) => a.tile.z - b.tile.z);
+        return [...required].sort((a, b) => a.tile.z - b.tile.z);
+      };
+
+      const findFinestImage = (
+        entriesByTile: ReadonlyMap<string, ImageryTile>,
+        mapTile: TileId,
+        found: (bitmap: ImageryTile) => boolean,
+      ) => {
+        for (let level: TileId | undefined = mapTile; level;) {
+          const bitmap = entriesByTile.get(tileKey(level));
+          if (bitmap && found(bitmap)) return bitmap;
+          level = tileParent(level);
+        }
+      };
+
+      // Protect current draws first so retired slots can be reassigned this
+      // frame.
+      const buildDraw = (
+        entriesByTile: ReadonlyMap<string, ImageryTile>,
+        drawing: readonly TileId[],
+        replacing: readonly TileId[],
+        frameState: number,
+      ) => {
+        const resident = (bitmap: ImageryTile) => bitmaps.has(bitmap);
+        for (const mapTile of drawing) {
+          const image = findFinestImage(entriesByTile, mapTile, resident);
+          if (image) bitmaps.get(image)!.used = frameState;
+        }
+        const fits = (bitmap: ImageryTile) => bitmap.size === tileSize;
+        for (const mapTile of replacing) {
+          const image = findFinestImage(entriesByTile, mapTile, fits);
+          if (image && !bitmaps.has(image))
+            addEntry(image, frameState, (binding) => binding.used < frameState);
+        }
       };
 
       return {
-        prepare(next: readonly RasterImage[], tiles: readonly TileId[]) {
+        /**
+         * Budget normal uploads. Pin visible images and immediately upload the
+         * finest available zoom-out replacements.
+         */
+        prepare(
+          nextValue: readonly ImageryTile[],
+          tileSet: readonly TileId[],
+          drawing: readonly TileId[],
+          replacing: readonly TileId[],
+        ) {
           if (
-            demand.length !== next.length ||
-            next.some((image, index) => image !== demand[index])
+            requiredTiles.length !== nextValue.length ||
+            nextValue.some((image, index) => image !== requiredTiles[index])
           ) {
-            pinned = new Set(next.filter(({ tile }) => tile.z <= 2));
+            retained = new Set(
+              nextValue.filter(
+                ({ tile: mapTile }) => mapTile.z <= OVERVIEW_ZOOM,
+              ),
+            );
             dirty = true;
           }
-          demand = next;
-          backlog = next.some((image) => !images.has(image))
-            ? neededUploads(next, tiles)
+          requiredTiles = nextValue;
+          const entriesByTile = new Map(
+            nextValue.map((bitmap) => [tileKey(bitmap.tile), bitmap]),
+          );
+          buildDraw(entriesByTile, drawing, replacing, resources.frame);
+          pendingWork = nextValue.some((image) => !bitmaps.has(image))
+            ? neededUploads(entriesByTile, tileSet)
             : [];
           cursor = 0;
           room = reusableSlots(resources.frame);
-          blocked = backlog.length > room;
-          if (!backlog.length || room <= 0) {
+          blocked = pendingWork.length > room;
+          if (!pendingWork.length || room <= 0) {
             upload?.();
             upload = undefined;
           }
@@ -262,10 +352,14 @@ export const createRasterPages = (
         commit() {
           if (!dirty) return;
           dirty = false;
+          const before = new Map(available);
           available.clear();
-          for (const image of demand) {
-            const binding = images.get(image);
-            if (binding) available.set(tileKey(image.tile), binding);
+          for (const image of requiredTiles) {
+            const cacheKey = tileKey(image.tile);
+            // Continue displaying the prior binding while painting.
+            const binding = bitmaps.get(image) ?? before.get(cacheKey);
+            if (binding && bitmaps.get(binding.image) === binding)
+              available.set(cacheKey, binding);
           }
         },
         finish(frame: number) {
@@ -280,15 +374,20 @@ export const createRasterPages = (
           }
         },
         retain(binding: ImageBinding | undefined, frame: number) {
-          if (!binding || images.get(binding.image) !== binding) return false;
+          if (!binding || bitmaps.get(binding.image) !== binding) return false;
           binding.used = frame;
           const page = pages[binding.page];
           if (page) resources.cache.markUsed(page.key, frame);
           return true;
         },
         textures: () => pages.map((page) => page?.texture ?? empty),
+        release(payload: unknown) {
+          painter?.release(payload);
+        },
+        residentBytes: () => painter?.residentBytes() ?? 0,
         dispose() {
           upload?.();
+          painter?.dispose();
           for (const page of pages) {
             if (!page) continue;
             resources.cache.remove(page.key);
@@ -308,7 +407,11 @@ export const createRasterPages = (
       device.queue.submit([encoder.finish()]);
       encoder = undefined;
     },
-    bytes: () => bytes,
+    bytes: () =>
+      layers.reduce(
+        (total, mapLayer) => total + mapLayer.residentBytes(),
+        bytes,
+      ),
     dispose() {
       for (const layer of layers) layer.dispose();
       empty.destroy();

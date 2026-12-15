@@ -1,0 +1,305 @@
+import { expect, it } from "vitest";
+
+import { createResourcePipeline } from "../core/stream/resourcePipeline";
+import type { TileDemand } from "../core/stream/tileData";
+import { keyAtZoom, tileKey, type TileId } from "../core/webMercator";
+import type { GeneratedImagerySource } from "./imagery";
+import { createDerivedOverlay } from "./imageryOverlay";
+import { createOverlayPyramid, requestedTiles } from "./overlayPyramid";
+
+type Data = { readonly key: string };
+
+const pendingResult = () => {
+  let fulfill!: () => void;
+  const promise = new Promise<void>((finished) => {
+    fulfill = finished;
+  });
+  return { promise, resolve: fulfill };
+};
+type PendingResult = ReturnType<typeof pendingResult>;
+
+/** Use zoom zero below one pixel and zoom one otherwise. */
+const testHarness = (
+  config: { readonly cacheBytes?: number; readonly decodeSlots?: number } = {},
+) => {
+  const assets = createResourcePipeline(
+    config.cacheBytes ?? 1 << 20,
+    () => {},
+    (config.decodeSlots ?? 8) + 1,
+  );
+  const startTime: string[] = [];
+  const requestStarts = new Map<string, PendingResult>();
+  const pendingResponses = new Map<string, PendingResult>();
+  const disposed: string[] = [];
+  const painted: string[] = [];
+  const visibleFrame = { size: 3 };
+  let change = pendingResult();
+  const requestGate = (map: Map<string, PendingResult>, key: string) => {
+    let sample = map.get(key);
+    if (!sample) map.set(key, (sample = pendingResult()));
+    return sample;
+  };
+  const fixtureSource: GeneratedImagerySource<Data> = {
+    kind: "generated",
+    tileSize: 4,
+    maxZoom: 8,
+    maximumTiles: 64,
+    dataTile: (mapTile, dimension) => keyAtZoom(mapTile, dimension < 1 ? 0 : 1),
+    request: (mapTile) => ({
+      lane: "decode",
+      async run() {
+        const keyName = tileKey(mapTile);
+        startTime.push(keyName);
+        requestGate(requestStarts, keyName).resolve();
+        await requestGate(pendingResponses, keyName).promise;
+        return { value: { key: keyName } };
+      },
+    }),
+    byteLength: () => 10,
+    image(mapTile, testData, dimension) {
+      painted.push(tileKey(mapTile) + "@" + dimension);
+      return { tile: mapTile, size: 4, painted: testData };
+    },
+    painter: () => {
+      throw new Error("Overlay test must not invoke the painter");
+    },
+  };
+  const overlayLayer = createDerivedOverlay(
+    fixtureSource,
+    {
+      resources: assets,
+      onError: (cause) => {
+        throw cause;
+      },
+      change: () => change.resolve(),
+    },
+    (testData) => disposed.push(testData.key),
+    () => visibleFrame.size,
+  );
+  return {
+    resources: assets,
+    overlay: overlayLayer,
+    shown: visibleFrame,
+    started: startTime,
+    released: disposed,
+    painted,
+    whenStarted: (key: string) => requestGate(requestStarts, key).promise,
+    async respond(keyName: string) {
+      change = pendingResult();
+      requestGate(pendingResponses, keyName).resolve();
+      await change.promise;
+    },
+  };
+};
+
+const tileDemand = (
+  items: readonly (readonly [TileId, number, number])[],
+): Map<string, TileDemand> =>
+  new Map(
+    items.map(([mapTile, priority, depth]) => [
+      tileKey(mapTile),
+      { priority, depth },
+    ]),
+  );
+
+it("caches distinct images backed by a single request", async () => {
+  const { overlay: overlayLayer, started, painted, respond } = testHarness();
+  const drawTiles = [
+    { z: 3, x: 0, y: 0 },
+    { z: 3, x: 1, y: 0 },
+    { z: 3, x: 3, y: 3 },
+    { z: 2, x: 1, y: 1 },
+  ];
+  overlayLayer.update(tileDemand(drawTiles.map((tile) => [tile, 0.5, tile.z])));
+  for (const mapTile of drawTiles) {
+    expect(overlayLayer.state(tileKey(mapTile))).toBe("loading");
+    expect(overlayLayer.get(tileKey(mapTile))).toBeUndefined();
+  }
+  expect(overlayLayer.pending).toBe(1);
+
+  await respond("1/0/0");
+  expect(started).toEqual(["1/0/0"]);
+  expect(overlayLayer.pending).toBe(0);
+  const firstItem = overlayLayer.get("3/0/0");
+  const nextValue = overlayLayer.get("3/1/0");
+  expect(firstItem).toMatchObject({ tile: drawTiles[0], size: 4 });
+  expect(firstItem?.painted).toEqual({ key: "1/0/0" });
+  expect(nextValue?.painted).toBe(firstItem?.painted);
+  expect(nextValue).not.toBe(firstItem);
+  expect(overlayLayer.get("3/0/0")).toBe(firstItem);
+  expect(overlayLayer.state("3/3/3")).toBe("ready");
+  expect(overlayLayer.state("1/1/1")).toBe("unloaded");
+  expect(overlayLayer.get("2/2/0")).toBeUndefined();
+  expect(painted).toEqual(["3/0/0@3", "3/1/0@3"]);
+  expect(new Set(overlayLayer.values())).toEqual(
+    new Set([firstItem, nextValue]),
+  );
+});
+
+it("repaints once per resize", async () => {
+  const {
+    overlay: overlayLayer,
+    painted,
+    respond,
+    shown: visibleFrame,
+  } = testHarness();
+  overlayLayer.update(tileDemand([[{ z: 3, x: 0, y: 0 }, 0.5, 3]]));
+  await respond("1/0/0");
+  const initial = overlayLayer.get("3/0/0");
+  visibleFrame.size = 1.5;
+  const updated = overlayLayer.get("3/0/0");
+  expect(updated).not.toBe(initial);
+  expect(overlayLayer.get("3/0/0")).toBe(updated);
+  expect(painted).toEqual(["3/0/0@3", "3/0/0@1.5"]);
+  expect([...overlayLayer.values()]).toEqual([updated]);
+});
+
+it("keeps the old image until resized data arrives", async () => {
+  const { overlay: overlayLayer, respond, shown: visibleFrame } = testHarness();
+  const mapTile = { z: 3, x: 0, y: 0 };
+  overlayLayer.update(tileDemand([[mapTile, 0.5, 3]]));
+  await respond("1/0/0");
+  const initial = overlayLayer.get("3/0/0");
+  overlayLayer.update(new Map());
+  visibleFrame.size = 0.5;
+  expect(overlayLayer.state("3/0/0")).toBe("unloaded");
+  expect(overlayLayer.get("3/0/0")).toBe(initial);
+  overlayLayer.update(tileDemand([[mapTile, 0.5, 3]]));
+  expect(overlayLayer.get("3/0/0")).toBe(initial);
+  await respond("0/0/0");
+  const updated = overlayLayer.get("3/0/0");
+  expect(updated).not.toBe(initial);
+  expect(updated?.painted).toEqual({ key: "0/0/0" });
+});
+
+it("promotes shared requests to the highest consumer priority", async () => {
+  const {
+    overlay: overlayLayer,
+    started,
+    whenStarted,
+    respond: sendReply,
+  } = testHarness({
+    decodeSlots: 1,
+  });
+  const obstacle = { z: 2, x: 3, y: 3 };
+  overlayLayer.update(tileDemand([[obstacle, 1, 2]]));
+  await whenStarted("1/1/1");
+  overlayLayer.update(
+    tileDemand([
+      [obstacle, 1, 2],
+      [{ z: 3, x: 0, y: 0 }, 0.1, 3],
+      [{ z: 3, x: 4, y: 0 }, 0.5, 4],
+      [{ z: 3, x: 1, y: 1 }, 0.9, 5],
+    ]),
+  );
+  await sendReply("1/1/1");
+  await whenStarted("1/0/0");
+  expect(started).toEqual(["1/1/1", "1/0/0"]);
+  await sendReply("1/0/0");
+  await sendReply("1/1/0");
+  expect(started).toEqual(["1/1/1", "1/0/0", "1/1/0"]);
+});
+
+it("evicts deeper tiles before shared data needed at a shallower level", async () => {
+  const {
+    resources: assets,
+    overlay: overlayLayer,
+    released: disposed,
+    respond: sendReply,
+  } = testHarness({
+    cacheBytes: 25,
+  });
+  overlayLayer.update(
+    tileDemand([
+      [{ z: 2, x: 3, y: 3 }, 0.5, 1],
+      [{ z: 3, x: 0, y: 0 }, 0.5, 3],
+      [{ z: 3, x: 1, y: 1 }, 0.5, 5],
+      [{ z: 3, x: 4, y: 0 }, 0.5, 4],
+    ]),
+  );
+  await sendReply("1/1/1");
+  await sendReply("1/0/0");
+  await sendReply("1/1/0");
+  const evicted = overlayLayer.get("3/4/0");
+  assets.beginFrame(10, 0);
+  assets.endFrame();
+  expect(disposed).toEqual(["1/1/0"]);
+  expect(overlayLayer.get("3/4/0")).toBeUndefined();
+  expect(overlayLayer.state("3/4/0")).toBe("unloaded");
+  expect([...overlayLayer.values()]).not.toContain(evicted);
+  expect(overlayLayer.get("3/0/0")?.painted).toEqual({ key: "1/0/0" });
+});
+
+it("pins shared data while any render tile needs it", async () => {
+  const {
+    resources: assets,
+    overlay: overlayLayer,
+    released: disposed,
+    respond,
+  } = testHarness({
+    cacheBytes: 15,
+  });
+  overlayLayer.update(
+    tileDemand([
+      [{ z: 3, x: 0, y: 0 }, 0.5, 3],
+      [{ z: 3, x: 4, y: 0 }, 0.5, 3],
+    ]),
+  );
+  await respond("1/0/0");
+  await respond("1/1/0");
+  const retained = overlayLayer.get("3/1/1");
+  assets.beginFrame(10, 0);
+  overlayLayer.use("3/1/1");
+  assets.endFrame();
+  expect(disposed).toEqual(["1/1/0"]);
+  expect(overlayLayer.get("3/1/1")).toBe(retained);
+});
+
+it("releases every tile when the overlay closes", async () => {
+  const { overlay: overlayLayer, released: disposed, respond } = testHarness();
+  overlayLayer.update(
+    tileDemand([
+      [{ z: 3, x: 0, y: 0 }, 0.5, 3],
+      [{ z: 3, x: 4, y: 0 }, 0.5, 3],
+    ]),
+  );
+  await respond("1/0/0");
+  await respond("1/1/0");
+  overlayLayer.dispose();
+  expect(disposed.sort()).toEqual(["1/0/0", "1/1/0"]);
+});
+
+it("draws the last loaded layer through successive replacements", async () => {
+  const tile = { x: 0, y: 0, z: 0 };
+  const resources = createResourcePipeline(1024, () => {}, 2);
+  const layer = (color: string) => ({
+    tiles: { maxZoom: 0, maximumTiles: 1, covers: () => true },
+    open: requestedTiles<{ tile: TileId; color: string }>(
+      () => ({ lane: "decode", run: () => ({ value: { tile, color } }) }),
+      () => 4,
+    ),
+  });
+  let published = pendingResult();
+  const pyramid = createOverlayPyramid(
+    {
+      resources,
+      change: () => published.resolve(),
+      onError: (error) => {
+        throw error;
+      },
+    },
+    layer("red"),
+  );
+  const draw = () => pyramid.update([{ tile, request: true }], false);
+  draw();
+  await published.promise;
+  expect(draw()).toEqual([{ tile, color: "red" }]);
+  published = pendingResult();
+  pyramid.replace(layer("green"));
+  pyramid.replace(layer("blue"));
+  expect(draw()).toEqual([{ tile, color: "red" }]);
+  await published.promise;
+  expect(draw()).toEqual([{ tile, color: "blue" }]);
+  pyramid.dispose();
+  resources.dispose();
+});

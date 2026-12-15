@@ -12,7 +12,7 @@ import {
   loadSubtree,
   MAX_SUBTREE_BYTES,
 } from "./subtree";
-import { mortonIndex, subtreeTileIndex } from "./implicitCoordinates";
+import { mortonIndex } from "./implicitCoordinates";
 import { parseTileset } from "./tilesetSource";
 
 const producerOptions = {
@@ -81,11 +81,8 @@ describe("binary subtree metadata", () => {
     ).toEqual([0, 1, undefined, 3, undefined]);
   });
 
-  it("pins quadtree x-low/y-high Morton and level offsets", () => {
+  it("encodes quadtree coordinates in Morton order with x first", () => {
     expect(mortonIndex("QUADTREE", { level: 2, x: 1, y: 2 })).toBe(9);
-    expect(subtreeTileIndex("QUADTREE", { level: 0, x: 0, y: 0 })).toBe(0);
-    expect(subtreeTileIndex("QUADTREE", { level: 1, x: 1, y: 0 })).toBe(2);
-    expect(subtreeTileIndex("QUADTREE", { level: 2, x: 1, y: 2 })).toBe(14);
   });
 
   it("rejects content for unavailable tiles", () => {

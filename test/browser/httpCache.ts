@@ -35,6 +35,7 @@ export type NetworkShape = {
   readonly latencyMs: number;
   /** Per-request transfer rate; zero or absent serves at full speed. */
   readonly bytesPerSecond?: number;
+  readonly transfer?: (byteLength: number) => Promise<void>;
 };
 
 export type HttpCacheOptions = {
@@ -145,6 +146,11 @@ export const createHttpCache = (options: HttpCacheOptions): HttpCache => {
   const shaped = async (byteLength: number): Promise<void> => {
     const shape = options.shape;
     if (shape === undefined) return;
+    if (shape.transfer !== undefined) {
+      await sleep(shape.latencyMs);
+      await shape.transfer(byteLength);
+      return;
+    }
     const transferMs =
       shape.bytesPerSecond === undefined || shape.bytesPerSecond <= 0
         ? 0

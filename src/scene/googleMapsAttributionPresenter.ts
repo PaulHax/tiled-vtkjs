@@ -1,4 +1,4 @@
-export type GoogleMapsAttributionPresenter = {
+type GoogleCreditView = {
   /** Pass undefined to hide the group, or an empty list for the logo alone. */
   update(credits: readonly string[] | undefined): void;
   dispose(): void;
@@ -97,7 +97,7 @@ const styles = `
 /** Mount the Google Maps credit beside the scene canvas. */
 export const createGoogleMapsAttributionPresenter = (
   container: HTMLElement,
-): GoogleMapsAttributionPresenter => {
+): GoogleCreditView => {
   const document = container.ownerDocument;
   const host = document.createElement("div");
   host.className = "google-maps-attribution";

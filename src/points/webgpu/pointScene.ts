@@ -1,6 +1,7 @@
 import type { Mat16 } from "../../core/mat4";
 import { transformPoint, transformVector, IDENTITY } from "../../core/mat4";
 import type { Bounds } from "../../core/geometry";
+import { fallbackBudgets } from "../../core/deviceBudgets";
 import { projectedErrorCssPx, type SceneCamera } from "../../core/sceneCamera";
 import type { SceneStreamedMember } from "../../core/streamedMember";
 import {
@@ -41,6 +42,7 @@ type Dataset = {
   readonly id: string;
   readonly source: TileSource;
   readonly placement: Mat16;
+  readonly spacingScale: number;
   presentation: NormalizedPresentation;
   readonly errorTarget?: number;
   readonly onError?: (error: unknown) => void;
@@ -61,8 +63,7 @@ const rootKey = keyToString(ROOT_KEY);
 const namespaced = (id: string, key: string) => id + "\x00" + key;
 
 const place = (tile: TileData, matrix: Mat16): TileData => {
-  if (Array.from(matrix).every((value, index) => value === IDENTITY[index]))
-    return tile;
+  if (matrix === IDENTITY) return tile;
   const origin = transformPoint(matrix, tile.origin);
   const positions = new Float32Array(tile.positions.length);
   for (let i = 0; i < positions.length; i += 3) {
@@ -106,8 +107,8 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
   let camera: SceneCamera | undefined;
   let result = empty;
   let revision = 0;
-  let requestedPointBudget = host.budgets()?.budgets.points ?? 8_000_000;
-  let pointBudget = requestedPointBudget;
+  let pointLimit = host.budgets()?.budgets.points ?? fallbackBudgets.points;
+  let pointBudget = pointLimit;
   let memoryLimited = false;
   let desired: readonly SelectedNode[] = [];
   let hierarchyPages = new Set<string>();
@@ -120,7 +121,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
 
   const budget = {
     get maxCount() {
-      return requestedPointBudget;
+      return pointLimit;
     },
   };
   const engine = createSelectionEngine({
@@ -135,7 +136,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
   });
   const layer = registerPointSource(host, {
     drawSet: () => result,
-    maximumPoints: () => requestedPointBudget,
+    maximumPoints: () => pointLimit,
     onReady: changed,
     onError(error, tile) {
       datasetFor(tile.key)?.onError?.(error);
@@ -145,28 +146,10 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
   const nodes = new Map<string, StreamNode>();
   const makeNode = (key: string): StreamNode => {
     const { dataset, info } = entries.get(key)!;
-    const bounds = volume(info.bounds, dataset.placement);
-    const scale = Math.max(
-      Math.hypot(
-        dataset.placement[0]!,
-        dataset.placement[1]!,
-        dataset.placement[2]!,
-      ),
-      Math.hypot(
-        dataset.placement[4]!,
-        dataset.placement[5]!,
-        dataset.placement[6]!,
-      ),
-      Math.hypot(
-        dataset.placement[8]!,
-        dataset.placement[9]!,
-        dataset.placement[10]!,
-      ),
-    );
     const node: StreamNode = {
       key,
-      volume: bounds,
-      geometricError: info.spacing * scale,
+      volume: volume(info.bounds, dataset.placement),
+      geometricError: info.spacing * dataset.spacingScale,
       hasContent: info.pointCount > 0 && !info.pageRef,
       count: info.pointCount,
       bytes:
@@ -234,17 +217,19 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     stage(key) {
       const dataset = datasetFor(key);
       const voxel = localKey(key);
+      const { source } = dataset;
+      const staged = source.stagedNodes?.(voxel);
       return {
         lane: "network",
-        canStart: () => dataset.source.canRead?.("hierarchy", voxel) ?? true,
+        url: staged?.url,
+        canStart: staged
+          ? undefined
+          : () => source.canRead?.("hierarchy", voxel) ?? true,
         async run(signal) {
-          return {
-            value: {
-              key,
-              dataset,
-              nodes: await dataset.source.nodes(voxel, { signal }),
-            },
-          };
+          const nodes = staged
+            ? await staged.read(signal)
+            : await source.nodes(voxel, { signal });
+          return { value: { key, dataset, nodes } };
         },
       };
     },
@@ -304,6 +289,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       if (!camera) return;
       const updated = engine.update(camera, resources.frame);
       const hierarchy = new Map<string, TileDemand>();
+      const firstPendingDepth = new Map<Dataset, number>();
       for (const dataset of datasets.values()) {
         const key = namespaced(dataset.id, rootKey);
         if (dataset.active) hierarchy.set(key, { depth: 0, priority: 2 });
@@ -320,6 +306,11 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         for (let i = 0; i < engine.pendingChildren.size; i += 1) {
           const { key, depth } = engine.pendingChildren.get(i);
           hierarchy.set(key, { depth, priority: 2 });
+          const { dataset: dataSet } = entries.get(key)!;
+          firstPendingDepth.set(
+            dataSet,
+            Math.min(depth, firstPendingDepth.get(dataSet) ?? Infinity),
+          );
         }
         pages.update(hierarchy);
 
@@ -337,11 +328,8 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
             gpuBytesLeft / pointGpuTupleBytes,
           ),
         );
-        pointBudget = Math.min(
-          requestedPointBudget,
-          Math.max(0, memoryPointLimit),
-        );
-        memoryLimited = pointBudget < requestedPointBudget;
+        pointBudget = Math.min(pointLimit, Math.max(0, memoryPointLimit));
+        memoryLimited = pointBudget < pointLimit;
         // Admission is a coarse-to-fine prefix of the desired cut. Its cost is
         // known from the hierarchy, so warmed payloads cannot change the cut.
         visible.sort(
@@ -385,9 +373,12 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       for (const [i, entry] of desired.entries()) {
         const tile = payloads.get(entry.key);
         if (!tile) {
+          // Draw coarse coverage before fetching deeper metadata.
+          const { dataset } = entries.get(entry.key)!;
+          const depth = firstPendingDepth.get(dataset) ?? Infinity;
           requests.set(entry.key, {
             depth: entry.depth,
-            priority: selectionRequestRank(i),
+            priority: selectionRequestRank(i) + (entry.depth < depth ? 2 : 0),
           });
           continue;
         }
@@ -429,7 +420,6 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         },
         physicalTileOperations: payloads.pending,
         physicalHierarchyOperations: pages.pending,
-        residentBytes: 0,
       };
     },
     dispose() {
@@ -442,7 +432,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
     },
   };
   const stopBudget = host.onBudgets(({ budgets }) => {
-    requestedPointBudget = budgets.points;
+    pointLimit = budgets.points;
     changed();
   });
   const registration = host.addWorkMember(member);
@@ -463,7 +453,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
       setPointBudget(points: number) {
         if (!Number.isFinite(points) || points < 0)
           throw new RangeError("Point budget must be finite and non-negative");
-        requestedPointBudget = points;
+        pointLimit = points;
         changed();
       },
       stats() {
@@ -482,7 +472,7 @@ const createPointScene = (host: SceneHost, releaseScene: () => void) => {
         return {
           kind: "points" as const,
           pointBudget,
-          requestedPointBudget,
+          requestedPointBudget: pointLimit,
           memoryLimited,
           loadPending: pages.pendingFor(stem) + payloads.pendingFor(stem),
           residentBytes: layer.residentBytes(),
@@ -553,10 +543,17 @@ export const addPagedPointCloud = (
     scene = createPointScene(host, () => scenes.delete(host));
     scenes.set(host, scene);
   }
+  const matrix = options.placement && Array.from(options.placement);
+  const placement = matrix?.some((value, i) => value !== IDENTITY[i])
+    ? matrix
+    : IDENTITY;
+  const axisLength = (i: number) =>
+    Math.hypot(placement[i]!, placement[i + 1]!, placement[i + 2]!);
   return scene({
     ...options,
     active: true,
-    placement: options.placement ?? IDENTITY,
+    placement,
+    spacingScale: Math.max(axisLength(0), axisLength(4), axisLength(8)),
     presentation: normalizePresentation(options.presentation),
   });
 };

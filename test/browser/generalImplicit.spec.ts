@@ -1,11 +1,10 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import type { Browser } from "playwright";
 import type { TilesetInspection } from "tiled-vtkjs/tiles3d";
 import sharp from "sharp";
-import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import {
@@ -14,13 +13,10 @@ import {
   tileContentPaths,
   tileSamples,
   writeGeneralImplicitFixture,
-} from "../fixtures/generalImplicit.mjs";
-import {
-  browserFor,
-  closeBrowsers,
-  collectPageFailures,
-} from "./browserSession";
-import { startStaticServer, type StaticServer } from "./server";
+} from "../fixtures/generalImplicit";
+import { collectPageFailures } from "./browserSession";
+import { openFixturePage, type FixturePage } from "./fixturePage";
+import type { StaticServer } from "./server";
 
 type Point = readonly [number, number, number];
 type Pixel = readonly [number, number];
@@ -44,49 +40,33 @@ const deferred = () => {
 };
 
 let browser: Browser;
-let directory: string;
+let folder: string | undefined;
 let server: StaticServer;
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), "general-implicit-browser-"));
-  const fixture = join(directory, "fixture");
-  await writeGeneralImplicitFixture(fixture);
-  const vtk = resolve("node_modules/@kitware/vtk.js");
-  const app = join(directory, "app");
-  await build({
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: app,
-      target: "esnext",
-      lib: {
-        entry: resolve("test/browser/generalImplicitPage.mjs"),
-        fileName: "general-implicit",
-        formats: ["es"],
-      },
+  folder = await mkdtemp(join(tmpdir(), "general-implicit-tiles-"));
+  await writeGeneralImplicitFixture(folder);
+  servedPage = await openFixturePage({
+    name: "general-implicit-browser",
+    entry: "test/browser/generalImplicitPage.ts",
+    html: {
+      "index.html":
+        '<!doctype html><style>body{margin:0}main{width:320px;height:280px}</style><link rel="icon" href="data:,"/><main></main><script type="module" src="/fixture.js"></script>',
     },
-    resolve: {
-      alias: [
-        { find: /^@kitware\/vtk\.js\/(.+)$/, replacement: vtk + "/$1.js" },
-        { find: "@kitware/vtk.js", replacement: join(vtk, "index.js") },
-      ],
-    },
+    at: "/",
+    mounts: { "/fixture": folder },
+    files: { "/worker.js": resolve("dist/tiles3dDecodeWorker.classic.js") },
   });
-  await writeFile(
-    join(app, "index.html"),
-    '<!doctype html><style>body{margin:0}main{width:320px;height:280px}</style><link rel="icon" href="data:,"/><main></main><script type="module" src="/general-implicit.js"></script>',
-  );
-  server = await startStaticServer(
-    { "/fixture": fixture, "/": app },
-    { "/worker.js": resolve("dist/tiles3dDecodeWorker.classic.js") },
-  );
-  browser = await browserFor("software");
+  ({ browser, server } = servedPage);
 });
 
 afterAll(async () => {
-  await closeBrowsers();
-  await server?.close();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  try {
+    await servedPage?.close();
+  } finally {
+    if (folder) await rm(folder, { recursive: true, force: true });
+  }
 });
 
 it("renders and picks both authored contents below a nested octree and a sibling quadtree", async () => {

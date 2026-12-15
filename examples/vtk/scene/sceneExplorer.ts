@@ -7,7 +7,10 @@ import {
   type PointPresentation,
   type TileSource,
 } from "../../../src/points";
-import { wgs84ToEcef } from "../../../src/tiles3d";
+import {
+  geodeticFromDegrees,
+  geodeticToEcef,
+} from "../../../src/core/ellipsoid";
 import { copcPointCloud, tileset3d } from "tiled-vtkjs/scene";
 import { createGaussianSource, GAUSSIAN_CITY } from "./gaussian";
 import type { GaussianDataset } from "./gaussianDatasets";
@@ -26,6 +29,7 @@ import {
   type MemberStats,
 } from "./diagnostics";
 import { renderExplorerShell, type ExplorerPreset } from "./explorerShell";
+import { createSplatGovernor, TARGET_FRAME_MS } from "./splatGovernor";
 import { createFrameRateMonitor } from "./frameRate";
 import { harnessRequested } from "../harness/requested";
 import type { HarnessDatasetControls } from "../harness/sceneHandle";
@@ -36,12 +40,12 @@ import {
   BAG3D_ENDPOINT,
   PLACES,
   ecefToEnu,
+  ecefToEnuAt,
   rdToScene,
   type Place,
 } from "./places";
 import { HOSTED_POINT_CLOUDS } from "./sceneCatalog";
 import { hostedPointPlacement, projectedPointsToScene } from "./pointPlaces";
-import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 
 const element = <T extends Element>(selector: string): T => {
   const found = document.querySelector<T>(selector);
@@ -58,6 +62,8 @@ type Dataset = {
   readonly registration: StreamedWorkRegistration;
   readonly source?: TileSource;
   readonly region?: MapRegion;
+  /** Ellipsoidal origin height for the current terrain mode. */
+  readonly anchorHeight?: number;
   visible: boolean;
   readonly location: DatasetLocation | null;
   readonly controls: HarnessDatasetControls;
@@ -103,6 +109,9 @@ type TilesSource = {
   readonly tilesetToScene?: TilesetOptions["tilesetToScene"];
   readonly mapRegion?: MapRegion;
   readonly mapOrigin?: readonly [number, number, number];
+  /** Local elevation that should sit on the terrain. */
+  readonly floorHeight?: number;
+  readonly mapNote?: string;
   readonly view?: ViewTarget;
   readonly place?: Place;
   readonly prepare?: (signal: AbortSignal) => Promise<TilesSource>;
@@ -133,7 +142,9 @@ const tilesPreset = (place: Place, radiusMeters = 3_000): TilesSource => ({
   place,
   fetchTileset: createBag3dTilesetFetch({
     endpoint: BAG3D_ENDPOINT,
-    center: wgs84ToEcef(place.longitude, place.latitude, place.napZeroHeight),
+    center: geodeticToEcef(
+      geodeticFromDegrees(place.longitude, place.latitude, place.napZeroHeight),
+    ),
     radiusMeters,
   }),
   location: { kind: "tiles-place", value: place.label },
@@ -396,11 +407,12 @@ export const startSceneExplorer = (preset: ExplorerPreset): void => {
   startup.port2.postMessage(null);
 };
 
+const WEBGPU_REQUIRED =
+  "This viewer needs a WebGPU adapter. None is available.";
+
 const openSceneExplorer = async (preset: ExplorerPreset) => {
   renderExplorerShell(preset);
-  if (!(await navigator.gpu?.requestAdapter())) {
-    throw new Error("WebGPU required. No WebGPU adapter is available.");
-  }
+  if (!navigator.gpu) throw new Error(WEBGPU_REQUIRED);
   const parameters = new URLSearchParams(window.location.search);
   const benchmarkParams = harnessRequested() ? parameters : null;
   const benchmarkMemoryMiB = benchmarkParams?.get("benchmarkMemoryMiB") ?? null;
@@ -484,14 +496,18 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     viewHost.setCamera(pose.position, pose.target, pose.up);
   }
   const referenceLimit = benchmarkParams?.get("referenceSplatLimit");
-  if (referenceLimit != null) {
-    const current = host.budgets();
-    if (current)
-      host.setBudgets({
-        ...current,
-        budgets: { ...current.budgets, splats: Number(referenceLimit) },
-      });
-  }
+  if (referenceLimit != null)
+    void viewHost.ready().then(
+      () => {
+        const active = host.budgets();
+        if (active)
+          host.setBudgets({
+            ...active,
+            budgets: { ...active.budgets, splats: Number(referenceLimit) },
+          });
+      },
+      () => {},
+    );
   const frameRate = createFrameRateMonitor(
     viewHost,
     element<HTMLElement>("#frame-rate"),
@@ -521,8 +537,16 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   let nextDatasetId = 1;
   let loading = 0;
   let sceneError: string | null = null;
-  let pendingTilesFrame: Dataset | null = null;
+  let pendingFit: Dataset | null = null;
   let replacing: Dataset | null = null;
+  let governor: ReturnType<typeof createSplatGovernor> | undefined;
+  viewHost.onPresentation((_, interval) =>
+    governor?.frame(viewHost.camera(), interval),
+  );
+  // Wait for camera fitting and full detail before reporting idle.
+  viewHost.holdSettledWhile(
+    () => pendingFit !== null || loading > 0 || !!governor?.reduced(),
+  );
 
   const syncUrl = (): void => {
     const url = new URL(window.location.href);
@@ -551,14 +575,14 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   };
 
   const frameDataset = (dataset: Dataset) => {
-    pendingTilesFrame = null;
+    pendingFit = null;
     const region = dataset.region ?? null;
     const view = dataset.view ?? boundsView(dataset.sceneBounds?.());
     if (view) {
       viewHost.lookAt(view.center, view.distance, map ? region : null);
     } else if (dataset.sceneBounds) {
       if (dataset.visible) {
-        pendingTilesFrame = dataset;
+        pendingFit = dataset;
         map?.setRegion(region);
       }
     } else {
@@ -570,7 +594,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     operations.cancel(dataset.card);
     const index = datasets.indexOf(dataset);
     if (index >= 0) datasets.splice(index, 1);
-    if (pendingTilesFrame === dataset) pendingTilesFrame = null;
+    if (pendingFit === dataset) pendingFit = null;
     dataset.release();
     dataset.card.remove();
     syncUrl();
@@ -804,10 +828,10 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         </div>
       </div>
     `;
-      if (input.mapOrigin && map) {
+      if (input.mapNote && map) {
         const note = document.createElement("p");
         note.className = "field-note";
-        note.textContent = "Approximate map placement";
+        note.textContent = input.mapNote;
         built.body.append(note);
       }
       if (input.attribution) {
@@ -846,15 +870,24 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         input.tilesetToScene ??
         (input.place ? ecefToEnu(input.place) : IDENTITY);
       const region = datasetMapLocation(input)?.region;
+      let { mapOrigin } = input;
+      let anchorHeight: number | undefined;
+      if (map && mapOrigin && input.floorHeight !== undefined) {
+        const [longitude, latitude] = mapOrigin;
+        const ground = await map.groundHeightAt(
+          longitude,
+          latitude,
+          operation.signal,
+        );
+        anchorHeight = ground - input.floorHeight;
+        mapOrigin = [longitude, latitude, anchorHeight];
+      }
+      operation.check();
       const localToScene =
         map && region
           ? multiply(
               map.ecefToScene,
-              invert(
-                input.mapOrigin
-                  ? createEcefToEnuTransform(...input.mapOrigin)
-                  : localPlacement,
-              )!,
+              invert(mapOrigin ? ecefToEnuAt(...mapOrigin) : localPlacement)!,
             )
           : IDENTITY;
       const mounted = viewHost.add(
@@ -863,7 +896,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
           revision: `${id}:${Date.now()}`,
           tilesetToScene:
             map && region
-              ? input.mapOrigin
+              ? mapOrigin
                 ? multiply(localToScene, localPlacement)
                 : map.ecefToScene
               : localPlacement,
@@ -904,6 +937,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
         registration,
         location: input.location,
         region,
+        anchorHeight,
         visible: true,
         view,
         sceneBounds: member.sceneBounds,
@@ -945,20 +979,48 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     }
   };
 
-  const onPageHide = (event: PageTransitionEvent): void => {
-    if (event.persisted || disposed) return;
+  map?.onGroundChange(() => {
+    // Track one scan so a terrain change moves the camera only once.
+    let followCamera = true;
+    for (const dataSet of datasets) {
+      const { anchorHeight, location } = dataSet;
+      if (anchorHeight === undefined || !location) continue;
+      const source = sourceForLocation(location);
+      if (!source) continue;
+      const follow = followCamera;
+      followCamera = false;
+      replaceDataset(dataSet, source, dataSet.label, false).then(
+        (substitute) => {
+          if (follow && substitute.anchorHeight !== undefined)
+            map.liftCamera(substitute.anchorHeight - anchorHeight);
+        },
+        (cause: unknown) => {
+          if (cause instanceof DOMException && cause.name === "AbortError")
+            return;
+          reportSceneError(cause);
+        },
+      );
+    }
+  });
+
+  const close = (): void => {
+    if (disposed) return;
     disposed = true;
     window.removeEventListener("pagehide", onPageHide);
     operations.dispose();
     clearInterval(diagnosticsTimer);
+    governor?.dispose();
     frameRate.dispose();
     for (const dataset of datasets) dataset.release();
     viewHost.dispose();
   };
+  const onPageHide = (evt: PageTransitionEvent): void => {
+    if (!evt.persisted) close();
+  };
   window.addEventListener("pagehide", onPageHide);
 
   resetView.addEventListener("click", () => {
-    pendingTilesFrame = null;
+    pendingFit = null;
     if (datasets.length === 1 || (map && datasets.length))
       frameDataset(datasets[0]!);
     else viewHost.frameVisible();
@@ -970,6 +1032,19 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       label: dataset.label,
       stats: dataset.stats(),
     }));
+    const splatsVisible = rows.some(
+      ({ stats }, i) =>
+        datasets[i]!.visible &&
+        stats.kind === "tiles3d" &&
+        stats.renderer.drawnSplats > 0,
+    );
+    if (splatsVisible !== !!governor) {
+      governor?.dispose();
+      governor = splatsVisible
+        ? createSplatGovernor(host.setInteractionLimits)
+        : undefined;
+      frameRate.setTargetFrameMs(splatsVisible ? TARGET_FRAME_MS : null);
+    }
     const coordinator = host.diagnostics();
     const activities = rows.map((row) => datasetActivity(row.stats));
     const overall: Activity =
@@ -1039,10 +1114,18 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       sceneError === null && (loading > 0 || datasets.length > 0);
     message.textContent =
       sceneError ?? "Add a point cloud or 3D Tiles dataset.";
-    if (pendingTilesFrame) frameDataset(pendingTilesFrame);
+    if (pendingFit) {
+      frameDataset(pendingFit);
+      if (!pendingFit) viewHost.scheduleRender();
+    }
   };
   updateDiagnostics();
   const diagnosticsTimer = setInterval(updateDiagnostics, 250);
+  void viewHost.ready().catch(() => {
+    close();
+    message.hidden = false;
+    message.textContent = WEBGPU_REQUIRED;
+  });
 
   const syncPresetChoices = (): void => {
     presetSelect.replaceChildren();
@@ -1088,15 +1171,29 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
   syncPresetChoices();
   syncSourceFields();
 
+  function addDataset(
+    source: PointSource | TilesSource,
+    name = source.label,
+    frame?: boolean,
+    before?: Element,
+  ): Promise<Dataset> {
+    return "source" in source
+      ? addPointDataset(source, name, frame, before)
+      : addTilesDataset(source, name, frame, before);
+  }
+
   async function replaceDataset(
     current: Dataset,
     source: PointSource | TilesSource,
     displayName = source.label,
-  ): Promise<void> {
-    const replacement =
-      "source" in source
-        ? await addPointDataset(source, displayName, true, current.card)
-        : await addTilesDataset(source, displayName, true, current.card);
+    frameState = true,
+  ): Promise<Dataset> {
+    const replacement = await addDataset(
+      source,
+      displayName,
+      frameState,
+      current.card,
+    );
     const currentIndex = datasets.indexOf(current);
     const appendedIndex = datasets.indexOf(replacement);
     if (currentIndex >= 0 && appendedIndex >= 0) {
@@ -1104,6 +1201,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
       datasets.splice(currentIndex, 0, replacement);
     }
     removeDataset(current, false);
+    return replacement;
   }
 
   function openDatasetDialog(target: Dataset | null = null): void {
@@ -1225,56 +1323,37 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     if (event.target === dialog) closeDialog();
   });
 
+  function selectedSource(): PointSource | TilesSource {
+    const points = datasetType.value === "points";
+    if (sourceType.value === "preset") {
+      const presets = points ? pointPresets : tilePresets;
+      return presets[Number(presetSelect.value)]!;
+    }
+    if (sourceType.value === "url") {
+      const value = urlInput.value.trim();
+      if (!value)
+        throw new Error(points ? "Enter a COPC URL." : "Enter a 3D Tiles URL.");
+      return sourceForLocation({
+        kind: points ? "points-url" : "tiles-url",
+        value,
+      })!;
+    }
+    const files = filesInput.files;
+    if (!points)
+      return { ...createLocalTilesSource([...(files ?? [])]), location: null };
+    const file = files?.[0];
+    if (!file) throw new Error("Choose a COPC file.");
+    return { source: file, label: file.name, location: null };
+  }
+
   addForm.addEventListener("submit", (event) => {
     event.preventDefault();
     addError.textContent = "";
     const add = async (): Promise<void> => {
-      const customName = nameInput.value.trim();
-      const target = replacing;
-      if (datasetType.value === "points") {
-        let source: PointSource;
-        if (sourceType.value === "preset") {
-          source = pointPresets[Number(presetSelect.value)]!;
-        } else if (sourceType.value === "url") {
-          if (!urlInput.value.trim()) throw new Error("Enter a COPC URL.");
-          source = {
-            source: urlInput.value.trim(),
-            label: basename(urlInput.value.trim()),
-            location: {
-              kind: "points-url",
-              value: urlInput.value.trim(),
-            },
-          };
-        } else {
-          const file = filesInput.files?.[0];
-          if (!file) throw new Error("Choose a COPC file.");
-          source = { source: file, label: file.name, location: null };
-        }
-        if (target) {
-          await replaceDataset(target, source, customName || source.label);
-        } else {
-          await addPointDataset(source, customName || source.label);
-        }
-      } else {
-        let source: TilesSource;
-        if (sourceType.value === "preset") {
-          source = tilePresets[Number(presetSelect.value)]!;
-        } else if (sourceType.value === "url") {
-          if (!urlInput.value.trim()) throw new Error("Enter a 3D Tiles URL.");
-          source = sourceForLocation({
-            kind: "tiles-url",
-            value: urlInput.value.trim(),
-          }) as TilesSource;
-        } else {
-          const local = createLocalTilesSource([...(filesInput.files ?? [])]);
-          source = { ...local, location: null };
-        }
-        if (target) {
-          await replaceDataset(target, source, customName || source.label);
-        } else {
-          await addTilesDataset(source, customName || source.label);
-        }
-      }
+      const source = selectedSource();
+      const name = nameInput.value.trim() || source.label;
+      if (replacing) await replaceDataset(replacing, source, name);
+      else await addDataset(source, name);
       nameInput.value = "";
       closeDialog();
     };
@@ -1289,8 +1368,7 @@ const openSceneExplorer = async (preset: ExplorerPreset) => {
     for (const [index, source] of initialSources.entries()) {
       const frame =
         index === 0 && (linkedSources.length === 0 || cameraParam == null);
-      if ("source" in source) await addPointDataset(source, undefined, frame);
-      else await addTilesDataset(source, undefined, frame);
+      await addDataset(source, undefined, frame);
     }
     syncUrl();
   };

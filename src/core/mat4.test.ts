@@ -5,8 +5,6 @@ import {
   affineProblem,
   invert,
   multiply,
-  sameMatrix,
-  similarityScale,
   transformPoint,
   transformVector,
   translatedMatrix,
@@ -77,29 +75,6 @@ describe("points and directions", () => {
     expect(translatedMatrix(SIMILARITY, [1, 2, 3])).toEqual(
       multiply(SIMILARITY, translation(1, 2, 3)),
     );
-  });
-});
-
-describe("sameMatrix", () => {
-  it("compares element by element, with null equal only to null", () => {
-    expect(sameMatrix(SIMILARITY, [...SIMILARITY])).toBe(true);
-    expect(sameMatrix(SIMILARITY, translation(5, 6, 7))).toBe(false);
-    expect(sameMatrix(null, null)).toBe(true);
-    expect(sameMatrix(null, IDENTITY)).toBe(false);
-    expect(sameMatrix(IDENTITY, IDENTITY.slice(0, 15))).toBe(false);
-  });
-});
-
-describe("similarityScale", () => {
-  it("reads the uniform scale of a rotation, scale and translation", () => {
-    expect(similarityScale(SIMILARITY)).toBeCloseTo(2);
-  });
-
-  it("refuses anisotropic, projective and malformed matrices", () => {
-    expect(similarityScale(scaling(1, 2, 1))).toBeNull();
-    expect(similarityScale([...IDENTITY.slice(0, 15), 2])).toBeNull();
-    expect(similarityScale(scaling(0, 0, 0))).toBeNull();
-    expect(similarityScale([1, 0, 0])).toBeNull();
   });
 });
 

@@ -51,7 +51,7 @@ const readDecodeWorker = (): Buffer => {
     return readFileSync(decodeWorker);
   } catch (cause) {
     throw new Error(
-      "The streamed-scene examples need dist/tiles3dDecodeWorker.classic.js — run `npm run build` first.",
+      "Missing dist/tiles3dDecodeWorker.classic.js. Run `npm run build` first.",
       { cause },
     );
   }
@@ -272,8 +272,7 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
     target: "esnext",
-    // Names the entry chunk for scripts/verifyChain.mjs, so the chain check
-    // reads the bundler's own record instead of guessing the output layout.
+    // Keep this manifest entry available to verify:chain.
     manifest: true,
     rollupOptions: {
       input: {

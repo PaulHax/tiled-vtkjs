@@ -1,6 +1,8 @@
 import type { vtkWebGPUGaussianPageStorage } from "@kitware/vtk.js/Rendering/WebGPU/GaussianPageStorage";
 
 import type { Bounds, Vec3 } from "../../core/geometry";
+import { dot } from "../../core/vec3";
+import { requestRenderPipeline } from "../../webgpu/renderPipelines";
 import type {
   TerrainCoverageDraw,
   TerrainCoverageProjection,
@@ -8,8 +10,15 @@ import type {
 import {
   SPLAT_PAGE_TUPLES,
   SPLAT_TUPLE_FLOATS,
+  splatPageCount,
   type SplatTilePages,
 } from "../splatPageData";
+import {
+  maximumOpacity,
+  maximumSupport,
+  opacitySupport,
+  supportedRadius,
+} from "../splatSupport";
 
 type SplatPage = SplatTilePages["pages"][number];
 type CoveragePage = { readonly page: SplatPage; readonly bounds: Bounds };
@@ -24,96 +33,43 @@ type Page = {
   readonly count: number;
 };
 
-const maximumOpacity = 1000;
-const maximumSupport =
-  3 + 0.7 * (Math.sqrt(1 + Math.E * Math.log(maximumOpacity)) - 1);
-const opacitySupport = (opacity: number) =>
-  3 + 0.7 * (Math.sqrt(1 + Math.E * Math.log(Math.max(1, opacity))) - 1);
-
-function supportedRadius(opacity: number, cutoff: number) {
-  const alpha = Math.min(maximumOpacity, opacity);
-  if (!(alpha > 0) || Math.min(1, alpha) <= cutoff) return 0;
-  const support = opacitySupport(alpha);
-  if (!(cutoff > 0)) return support;
-  const limit =
-    alpha <= 1 ? cutoff / alpha : -Math.expm1(Math.log1p(-cutoff) / alpha);
-  return Math.min(support, Math.sqrt(-2 * Math.log(limit)));
-}
-
-function supportedBounds(
-  { origin, tuples }: SplatPage,
-  cutoff: number,
-): Bounds | undefined {
-  const min: [number, number, number] = [Infinity, Infinity, Infinity];
-  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-
-  for (let i = 0; i < tuples.length; i += SPLAT_TUPLE_FLOATS) {
-    const support = supportedRadius(tuples[i + 3]!, cutoff);
-    if (!(support > 0)) continue;
-
-    const w = tuples[i + 8]!;
-    const x = tuples[i + 9]!;
-    const y = tuples[i + 10]!;
-    const z = tuples[i + 11]!;
-    const squaredLength = w * w + x * x + y * y + z * z;
-    const twice = squaredLength > 0 ? 2 / squaredLength : 0;
-    const xx = x * x * twice;
-    const yy = y * y * twice;
-    const zz = z * z * twice;
-    const xy = x * y * twice;
-    const xz = x * z * twice;
-    const yz = y * z * twice;
-    const wx = w * x * twice;
-    const wy = w * y * twice;
-    const wz = w * z * twice;
-    const sx = tuples[i + 4]!;
-    const sy = tuples[i + 5]!;
-    const sz = tuples[i + 6]!;
-    const east =
-      support * Math.hypot(sx * (1 - yy - zz), sy * (xy - wz), sz * (xz + wy));
-    const north =
-      support * Math.hypot(sx * (xy + wz), sy * (1 - xx - zz), sz * (yz - wx));
-    const up =
-      support * Math.hypot(sx * (xz - wy), sy * (yz + wx), sz * (1 - xx - yy));
-    const a = origin[0] + tuples[i]!;
-    const b = origin[1] + tuples[i + 1]!;
-    const c = origin[2] + tuples[i + 2]!;
-    min[0] = Math.min(min[0], a - east);
-    min[1] = Math.min(min[1], b - north);
-    min[2] = Math.min(min[2], c - up);
-    max[0] = Math.max(max[0], a + east);
-    max[1] = Math.max(max[1], b + north);
-    max[2] = Math.max(max[2], c + up);
-  }
-
-  return min[0] <= max[0] ? { min, max } : undefined;
-}
-
-const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-
 const coverageTile = (
   tile: SplatTilePages,
   cutoff: number,
 ): CoverageTile | undefined => {
+  if (tile.coverageCutoff !== cutoff)
+    throw new RangeError(
+      `Tile ${tile.id} uses coverage cutoff ${tile.coverageCutoff}. Requested ${cutoff}.`,
+    );
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
   const pages = tile.pages.flatMap((page) => {
-    const bounds = supportedBounds(page, cutoff);
-    if (!bounds) return [];
+    const extent = page.coverage;
+    if (!extent) return [];
     for (const axis of [0, 1, 2] as const) {
-      min[axis] = Math.min(min[axis], bounds.min[axis]);
-      max[axis] = Math.max(max[axis], bounds.max[axis]);
+      min[axis] = Math.min(min[axis], extent.min[axis]);
+      max[axis] = Math.max(max[axis], extent.max[axis]);
     }
-    return [{ page, bounds }];
+    return [{ page, bounds: extent }];
   });
   if (pages.length) return { tile, pages, bounds: { min, max } };
 };
 
+/** Half a texel in meters along east and north. */
+const halfTexel = ({
+  width: boxWidth,
+  height: boxHeight,
+  resolution,
+}: TerrainCoverageProjection) =>
+  [boxWidth / (2 * resolution), boxHeight / (2 * resolution)] as const;
+
 function horizontalBoundsContain(
   { min, max }: Bounds,
   point: Vec3,
-  { east, north }: TerrainCoverageProjection,
+  projected: TerrainCoverageProjection,
 ) {
+  const { east: eastward, north: northward } = projected;
+  const [eastMargin, northMargin] = halfTexel(projected);
   const center: Vec3 = [
     (min[0] + max[0]) / 2 - point[0],
     (min[1] + max[1]) / 2 - point[1],
@@ -125,8 +81,74 @@ function horizontalBoundsContain(
       Math.abs(axis[2]) * (max[2] - min[2])) /
     2;
   return (
-    Math.abs(dot(east, center)) <= radius(east) &&
-    Math.abs(dot(north, center)) <= radius(north)
+    Math.abs(dot(eastward, center)) <= radius(eastward) + eastMargin &&
+    Math.abs(dot(northward, center)) <= radius(northward) + northMargin
+  );
+}
+
+const segmentIntersectsDisk = (
+  tileX: number,
+  tileY: number,
+  edgeX: number,
+  edgeY: number,
+  radius: number,
+) => {
+  const spanLength = edgeX * edgeX + edgeY * edgeY;
+  const t =
+    spanLength > 0
+      ? Math.min(1, Math.max(0, -(tileX * edgeX + tileY * edgeY) / spanLength))
+      : 0;
+  const px = tileX + t * edgeX;
+  const py = tileY + t * edgeY;
+  return px * px + py * py <= radius * radius;
+};
+
+/**
+ * Intersect the disk at the origin with the texel centered at (x, y) and
+ * spanned by half-edges u and v. Mirror this test in WGSL.
+ */
+function texelIntersectsDisk(
+  tileX: number,
+  tileY: number,
+  [ux, uy]: readonly [number, number],
+  [vx, vy]: readonly [number, number],
+  radius: number,
+) {
+  const determinant = ux * vy - uy * vx;
+  if (determinant !== 0) {
+    const s = (vx * tileY - vy * tileX) / determinant;
+    const t = (uy * tileX - ux * tileY) / determinant;
+    if (Math.abs(s) <= 1 && Math.abs(t) <= 1) return true;
+  }
+  return (
+    segmentIntersectsDisk(
+      tileX - ux - vx,
+      tileY - uy - vy,
+      2 * ux,
+      2 * uy,
+      radius,
+    ) ||
+    segmentIntersectsDisk(
+      tileX + ux - vx,
+      tileY + uy - vy,
+      2 * vx,
+      2 * vy,
+      radius,
+    ) ||
+    segmentIntersectsDisk(
+      tileX + ux + vx,
+      tileY + uy + vy,
+      -2 * ux,
+      -2 * uy,
+      radius,
+    ) ||
+    segmentIntersectsDisk(
+      tileX - ux + vx,
+      tileY - uy + vy,
+      -2 * vx,
+      -2 * vy,
+      radius,
+    )
   );
 }
 
@@ -176,13 +198,37 @@ function projectedTop(
   const yy = dot(n, n);
   const det = xx * yy - xy * xy;
   if (!(det > 0)) return;
-  const v = (yy * x - xy * y) / det;
-  const p = (xx * y - xy * x) / det;
-  const horizontalDistance = x * v + y * p;
-  if (horizontalDistance > maskRadius * maskRadius) return;
+  // Test the transformed texel against a disk in inverse Cholesky coordinates.
+  const diagonalLength = Math.sqrt(xx);
+  const shear = xy / diagonalLength;
+  const lower = Math.sqrt(det) / diagonalLength;
+  const [halfEast, halfNorth] = halfTexel(projection);
+  if (
+    !texelIntersectsDisk(
+      x / diagonalLength,
+      (y - (shear * x) / diagonalLength) / lower,
+      [
+        halfEast / diagonalLength,
+        (-shear * halfEast) / (diagonalLength * lower),
+      ],
+      [0, halfNorth / lower],
+      maskRadius,
+    )
+  )
+    return;
+  let v = (yy * x - xy * y) / det;
+  let p = (xx * y - xy * x) / det;
+  let planarDistanceSquared = x * v + y * p;
+  if (planarDistanceSquared > maskRadius * maskRadius) {
+    // For an outside center, evaluate height where the radius meets the mask.
+    const scale = maskRadius / Math.sqrt(planarDistanceSquared);
+    v *= scale;
+    p *= scale;
+    planarDistanceSquared = maskRadius * maskRadius;
+  }
   // The mask identifies which splats replace the ground. Within it,
   // clear the full support of the splat the user sees.
-  const spare = displayRadius * displayRadius - horizontalDistance;
+  const spare = displayRadius * displayRadius - planarDistanceSquared;
   const xu = dot(e, u);
   const yu = dot(n, u);
   const remaining = Math.max(
@@ -208,7 +254,8 @@ struct Splat {
 struct Vertex {
   @builtin(position) position: vec4f,
   @location(0) offset: vec2f,
-  @location(1) @interpolate(flat) opacity: f32,
+  @location(1) @interpolate(flat) texel: vec4f,
+  @location(2) @interpolate(flat) radius: f32,
 };
 
 @group(0) @binding(0) var<uniform> projection: Projection;
@@ -236,13 +283,53 @@ fn powerOpacityRadius(opacity: f32) -> f32 {
   return 3.0 + 0.7 * (sqrt(1.0 + ${Math.E} * log(max(1.0, opacity))) - 1.0);
 }
 
+// Use the same standard deviation cutoff as supportedRadius.
+fn cutoffRadius(opacity: f32) -> f32 {
+  let support = powerOpacityRadius(opacity);
+  let cutoff = projection.east.w;
+  var limit = cutoff / opacity;
+  if (opacity > 1.0) {
+    limit = 1.0 - pow(1.0 - cutoff, 1.0 / opacity);
+  }
+  if (!(limit > 0.0)) {
+    return support;
+  }
+  return min(support, sqrt(-2.0 * log(limit)));
+}
+
+fn segmentIntersectsDisk(start: vec2f, edge: vec2f, radius: f32) -> bool {
+  let length = dot(edge, edge);
+  var t = 0.0;
+  if (length > 0.0) {
+    t = clamp(-dot(start, edge) / length, 0.0, 1.0);
+  }
+  let nearest = start + t * edge;
+  return dot(nearest, nearest) <= radius * radius;
+}
+
+// Match CPU disk coverage.
+fn texelIntersectsDisk(center: vec2f, u: vec2f, v: vec2f, radius: f32) -> bool {
+  let det = u.x * v.y - u.y * v.x;
+  if (det != 0.0) {
+    let s = (v.x * center.y - v.y * center.x) / det;
+    let t = (u.y * center.x - u.x * center.y) / det;
+    if (abs(s) <= 1.0 && abs(t) <= 1.0) {
+      return true;
+    }
+  }
+  return segmentIntersectsDisk(center - u - v, 2.0 * u, radius) ||
+    segmentIntersectsDisk(center + u - v, 2.0 * v, radius) ||
+    segmentIntersectsDisk(center + u + v, -2.0 * u, radius) ||
+    segmentIntersectsDisk(center - u + v, -2.0 * v, radius);
+}
+
 @vertex fn vertex(
   @builtin(vertex_index) cornerId: u32,
   @builtin(instance_index) index: u32
 ) -> Vertex {
   let splat = splats[index];
   let opacity = clamp(splat.position.w, 0.0, ${maximumOpacity}.0);
-  let hidden = Vertex(vec4f(0.0, 0.0, 2.0, 1.0), vec2f(0.0), 0.0);
+  let hidden = Vertex(vec4f(0.0, 0.0, 2.0, 1.0), vec2f(0.0), vec4f(0.0), 0.0);
   if (!(opacity > 0.0) || min(1.0, opacity) <= projection.east.w) {
     return hidden;
   }
@@ -256,50 +343,45 @@ fn powerOpacityRadius(opacity: f32) -> f32 {
   let east = projection.east.xyz * basis;
   let north = projection.north.xyz * basis;
 
-  // The projected covariance is J * J^T for the east and north rows of J.
-  // Its triangular factor maps a unit circle to the ground ellipse.
+  // Apply the inverse Cholesky factor of J * J^T to work in disk space.
   let a = length(east);
   let area = length(cross(east, north));
   if (!(a > 0.0 && area > 0.0)) {
     return hidden;
   }
-  let transform = mat2x2f(
-    vec2f(a, dot(east, north) / a),
-    vec2f(0.0, area / a)
+  let inverse = mat2x2f(
+    vec2f(1.0 / a, -dot(east, north) / (a * area)),
+    vec2f(0.0, a / area)
   );
-  let support = powerOpacityRadius(opacity);
+  let radius = cutoffRadius(opacity);
+  // Include texels touched only at their edges.
+  let halfTexel = projection.north.w;
+  let box = radius * sqrt(vec2f(dot(east, east), dot(north, north))) + halfTexel;
   let corner = vec2f(f32(cornerId & 1u), f32(cornerId >> 1u)) * 2.0 - 1.0;
-  let offset = corner * support;
   let center = pageOffsets[index / ${SPLAT_PAGE_TUPLES}u] + vec2f(
     dot(projection.east.xyz, splat.position.xyz),
     dot(projection.north.xyz, splat.position.xyz)
   );
-  return Vertex(vec4f(center + transform * offset, 0.0, 1.0), offset, opacity);
+  return Vertex(
+    vec4f(center + corner * box, 0.0, 1.0),
+    inverse * (corner * box),
+    vec4f(inverse * vec2f(halfTexel, 0.0), inverse * vec2f(0.0, halfTexel)),
+    radius
+  );
 }
 
 @fragment fn fragment(input: Vertex) -> @location(0) f32 {
-  let radiusSquared = dot(input.offset, input.offset);
-  let opacity = input.opacity;
-  let support = powerOpacityRadius(opacity);
-  if (radiusSquared > support * support) {
-    discard;
-  }
-  let gaussian = exp(-0.5 * radiusSquared);
-  var alpha = opacity * gaussian;
-  if (opacity > 1.0) {
-    alpha = 1.0 - pow(1.0 - gaussian, opacity);
-  }
-  if (alpha <= 0.0 || alpha < projection.east.w) {
+  if (!texelIntersectsDisk(input.offset, input.texel.xy, input.texel.zw, input.radius)) {
     discard;
   }
   return 1.0;
 }
 `;
 
-const makeResources = (device: GPUDevice) => {
+const describePipeline = (device: GPUDevice): GPURenderPipelineDescriptor => {
   const label = "splat terrain coverage";
   const module = device.createShaderModule({ label, code: shader });
-  const pipeline = device.createRenderPipeline({
+  return {
     label,
     layout: "auto",
     vertex: { module, entryPoint: "vertex" },
@@ -309,7 +391,15 @@ const makeResources = (device: GPUDevice) => {
       targets: [{ format: "r8unorm" }],
     },
     primitive: { topology: "triangle-strip" },
-  });
+  };
+};
+
+export const splatCoveragePipeline = (gpuDevice: GPUDevice) =>
+  requestRenderPipeline(gpuDevice, "splat terrain coverage", () =>
+    describePipeline(gpuDevice),
+  );
+
+const allocateCoverage = (device: GPUDevice, pipeline: GPURenderPipeline) => {
   const projection = device.createBuffer({
     label: "splat terrain coverage projection",
     size: 32,
@@ -349,12 +439,13 @@ const makeResources = (device: GPUDevice) => {
         axes[4 + axis] = view.north[axis]! * northScale;
       }
       axes[3] = cutoff;
-      const origins = storage.getPageOriginsByReference();
+      axes[7] = 1 / view.resolution;
+      const tileOrigins = storage.getPageOriginsByReference();
       let written = 0;
       for (const { slot } of pages) {
-        const x = origins[slot * 3]! - view.origin[0];
-        const y = origins[slot * 3 + 1]! - view.origin[1];
-        const z = origins[slot * 3 + 2]! - view.origin[2];
+        const x = tileOrigins[slot * 3]! - view.origin[0];
+        const y = tileOrigins[slot * 3 + 1]! - view.origin[1];
+        const z = tileOrigins[slot * 3 + 2]! - view.origin[2];
         values[slot * 2] =
           eastScale * (x * view.east[0] + y * view.east[1] + z * view.east[2]);
         values[slot * 2 + 1] =
@@ -393,7 +484,7 @@ export function createSplatTerrainCoverage(options: {
   const boundsByTile = new WeakMap<SplatTilePages, CoverageTile | undefined>();
   let visible: readonly SplatTilePages[] = [];
   let snapshot: readonly CoverageTile[] = [];
-  let resources: ReturnType<typeof makeResources> | undefined;
+  let resources: ReturnType<typeof allocateCoverage> | undefined;
   let disposed = false;
 
   const getTiles = () => {
@@ -420,7 +511,8 @@ export function createSplatTerrainCoverage(options: {
     projection: TerrainCoverageProjection,
   ): Vec3 | undefined => {
     const { east, north, up } = projection;
-    let highest = -Infinity;
+    const [halfEast, halfNorth] = halfTexel(projection);
+    let maximum = -Infinity;
     for (const tile of snapshot) {
       if (!horizontalBoundsContain(tile.bounds, point, projection)) continue;
       for (const {
@@ -447,15 +539,15 @@ export function createSplatTerrainCoverage(options: {
           );
           const opacity = tuples[i + 3]!;
           if (
-            Math.abs(dx) > width * maximumSupport ||
-            Math.abs(dy) > width * maximumSupport
+            Math.abs(dx) > width * maximumSupport + halfEast ||
+            Math.abs(dy) > width * maximumSupport + halfNorth
           )
             continue;
           const sigma = supportedRadius(opacity, options.alphaCutoff);
           if (
             !(sigma > 0) ||
-            Math.abs(dx) > width * sigma ||
-            Math.abs(dy) > width * sigma
+            Math.abs(dx) > width * sigma + halfEast ||
+            Math.abs(dy) > width * sigma + halfNorth
           )
             continue;
           const upper = projectedTop(
@@ -468,32 +560,34 @@ export function createSplatTerrainCoverage(options: {
             opacitySupport(Math.min(maximumOpacity, opacity)),
           );
           if (upper !== undefined)
-            highest = Math.max(highest, dot(up, position) - z + upper);
+            maximum = Math.max(maximum, dot(up, position) - z + upper);
         }
       }
     }
-    if (Number.isFinite(highest))
+    if (Number.isFinite(maximum))
       return [
-        point[0] + up[0] * highest,
-        point[1] + up[1] * highest,
-        point[2] + up[2] * highest,
+        point[0] + up[0] * maximum,
+        point[1] + up[1] * maximum,
+        point[2] + up[2] * maximum,
       ];
   };
 
   const draw: TerrainCoverageDraw = (pass, projection, device) => {
     const storage = options.storage();
     const tuples = storage?.getBuffer()?.getHandle();
-    if (!storage || !tuples || disposed) return;
-    const pages = snapshot.flatMap(({ tile }) =>
+    if (!storage || !tuples || disposed) return true;
+    const storagePages = snapshot.flatMap(({ tile }) =>
       (options.slots(tile) ?? []).map((slot, i) => ({
         slot,
-        count: tile.pages[i]!.tuples.length / SPLAT_TUPLE_FLOATS,
+        count: splatPageCount(tile.pages[i]!),
       })),
     );
-    if (!pages.length) return;
+    if (!storagePages.length) return true;
     if (resources?.device !== device) {
+      const renderPipeline = splatCoveragePipeline(device);
+      if (!renderPipeline) return false;
       resources?.release();
-      resources = makeResources(device);
+      resources = allocateCoverage(device, renderPipeline);
     }
     pass.setPipeline(resources.pipeline);
     pass.setBindGroup(
@@ -501,13 +595,14 @@ export function createSplatTerrainCoverage(options: {
       resources.prepare(
         tuples,
         storage,
-        pages,
+        storagePages,
         projection,
         options.alphaCutoff,
       ),
     );
-    for (const { slot, count } of pages)
+    for (const { slot, count } of storagePages)
       pass.draw(4, count, 0, slot * SPLAT_PAGE_TUPLES);
+    return true;
   };
 
   const reset = () => {

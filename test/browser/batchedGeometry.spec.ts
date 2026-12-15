@@ -1,77 +1,47 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
-import { build } from "vite";
 import { expect, it } from "vitest";
-import {
-  browserFor,
-  closeBrowsers,
-  collectPageFailures,
-} from "./browserSession";
-import { startStaticServer } from "./server";
+import { collectPageFailures } from "./browserSession";
+import { openFixturePage } from "./fixturePage";
 
 it("shares the point budget and preserves opaque mesh coverage through a complementary fade", async () => {
-  const directory = await mkdtemp(resolve(tmpdir(), "batched-geometry-"));
+  const sample = await openFixturePage({
+    name: "batched-geometry",
+    entry: "test/browser/batchedGeometryPage.ts",
+    html: {
+      "index.html":
+        "<!doctype html><link rel=icon href=data:,><style>body{margin:0}#view{width:128px;height:128px}</style><div id=view></div><output></output><button>Show both point clouds</button><script type=module src=fixture.js></script>",
+    },
+  });
   try {
-    await build({
-      configFile: false,
-      base: "./",
-      logLevel: "silent",
-      build: {
-        outDir: directory,
-        lib: {
-          entry: resolve("test/browser/batchedGeometryPage.ts"),
-          fileName: "fixture",
-          formats: ["es"],
-        },
-      },
+    const { browser: chromiumInstance, server: httpServer } = sample;
+    const tab = await chromiumInstance.newPage({
+      viewport: { width: 128, height: 200 },
     });
-    await writeFile(
-      resolve(directory, "index.html"),
-      "<!doctype html><link rel=icon href=data:,><style>body{margin:0}#view{width:128px;height:128px}</style><div id=view></div><output></output><button>Show both point clouds</button><script type=module src=fixture.js></script>",
-    );
-    const server = await startStaticServer({ "/fixture": directory });
+    const issues = collectPageFailures(tab);
     try {
-      const browser = await browserFor(
-        process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1"
-          ? "headless-gpu"
-          : "software",
-      );
-      const page = await browser.newPage({
-        viewport: { width: 128, height: 200 },
-      });
-      const failures = collectPageFailures(page);
-      try {
-        const expectOutput = async (value: string) => {
-          try {
-            await page.locator("output").filter({ hasText: value }).waitFor();
-          } catch (cause) {
-            throw new Error(
-              "Frame output: " +
-                (await page.locator("output").textContent()) +
-                "\n" +
-                failures.join("\n"),
-              { cause },
-            );
-          }
-        };
-        await page.goto(server.origin + "/fixture/index.html?points");
-        await expectOutput("red / background");
-        await page
-          .getByRole("button", { name: "Show both point clouds" })
-          .click();
-        await expectOutput("red / green");
-        await page.goto(server.origin + "/fixture/index.html?mesh");
-        await expectOutput("red and green, complete coverage");
-        expect(failures).toEqual([]);
-      } finally {
-        await page.close();
-      }
+      const waitForOutput = async (value: string) => {
+        try {
+          await tab.locator("output").filter({ hasText: value }).waitFor();
+        } catch (cause) {
+          throw new Error(
+            "Rendered frames: " +
+              (await tab.locator("output").textContent()) +
+              "\n" +
+              issues.join("\n"),
+            { cause },
+          );
+        }
+      };
+      await tab.goto(httpServer.origin + "/fixture/index.html?points");
+      await waitForOutput("red / background");
+      await tab.getByRole("button", { name: "Show both point clouds" }).click();
+      await waitForOutput("red / green");
+      await tab.goto(httpServer.origin + "/fixture/index.html?mesh");
+      await waitForOutput("red and green, complete coverage");
+      expect(issues).toEqual([]);
     } finally {
-      await closeBrowsers();
-      await server.close();
+      await tab.close();
     }
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await sample.close();
   }
 });
