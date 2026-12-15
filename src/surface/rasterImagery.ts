@@ -1,9 +1,11 @@
 import type { Attribution } from "../core/attribution";
 import { WGS84_A } from "../core/ellipsoid";
+import type { DecodedImageryTile } from "./imagery";
 import { readRgbaTile } from "./imagePixels";
 import type { GeodeticRectangle, TileId } from "../core/webMercator";
 
 export type RasterSource = {
+  readonly kind?: "raster";
   readonly attribution?: Attribution;
   readonly template: string;
   readonly tileSize: number;
@@ -20,14 +22,6 @@ export type RasterSource = {
   readonly maximumTiles: number;
   readonly targetTexelSize?: number;
   readonly texelUnits?: "css" | "device";
-};
-
-export type RasterImage = {
-  readonly attribution?: Attribution;
-  readonly tile: TileId;
-  readonly size: number;
-  /** Row-major, top-left origin, premultiplied RGBA8. */
-  readonly pixels: Uint8Array;
 };
 
 const WEB_MERCATOR_HALF = Math.PI * WGS84_A;
@@ -62,7 +56,7 @@ export const decodeRasterImage = async (
   tile: TileId,
   size: number,
   noDataRgb?: RasterSource["noDataRgb"],
-): Promise<RasterImage> => {
+): Promise<DecodedImageryTile> => {
   const data = await readRgbaTile(blob, size);
   const pixels = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   for (let i = 0; i < data.length; i += 4) {

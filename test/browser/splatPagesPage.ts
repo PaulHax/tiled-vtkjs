@@ -34,6 +34,7 @@ const splat = (
   id,
   depth: 1,
   bounds: { min: [x, 0, z], max: [x, 0, z] },
+  coverageCutoff: 0.5,
   appearance: { eye: [0, 0, 2], sources: [] },
   pages: [
     {
@@ -104,6 +105,7 @@ const member =
         rendererBytes: ({ splat }) =>
           (splat?.pages.length ?? 0) * SPLAT_RENDERER_PAGE_BYTES,
         applyColors: layer.applyColors,
+        splatCoverageCutoff: layer.coverageCutoff,
         onError(error) {
           output.value = String(error);
           console.error(error);
@@ -167,7 +169,7 @@ const sampleReplacement = async () => {
   await render([parent], 1000);
   const before = await samples();
   await render([child], 2000);
-  host.render({ timestamp: 2125, intervalMs: null });
+  host.render({ timestamp: 2040, intervalMs: null });
   const during = await samples();
   host.render({ timestamp: 2300, intervalMs: null });
   output.value = [before, during, await samples()].join(" / ");
@@ -182,7 +184,12 @@ const sampleInterruptedReplacement = async () => {
   host.render({ timestamp: 2050, intervalMs: null });
   await render([grandchild], 2060);
   host.render({ timestamp: 2110, intervalMs: null });
-  await colors();
+  const during = await samples();
+  host.render({ timestamp: 2300, intervalMs: null });
+  const stableFrame = await samples();
+  await render([], 3000);
+  await render([grandchild], 4000);
+  output.value = [during, stableFrame, await samples()].join(" / ");
 };
 
 const sampleScratchReuse = async () => {

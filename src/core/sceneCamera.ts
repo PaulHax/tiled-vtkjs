@@ -1,6 +1,7 @@
 import type { Bounds, Vec3 } from "./geometry";
 import { transformPoint, type Mat16 } from "./mat4";
 import { finitePositive } from "./numeric";
+import { add, cross, dot, normalize, scale, subtract } from "./vec3";
 
 /**
  * A camera in the scene frame. The eye is kept in doubles and is
@@ -26,12 +27,7 @@ export type SceneCamera = {
 };
 
 /** An image rect in canvas CSS pixels. Its origin is at the upper left. */
-export type ImageViewport = readonly [
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-];
+type ImageRect = readonly [x: number, y: number, width: number, height: number];
 
 type Intrinsics = {
   readonly fx: number;
@@ -60,14 +56,14 @@ type ImageAdjustment = {
 
 type CropBasis = Intrinsics & {
   readonly canvasSize: SceneCamera["viewportCssPx"];
-  readonly viewport: ImageViewport;
+  readonly viewport: ImageRect;
 };
 
 type CameraProjection = Intrinsics & {
   /** Focal lengths and principal point are in CSS pixels within this rect. */
-  readonly viewport: ImageViewport;
+  readonly viewport: ImageRect;
   /** The fitted image rectangle before pan and zoom, when drawing the full canvas. */
-  readonly imageViewport?: ImageViewport;
+  readonly imageViewport?: ImageRect;
   readonly canvasCalibration?: CameraCalibration;
   readonly cropBasis?: CropBasis;
   readonly imageAdjustment?: ImageAdjustment;
@@ -82,40 +78,28 @@ type CameraProjection = Intrinsics & {
 export type CameraCalibration = Intrinsics & {
   /** Native image size for the supplied calibration, in image pixels. */
   readonly imageSizePx: readonly [number, number];
-  readonly viewportCssPx: ImageViewport;
+  readonly viewportCssPx: ImageRect;
   readonly ndcWarp?: ImageWarp;
   /** Draw the canvas around the uniformly fitted image rectangle. */
   readonly renderViewport?: "canvas";
 };
 
-export const DEFAULT_NEAR = 0.001;
+const NEAR_PLANE = 0.001;
 
 /** `n . p + d >= 0` inside. */
 export type Plane = { readonly normal: Vec3; readonly d: number };
 
-const dot = (a: Vec3, b: Vec3): number =>
-  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: Vec3, b: Vec3): Vec3 => [
-  a[1] * b[2] - a[2] * b[1],
-  a[2] * b[0] - a[0] * b[2],
-  a[0] * b[1] - a[1] * b[0],
-];
-const scale = (a: Vec3, s: number): Vec3 => [a[0] * s, a[1] * s, a[2] * s];
-const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-const normalize = (a: Vec3): Vec3 => scale(a, 1 / Math.hypot(...a));
-
-export type LookAtOptions = {
-  readonly verticalFov?: number;
-  readonly viewportCssPx: readonly [number, number];
-  readonly devicePixelRatio?: number;
-  readonly near?: number;
-  readonly calibration?: CameraCalibration;
-  readonly orthographic?: {
+type LookAtSettings = Readonly<{
+  verticalFov?: number;
+  viewportCssPx: readonly [number, number];
+  devicePixelRatio?: number;
+  near?: number;
+  calibration?: CameraCalibration;
+  orthographic?: {
     readonly parallelScale: number;
     readonly far: number;
   };
-};
+}>;
 
 const warpPoint = (h: ImageWarp, x: number, y: number): Vec3 => [
   h[0] * x + h[1] * y + h[2],
@@ -278,7 +262,7 @@ export const adjustSceneCameraImage = (
   };
 };
 
-const cameraProjection = (options: LookAtOptions): CameraProjection => {
+const cameraProjection = (options: LookAtSettings): CameraProjection => {
   const [canvasWidth, canvasHeight] = options.viewportCssPx;
   const calibration = options.calibration;
   if (!calibration) {
@@ -411,23 +395,23 @@ export const lookAt = (
   eye: Vec3,
   target: Vec3,
   upHint: Vec3,
-  options: LookAtOptions,
+  options: LookAtSettings,
 ): SceneCamera => {
-  const offset = sub(target, eye);
-  const forward = normalize(offset);
+  const cursor = subtract(target, eye);
+  const forward = normalize(cursor);
   const right = cross(forward, upHint);
   if (Math.hypot(...right) < 1e-12) {
     throw new RangeError("up hint is parallel to the view direction");
   }
   return {
     eye,
-    focusDistance: Math.hypot(...offset),
+    focusDistance: Math.hypot(...cursor),
     forward,
     up: normalize(cross(normalize(right), forward)),
     viewportCssPx: options.viewportCssPx,
     projection: cameraProjection(options),
     devicePixelRatio: options.devicePixelRatio ?? 1,
-    near: options.near ?? DEFAULT_NEAR,
+    near: options.near ?? NEAR_PLANE,
     ...(options.orthographic ? { far: options.orthographic.far } : {}),
   };
 };
@@ -500,9 +484,9 @@ export const cullingPlanes = (camera: SceneCamera): Plane[] => {
     const depth = normalize(w);
     return [
       plane(add(w, x)),
-      plane(sub(w, x)),
+      plane(subtract(w, x)),
       plane(add(w, y)),
-      plane(sub(w, y)),
+      plane(subtract(w, y)),
       {
         normal: depth,
         d: -dot(depth, camera.eye) - camera.near / Math.hypot(...w),
@@ -619,23 +603,26 @@ export const rayNearDepth = (camera: SceneCamera, ray: Ray) => {
 /** CSS pixel position of a scene point, or null behind the eye. */
 export const projectToCssPx = (
   camera: SceneCamera,
-  p: Vec3,
+  point: Vec3,
 ): readonly [number, number] | null => {
-  const v = sub(p, camera.eye);
+  const eyeToPoint = subtract(point, camera.eye);
   const warp = camera.projection.warp;
   if (warp) {
-    if (camera.projection.imageViewport && !(dot(v, camera.forward) > 0))
+    if (
+      camera.projection.imageViewport &&
+      !(dot(eyeToPoint, camera.forward) > 0)
+    )
       return null;
     const [x, y, w] = warpedBasis(camera, warp.rows);
-    const depth = dot(v, w);
+    const depth = dot(eyeToPoint, w);
     if (!(depth > 0)) return null;
     const [left, top, width, height] = camera.projection.viewport;
     return [
-      left + ((1 + dot(v, x) / depth) * width) / 2,
-      top + ((1 - dot(v, y) / depth) * height) / 2,
+      left + ((1 + dot(eyeToPoint, x) / depth) * width) / 2,
+      top + ((1 - dot(eyeToPoint, y) / depth) * height) / 2,
     ];
   }
-  const depth = dot(v, camera.forward);
+  const depth = dot(eyeToPoint, camera.forward);
   if (!(depth > 0)) return null;
   const {
     viewport: [left, top],
@@ -646,8 +633,8 @@ export const projectToCssPx = (
   } = camera.projection;
   const perspectiveDepth = camera.far === undefined ? depth : 1;
   return [
-    left + cx + (fx * dot(v, cameraRight(camera))) / perspectiveDepth,
-    top + cy - (fy * dot(v, camera.up)) / perspectiveDepth,
+    left + cx + (fx * dot(eyeToPoint, cameraRight(camera))) / perspectiveDepth,
+    top + cy - (fy * dot(eyeToPoint, camera.up)) / perspectiveDepth,
   ];
 };
 
@@ -656,7 +643,7 @@ export const projectedBoundsCssPx = (
   camera: SceneCamera,
   bounds: Bounds,
   matrix?: Mat16,
-): ImageViewport | null => {
+): ImageRect | null => {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -781,13 +768,3 @@ export const projectionMatrix = (camera: SceneCamera): Float32Array => {
   }
   return projection;
 };
-
-/** `origin - eye`, computed in doubles and rounded once to f32. */
-export const cameraRelativeOffset = (
-  origin: Vec3,
-  eye: Vec3,
-): readonly [number, number, number] => [
-  Math.fround(origin[0] - eye[0]),
-  Math.fround(origin[1] - eye[1]),
-  Math.fround(origin[2] - eye[2]),
-];

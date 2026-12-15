@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   FIXTURE_CODEC_TILES,
   generateTiles3dFixture,
-} from "../../scripts/generateTiles3dFixture.mjs";
+} from "../../scripts/generateTiles3dFixture.ts";
 import { startStaticServer, type StaticServer } from "./server";
 
 let browser: Browser;

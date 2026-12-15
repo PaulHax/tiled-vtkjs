@@ -1,7 +1,9 @@
 export {
   createSceneHost,
+  type EyeDomeLighting,
   type FrameReport,
   type GpuTelemetry,
+  type InteractionLimits,
   type SceneHost,
   type SceneHostOptions,
 } from "./sceneHost";
@@ -9,12 +11,14 @@ export {
   WGS84_A,
   WGS84_B,
   geodeticFromDegrees,
+  geodeticToEcef,
   type Geodetic,
 } from "../core/ellipsoid";
 export { decodeGeoidGrid, type GeoidGrid } from "../core/geoidGrid";
 export type { Vec3 } from "../core/geometry";
 export type {
   FrameContext,
+  OverlayContext,
   RenderLayer,
   RenderPassKind,
 } from "../core/renderLayer";
@@ -31,6 +35,7 @@ export {
 } from "../core/sceneCamera";
 export {
   createSceneFrame,
+  ecefToSceneMatrix,
   geodeticToScene,
   sceneToGeodetic,
   sceneUp,

@@ -1,15 +1,14 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Browser } from "playwright";
-import { build } from "vite";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
 import { browserFor, closeBrowsers } from "./browserSession";
+import { buildFixturePage } from "./fixturePage";
 
 const MAX_PREFIX = 128 * 1024;
 const MAX_DOCUMENT = 8 * 1024 * 1024;
@@ -174,29 +173,12 @@ let origin: string;
 let directory: string;
 
 beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), "tileset-inspection-"));
-  const vtk = resolve("node_modules/@kitware/vtk.js");
-  await build({
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: directory,
-      target: "esnext",
-      lib: {
-        entry: resolve("test/browser/tilesetInspectionPage.mjs"),
-        fileName: "inspection",
-        formats: ["es"],
-      },
-    },
-    resolve: {
-      alias: [
-        { find: /^@kitware\/vtk\.js\/(.+)$/, replacement: vtk + "/$1.js" },
-        { find: "@kitware/vtk.js", replacement: join(vtk, "index.js") },
-      ],
-    },
+  directory = await buildFixturePage({
+    name: "tileset-inspection",
+    entry: "test/browser/tilesetInspectionPage.ts",
   });
   const worker = await readFile(resolve("dist/tiles3dDecodeWorker.classic.js"));
-  const entry = await readFile(join(directory, "inspection.js"));
+  const sample = await readFile(join(directory, "fixture.js"));
   const page = `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <style>html,body{margin:0}main,canvas{width:128px;height:128px}</style>
 <main></main><script type="module" src="/inspection.js"></script>`;
@@ -209,7 +191,7 @@ beforeAll(async () => {
     if (path === "/inspection.js" || path === "/tiles3d-decode.js") {
       response
         .writeHead(200, { "Content-Type": "text/javascript" })
-        .end(path === "/inspection.js" ? entry : worker);
+        .end(path === "/inspection.js" ? sample : worker);
       return;
     }
     const fixture = fixtures.get(path);

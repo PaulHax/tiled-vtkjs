@@ -37,6 +37,7 @@ renderer uses camera-relative geometry and texture-array pages.
 | `tiled-vtkjs/scene`                 | Streaming scene, navigation, sources and attribution                               |
 | `tiled-vtkjs/surface`               | Renderer-free terrain and imagery                                                  |
 | `tiled-vtkjs/surface/webgpu`        | Surface render layer                                                               |
+| `tiled-vtkjs/vector`                | Vector tiles and MapLibre styling                                                  |
 | `tiled-vtkjs/assets`                | Local decode-worker and codec URLs                                                 |
 | `tiled-vtkjs` or `tiled-vtkjs/core` | Geometry and low-level scene contracts                                             |
 | `tiled-vtkjs/points`                | Point sources, progressive ordering and picking contracts                          |
@@ -67,10 +68,8 @@ mkdir -p node_modules/@kitware
 ln -s /absolute/path/to/vtk-js/dist/esm node_modules/@kitware/vtk.js
 ```
 
-No npm vtk.js range is declared: registry releases cannot satisfy this fork
-contract. Neutral entry points need no VTK runtime or declarations. Adapter
-consumers use the fork's actual types, including its point mapper and texture
-extensions.
+Use the pinned vtk.js fork for `/webgpu`, `/scene` and `/surface/webgpu`.
+These modules rely on point and texture APIs absent from the npm release.
 
 For a source checkout, install tooling with `npm ci --ignore-scripts` followed
 by `npm rebuild` to run dependency install scripts. Link the built pinned VTK
@@ -100,11 +99,9 @@ import {
   xyzImagery,
 } from "tiled-vtkjs/scene";
 
-const scene = await createStreamingScene({
-  canvas: document.querySelector("canvas")!,
-  frame: sceneFrameAt({ lon: 4.888, lat: 52.364, height: 43 }),
-  assets: decodeAssets(),
-});
+const canvas = document.querySelector("canvas")!;
+const frame = sceneFrameAt({ lon: 4.888, lat: 52.364, height: 43 });
+const scene = createStreamingScene({ canvas, frame, assets: decodeAssets() });
 
 scene.add(
   globe({
@@ -121,6 +118,12 @@ scene.add(
 );
 scene.navigation.flyTo({ lon: 4.888, lat: 52.364, height: 800 });
 ```
+
+Add layers immediately to overlap tile loading with WebGPU startup.
+Await `scene.ready()` when you need the device.
+
+[`vectorBasemap({ style })`](docs/modules.md#add-a-vector-map) paints
+MapLibre tiles on the globe and places labels over the view.
 
 Source descriptors accept attribution text and a URL. Read the currently
 drawn credits with `scene.attributions()` and update the credit element from
@@ -223,6 +226,11 @@ Reported cache usage combines retained CPU payloads and GPU residency.
 The cache evicts unused deep tiles first and retains content used in the
 current frame even when it exceeds the configured limit. The layer
 statistics report allocated GPU bytes, including reserved buffer capacity.
+
+## Run the tools and tests
+
+Running the TypeScript tools and tests requires Node 22.18 or newer.
+For runtime requirements, see `engines`.
 
 ## License
 

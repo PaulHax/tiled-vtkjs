@@ -1,6 +1,6 @@
 import type { Vec3 } from "../../../src/core/geometry";
 import { invert, multiply, type Mat16 } from "../../../src/core/mat4";
-import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
+import { ecefToEnuAt } from "./places";
 import { HOSTED_POINT_URLS } from "./sceneCatalog";
 
 type PointPlacement = {
@@ -64,6 +64,6 @@ export const projectedPointsToScene = (
     0, 0, placement.scale, 0,
     -a * x + b * y, -b * x - a * y, 0, 1,
   ];
-  const toEcef = invert(createEcefToEnuTransform(...placement.origin))!;
-  return multiply(multiply(ecefToScene, toEcef), toEnu);
+  const sceneToEcef = invert(ecefToEnuAt(...placement.origin))!;
+  return multiply(multiply(ecefToScene, sceneToEcef), toEnu);
 };

@@ -27,18 +27,23 @@ attributes. Skinning and morph targets are rejected. The selected city's draft
 `KHR_gaussian_splatting_compression_spz_2` profile is also supported through
 `@adobe/spz`, including SPZ version 3 and the producer's optional
 `EXT_splat_opacity` power kernel. The codec contains its WASM and requires no
-external codec URL. These draft compressed inputs are distinct from ratified
-uncompressed Gaussian attributes. The SPZ codec preserves the packed numeric
-coordinate frame; the authored glTF node and tile matrices place the centers,
-rotations and harmonics without another axis conversion.
+external codec URL. The draft SPZ format differs from the ratified
+uncompressed attributes. Preserve the encoded axes. The glTF and tile
+transforms orient centers, rotations and harmonics in the scene.
+Small splats may look thin because the renderer skips the training
+filter even for SPZ data marked `antialiased`.
 
 The existing document-wide codec checks still require codec URLs
 when Draco or Basis extensions are declared, including declarations associated
 with an ignored Gaussian fallback material.
 
-The decode worker packs page-local transforms, color and opacity for GPU
-upload. View-dependent coefficients remain available for relighting in the
-worker when the camera settles. Transfers deduplicate backing buffers.
+The worker refreshes color at rest. Set `splatHarmonicDegree` on
+`tileset3d` for GPU shading on every frame.
+
+Each splat costs 64 bytes in the scene cache and another 64 on the GPU.
+Harmonic degrees 1, 2 and 3 add 12, 24 and 48 bytes per copy. The decoder
+transfers each buffer of signed coefficients once. Degree zero needs
+no extra buffer.
 
 ## Draw order and replacement
 

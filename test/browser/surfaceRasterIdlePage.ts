@@ -6,9 +6,10 @@ import {
   lookAt,
 } from "../../src/webgpu";
 import {
+  patchDraw,
   tessellatePatch,
   tileContaining,
-  type RasterImage,
+  type ImageryTile,
 } from "../../src/surface";
 import {
   createSurfaceLayer,
@@ -26,7 +27,7 @@ const tile = (zoom: number) =>
 const solid = (
   zoom: number,
   color: readonly [number, number, number],
-): RasterImage => {
+): ImageryTile => {
   const pixels = new Uint8Array(tileSize * tileSize * 4);
   const rgba = [...color, 255];
   for (let index = 0; index < pixels.length; index += 4) {
@@ -71,8 +72,8 @@ const run = async () => {
   });
   host.addLayer(layer);
   const entry: SurfaceEntry = {
+    ...patchDraw(tessellatePatch(frame, tile(5), { segments })),
     id: "ground",
-    patch: tessellatePatch(frame, tile(5), { segments }),
     colorA: [0, 0, 0, 1],
     colorB: [0, 0, 0, 1],
     split: 1,

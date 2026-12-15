@@ -19,7 +19,7 @@ export type OffsetComponent = Extract<
   "UINT8" | "UINT16" | "UINT32" | "UINT64"
 >;
 
-export const readMetadataComponent = (
+const readPropertyValue = (
   view: DataView,
   offset: number,
   component: MetadataComponent,
@@ -55,7 +55,7 @@ export type MetadataOffsets = {
 
 export const readMetadataOffset = (offsets: MetadataOffsets, index: number) =>
   Number(
-    readMetadataComponent(
+    readPropertyValue(
       offsets.view,
       index * metadataComponents[offsets.component],
       offsets.component,
@@ -176,7 +176,7 @@ const elementValue = (
     return textDecoder.decode(column.bytes.subarray(start, end));
   }
   const read = (element: number) => {
-    const value = readMetadataComponent(
+    const value = readPropertyValue(
       column.view,
       element * metadataComponents[column.component],
       column.component,

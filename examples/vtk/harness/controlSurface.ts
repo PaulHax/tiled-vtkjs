@@ -8,7 +8,7 @@
  * broke.
  */
 
-import { datasetsSettled } from "../../../scripts/sceneConvergence.mjs";
+import { datasetsSettled } from "../../../scripts/sceneConvergence.ts";
 import type { SceneTelemetry } from "./telemetry";
 import {
   cameraPose,
@@ -68,11 +68,7 @@ export const createControlSurface = (
       loading: handle.loading(),
       error: handle.error(),
     }),
-    /**
-     * What each dataset is busy with. Convergence is every dataset settled
-     * with nothing loading — the same condition the page's own activity light
-     * shows, rather than a second definition beside it.
-     */
+    /** Wait for all datasets to finish loading. */
     activity,
     whenSettled: () =>
       new Promise<ReturnType<typeof activity>>((resolve) => {

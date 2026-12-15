@@ -12,8 +12,8 @@ import {
   createTilesetRequestPolicy,
   resolveTilesetRequestUrl,
   tilesetRequest,
-  type TilesetTransportInit,
 } from "../../../src/tiles3d/requestPolicy";
+import type { RequestTransportInit } from "../../../src/core/stream/requestPolicy";
 import {
   parseTilesetDocument,
   readTilesetDocumentBytes,
@@ -34,7 +34,7 @@ type RawTileset = {
 
 export type Bag3dTilesetOptions = {
   readonly endpoint: string;
-  /** Scene origin in ECEF metres — tiles beyond `radiusMeters` are dropped. */
+  /** Center of the tile search in ECEF meters. */
   readonly center: readonly [number, number, number];
   readonly radiusMeters: number;
   /** Reports each external tileset as it lands, for a loading message. */
@@ -69,7 +69,7 @@ const withinRadius = (
 
 const fetchJson = async (
   url: string,
-  init: TilesetTransportInit,
+  init: RequestTransportInit,
 ): Promise<RawTileset> => {
   const response = await fetch(url, init);
   if (!response.ok) throw new Error(`3DBAG index: HTTP ${response.status}`);

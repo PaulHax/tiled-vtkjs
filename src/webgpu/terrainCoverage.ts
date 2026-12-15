@@ -5,6 +5,7 @@ import {
   sceneToGeodetic,
   type SceneFrame,
 } from "../core/sceneFrame";
+import { dot } from "../core/vec3";
 
 export type TerrainCoverageProjection = {
   readonly origin: Vec3;
@@ -14,13 +15,16 @@ export type TerrainCoverageProjection = {
   readonly depth: number;
   readonly width: number;
   readonly height: number;
+  /** Texels along each edge of the coverage map. */
+  readonly resolution: number;
 };
 
+/** Return false to redraw this region once its pipeline is ready. */
 export type TerrainCoverageDraw = (
   pass: GPURenderPassEncoder,
   projection: TerrainCoverageProjection,
   device: GPUDevice,
-) => void;
+) => boolean;
 
 type CoverageTile = { readonly bounds: Bounds };
 
@@ -39,6 +43,7 @@ type CoverageRegion = {
   readonly tiles: readonly CoverageTile[];
   readonly projection: TerrainCoverageProjection;
   readonly samples: Map<number, Vec3 | undefined>;
+  readonly complete: boolean;
 };
 
 export type TerrainCoverageBinding = {
@@ -48,8 +53,9 @@ export type TerrainCoverageBinding = {
 
 const components = [0, 1, 2] as const;
 
-const projectionFor = (
+const coverageProjection = (
   tiles: readonly CoverageTile[],
+  resolution: number,
   frame?: SceneFrame,
 ): TerrainCoverageProjection => {
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
@@ -92,34 +98,39 @@ const projectionFor = (
     depth: span(up),
     width: span(east),
     height: span(north),
+    resolution,
   };
 };
 
-const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-
-const sampleTop = (
+const sampleSurfacePoint = (
   { source, projection, samples }: CoverageRegion,
   point: Vec3,
-  resolution: number,
 ) => {
-  const { origin, east, north, width, height } = projection;
+  const {
+    origin: baseOrigin,
+    east,
+    north,
+    width,
+    height,
+    resolution,
+  } = projection;
   const delta: Vec3 = [
-    point[0] - origin[0],
-    point[1] - origin[1],
-    point[2] - origin[2],
+    point[0] - baseOrigin[0],
+    point[1] - baseOrigin[1],
+    point[2] - baseOrigin[2],
   ];
   const x = Math.floor((dot(delta, east) / width + 0.5) * resolution);
   const y = Math.floor((0.5 - dot(delta, north) / height) * resolution);
   if (x < 0 || x >= resolution || y < 0 || y >= resolution) return;
   const index = y * resolution + x;
   if (!samples.has(index)) {
-    // The terrain shader samples the footprint at the texel center.
+    // Sample the same texel center as the terrain shader.
     const u = ((x + 0.5) / resolution - 0.5) * width;
     const v = (0.5 - (y + 0.5) / resolution) * height;
     const center: Vec3 = [
-      origin[0] + east[0] * u + north[0] * v,
-      origin[1] + east[1] * u + north[1] * v,
-      origin[2] + east[2] * u + north[2] * v,
+      baseOrigin[0] + east[0] * u + north[0] * v,
+      baseOrigin[1] + east[1] * u + north[1] * v,
+      baseOrigin[2] + east[2] * u + north[2] * v,
     ];
     if (samples.size >= 1024) samples.clear();
     samples.set(index, source.top(center, projection));
@@ -174,7 +185,7 @@ export function createTerrainCoverage() {
       let highest: number | undefined;
       for (const region of previous) {
         if (!sources.has(region.source)) continue;
-        const top = sampleTop(region, point, current.texture.width);
+        const top = sampleSurfacePoint(region, point);
         if (!top) continue;
         const height = sceneToGeodetic(frame, top).height;
         highest = Math.max(highest ?? height, height);
@@ -200,7 +211,7 @@ export function createTerrainCoverage() {
         visible.length,
         device.limits.maxTextureArrayLayers,
       );
-      // Keep the atlas bounded as additional replacement sites become visible.
+      // Split 32 MiB of r8unorm storage across visible sites.
       const resolution = Math.min(
         1024,
         device.limits.maxTextureDimension2D,
@@ -229,40 +240,48 @@ export function createTerrainCoverage() {
         };
       }
       let changed = false;
-      const next = visible.slice(0, count).map(({ source, tiles }, index) => {
-        const prior = previous[index];
-        if (
-          prior?.source === source &&
-          prior.tiles.length === tiles.length &&
-          prior.tiles.every((tile, i) => tile === tiles[i])
-        )
-          return prior;
-        const projection = projectionFor(tiles, source.frame);
-        const pass = encoder.beginRenderPass({
-          label: "terrain coverage",
-          colorAttachments: [
-            {
-              view: binding!.texture.createView({
-                dimension: "2d",
-                baseArrayLayer: index,
-                arrayLayerCount: 1,
-              }),
-              loadOp: "clear",
-              storeOp: "store",
-              clearValue: [0, 0, 0, 0],
-            },
-          ],
+      const regions = visible
+        .slice(0, count)
+        .map(({ source, tiles }, index) => {
+          const cachedRegion = previous[index];
+          if (
+            cachedRegion?.complete &&
+            cachedRegion.source === source &&
+            cachedRegion.tiles.length === tiles.length &&
+            cachedRegion.tiles.every((tile, i) => tile === tiles[i])
+          )
+            return cachedRegion;
+          const projection = coverageProjection(
+            tiles,
+            resolution,
+            source.frame,
+          );
+          const pass = encoder.beginRenderPass({
+            label: "terrain coverage",
+            colorAttachments: [
+              {
+                view: binding!.texture.createView({
+                  dimension: "2d",
+                  baseArrayLayer: index,
+                  arrayLayerCount: 1,
+                }),
+                loadOp: "clear",
+                storeOp: "store",
+                clearValue: [0, 0, 0, 0],
+              },
+            ],
+          });
+          let complete: boolean;
+          try {
+            complete = source.draw(pass, projection, device);
+          } finally {
+            pass.end();
+          }
+          changed = true;
+          return { source, tiles, projection, samples: new Map(), complete };
         });
-        try {
-          source.draw(pass, projection, device);
-        } finally {
-          pass.end();
-        }
-        changed = true;
-        return { source, tiles, projection, samples: new Map() };
-      });
-      if (changed) writeTransforms(device, binding!.transforms, next);
-      previous = next;
+      if (changed) writeTransforms(device, binding!.transforms, regions);
+      previous = regions;
       current = binding;
     },
     bytes: () =>

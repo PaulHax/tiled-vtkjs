@@ -589,9 +589,9 @@ export async function webGpuRasterViewer(config) {
   const color = [...config.background.map((channel) => channel / 255), 1];
   host.addMember(surface, layer, ({ drawn, rasterLayers }) => {
     layer.setEntries(
-      drawn.map((patch) => ({
-        id: `${patch.tile.z}/${patch.tile.x}/${patch.tile.y}`,
-        patch,
+      drawn.map((draw) => ({
+        ...draw,
+        id: `${draw.tile.z}/${draw.tile.x}/${draw.tile.y}`,
         colorA: color,
         colorB: color,
         split: 0,
@@ -835,13 +835,19 @@ export function tiledVtkViewer(config) {
     const [{ id }] = scene.datasets();
     if (config.pointSize !== undefined)
       scene.settings.setPointSize(id, "fixed", config.pointSize);
-    if (config.pointBudget !== undefined) {
+    if (config.pointBudget !== undefined)
       scene.settings.setFixedPointBudget(id, config.pointBudget);
-      scene.settings.setBudgetMode(id, "fixed");
-    }
   }
   return {
     canvas: document.querySelector("canvas"),
+    graphicsInfo() {
+      const { webgpu } = scene.telemetry.environment();
+      return {
+        vendor: webgpu.vendor,
+        description: webgpu.renderer,
+        isFallbackAdapter: webgpu.softwareRenderer,
+      };
+    },
     pose({ position, target, up }) {
       scene.camera.place({ position, focalPoint: target, viewUp: up });
     },
@@ -851,11 +857,14 @@ export function tiledVtkViewer(config) {
       const member = snapshot.members[0]?.stats;
       if (member?.sourceState === "failed")
         throw new Error(member.lastError ?? "tiled-vtkjs source failed");
+      // Point stats lack an error target.
       const configuredSse =
-        config.format === "copc"
-          ? member?.controller?.refinementCutoffPx
-          : member?.maximumScreenSpaceErrorPx;
-      if (config.sse !== undefined && configuredSse !== config.sse)
+        config.format === "copc" ? null : member?.maximumScreenSpaceErrorPx;
+      if (
+        config.format !== "copc" &&
+        config.sse !== undefined &&
+        configuredSse !== config.sse
+      )
         throw new Error(
           "Requested SSE " +
             config.sse +

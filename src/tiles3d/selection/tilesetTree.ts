@@ -21,19 +21,19 @@ import {
   type TilesetTile,
 } from "../tilesetSource";
 
-export type TilesetTreeOptions = {
-  readonly root: TilesetTile;
+type TreeConfig = Readonly<{
+  root: TilesetTile;
   /** Caller-owned anchor x tileset-to-scene transform. */
-  readonly modelMatrix?: readonly number[];
-  readonly geometricErrorScale?: GeometricErrorScale;
-  readonly bytes?: (tile: TilesetTile) => number;
-  readonly count?: (tile: TilesetTile) => number;
-  readonly triangles?: (tile: TilesetTile) => number;
-  readonly costKnown?: (tile: TilesetTile) => boolean;
-  readonly children?: (tile: TilesetTile) => readonly TilesetTile[] | null;
-  readonly hasContent?: (tile: TilesetTile) => boolean;
-  readonly keyPrefix?: string;
-};
+  modelMatrix?: readonly number[];
+  geometricErrorScale?: GeometricErrorScale;
+  bytes?: (tile: TilesetTile) => number;
+  count?: (tile: TilesetTile) => number;
+  triangles?: (tile: TilesetTile) => number;
+  costKnown?: (tile: TilesetTile) => boolean;
+  children?: (tile: TilesetTile) => readonly TilesetTile[] | null;
+  hasContent?: (tile: TilesetTile) => boolean;
+  keyPrefix?: string;
+}>;
 
 export type TilesetTree = {
   readonly root: StreamNode;
@@ -161,7 +161,7 @@ export const createTilesetTreeBuilder = () => {
   let cached = new WeakMap<TilesetTile, PlacedTile>();
   let placedBy: readonly number[] = IDENTITY;
   let placedScale: GeometricErrorScale = "maximum";
-  return (options: TilesetTreeOptions): TilesetTree => {
+  return (options: TreeConfig): TilesetTree => {
     const model = options.modelMatrix ?? IDENTITY;
     const scaleMode = options.geometricErrorScale ?? "maximum";
     if (

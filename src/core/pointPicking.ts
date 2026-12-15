@@ -24,6 +24,7 @@ import {
 import { finitePositive } from "./numeric";
 import { scenePoint, type ScenePoint } from "./frames";
 import type { Bounds, Vec3 } from "./geometry";
+import { subtract } from "./vec3";
 
 /** Mirrors `DEFAULT_PICK_PIXEL_RADIUS` in telesculptor-web `ray_depth.py`. */
 export const DEFAULT_PICK_PIXEL_RADIUS = 10;
@@ -102,12 +103,6 @@ export type PickQuery = {
  * unconditionally, as do missing bounds. A conservative check keeps visible
  * tiles pickable at the cost of extra sweep work.
  */
-const subtract = (a: Vec3, b: Vec3): Vec3 => [
-  a[0] - b[0],
-  a[1] - b[1],
-  a[2] - b[2],
-];
-
 const tileIsPickCandidate = (
   camera: SceneCamera,
   cssX: number,

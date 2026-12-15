@@ -21,6 +21,13 @@ export type DeviceBudgets = {
 
 const MiB = 1024 ** 2;
 
+/** Use these limits while the GPU initializes. */
+export const fallbackBudgets: DeviceBudgets["budgets"] = {
+  points: 8_000_000,
+  splats: 2_000_000,
+  triangles: 4_000_000,
+};
+
 // The cache counts both packed CPU copies and GPU allocations.
 const profiles: readonly DeviceBudgets[] = [
   {

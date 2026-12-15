@@ -3,15 +3,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import type { Browser, Page } from "playwright";
-import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import {
   FIXTURE_CODEC_TILES,
   generateTiles3dFixture,
-} from "../../scripts/generateTiles3dFixture.mjs";
-import { browserFor, closeBrowsers } from "./browserSession";
-import { installGoogleTilesBrowserRoute } from "./googleTilesBrowserRoute.mjs";
+} from "../../scripts/generateTiles3dFixture.ts";
+import { openFixturePage, type FixturePage } from "./fixturePage";
+import { installGoogleTilesBrowserRoute } from "./googleTilesBrowserRoute";
 import {
   contentPath,
   entryPath,
@@ -21,8 +20,8 @@ import {
   sessionValue,
   startGoogleTilesStandIn,
   withTileCredit,
-} from "./googleTilesStandIn.mjs";
-import { startStaticServer, type StaticServer } from "./server";
+} from "./googleTilesStandIn";
+import type { StaticServer } from "./server";
 
 const aerial = "Fixture Aerial";
 const cartography = "Fixture Cartography";
@@ -33,38 +32,32 @@ const green = [0, 255, 0];
 const blue = [0, 0, 255];
 let server: StaticServer;
 let browser: Browser;
-let directory: string;
+let tileRoot: string | undefined;
 let content: Map<number, Buffer>;
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), "google-tiles-browser-"));
-  const pageDirectory = join(directory, "page");
-  const tileDirectory = join(directory, "tiles");
-  const vtk = resolve("node_modules/@kitware/vtk.js");
-  await Promise.all([
-    generateTiles3dFixture(tileDirectory),
-    build({
-      configFile: false,
-      logLevel: "silent",
-      build: {
-        outDir: pageDirectory,
-        target: "esnext",
-        lib: {
-          entry: resolve("test/browser/googlePhotorealisticPage.mjs"),
-          fileName: "google-page",
-          formats: ["es"],
-        },
+  tileRoot = await mkdtemp(join(tmpdir(), "google-tiles-content-"));
+  const [tab] = await Promise.all([
+    openFixturePage({
+      name: "google-tiles-browser",
+      entry: "test/browser/googlePhotorealisticPage.ts",
+      html: {
+        "index.html":
+          '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><style>main{display:flex;gap:8px}section{width:192px;height:192px;position:relative}</style><main></main><script type="module" src="/fixture.js"></script>',
       },
-      resolve: {
-        alias: [
-          { find: /^@kitware\/vtk\.js\/(.+)$/, replacement: vtk + "/$1.js" },
-          { find: "@kitware/vtk.js", replacement: join(vtk, "index.js") },
-        ],
+      at: "/",
+      mounts: {
+        "/dist": resolve("dist"),
+        "/draco": resolve("node_modules/@loaders.gl/draco/dist/libs"),
       },
     }),
+    generateTiles3dFixture(tileRoot),
   ]);
+  servedPage = tab;
+  ({ browser, server } = tab);
   const tile = await readFile(
-    join(tileDirectory, "content", FIXTURE_CODEC_TILES.draco + ".glb"),
+    join(tileRoot, "content", FIXTURE_CODEC_TILES.draco + ".glb"),
   );
   content = new Map([
     [1, withTileCredit(tile, cartography + ";" + aerial, [1, 0, 0, 1])],
@@ -72,15 +65,11 @@ beforeAll(async () => {
   ]);
   await Promise.all([
     writeFile(
-      join(pageDirectory, "index.html"),
-      '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><style>main{display:flex;gap:8px}section{width:192px;height:192px;position:relative}</style><main></main><script type="module" src="/google-page.js"></script>',
-    ),
-    writeFile(
-      join(pageDirectory, "companion.glb"),
+      join(tab.directory, "companion.glb"),
       withTileCredit(tile, "Local survey", [0, 0, 1, 1]),
     ),
     writeFile(
-      join(pageDirectory, "companion.json"),
+      join(tab.directory, "companion.json"),
       JSON.stringify({
         asset: { version: "1.1" },
         geometricError: 0,
@@ -93,18 +82,14 @@ beforeAll(async () => {
       }),
     ),
   ]);
-  server = await startStaticServer({
-    "/dist": resolve("dist"),
-    "/draco": resolve("node_modules/@loaders.gl/draco/dist/libs"),
-    "/": pageDirectory,
-  });
-  browser = await browserFor("software");
 });
 
 afterAll(async () => {
-  await closeBrowsers();
-  await server?.close();
-  if (directory) await rm(directory, { recursive: true, force: true });
+  try {
+    await servedPage?.close();
+  } finally {
+    if (tileRoot) await rm(tileRoot, { recursive: true, force: true });
+  }
 });
 
 type Provider = Awaited<ReturnType<typeof startGoogleTilesStandIn>>;

@@ -11,85 +11,99 @@ export type FrameLoopOptions = {
     render(tick: RenderTick): FrameReport | null;
     gpuTelemetry(): { readonly framesInFlight: number };
   };
-  /** Runs at the start of every rendered tick, before the host prepares. */
+  /** Update the scene before rendering. */
   readonly beforeRender?: (timestamp: number) => void;
   readonly afterRender?: (report: FrameReport, timestamp: number) => void;
-  /**
-   * Keeps the loop ticking without an `invalidate` call, for held gestures,
-   * camera animation and work the view still owes a paint.
-   */
+  /** Request continuous frames during gestures, animation or pending work. */
   readonly keepAlive?: () => boolean;
-  /** Ticks are skipped while more frames than this await GPU completion. */
+  /** Pause above this many outstanding GPU submissions. Defaults to two. */
   readonly maxFramesInFlight?: number;
   readonly onError?: (error: unknown) => void;
   readonly requestFrame?: (callback: (timestamp: number) => void) => number;
   readonly cancelFrame?: (handle: number) => void;
+  /** Schedule a task during device setup. Defaults to MessageChannel. */
+  readonly requestTask?: (onComplete: () => void) => void;
 };
 
-export type FrameLoopStats = {
-  readonly ticks: number;
-  readonly renderedFrames: number;
-  /** Ticks skipped because too many frames were still on the GPU. */
-  readonly inFlightSkips: number;
-  readonly running: boolean;
-};
+type FrameMetrics = Readonly<{
+  ticks: number;
+  renderedFrames: number;
+  /** Ticks lost to the GPU submission limit. */
+  inFlightSkips: number;
+  running: boolean;
+}>;
 
 export type FrameLoop = {
-  /** Render at the next animation frame. */
+  /** Request one frame. Repeated requests coalesce. */
   invalidate(): void;
-  stats(): FrameLoopStats;
+  stats(): FrameMetrics;
   dispose(): void;
 };
 
 /**
- * A free-running animation-frame loop. Each tick renders and submits without
- * waiting for the GPU, so the interval between rendered frames is the
- * interval between animation-frame timestamps. The loop stops requesting
- * frames when nothing invalidated it and `keepAlive` reports no work.
+ * Sleep between invalidations unless keepAlive requests another frame.
+ * During device setup, run selection in tasks so requests can start early.
  */
 export const createFrameLoop = (options: FrameLoopOptions): FrameLoop => {
   const requestFrame =
     options.requestFrame ?? ((callback) => requestAnimationFrame(callback));
   const cancelFrame =
     options.cancelFrame ?? ((handle) => cancelAnimationFrame(handle));
+  const channel = options.requestTask ? undefined : new MessageChannel();
   const maxFramesInFlight = options.maxFramesInFlight ?? 2;
-  let handle = 0;
+  let pendingTick: number | "task" | undefined;
   let invalidated = false;
   let disposed = false;
-  let waitingForDevice = false;
-  let previousTimestamp: number | null = null;
+  let devicePending = false;
+  let deviceReady = false;
+  let lastRenderTime: number | null = null;
   let ticks = 0;
   let renderedFrames = 0;
   let inFlightSkips = 0;
 
+  const runSelectionTask = () => {
+    if (pendingTick === "task") tick(performance.now());
+  };
+  if (channel) channel.port1.onmessage = runSelectionTask;
+
   const schedule = () => {
-    if (disposed || handle || waitingForDevice) return;
-    handle = requestFrame(tick);
+    if (disposed || pendingTick === "task") return;
+    if (invalidated && (!deviceReady || devicePending)) {
+      if (pendingTick !== undefined) cancelFrame(pendingTick);
+      pendingTick = "task";
+      if (options.requestTask) options.requestTask(runSelectionTask);
+      else channel!.port2.postMessage(null);
+    } else if (pendingTick === undefined) {
+      pendingTick = requestFrame(tick);
+    }
   };
 
-  const awaitDevice = () => {
-    waitingForDevice = true;
-    previousTimestamp = null;
-    options.host.ready().then(
-      () => {
-        waitingForDevice = false;
-        invalidated = true;
-        schedule();
-      },
-      (error: unknown) => {
-        waitingForDevice = false;
-        options.onError?.(error);
-      },
-    );
+  const waitForDevice = async () => {
+    if (devicePending) return;
+    devicePending = true;
+    try {
+      await options.host.ready();
+    } catch (error) {
+      if (!disposed) options.onError?.(error);
+      return;
+    } finally {
+      devicePending = false;
+    }
+    deviceReady = true;
+    invalidate();
+  };
+
+  const invalidate = () => {
+    invalidated = true;
+    schedule();
   };
 
   const tick = (timestamp: number) => {
-    handle = 0;
+    pendingTick = undefined;
     if (disposed) return;
     ticks += 1;
-    const wanted = invalidated || (options.keepAlive?.() ?? false);
-    if (!wanted) {
-      previousTimestamp = null;
+    if (!invalidated && !options.keepAlive?.()) {
+      lastRenderTime = null;
       return;
     }
     if (options.host.gpuTelemetry().framesInFlight > maxFramesInFlight) {
@@ -102,39 +116,39 @@ export const createFrameLoop = (options: FrameLoopOptions): FrameLoop => {
       options.beforeRender?.(timestamp);
       const report = options.host.render({
         timestamp,
-        intervalMs:
-          previousTimestamp === null ? null : timestamp - previousTimestamp,
+        intervalMs: lastRenderTime === null ? null : timestamp - lastRenderTime,
       });
-      if (!report) {
-        awaitDevice();
-        return;
+      if (report) {
+        deviceReady = true;
+        lastRenderTime = timestamp;
+        renderedFrames += 1;
+        invalidated ||= report.uploadsPending;
+        options.afterRender?.(report, timestamp);
+      } else {
+        lastRenderTime = null;
+        void waitForDevice();
       }
-      previousTimestamp = timestamp;
-      renderedFrames += 1;
-      if (report.uploadsPending) invalidated = true;
-      options.afterRender?.(report, timestamp);
     } catch (error) {
-      previousTimestamp = null;
+      lastRenderTime = null;
       options.onError?.(error);
     }
     schedule();
   };
 
   return {
-    invalidate() {
-      invalidated = true;
-      schedule();
-    },
+    invalidate,
     stats: () => ({
       ticks,
       renderedFrames,
       inFlightSkips,
-      running: waitingForDevice || handle !== 0,
+      running: !disposed && (devicePending || pendingTick !== undefined),
     }),
     dispose() {
       disposed = true;
-      if (handle) cancelFrame(handle);
-      handle = 0;
+      if (typeof pendingTick === "number") cancelFrame(pendingTick);
+      pendingTick = undefined;
+      channel?.port1.close();
+      channel?.port2.close();
     },
   };
 };

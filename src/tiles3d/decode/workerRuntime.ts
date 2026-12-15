@@ -1,22 +1,24 @@
-import { checkGoogleTileSession } from "../googleTileTransport";
 import { loadSubtree } from "../subtree";
 import { readMemoryResponse } from "../../core/memoryResponse";
 import {
   retryTileRequest,
   TileAttemptsExhausted,
 } from "../../core/retryPolicy";
-import { TileResponseError, TileTransportError } from "../../core/tileResponse";
 import {
-  fetchTilesetRequest,
+  fetchTilesetResponse,
   resolveTilesetRequestUrl,
-  TilesetRequestError,
 } from "../requestPolicy";
 import {
   meshTexturePreparationBytes,
   packMeshPages,
   MESH_VERTEX_STRIDE,
 } from "../meshPageData";
-import { packSplatPages, relightSplatPages } from "../splatPageData";
+import {
+  harmonicsPerSplat,
+  packSplatPages,
+  relightSplatPages,
+  type HarmonicDegree,
+} from "../splatPageData";
 import { packTileset } from "../packedTileset";
 import {
   stageTilesetContent,
@@ -157,25 +159,17 @@ const readSubtreeBuffer = async (
     );
   const url = resolveTilesetRequestUrl(policy, uri, request.contentUrl, path);
   return retryTileRequest("3D Tiles subtree buffer", async (signal) => {
-    const response = await fetchTilesetRequest(
+    const reply = await fetchTilesetResponse(
       policy,
       url,
-      undefined,
+      "3D Tiles subtree buffer",
       signal,
-    ).catch((error: unknown) => {
-      if (error instanceof TilesetRequestError && error.kind === "network")
-        throw new TileTransportError("3D Tiles subtree buffer request failed");
-      throw error;
-    });
-    if (!response.ok) {
-      if (policy.provider === "google-maps")
-        await checkGoogleTileSession(url, response, signal);
-      void response.body?.cancel().catch(() => {});
-      if (response.status === 401 || response.status === 403)
-        throw new TileDependencyAuthorizationError("subtree", response.status);
-      throw new TileResponseError("3D Tiles subtree buffer", response.status);
-    }
-    return readMemoryResponse(response, undefined, signal, {
+      {
+        authorizationError: (status) =>
+          new TileDependencyAuthorizationError("subtree", status),
+      },
+    );
+    return readMemoryResponse(reply, undefined, signal, {
       maximumBytes: length,
       error: () =>
         new TilesetValidationError(
@@ -328,8 +322,18 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
             (primitive): primitive is DecodedGaussianPrimitive =>
               primitive.kind === "gaussian",
           );
+          const degreeLimit = prepare.harmonicDegree ?? 0;
           const bytes = splats.reduce(
-            (total, primitive) => total + (primitive.positions.length / 3) * 64,
+            (total, meshPrimitive) =>
+              total +
+              (meshPrimitive.positions.length / 3) *
+                (64 +
+                  harmonicsPerSplat(
+                    Math.min(
+                      meshPrimitive.harmonicDegree,
+                      degreeLimit,
+                    ) as HarmonicDegree,
+                  )),
             0,
           );
           if (bytes) await reserveMemory?.(bytes);
@@ -354,6 +358,9 @@ export const installDecodeWorker = (scope: ClassicWorkerScope): void => {
               meshes,
               result.origin,
               message.request.prepareMeshPages,
+            );
+            result.primitives = result.primitives.filter(
+              (meshPrimitive) => meshPrimitive.kind !== "mesh",
             );
             result.byteEstimate.geometry += bytes;
             result.byteEstimate.textures += textureBytes;

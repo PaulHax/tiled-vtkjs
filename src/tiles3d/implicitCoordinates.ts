@@ -60,9 +60,3 @@ export const mortonIndex = (
     result = result * arity + addressDigit(address, place);
   return result;
 };
-
-export const subtreeTileIndex = (
-  scheme: ImplicitSubdivisionScheme,
-  address: ImplicitTileAddress,
-): number =>
-  subtreeLevelOffset(scheme, address.level) + mortonIndex(scheme, address);

@@ -329,7 +329,6 @@ describe("surface patches", () => {
     }
     const pole = sceneToGeodetic(frame, at(left, 5, 0));
     expect(pole.latitude).toBeCloseTo(Math.PI / 2, 9);
-    expect(left.uvs[5 * 2 + 1]).toBe(-1);
     const edge = sceneToGeodetic(frame, at(left, 5, 1));
     expect(edge.latitude).toBeCloseTo(MAX_MERCATOR_LATITUDE, 12);
   });
@@ -435,6 +434,7 @@ describe("surface selection", () => {
       maximumPatches: 384,
       maximumZoom: 24,
       maximumDataZoom: 24,
+      geometryLevel: (localZ) => localZ,
       maximumErrorCssPx: 1,
       describe: patch,
       imagery: () => [],

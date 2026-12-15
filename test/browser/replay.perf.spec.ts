@@ -1,21 +1,3 @@
-/**
- * The recorded-gesture benchmark.
- *
- * One recorded hand gesture, replayed against every configuration under test,
- * on the same scene, at the same viewer size and device pixel ratio it was
- * captured at. What comes out per run is a telemetry trace plus the two
- * fidelity numbers that say whether the run is comparable at all: how closely
- * the input kept to its recorded schedule, and how far the camera drifted from
- * the recorded path.
- *
- * Nothing here asserts a speed. A benchmark that failed when a number moved
- * would be a regression test with a much worse signal-to-noise ratio; this
- * writes artifacts and `scripts/analyzeReplay.mjs` compares them. What it does
- * assert is that a run is *evidence*: a real GPU, a scene that converged, no
- * page errors, and — under a replayed network — no request the cache could not
- * answer.
- */
-
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { cpus, loadavg } from "node:os";
@@ -24,9 +6,10 @@ import { basename, isAbsolute, resolve } from "node:path";
 import sharp from "sharp";
 import { afterAll, describe, expect, it } from "vitest";
 
-import type {
-  InputRecording,
-  RecordedPoseSample,
+import {
+  INPUT_RECORDING_SCHEMA_VERSION,
+  type InputRecording,
+  type RecordedPoseSample,
 } from "../../examples/vtk/harness/inputRecorder";
 import type { CacheMode, HttpCache } from "./httpCache";
 import {
@@ -99,11 +82,6 @@ const usingRealGpu = (process.env.TILED_VTKJS_BROWSER_GPU ?? "") !== "";
  */
 const allowSoftware =
   (process.env.TILED_VTKJS_REPLAY_ALLOW_SOFTWARE ?? "") !== "";
-/**
- * Writes a V8 CPU profile of the replayed gesture beside each artifact, for
- * `scripts/summarizeProfile.mjs`. The sampler costs frame time, so a profiled
- * run is for finding where time goes, never for its headline numbers.
- */
 const profiling = (process.env.TILED_VTKJS_REPLAY_PROFILE ?? "") !== "";
 
 /**
@@ -324,6 +302,30 @@ if (recordingPaths.length === 0) {
       `example with ?record=1 and downloading the JSON.`,
   );
 }
+const traces = new Map<string, InputRecording>(
+  await Promise.all(
+    recordingPaths.map(
+      async (filePath): Promise<[string, InputRecording]> => [
+        filePath,
+        JSON.parse(await readFile(filePath, "utf8")) as InputRecording,
+      ],
+    ),
+  ),
+);
+const incompatibleRecordings = [...traces].filter(
+  ([, recording]) => recording.schemaVersion !== INPUT_RECORDING_SCHEMA_VERSION,
+);
+if (incompatibleRecordings.length > 0) {
+  throw new Error(
+    incompatibleRecordings
+      .map(
+        ([filePath, recording]) =>
+          `${basename(filePath)} uses schema ${recording.schemaVersion} (${recording.recordedAt}).`,
+      )
+      .join("\n") +
+      `\nCapture schema ${INPUT_RECORDING_SCHEMA_VERSION} with ?record=1. Schema 1 requires vtk.js controls. See test/recordings/README.md.`,
+  );
+}
 const benchmarkConfigs = await loadConfigs();
 
 /** Settles a run waits out: two to configure, two to frame, one after. */
@@ -344,17 +346,6 @@ const RUN_OVERHEAD_MS = 120_000;
  */
 const runTimeoutMs = (gestureMs: number): number =>
   SETTLES_PER_RUN * settleMs + gestureMs + RUN_OVERHEAD_MS;
-
-const gestureDurations = new Map<string, number>(
-  await Promise.all(
-    recordingPaths.map(
-      async (path): Promise<[string, number]> => [
-        path,
-        (JSON.parse(await readFile(path, "utf8")) as InputRecording).durationMs,
-      ],
-    ),
-  ),
-);
 
 describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
   afterAll(async () => {
@@ -384,12 +375,7 @@ describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
             );
             const framePath = path.replace(/\.json$/, "__frame.png");
             const loadBefore = machineLoad();
-            const recording = JSON.parse(
-              await readFile(recordingPath, "utf8"),
-            ) as InputRecording;
-            if (recording.schemaVersion !== 1) {
-              throw new Error(`${recordingPath} is not a version 1 recording`);
-            }
+            const recording = traces.get(recordingPath)!;
 
             const settle = async (
               session: SceneSession & { readonly cache: HttpCache | null },
@@ -611,7 +597,7 @@ describe("recorded-gesture replay benchmark", { tags: ["perf"] }, () => {
               await session.close();
             }
           },
-          runTimeoutMs(gestureDurations.get(recordingPath) ?? 0),
+          runTimeoutMs(traces.get(recordingPath)!.durationMs),
         );
       }
     }

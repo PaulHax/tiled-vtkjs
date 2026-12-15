@@ -4,41 +4,65 @@ export type UploadJob = {
   readonly onError?: (error: unknown) => void;
 };
 
+type Upload = { readonly job: UploadJob; priority: number };
+
 export const createUploadQueue = (
   invalidate: () => void,
   now: () => number = () => performance.now(),
 ) => {
-  const queued = new Set<UploadJob>();
+  const queued = new Map<UploadJob, Upload>();
+  let arrivals: Upload[] | undefined;
+
   return {
     enqueue(job: UploadJob) {
-      queued.add(job);
+      let upload = queued.get(job);
+      if (!upload) {
+        upload = { job, priority: 0 };
+        queued.set(job, upload);
+        arrivals?.push(upload);
+      }
       invalidate();
-      return () => queued.delete(job);
+      return () => queued.get(job) === upload && queued.delete(job);
     },
     flush(budgetMs: number) {
       const start = now();
       let jobs = 0;
-      for (;;) {
-        if (now() - start >= budgetMs) break;
-        let next: UploadJob | undefined;
-        let rank = -1;
-        for (const job of queued) {
-          const priority = job.priority();
-          if (priority < 0) queued.delete(job);
-          else if (priority > rank) {
-            rank = priority;
-            next = job;
+      let ranked: Upload[] = [];
+      let offsetBytes = 0;
+      const prior = arrivals;
+      arrivals = [...queued.values()];
+      try {
+        while (now() - start < budgetMs) {
+          if (arrivals.length) {
+            // Keep ties in arrival order and sample each priority only once.
+            if (offsetBytes) ranked = ranked.slice(offsetBytes);
+            offsetBytes = 0;
+            const batch = arrivals;
+            arrivals = [];
+            for (const upload of batch) {
+              const { job } = upload;
+              if (queued.get(job) !== upload) continue;
+              upload.priority = job.priority();
+              if (upload.priority < 0) queued.delete(job);
+              else ranked.push(upload);
+            }
+            ranked.sort((a, b) => b.priority - a.priority);
+          }
+          const upload = ranked[offsetBytes++];
+          if (!upload) break;
+          const { job } = upload;
+          if (queued.get(job) !== upload) continue;
+          queued.delete(job);
+          jobs++;
+          try {
+            job.run();
+          } catch (cause) {
+            if (!job.onError) throw cause;
+            job.onError(cause);
           }
         }
-        if (!next) break;
-        queued.delete(next);
-        jobs += 1;
-        try {
-          next.run();
-        } catch (error) {
-          if (!next.onError) throw error;
-          next.onError(error);
-        }
+      } finally {
+        arrivals = prior;
       }
       return { jobs, elapsedMs: now() - start, pending: queued.size };
     },

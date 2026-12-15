@@ -23,7 +23,7 @@ import {
   type ImplicitTileAddress,
 } from "./implicitCoordinates";
 import { regionBounds } from "./regionBounds";
-import type { TilesetTransportInit } from "./requestPolicy";
+import type { RequestTransportInit } from "../core/stream/requestPolicy";
 import {
   MAX_TILESET_CHILDREN,
   MAX_TILESET_DOCUMENT_BYTES,
@@ -35,7 +35,7 @@ export type GeometricErrorScale = "maximum" | "horizontal";
 
 export type TilesetContentFetch = (
   url: string,
-  options: TilesetTransportInit & { readonly signal: AbortSignal },
+  settings: RequestTransportInit & { readonly signal: AbortSignal },
 ) => Promise<
   BufferedResponse & {
     readonly ok: boolean;
@@ -58,7 +58,7 @@ export type TilesetFetchResponse = BufferedResponse & {
 
 export type TilesetFetch = (
   url: string,
-  init: TilesetTransportInit,
+  init: RequestTransportInit,
 ) => Promise<TilesetFetchResponse>;
 
 export type TilesetBox = {
@@ -77,7 +77,7 @@ export type TilesetBox = {
   ];
 };
 
-export type TilesetSphere = {
+type BoundingSphere = {
   readonly center: TilesetBox["center"];
   readonly radius: number;
 };
@@ -94,7 +94,7 @@ export type TilesetRegion = {
   readonly bounds: TilesetBox;
 };
 
-export type TilesetBoundingVolume = TilesetBox | TilesetSphere | TilesetRegion;
+export type TilesetBoundingVolume = TilesetBox | BoundingSphere | TilesetRegion;
 
 export const encloseTilesetVolume = (
   volume: TilesetBoundingVolume,
@@ -107,7 +107,7 @@ export const encloseTilesetVolume = (
   return volume;
 };
 
-export type TilesetRefinement = "add" | "replace";
+type RefinementMode = "add" | "replace";
 
 export type TilesetAsset = {
   readonly version: "1.0" | "1.1";
@@ -131,7 +131,7 @@ export type TilesetTile = {
   readonly transform: readonly number[];
   /** Parent-to-child accumulated column-major transform, retained as f64 numbers. */
   readonly worldTransform: readonly number[];
-  readonly refine: TilesetRefinement;
+  readonly refine: RefinementMode;
   readonly contents: readonly TileContentReference[];
   readonly viewerRequestVolume?: TilesetBoundingVolume;
   readonly children: readonly TilesetTile[];
@@ -381,9 +381,9 @@ const boundingVolume = (
 
 const tileRefine = (
   value: unknown,
-  inherited: TilesetRefinement | undefined,
+  inherited: RefinementMode | undefined,
   path: string,
-): TilesetRefinement => {
+): RefinementMode => {
   if (value === undefined && inherited !== undefined) return inherited;
   const normalized =
     typeof value === "string" ? value.toLowerCase() : undefined;
@@ -520,7 +520,7 @@ const parseImplicitRootTile = (
   path: string,
   id: string,
   parentTransform: readonly number[],
-  inheritedRefine: TilesetRefinement | undefined,
+  inheritedRefine: RefinementMode | undefined,
   context: ParseContext,
 ): TilesetTile => {
   const tilingPath = `${path}.implicitTiling`;
@@ -646,7 +646,7 @@ const parseTile = (
   path: string,
   id: string,
   parentTransform: readonly number[],
-  inheritedRefine: TilesetRefinement | undefined,
+  inheritedRefine: RefinementMode | undefined,
   depth: number,
   context: ParseContext,
 ): TilesetTile => {
@@ -739,7 +739,7 @@ export type ParseTilesetOptions = {
   readonly documentUrl: string;
   readonly idPrefix?: string;
   readonly parentTransform?: readonly number[];
-  readonly inheritedRefine?: TilesetRefinement;
+  readonly inheritedRefine?: RefinementMode;
 };
 
 export const parseTileset = (

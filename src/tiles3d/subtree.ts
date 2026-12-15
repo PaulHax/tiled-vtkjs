@@ -13,11 +13,11 @@ import {
   type TilesetBox,
 } from "./tilesetSource";
 
-export type SubtreeAvailability = {
-  readonly length: number;
-  readonly availableCount: number;
-  readonly bits: boolean | Uint8Array<ArrayBuffer>;
-};
+type SubtreeCoverage = Readonly<{
+  length: number;
+  availableCount: number;
+  bits: boolean | Uint8Array<ArrayBuffer>;
+}>;
 
 import { MAX_TILESET_DOCUMENT_BYTES } from "./tilesetLimits";
 
@@ -38,9 +38,9 @@ type MetadataBounds = {
 
 export type ParsedSubtree = {
   readonly byteLength: number;
-  readonly tileAvailability: SubtreeAvailability;
-  readonly contentAvailability: readonly SubtreeAvailability[];
-  readonly childSubtreeAvailability: SubtreeAvailability;
+  readonly tileAvailability: SubtreeCoverage;
+  readonly contentAvailability: readonly SubtreeCoverage[];
+  readonly childSubtreeAvailability: SubtreeCoverage;
   readonly metadataBounds?: MetadataBounds;
 };
 
@@ -101,7 +101,7 @@ const countAvailable = (bytes: Uint8Array): number => {
 };
 
 export const subtreeAvailable = (
-  { length, bits }: SubtreeAvailability,
+  { length, bits }: SubtreeCoverage,
   index: number,
 ): boolean => {
   if (!Number.isSafeInteger(index) || index < 0 || index >= length)
@@ -117,7 +117,7 @@ const availabilityAt = (
   expectedBits: number,
   views: readonly Uint8Array<ArrayBuffer>[],
   reserveBitstream: (bytes: number, path: string) => void,
-): SubtreeAvailability => {
+): SubtreeCoverage => {
   const raw = objectAt(rawValue, path);
   const hasConstant = raw.constant !== undefined;
   const hasBitstream = raw.bitstream !== undefined;
@@ -189,7 +189,7 @@ const parseMetadataBounds = (
   raw: Record<string, unknown>,
   schemaValue: unknown,
   views: readonly Uint8Array<ArrayBuffer>[],
-  availability: SubtreeAvailability,
+  availability: SubtreeCoverage,
 ): MetadataBounds | undefined => {
   if (raw.tileMetadata === undefined) return undefined;
   const schema = objectAt(schemaValue, "schema");
@@ -478,8 +478,8 @@ const subtreeInput = (content: ArrayBuffer): SubtreeInput => {
 };
 
 const contentFitsTileAvailability = (
-  content: SubtreeAvailability,
-  tiles: SubtreeAvailability,
+  content: SubtreeCoverage,
+  tiles: SubtreeCoverage,
 ): boolean => {
   if (content.availableCount === 0 || tiles.availableCount === tiles.length)
     return true;

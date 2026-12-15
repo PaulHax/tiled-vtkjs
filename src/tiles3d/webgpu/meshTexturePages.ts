@@ -21,6 +21,9 @@ type Page = MeshTexturePage & {
   size: number;
 };
 
+// Device limits may further restrict the request.
+const MAX_ANISOTROPY = 4;
+
 const samplerFor = (sampler: SerializableSampler): GPUSamplerDescriptor => {
   const address = (wrap: number) =>
     wrap === 10497
@@ -28,17 +31,27 @@ const samplerFor = (sampler: SerializableSampler): GPUSamplerDescriptor => {
       : wrap === 33648
         ? "mirror-repeat"
         : "clamp-to-edge";
+  const magnification = sampler.magFilter === 9728 ? "nearest" : "linear";
+  const minification = [9728, 9984, 9986].includes(sampler.minFilter)
+    ? "nearest"
+    : "linear";
+  const mipFilter = [9986, 9987].includes(sampler.minFilter)
+    ? "linear"
+    : "nearest";
   return {
     addressModeU: address(sampler.wrapS),
     addressModeV: address(sampler.wrapT),
-    magFilter: sampler.magFilter === 9728 ? "nearest" : "linear",
-    minFilter: [9728, 9984, 9986].includes(sampler.minFilter)
-      ? "nearest"
-      : "linear",
+    magFilter: magnification,
+    minFilter: minification,
     lodMaxClamp: sampler.minFilter < 9984 ? 0 : undefined,
-    mipmapFilter: [9986, 9987].includes(sampler.minFilter)
-      ? "linear"
-      : "nearest",
+    mipmapFilter: mipFilter,
+    // All filters must be linear for anisotropy.
+    maxAnisotropy:
+      magnification === "linear" &&
+      minification === "linear" &&
+      mipFilter === "linear"
+        ? MAX_ANISOTROPY
+        : 1,
   };
 };
 

@@ -1,56 +1,35 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import type { Browser } from "playwright";
 import sharp from "sharp";
-import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { browserFor, closeBrowsers } from "./browserSession";
-import { startStaticServer, type StaticServer } from "./server";
+import { openFixturePage, type FixturePage } from "./fixturePage";
+import type { StaticServer } from "./server";
 
 const width = 320;
 const height = 240;
 
-let directory: string;
 let server: StaticServer;
+let chromiumInstance: Browser;
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  directory = await mkdtemp(resolve(tmpdir(), "surface-raster-idle-"));
-  await build({
-    base: "./",
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: directory,
-      lib: {
-        entry: resolve("test/browser/surfaceRasterIdlePage.ts"),
-        fileName: "fixture",
-        formats: ["es"],
-      },
-    },
-  });
-  await writeFile(
-    resolve(directory, "index.html"),
-    `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+  servedPage = await openFixturePage({
+    name: "surface-raster-idle",
+    entry: "test/browser/surfaceRasterIdlePage.ts",
+    html: {
+      "index.html": `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <style>html,body{margin:0}#view{width:${width}px;height:${height}px}</style>
 <div id="view"></div><button disabled>Load fallback imagery</button>
 <output id="status"></output><output id="presentations"></output>
 <script type="module" src="fixture.js"></script>`,
-  );
-  server = await startStaticServer({ "/fixture": directory });
+    },
+  });
+  ({ browser: chromiumInstance, server } = servedPage);
 });
 
-afterAll(async () => {
-  try {
-    await closeBrowsers();
-  } finally {
-    await server?.close();
-    if (directory) await rm(directory, { recursive: true, force: true });
-  }
-});
+afterAll(() => servedPage?.close());
 
 it("idles at a low angle when finer imagery covers both raster fallbacks", async () => {
-  const browser = await browserFor("software");
-  const page = await browser.newPage({
+  const page = await chromiumInstance.newPage({
     viewport: { width, height: height + 40 },
     deviceScaleFactor: 1,
   });
@@ -90,8 +69,7 @@ it("idles at a low angle when finer imagery covers both raster fallbacks", async
 });
 
 it("keeps the previous ground picture when the replacement cut is oversized", async () => {
-  const browser = await browserFor("software");
-  const page = await browser.newPage({
+  const page = await chromiumInstance.newPage({
     viewport: { width, height: height + 40 },
     deviceScaleFactor: 1,
   });

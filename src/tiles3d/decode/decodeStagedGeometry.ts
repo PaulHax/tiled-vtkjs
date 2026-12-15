@@ -6,7 +6,8 @@ import { readLegacyBatchTable } from "./metadataTables";
 import { pntsDracoDecoder } from "./pntsDraco";
 import { binaryTileType } from "../inspectionContent";
 import { TilesetUnsupportedError } from "../tilesetSource";
-import { decodeTileContent, type DecodeTileOptions } from "./decoder";
+import { decodeTileContent } from "./decoder";
+import type { DecodeTileOptions } from "./gltfTypes";
 import type { StagedTileGeometry } from "./stagedTilesetContent";
 import {
   compositeLeaves,

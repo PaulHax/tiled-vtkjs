@@ -28,15 +28,15 @@ const run = async () => {
       maximumTiles: 256,
       maxZoom: 17,
     });
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     canvas: document.querySelector("canvas")!,
     frame,
     initialCamera: wide,
     background: [1, 0, 1],
     onError: reportError,
   });
-  window.addEventListener("pagehide", () => scene.dispose());
-  const { layer, setImagery } = await scene.add(
+  window.addEventListener("pagehide", () => viewer.dispose());
+  const { layer, setImagery } = await viewer.add(
     globe({
       geometry: { segments: 16 },
       maximumPatches: 32,
@@ -50,7 +50,7 @@ const run = async () => {
     document.body.dataset.stats = JSON.stringify(layer.stats());
     document.body.dataset.status = status;
   };
-  scene.onFrame((_camera, report) => {
+  viewer.onFrame((_camera, report) => {
     if (
       report.uploadsPending ||
       layer.transitioning() ||
@@ -59,26 +59,26 @@ const run = async () => {
       return;
     if (phase === "wide") {
       if (imageryHeld) publish(phase);
-    } else if (!scene.stats().requests.pending) {
+    } else if (!viewer.stats().requests.pending) {
       publish(phase);
     }
   });
   window.addEventListener("visit-close-camera", () => {
     phase = "close";
     setImagery(0, source("imagery"));
-    scene.navigation.setCamera(close);
+    viewer.navigation.setCamera(close);
   });
   document.querySelector("button")!.addEventListener("click", () => {
     phase = "wide";
-    scene.navigation.setCamera(wide);
+    viewer.navigation.setCamera(wide);
   });
   window.addEventListener("imagery-held", () => {
     imageryHeld = true;
-    scene.invalidate();
+    viewer.invalidate();
   });
   window.addEventListener("imagery-released", () => {
     phase = "released";
-    scene.invalidate();
+    viewer.invalidate();
   });
 };
 

@@ -28,6 +28,7 @@ export type EngineAlgorithmOptions = {
   readonly rank?: (a: SelectedNode, b: SelectedNode) => number;
   /** Frames to publish a changed displayed set; the screen shows the last. */
   readonly publishFrames?: number;
+  readonly onContentState?: (keyName: string) => void;
 };
 
 export type EngineAlgorithm = SimAlgorithm & {
@@ -87,6 +88,7 @@ export const createEngineAlgorithm = (
     ...(options.bestFirst ? { bestFirst: true } : {}),
     progressive: options.progressive,
     contentState: (node) => {
+      options.onContentState?.(node.key);
       const at = readyAt.get(node.key);
       return at === undefined ? "unloaded" : at <= frame ? "ready" : "loading";
     },

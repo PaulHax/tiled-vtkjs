@@ -33,6 +33,8 @@ export type GaussianFixtureDocument = {
 };
 
 export type GaussianFixtureOptions = {
+  /** Cycle through three samples to fill the tile. */
+  count?: number;
   degree?: 0 | 1 | 2 | 3;
   quantized?: boolean;
   mixed?: boolean;
@@ -48,10 +50,11 @@ export const gaussianGlb = (
   options: GaussianFixtureOptions = {},
 ): ArrayBuffer => {
   const extension = "KHR_gaussian_splatting";
+  const total = options.count ?? 3;
   const attributes: Record<string, number> = {};
   const arrays = new Map<string, Float32Array | Int8Array | Uint8Array>();
   const json: GaussianFixtureDocument = {
-    asset: { version: "2.0", generator: "Synthetic Gaussian decoder fixture" },
+    asset: { version: "2.0", generator: "Gaussian attribute test mesh" },
     extensionsUsed: [extension],
     extensionsRequired: [extension],
     scene: 0,
@@ -80,10 +83,19 @@ export const gaussianGlb = (
   };
   const add = (
     semantic: string,
-    array: Float32Array | Int8Array | Uint8Array,
+    items: Float32Array | Int8Array | Uint8Array,
     type: string,
     normalized = false,
   ): void => {
+    const spanLength = (items.length / 3) * total;
+    const array =
+      items instanceof Float32Array
+        ? new Float32Array(spanLength)
+        : items instanceof Int8Array
+          ? new Int8Array(spanLength)
+          : new Uint8Array(spanLength);
+    for (let itemIndex = 0; itemIndex < spanLength; itemIndex += 1)
+      array[itemIndex] = items[itemIndex % items.length]!;
     attributes[semantic] = json.accessors.length;
     json.accessors.push({
       bufferView: json.bufferViews.length,
@@ -93,7 +105,7 @@ export const gaussianGlb = (
           : array instanceof Int8Array
             ? 5120
             : 5121,
-      count: 3,
+      count: total,
       type,
       ...(normalized ? { normalized: true } : {}),
     });
@@ -108,7 +120,7 @@ export const gaussianGlb = (
   };
   add(
     "POSITION",
-    new Float32Array([0.125, 0.25, 0.5, 1, 2, 3, -1, -2, -3]),
+    new Float32Array([0.125, 0.375, 0.625, 2, 1, 3, -2, -1, -3]),
     "VEC3",
   );
   add(

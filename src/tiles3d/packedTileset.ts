@@ -186,16 +186,16 @@ export const packTileset = (
   };
 };
 
-export type PackedTileReference = {
+type PackedTileRef = {
   readonly packet: PackedTileset;
   readonly index: number;
 };
 
-const references = new WeakMap<TilesetTile, PackedTileReference>();
+const references = new WeakMap<TilesetTile, PackedTileRef>();
 
 export const packedTileReference = (
   tile: TilesetTile,
-): PackedTileReference | undefined => references.get(tile);
+): PackedTileRef | undefined => references.get(tile);
 
 export const unpackTilesetRoot = (packet: PackedTileset): TilesetTile => {
   const {

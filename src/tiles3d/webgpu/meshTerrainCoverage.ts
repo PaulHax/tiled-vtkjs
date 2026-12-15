@@ -1,3 +1,4 @@
+import { requestRenderPipeline } from "../../webgpu/renderPipelines";
 import type { TerrainCoverageDraw } from "../../webgpu/terrainCoverage";
 import type { MeshTexturePage } from "./meshTexturePages";
 import {
@@ -43,18 +44,15 @@ const shader =
     "}",
   ].join("\n");
 
-function meshCoverageResources(device: GPUDevice) {
-  const uniform = device.createBuffer({
-    label: "mesh footprint projection",
-    size: 64,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-  const module = device.createShaderModule({
-    label: "mesh terrain coverage",
+const describePipeline = (
+  gpuDevice: GPUDevice,
+): GPURenderPipelineDescriptor => {
+  const module = gpuDevice.createShaderModule({
+    label: "terrain under the mesh",
     code: shader,
   });
-  const pipeline = device.createRenderPipeline({
-    label: "mesh terrain coverage",
+  return {
+    label: "terrain under the mesh",
     layout: "auto",
     vertex: {
       module,
@@ -76,13 +74,29 @@ function meshCoverageResources(device: GPUDevice) {
       targets: [{ format: "r8unorm" }],
     },
     primitive: { topology: "triangle-list", cullMode: "none" },
+  };
+};
+
+const coveragePipeline = (gpuDevice: GPUDevice) =>
+  requestRenderPipeline(gpuDevice, "terrain under the mesh", () =>
+    describePipeline(gpuDevice),
+  );
+
+function meshCoverageResources(
+  device: GPUDevice,
+  renderPipeline: GPURenderPipeline,
+) {
+  const uniformBuffer = device.createBuffer({
+    label: "project mesh onto terrain",
+    size: 64,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const byImage = new WeakMap<MeshTexturePage, GPUBindGroup>();
   const byStorage = new WeakMap<GPUBuffer, GPUBindGroup>();
   const values = new Float32Array(16);
 
   return {
-    pipeline,
+    pipeline: renderPipeline,
     prepare(buffer: GPUBuffer, projection: Parameters<TerrainCoverageDraw>[1]) {
       const { origin, east, north, width, height } = projection;
       origin.forEach((value, i) => {
@@ -91,13 +105,13 @@ function meshCoverageResources(device: GPUDevice) {
         values[8 + i] = Math.fround(value);
         values[12 + i] = value - values[8 + i]!;
       });
-      device.queue.writeBuffer(uniform, 0, values);
+      device.queue.writeBuffer(uniformBuffer, 0, values);
       let group = byStorage.get(buffer);
       if (!group) {
         group = device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(0),
+          layout: renderPipeline.getBindGroupLayout(0),
           entries: [
-            { binding: 0, resource: { buffer: uniform } },
+            { binding: 0, resource: { buffer: uniformBuffer } },
             { binding: 1, resource: { buffer } },
           ],
         });
@@ -109,7 +123,7 @@ function meshCoverageResources(device: GPUDevice) {
       let group = byImage.get(page);
       if (!group) {
         group = device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(1),
+          layout: renderPipeline.getBindGroupLayout(1),
           entries: [
             { binding: 0, resource: page.sampler },
             {
@@ -122,7 +136,7 @@ function meshCoverageResources(device: GPUDevice) {
       }
       return group;
     },
-    release: () => uniform.destroy(),
+    release: () => uniformBuffer.destroy(),
   };
 }
 
@@ -131,14 +145,19 @@ export function createMeshTerrainCoverage(
 ) {
   let resources: ReturnType<typeof meshCoverageResources> | undefined;
   return {
+    warm: (gpuDevice: GPUDevice) => void coveragePipeline(gpuDevice),
     draw(
       pass: GPURenderPassEncoder,
       projection: Parameters<TerrainCoverageDraw>[1],
       device: GPUDevice,
     ) {
       const mesh = storage();
-      if (!mesh) return;
-      resources ??= meshCoverageResources(device);
+      if (!mesh) return true;
+      if (!resources) {
+        const renderPipeline = coveragePipeline(device);
+        if (!renderPipeline) return false;
+        resources = meshCoverageResources(device, renderPipeline);
+      }
       pass.setPipeline(resources.pipeline);
       pass.setBindGroup(0, resources.prepare(mesh.table(), projection));
       for (const slab of mesh.slabs()) {
@@ -159,6 +178,7 @@ export function createMeshTerrainCoverage(
           ranges.forEach(submit);
         }
       }
+      return true;
     },
     release() {
       resources?.release();

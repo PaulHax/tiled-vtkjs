@@ -13,6 +13,7 @@ import {
   createSceneFrame,
   createFrameLoop,
   createSceneHost,
+  ecefToSceneMatrix,
   geodeticFromDegrees,
   geodeticToScene,
   lookAt,
@@ -27,6 +28,7 @@ import {
   createTerrainSurfaceSource,
   decodeGeoidGrid,
   mercatorYToLatitude,
+  patchDraw,
   tessellatePatch,
   tileContaining,
   tileRectangle,
@@ -242,8 +244,8 @@ const hashNumber = (name: string, fallback: number) => {
 };
 
 const split = (id: string, patch: SurfacePatch): SurfaceEntry => ({
+  ...patchDraw(patch),
   id,
-  patch,
   colorA: RED,
   colorB: BLUE,
   split: 0.5,
@@ -497,16 +499,10 @@ if (meshFootprint) {
 const { mesh, splats } =
   showMesh || showSplats
     ? await (async () => {
-        const { createEcefToEnuTransform } =
-          await import("tiled-vtkjs/tiles3d");
         const workers = new DecodeWorkerPool({
           workerUrl: assets.tilesetWorker,
         });
-        const tilesetToScene = createEcefToEnuTransform(
-          (frame.origin.longitude * 180) / Math.PI,
-          (frame.origin.latitude * 180) / Math.PI,
-          frame.origin.height,
-        );
+        const tilesetTransform = ecefToSceneMatrix(frame);
         const registrations: { release(): void }[] = [];
         const register = (id: string, endpoint: string) => {
           const member = addPagedTileset(
@@ -516,7 +512,7 @@ const { mesh, splats } =
               endpoint: new URL(endpoint, window.location.href).href,
               revision: "scene",
               maximumScreenSpaceErrorPx: Number(params.get("meshSse") ?? 2),
-              tilesetToScene,
+              tilesetToScene: tilesetTransform,
               wasm: assets.wasm,
               onError: reportError,
             },
@@ -818,7 +814,7 @@ const globe = () =>
     Number(params.get("lat") ?? 37.7749),
     Number(params.get("alt") ?? 2e7),
   );
-const presidioCamera = (): SceneCamera => {
+const presidioCamera = (zoomLevel = 13.25): SceneCamera => {
   const viewportCssPx = [
     container.clientWidth,
     container.clientHeight,
@@ -830,7 +826,7 @@ const presidioCamera = (): SceneCamera => {
       Math.PI *
       WGS84_A *
       Math.cos(presidio.latitude)) /
-    (512 * 2 ** 13.25);
+    (512 * 2 ** zoomLevel);
   const pitch = (40 * Math.PI) / 180;
   return lookAt(
     [0, -distance * Math.sin(pitch), distance * Math.cos(pitch)],
@@ -842,6 +838,20 @@ const presidioCamera = (): SceneCamera => {
       devicePixelRatio: window.devicePixelRatio,
     },
   );
+};
+// The Presidio accepts a Mercator zoom in the URL fragment.
+let cachedView:
+  | { readonly hash: string; readonly camera: SceneCamera }
+  | undefined;
+const cameraFromHash = () => {
+  const { hash } = window.location;
+  if (!showPresidio || !hash.includes("zoom=")) return;
+  if (cachedView?.hash !== hash)
+    cachedView = {
+      hash,
+      camera: presidioCamera(hashNumber("zoom", 13.25)),
+    };
+  return cachedView.camera;
 };
 const rasterCamera = showPresidio
   ? presidioCamera()
@@ -916,8 +926,28 @@ if (terrainSensorCamera && navigation) {
   });
 }
 const calibratedGlobe = () => withCalibration(globeCamera(frame, 0, 0, 1e6));
+// Flat placeholders have no elevation source and use level -1.
+const sourceLevels = new WeakMap<SurfacePatch, number>();
+const trackElevationSource = <Source extends SurfaceGeometrySource>(
+  inputSource: Source,
+): Source => ({
+  ...inputSource,
+  provisional(mapTile, from, prior) {
+    const surfacePatch = inputSource.provisional(mapTile, from, prior);
+    sourceLevels.set(
+      surfacePatch,
+      from ? (sourceLevels.get(from) ?? from.tile.z) : -1,
+    );
+    return surfacePatch;
+  },
+});
+const elevationLevel = (surfacePatch: SurfacePatch) =>
+  sourceLevels.get(surfacePatch) ?? surfacePatch.tile.z;
+const createFlatPatch = (tile: TileId) =>
+  tessellatePatch(frame, tile, { segments: SEGMENTS });
 const fixtureSource: SurfaceGeometrySource = {
-  describe: (tile) => tessellatePatch(frame, tile, { segments: SEGMENTS }),
+  describe: createFlatPatch,
+  provisional: createFlatPatch,
   request: (tile) => ({
     lane: "network",
     async run(signal) {
@@ -965,6 +995,9 @@ const surface = manualSurface
       frame,
       geometry: { segments: SEGMENTS, dataError: fixtureDataError },
       maximumPatches: surfaceLayerOptions.capacity,
+      ...(params.has("falloff")
+        ? { farImageryFalloff: Number(params.get("falloff")) }
+        : {}),
       ...(showRaster
         ? {
             ...(earthImagery
@@ -984,30 +1017,32 @@ const surface = manualSurface
             maximumZoom: earthImagery ? terrainZoom + 2 : terrainZoom,
             maximumDataZoom: terrainZoom,
             ...(showBathymetry ? { maximumErrorCssPx: 0.01 } : {}),
-            source: createTerrainSurfaceSource(frame, {
-              template: earthImagery
-                ? `${presidioData}/terrain/{z}/{x}/{y}.png`
-                : `../webgpu-fixtures/terrain/${params.get("dem") ?? "ridge"}.png?z={z}&x={x}&y={y}`,
-              tileSize: earthImagery ? 256 : 64,
-              encoding:
-                params.get("dem") === "rgb" ? "terrain-rgb" : "terrarium",
-              maxZoom: terrainZoom,
-              minimumHeight:
-                (earthImagery ? -350 : showBathymetry ? -300 : 0) +
-                (geoid?.minimumOffset ?? 0),
-              maximumHeight:
-                (earthImagery ? 400 : showClearance ? 80 : 50) +
-                (geoid?.maximumOffset ?? 0),
-              finestError: earthImagery ? 3 : 2,
-              exaggeration: {
-                scale: Number(params.get("exaggeration") ?? 1),
-                relativeHeight: 0,
-              },
-              segments: SEGMENTS,
-              reference: geoid
-                ? { kind: "orthometric", geoidOffset: geoid.offsetAt }
-                : { kind: "ellipsoidal" },
-            }),
+            source: trackElevationSource(
+              createTerrainSurfaceSource(frame, {
+                template: earthImagery
+                  ? `${presidioData}/terrain/{z}/{x}/{y}.png`
+                  : `../webgpu-fixtures/terrain/${params.get("dem") ?? "ridge"}.png?z={z}&x={x}&y={y}`,
+                tileSize: earthImagery ? 256 : 64,
+                encoding:
+                  params.get("dem") === "rgb" ? "terrain-rgb" : "terrarium",
+                maxZoom: terrainZoom,
+                minimumHeight:
+                  (earthImagery ? -350 : showBathymetry ? -300 : 0) +
+                  (geoid?.minimumOffset ?? 0),
+                maximumHeight:
+                  (earthImagery ? 400 : showClearance ? 80 : 50) +
+                  (geoid?.maximumOffset ?? 0),
+                finestError: earthImagery ? 3 : 2,
+                exaggeration: {
+                  scale: Number(params.get("exaggeration") ?? 1),
+                  relativeHeight: 0,
+                },
+                segments: SEGMENTS,
+                reference: geoid
+                  ? { kind: "orthometric", geoidOffset: geoid.offsetAt }
+                  : { kind: "ellipsoidal" },
+              }),
+            ),
           }
         : {}),
       ...(scenario === "budget"
@@ -1024,19 +1059,19 @@ if (surface) {
     layer,
     ({ drawn, rasterLayers }) => {
       layer.setEntries(
-        drawn.map((patch) => {
+        drawn.map((draw) => {
           const color = showRaster
             ? RASTER_BACKGROUND
             : showTerrain
               ? ([0.15, 0.65, 0.2, 1] as const)
               : streamedSurface
-                ? patch.tile.z === 0
+                ? draw.patch.tile.z === 0
                   ? RED
                   : BLUE
-                : tileColor(patch.tile);
+                : tileColor(draw.tile);
           return {
-            id: tileKey(patch.tile),
-            patch,
+            ...draw,
+            id: tileKey(draw.tile),
             colorA: color,
             colorB: color,
             split: 1,
@@ -1084,6 +1119,7 @@ const prepare = (): Prepared => {
         : navigation?.camera()
       : assetCamera) ??
     streamedCamera ??
+    cameraFromHash() ??
     (rasterNavigation ? navigation?.camera() : rasterCamera) ??
     (useTerrainSensor ? terrainSensorCamera : undefined) ??
     (terrainNavigation ? navigation?.camera() : terrainCamera);
@@ -1177,7 +1213,7 @@ loop = createFrameLoop({
             drawn: selection.drawn.length,
             visited: selection.visited,
             deepestZoom: Math.max(
-              ...selection.drawn.map((patch) => patch.tile.z),
+              ...selection.drawn.map((draw) => draw.tile.z),
             ),
           }
         : {}),
@@ -1300,12 +1336,12 @@ loop = createFrameLoop({
       const status =
         document.querySelector<HTMLOutputElement>("#surface-status")!;
       const drawn = layer.presentedFrame()?.entries ?? [];
-      const levels = drawn.map(
-        ({ patch }) => (patch.elevationAncestor ?? patch.tile).z,
-      );
-      const maximum = Math.max(...levels);
-      const minimum = Math.min(...levels);
-      status.value = !levels.length
+      const lods = drawn
+        .map(({ patch: surfacePatch }) => elevationLevel(surfacePatch))
+        .filter((level) => level >= 0);
+      const maximum = Math.max(...lods);
+      const minimum = Math.min(...lods);
+      status.value = !lods.length
         ? "Loading terrain"
         : showMixedTerrain && minimum < maximum
           ? `Terrain z${minimum} to z${maximum}`
@@ -1338,11 +1374,11 @@ loop = createFrameLoop({
       const status =
         document.querySelector<HTMLOutputElement>("#surface-status")!;
       const entries = layer.presentedFrame()?.entries;
-      status.value = entries?.some(({ patch }) => patch.tile.z > 0)
-        ? "Detailed surface"
-        : entries?.length
+      status.value = !entries?.length
+        ? "Loading terrain"
+        : entries.some(({ patch: surfacePatch }) => surfacePatch.tile.z === 0)
           ? "Surface overview"
-          : "Loading surface";
+          : "Terrain ready";
       status.hidden = false;
     }
     if (resetDeviceButton.disabled && !result.uploadsPending) {

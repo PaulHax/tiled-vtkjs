@@ -1,22 +1,4 @@
-/**
- * Everything that watches a scene, and nothing that draws one.
- *
- * This module is the only thing under `harness/` a page names, and it is
- * reached through a dynamic import guarded by `harnessRequested`, so a session
- * nobody is measuring never downloads, parses or runs any of it. That is the
- * point of keeping it here rather than beside the explorer: instrumentation
- * that ships with the thing it instruments eventually gets called from it, and
- * then the measured code and the measuring code are the same code.
- *
- * Attaching is one call. What it installs:
- *
- * - a telemetry recorder, and the frame probe that feeds it — the host issues
- *   GPU timer queries only while a probe is attached, so the frame loop an
- *   unmeasured session runs is the one it always ran;
- * - the capture overlay, when the URL asked to record a gesture;
- * - `window.pointCloudScene` and `window.pointCloudRecorder`, the surface the
- *   replay benchmark drives the page through.
- */
+/** Collect measurements outside the render loop. */
 
 import { createControlSurface } from "./controlSurface";
 import { installRecorderOverlay, recordingRequested } from "./captureOverlay";

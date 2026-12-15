@@ -9,23 +9,19 @@ import {
   type SceneCamera,
 } from "../core/sceneCamera";
 import { IDENTITY, transformPoint, type Mat16 } from "../core/mat4";
-import {
-  occlusionFromPick,
-  type MemberPickResult,
-  type OcclusionResult,
-} from "../core/streamedMember";
+import type { MemberPickResult } from "../core/streamedMember";
 import type { Bounds, Vec3 } from "../core/geometry";
 import { triangleHit } from "../core/rayTriangle";
 import { scenePoint as makeScenePoint } from "../core/frames";
 import type { DecodedMeshPrimitive, SerializableSampler } from "./decode";
 import { pickVertexFeature } from "./featureMetadata";
 
-export type PickAlphaTexture = {
-  readonly width: number;
-  readonly height: number;
-  readonly alpha: Uint8Array;
-  readonly sampler: SerializableSampler;
-};
+type AlphaMask = Readonly<{
+  width: number;
+  height: number;
+  alpha: Uint8Array;
+  sampler: SerializableSampler;
+}>;
 
 export type SubmittedMeshPrimitive = Pick<
   DecodedMeshPrimitive,
@@ -38,19 +34,19 @@ export type SubmittedMeshPrimitive = Pick<
     /** The VTK color array, with the base-color factor already applied. */
     readonly vertexColors?: Float32Array;
   } & (
-    | { readonly kind: "known"; readonly texture?: PickAlphaTexture }
+    | { readonly kind: "known"; readonly texture?: AlphaMask }
     | { readonly kind: "unknown" }
   );
 };
 
 /** Triangles a primitive draws: indexed triples, or consecutive vertex triples. */
-export const triangleCount = (
+const numTriangles = (
   primitive: Pick<DecodedMeshPrimitive, "positions" | "indices">,
 ): number =>
   Math.floor((primitive.indices?.length ?? primitive.positions.length / 3) / 3);
 
 /** The vertex one corner of a triangle names. */
-export const vertexAt = (
+const readVertex = (
   primitive: Pick<DecodedMeshPrimitive, "indices">,
   triangle: number,
   corner: number,
@@ -73,25 +69,9 @@ export type SubmittedMeshTile = {
  * without exaggeration. Picking happens in `drawn` and reports in `scene`, so
  * an exaggerated z never reaches a point the host stores.
  */
-export type MeshPlacement = {
+type PlacedMesh = {
   readonly drawn: Mat16 | null;
   readonly scene: Mat16 | null;
-};
-
-export type MeshPickSet = {
-  replaceDrawn(tiles: readonly SubmittedMeshTile[]): void;
-  setPlacement(placement: MeshPlacement | null): void;
-  pick(
-    view: SceneCamera,
-    cssX: number,
-    cssY: number,
-  ): MemberPickResult | undefined;
-  occlusionDepth(
-    view: SceneCamera,
-    cssX: number,
-    cssY: number,
-  ): OcclusionResult | undefined;
-  dispose(): void;
 };
 
 /** Tile-local vertex lifted into the member's unplaced coordinate frame. */
@@ -115,11 +95,7 @@ const wrapped = (value: number, size: number, mode: number): number => {
   return Math.min(size - 1, Math.max(0, value));
 };
 
-const textureAlpha = (
-  texture: PickAlphaTexture,
-  u: number,
-  v: number,
-): number => {
+const textureAlpha = (texture: AlphaMask, u: number, v: number): number => {
   const read = (x: number, y: number): number =>
     texture.alpha[
       wrapped(y, texture.height, texture.sampler.wrapT) * texture.width +
@@ -158,9 +134,9 @@ const alphaAtHit = (
   const mask = primitive.alphaMask;
   if (!mask) return "opaque";
   let alpha = mask.factorAlpha;
-  const ia = vertexAt(primitive, triangle, 0);
-  const ib = vertexAt(primitive, triangle, 1);
-  const ic = vertexAt(primitive, triangle, 2);
+  const ia = readVertex(primitive, triangle, 0);
+  const ib = readVertex(primitive, triangle, 1);
+  const ic = readVertex(primitive, triangle, 2);
   const weightA = 1 - barycentricU - barycentricV;
   if (mask.vertexColors) {
     alpha *=
@@ -206,7 +182,7 @@ export const pickSubmittedTriangles = (
   cssX: number,
   cssY: number,
   tiles: readonly SubmittedMeshTile[],
-  placement: MeshPlacement | null = null,
+  placement: PlacedMesh | null = null,
 ): MemberPickResult | undefined => {
   if (!usableSceneCamera(view) || !containsScenePixel(view, cssX, cssY))
     return undefined;
@@ -237,11 +213,11 @@ export const pickSubmittedTriangles = (
     for (const primitive of tile.primitives) {
       const origin = primitive.origin ?? tile.origin;
       const availableVertices = Math.floor(primitive.positions.length / 3);
-      const triangles = triangleCount(primitive);
+      const triangles = numTriangles(primitive);
       for (let triangle = 0; triangle < triangles; triangle += 1) {
-        const ia = vertexAt(primitive, triangle, 0);
-        const ib = vertexAt(primitive, triangle, 1);
-        const ic = vertexAt(primitive, triangle, 2);
+        const ia = readVertex(primitive, triangle, 0);
+        const ib = readVertex(primitive, triangle, 1);
+        const ic = readVertex(primitive, triangle, 2);
         if (
           ia < 0 ||
           ib < 0 ||
@@ -312,43 +288,5 @@ export const pickSubmittedTriangles = (
     scenePoint: makeScenePoint(scenePoint[0], scenePoint[1], scenePoint[2]),
     distancePx: 0,
     ...(feature ? { feature } : {}),
-  };
-};
-
-export const createMeshPickSet = (): MeshPickSet => {
-  let drawn: readonly SubmittedMeshTile[] = [];
-  let placement: MeshPlacement | null = null;
-  let disposed = false;
-  return {
-    replaceDrawn(tiles) {
-      if (!disposed) drawn = [...tiles];
-    },
-    setPlacement(next) {
-      if (disposed) return;
-      placement =
-        next === null
-          ? null
-          : {
-              drawn:
-                next.drawn === null ? null : (Array.from(next.drawn) as Mat16),
-              scene:
-                next.scene === null ? null : (Array.from(next.scene) as Mat16),
-            };
-    },
-    pick(view, cssX, cssY) {
-      if (disposed) return;
-      return pickSubmittedTriangles(view, cssX, cssY, drawn, placement);
-    },
-    occlusionDepth(view, cssX, cssY) {
-      if (disposed) return;
-      return occlusionFromPick(
-        pickSubmittedTriangles(view, cssX, cssY, drawn, placement),
-      );
-    },
-    dispose() {
-      disposed = true;
-      drawn = [];
-      placement = null;
-    },
   };
 };

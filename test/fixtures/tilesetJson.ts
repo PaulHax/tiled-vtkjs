@@ -34,7 +34,7 @@ const yellow = [1, 1, 0] as const;
 const cyan = [0, 1, 1] as const;
 const magenta = [1, 0, 1] as const;
 
-function markerGlb(
+export function markerGlb(
   [x, y, z]: Vec3,
   color: Color,
   upAxis: "Y" | "Z" = "Y",
@@ -862,6 +862,43 @@ export function terrainFootprintFixture(
   return new Map([
     ["tileset.json", document(root, { version: "1.1" }, 0)],
     ["splats.glb", { kind: "binary", body: Buffer.from(glb) }],
+  ]);
+}
+
+export function terrainSplatFieldFixture(): ReadonlyMap<string, JsonFixture> {
+  const side = 25;
+  const interval = 0.5;
+  const ground = Array.from({ length: side * side }, (_, itemIndex) => [
+    -25 + ((itemIndex % side) - (side - 1) / 2) * interval,
+    4,
+    (Math.floor(itemIndex / side) - (side - 1) / 2) * interval,
+  ]);
+  const vertexPositions = [...ground, [375, 4, -400]];
+  const rootNode = {
+    boundingVolume: sphere([175, 200, 4], 300),
+    geometricError: 0,
+    refine: "REPLACE",
+    content: { uri: "splats.glb" },
+  };
+  const extensionData = "KHR_gaussian_splatting:";
+  const modelBytes = gaussianGlb({
+    count: vertexPositions.length,
+    mutate(_json, components) {
+      components.get("POSITION")!.set(vertexPositions.flat());
+      components
+        .get(extensionData + "SCALE")!
+        .set(vertexPositions.flatMap(() => [0.2, 0.05, 0.2]));
+      components.get(extensionData + "OPACITY")!.fill(0.98);
+      const palette = components.get(extensionData + "SH_DEGREE_0_COEF_0")!;
+      for (let component = 0; component < palette.length; component++) {
+        const sample = component % 3 === 0 ? 1 : 0;
+        palette[component] = (sample - 0.5) / 0.2820947917738781;
+      }
+    },
+  });
+  return new Map([
+    ["tileset.json", document(rootNode, { version: "1.1" }, 0)],
+    ["splats.glb", { kind: "binary", body: Buffer.from(modelBytes) }],
   ]);
 }
 

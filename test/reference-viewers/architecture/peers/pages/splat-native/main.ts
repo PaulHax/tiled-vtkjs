@@ -41,22 +41,23 @@ const maximumSse = Number(params.get("sse") ?? 16);
 const container = document.querySelector<HTMLElement>("#viewer")!;
 const errors: string[] = [];
 
-const scene = await createStreamingScene({
+const viewer = createStreamingScene({
   container,
   frame,
   budgets: { splats: maximumSplats },
   onError: (error) => errors.push(String(error)),
 });
-const { host, navigation } = scene;
+await viewer.ready();
+const { host, navigation } = viewer;
 let lastFrame = 0;
-scene.onFrame((_camera, { frame }) => {
+viewer.onFrame((_camera, { frame }) => {
   lastFrame = frame;
   container.dataset.scenePending = "true";
   queueMicrotask(() =>
     requestAnimationFrame(() => {
       if (
         lastFrame === frame &&
-        !scene.stats().loop?.running &&
+        !viewer.stats().loop?.running &&
         !host.diagnostics().workPending
       )
         container.dataset.scenePending = "false";
@@ -282,8 +283,8 @@ Object.assign(globalThis, {
         navigation,
       },
       diagnostics: () => ({ drawnPatches: 0 }),
-      renderPending: () => Boolean(scene.stats().loop?.running),
-      scheduleRender: scene.invalidate,
+      renderPending: () => Boolean(viewer.stats().loop?.running),
+      scheduleRender: viewer.invalidate,
     },
     datasets: () => [dataset],
     loading: () => member.workInputs().work.operations,
@@ -304,14 +305,14 @@ Object.assign(globalThis, {
         const times: number[] = [];
         const off = host.onGpuFrameTimes(({ totalMs }) => {
           times.push(totalMs);
-          if (times.length < 24) scene.invalidate();
+          if (times.length < 24) viewer.invalidate();
           else {
             off();
             resolve(times);
           }
         });
-        scene.invalidate();
+        viewer.invalidate();
       }),
   },
 });
-scene.invalidate();
+viewer.invalidate();

@@ -16,8 +16,8 @@ const pointScene = location.search === "?points";
 const center = pointScene
   ? ([0, 0, 0] as const)
   : ([3_000_000.123, 1_000_000.456, 5_000_000.789] as const);
-const output = document.querySelector("output")!;
-const scene = await createStreamingScene({
+const resultElement = document.querySelector("output")!;
+const viewer = createStreamingScene({
   container: document.querySelector<HTMLElement>("#view")!,
   frame: createSceneFrame(geodeticFromDegrees(0, 0, 0)),
   budgets: { points: 1 },
@@ -32,7 +32,8 @@ const scene = await createStreamingScene({
   ),
   onError: (error) => console.error(error),
 });
-const { host } = scene;
+await viewer.ready();
+const { host } = viewer;
 host.renderer.setBackground(0.04, 0.05, 0.07);
 
 const label = (image: ImageData, x: number, y: number) => {
@@ -79,9 +80,9 @@ if (pointScene) {
     presentation: { mode: "fixed", diameterCssPx: 7 },
   });
   document.querySelector("button")!.onclick = () => red.setPointBudget(2);
-  scene.onFrame(() => {
+  viewer.onFrame(() => {
     void host.readColorPixels().then((image) => {
-      output.value = label(image, 40, 64) + " / " + label(image, 88, 64);
+      resultElement.value = label(image, 40, 64) + " / " + label(image, 88, 64);
     });
   });
 } else {
@@ -115,16 +116,16 @@ if (pointScene) {
     storage.row(range, { origin: center, fade, rgba });
     storage.show(range);
   }
-  scene.onFrame(() => {
+  viewer.onFrame(() => {
     void host.readColorPixels().then((image) => {
       const colors = new Set<string>();
       for (let y = 57; y < 69; y += 1)
         for (let x = 57; x < 69; x += 1) colors.add(label(image, x, y));
-      output.value =
+      resultElement.value =
         colors.has("red") && colors.has("green") && !colors.has("background")
           ? "red and green, complete coverage"
           : [...colors].join(", ");
     });
   });
 }
-scene.invalidate();
+viewer.invalidate();

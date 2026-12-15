@@ -317,8 +317,6 @@ export async function initialize(config) {
       let segment = 1;
       let checkpointIndex = 0;
       const start = await nextFrame();
-      if (config.trace)
-        performance.mark("tile-detail:route-start", { startTime: start });
       const duration = keyframes.at(-1)[0];
       let last = start;
       for (;;) {

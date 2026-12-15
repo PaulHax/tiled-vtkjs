@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { chromium } from "playwright";
 import { build } from "vite";
 import { startStaticServer } from "../browser/server.ts";
-import { launchHeadlessGpu } from "./headless-gpu.mjs";
+import { launchHeadlessGpu } from "../browser/headlessGpu.ts";
 
 const key = process.env.GOOGLE_MAPS_API_KEY;
 if (!key?.trim()) {

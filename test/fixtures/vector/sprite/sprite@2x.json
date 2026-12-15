@@ -1,0 +1,25 @@
+{
+  "circle_11": {
+    "x": 0,
+    "y": 0,
+    "width": 22,
+    "height": 22,
+    "pixelRatio": 2
+  },
+  "airport_11": {
+    "x": 22,
+    "y": 0,
+    "width": 22,
+    "height": 22,
+    "pixelRatio": 2
+  },
+  "road_2": {
+    "x": 0,
+    "y": 22,
+    "width": 44,
+    "height": 28,
+    "pixelRatio": 2,
+    "stretchX": [[8, 36]],
+    "content": [8, 6, 36, 22]
+  }
+}

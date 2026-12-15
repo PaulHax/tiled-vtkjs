@@ -1,28 +1,7 @@
-/**
- * Capture of a real pointer gesture, so a benchmark can replay one instead of
- * synthesising a camera path.
- *
- * A synthesised path is a straight drag at a constant rate over a target the
- * driver picked. A hand does none of those things: it accelerates, overshoots,
- * pauses mid-orbit, and aims at whatever looked interesting. Those are the
- * inputs that make streaming decisions hard, and none of them survive being
- * described in code.
- *
- * What is recorded is the *input*, not the camera. The camera a gesture
- * produces depends on how many animation frames the interactor got through it,
- * which is exactly the thing under measurement — so replaying poses would
- * erase the effect being measured. The poses are recorded alongside as a
- * reference track: the replay compares against them and reports the drift, so
- * a run whose camera wandered somewhere else is visible as such rather than
- * being quietly averaged into the result.
- *
- * Host-independent: it needs a viewer element to watch and a way to read the
- * camera. It knows nothing about vtk.js, the coordinator, or the controller.
- */
-
 import type { TelemetryEnvironment } from "./telemetryRecorder";
 
-export const INPUT_RECORDING_SCHEMA_VERSION = 1;
+/** Scene navigation requires version 2. Older recordings target the vtk.js interactor. */
+export const INPUT_RECORDING_SCHEMA_VERSION = 2;
 
 /** The camera state the replay compares its own camera against. */
 export type RecordedPose = {
@@ -67,7 +46,7 @@ export type RecordedWheelEvent = RecordedEventBase & {
   readonly type: "wheel";
   readonly deltaX: number;
   readonly deltaY: number;
-  /** 0 pixels, 1 lines, 2 pages — a trackpad and a wheel report differently. */
+  /** WheelEvent.deltaMode selects pixels, lines or pages. */
   readonly deltaMode: number;
 };
 
@@ -294,9 +273,7 @@ export const createInputRecorder = (options: {
     });
   };
 
-  // Capture phase, so nothing the page or vtk.js does with the event can keep
-  // it from being recorded; passive, so recording can never change how a
-  // gesture behaves — a recording that alters the thing it records is not one.
+  // Record input in the capture phase, before handlers can consume it.
   const listen = { capture: true, passive: true } as const;
   for (const type of [
     "pointerdown",

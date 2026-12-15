@@ -120,19 +120,10 @@ Set `settleInitial: true` on a 3D capture to start motion after the opening view
 
 Use `--vtk-dist /path/to/examples/vtk/dist` to compare locally built tiled-vtkjs revisions that support the benchmark camera and SSE controls with the same manifest. Choose a different output directory per revision. Cases can override `traces` with arrays of `[milliseconds, normalizedZoom, halfTurns]` keyframes starting at zero. Zoom values zero and one select the far and near camera endpoints. For raster, the third value pans horizontally using the configured `panDegrees`.
 
-Add `--trace` to a tiled-vtkjs diagnostic run to include the selection, decode,
-sort, CPU preparation, texture writes, commit and first rendered frame in
-`detailTrace`. Events and resource timings share the browser performance clock.
-The route-start marker aligns them with the authored camera phases. Follow tile
-IDs from selection into sort-target revisions, and match the revision and camera
-position for each result and publication. Preparation costs separate time spent
-running each step from time waiting for admission. Texture times measure CPU
-submission. Each geometry-upload event records the portion of a completed texture write within one tile allocation, including writes made before a preparation is canceled. Sum bytes across events for transferred geometry. Capture frame timing in a separate run with tracing disabled. To inspect the fallback covering a
-particular explicit leaf tile, run
-`node test/reference-viewers/summarize-detail.mjs <report.json> <tile-path>`.
-Times in the coverage history are relative to route start. A missing timestamp
-means that operation was unobserved for the reported revision or tile.
-Stage totals include startup and can overlap between preparations.
+Reserve `--trace` for diagnostics. Browser timestamps in `detailTrace.telemetry`
+cover `marker:route-start`, CPU time per frame, pending work, spans and long tasks.
+Dataset requests appear in `detailTrace.requests` as Resource Timing entries.
+Individual tile stages have no timestamps. Measure frame times with tracing off.
 
 The pressure duration sums frame
 intervals with an observed pressure flag. Repeated response bytes use the
@@ -156,7 +147,8 @@ watermark, with `retentionFraction` controlling the low watermark. Verify
 actual pressure per case and interpret values in the context of each viewer's
 memory accounting. The reported bytes represent engine estimates or resource
 ledgers. The vtk.js samples report the configured and governor-adjusted SSE
-separately.
+separately. Although the explorer accepts `sse`, point statistics omit the
+target, so `configuredSse` remains null.
 
 For 3D camera traces, `camera.panOffset` is a world-coordinate displacement.
 An optional fourth keyframe value scales that displacement, which lets the

@@ -18,7 +18,7 @@ import {
   type Page,
 } from "playwright";
 
-import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
+import { launchHeadlessGpu } from "./headlessGpu";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");

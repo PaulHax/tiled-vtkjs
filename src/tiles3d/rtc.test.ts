@@ -1,13 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import { IDENTITY, transformPoint, type Mat4 } from "../core/mat4";
-import {
-  createEcefToEnuTransform,
-  createVerticalExaggerationTransform,
-  flattenPrimitiveToRtc,
-  multiplyMat4,
-  wgs84ToEcef,
-} from "./rtc";
+import { geodeticFromDegrees, geodeticToEcef } from "../core/ellipsoid";
+import { createSceneFrame, ecefToSceneMatrix } from "../core/sceneFrame";
+import { flattenPrimitiveToRtc, multiplyMat4 } from "./rtc";
 
 const translation = (x: number, y: number, z: number): Mat4 => [
   1,
@@ -30,13 +26,16 @@ const translation = (x: number, y: number, z: number): Mat4 => [
 
 describe("3D Tiles RTC conversion", () => {
   it("maps known WGS84/ECEF points into local ENU when the tileset establishes the session origin", () => {
-    const origin = wgs84ToEcef(-77.0353, 38.8895, 42);
-    expect(origin[0]).toBeCloseTo(1_115_263.211, 2);
-    expect(origin[1]).toBeCloseTo(-4_844_350.577, 2);
-    expect(origin[2]).toBeCloseTo(3_982_802.63, 2);
+    const washingtonTile = geodeticFromDegrees(-77.0353, 38.8895, 42);
+    const baseOrigin = geodeticToEcef(washingtonTile);
+    expect(baseOrigin[0]).toBeCloseTo(1_115_263.211, 2);
+    expect(baseOrigin[1]).toBeCloseTo(-4_844_350.577, 2);
+    expect(baseOrigin[2]).toBeCloseTo(3_982_802.63, 2);
 
-    const tilesetToScene = createEcefToEnuTransform(-77.0353, 38.8895, 42);
-    expect(transformPoint(tilesetToScene, origin)).toEqual(
+    const tilesetTransform = ecefToSceneMatrix(
+      createSceneFrame(washingtonTile),
+    );
+    expect(transformPoint(tilesetTransform, baseOrigin)).toEqual(
       expect.arrayContaining([
         expect.closeTo(0, 8),
         expect.closeTo(0, 8),
@@ -46,11 +45,11 @@ describe("3D Tiles RTC conversion", () => {
 
     const longitude = (-77.0353 * Math.PI) / 180;
     const eastOneMeter: [number, number, number] = [
-      origin[0] - Math.sin(longitude),
-      origin[1] + Math.cos(longitude),
-      origin[2],
+      baseOrigin[0] - Math.sin(longitude),
+      baseOrigin[1] + Math.cos(longitude),
+      baseOrigin[2],
     ];
-    const east = transformPoint(tilesetToScene, eastOneMeter);
+    const east = transformPoint(tilesetTransform, eastOneMeter);
     expect(east[0]).toBeCloseTo(1, 5);
     expect(east[1]).toBeCloseTo(0, 5);
     expect(east[2]).toBeCloseTo(0, 5);
@@ -68,27 +67,6 @@ describe("3D Tiles RTC conversion", () => {
     );
 
     expect(transformPoint(composed, [1, 0, 0])).toEqual([104, 214, 318]);
-  });
-
-  it("exaggerates scene z about its pivot between ECEF placement and the anchor", () => {
-    const anchor: Mat4 = [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 7, 11, 13, 1];
-    const tilesetToScene: Mat4 = [
-      0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 100, 200, 10, 1,
-    ];
-    const accumulated = translation(2, 3, 4);
-    const scene = multiplyMat4(
-      createVerticalExaggerationTransform(3, 5),
-      multiplyMat4(tilesetToScene, accumulated),
-    );
-    const composed = multiplyMat4(anchor, scene);
-
-    // tile/local -> tilesetToScene gives [97, 203, 16], exaggeration gives
-    // [97, 203, 38], then the live anchor gives [-196, 108, 51].
-    expect(transformPoint(composed, [1, 0, 2])).toEqual([-196, 108, 51]);
-    expect(
-      transformPoint(createVerticalExaggerationTransform(3, 5), [0, 0, 5]),
-    ).toEqual([0, 0, 5]);
-    expect(createVerticalExaggerationTransform()).toEqual(IDENTITY);
   });
 
   it("subtracts a Float64 tile origin before Float32 conversion", () => {
@@ -142,8 +120,11 @@ describe("3D Tiles RTC conversion", () => {
     const tilesetToScene: Mat4 = [
       0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 100, 200, 10, 1,
     ];
+    const heightScale: Mat4 = [
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, -10, 1,
+    ];
     const scene = multiplyMat4(
-      createVerticalExaggerationTransform(3, 5),
+      heightScale,
       multiplyMat4(tilesetToScene, translation(2, 3, 4)),
     );
     const invSqrt2 = Math.SQRT1_2;

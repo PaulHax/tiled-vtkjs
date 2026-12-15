@@ -1,42 +1,31 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 import type { Browser, Page } from "playwright";
 import sharp from "sharp";
-import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
-import { browserFor, closeBrowsers } from "./browserSession";
-import { startStaticServer, type StaticServer } from "./server";
+import { openFixturePage, type FixturePage } from "./fixturePage";
+import type { StaticServer } from "./server";
+import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
-let directory = "";
-let server: StaticServer | undefined;
+let httpServer: StaticServer;
 let browser: Browser;
 let imagery: Buffer;
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  directory = await mkdtemp(resolve(tmpdir(), "projected-images-"));
-  await build({
-    base: "./",
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: directory,
-      lib: {
-        entry: resolve("test/browser/projectedImagesPage.mjs"),
-        fileName: "fixture",
-        formats: ["es"],
-      },
-    },
-  });
-  await writeFile(
-    resolve(directory, "index.html"),
-    `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+  servedPage = await openFixturePage({
+    name: "projected-images",
+    entry: "test/browser/projectedImagesPage.ts",
+    html: {
+      "index.html": `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <style>html,body{margin:0}main,canvas{width:128px;height:128px}</style>
 <main><canvas></canvas></main><output data-frame hidden></output><output role="alert"></output>
 <script type="module" src="fixture.js"></script>`,
-  );
+    },
+    mounts: { "/library": resolve("dist") },
+  });
+  ({ browser, server: httpServer } = servedPage);
   imagery = await sharp({
     create: {
       width: 1,
@@ -47,18 +36,9 @@ beforeAll(async () => {
   })
     .png()
     .toBuffer();
-  server = await startStaticServer({
-    "/fixture": directory,
-    "/library": resolve("dist"),
-  });
-  browser = await browserFor("software");
 }, 60_000);
 
-afterAll(async () => {
-  await closeBrowsers();
-  await server?.close();
-  if (directory) await rm(directory, { recursive: true, force: true });
-});
+afterAll(() => servedPage?.close());
 
 type RGB = readonly [number, number, number];
 type Paint = { slots: RGB[]; halves: RGB[]; notice: string };
@@ -97,13 +77,18 @@ const paint = async (
   return { ...JSON.parse((await frame.textContent())!), notice };
 };
 
-const run = async (mode: string, check: (page: Page) => Promise<void>) => {
+const execute = async (
+  variant: string,
+  check: (tab: Page) => Promise<void>,
+  prepare?: (tab: Page) => Promise<void>,
+) => {
   const page = await browser.newPage({ viewport: { width: 128, height: 320 } });
   try {
+    await prepare?.(page);
     await page.route("**/imagery/**", (route) =>
       route.fulfill({ body: imagery, contentType: "image/png" }),
     );
-    await page.goto(server!.origin + "/fixture/index.html?mode=" + mode);
+    await page.goto(httpServer.origin + "/fixture/index.html?mode=" + variant);
     await paint(page, "ready");
     await check(page);
   } finally {
@@ -112,7 +97,7 @@ const run = async (mode: string, check: (page: Page) => Promise<void>) => {
 };
 
 it("moves a projected image without rereading the original canvas", () =>
-  run("pose", async (page) => {
+  execute("pose", async (page) => {
     const first = await paint(page, "initial", "Project source");
     expectPixels(first.slots, [green, red, green, green, green]);
     const moved = await paint(page, "moved", "Move projection");
@@ -120,8 +105,30 @@ it("moves a projected image without rereading the original canvas", () =>
     expect(moved.notice).toBe("");
   }));
 
+it("keeps terrain visible while compiling projected imagery", () => {
+  let renderedFrames!: Awaited<ReturnType<typeof captureWebGpuFramePixels>>;
+  return execute(
+    "pose&compile=async",
+    async (tab) => {
+      const initial = (await renderedFrames.read()).length;
+      const firstItem = await paint(tab, "initial", "Project source");
+      expectPixels(firstItem.slots, [green, red, green, green, green]);
+      const updated = (await renderedFrames.read()).slice(initial);
+      expect(updated.length).toBeGreaterThan(0);
+      for (const { pixels: pixelData } of updated)
+        expectPixels(pixelData as readonly RGB[], [green, green]);
+    },
+    async (tab) => {
+      renderedFrames = await captureWebGpuFramePixels(tab, [
+        { x: 64, y: 102 },
+        { x: 114, y: 64 },
+      ]);
+    },
+  );
+});
+
 it("enforces four active projected images while retaining hidden handles", () =>
-  run("limit", async (page) => {
+  execute("limit", async (page) => {
     const original = [red, blue, yellow, purple, green];
     const replacement = [red, blue, yellow, green, cyan];
     const full = await paint(page, "full", "Project four");
@@ -157,7 +164,7 @@ it("enforces four active projected images while retaining hidden handles", () =>
   }));
 
 it("replaces a projected image when the new source has different dimensions", () =>
-  run("resize", async (page) => {
+  execute("resize", async (page) => {
     const first = await paint(page, "initial", "Project original");
     expectPixels(first.halves, [red, red]);
     const resized = await paint(page, "resized", "Replace with larger source");
@@ -166,7 +173,7 @@ it("replaces a projected image when the new source has different dimensions", ()
   }));
 
 it("paints owned projector pixels after real device destruction and explicit reset", () =>
-  run("loss", async (page) => {
+  execute("loss", async (page) => {
     const first = await paint(page, "initial", "Project original");
     expectPixels(first.halves, [red, red]);
     const resized = await paint(page, "resized", "Replace with larger source");

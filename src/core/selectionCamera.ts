@@ -8,6 +8,7 @@ import {
   type Plane,
   type SceneCamera,
 } from "./sceneCamera";
+import { dot } from "./vec3";
 
 /** Own the history when the host reuses coordinate arrays. */
 export const copySelectionCamera = (camera: SceneCamera): SceneCamera => ({
@@ -54,9 +55,6 @@ export type PreparedSelectionCamera = {
   screenSpaceError(length: number, distance: number): number;
   centerRayOffset(point: Vec3): number;
 };
-
-const dot = (a: Vec3, b: Vec3): number =>
-  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 export const prepareSelectionCamera = (
   camera: SceneCamera,

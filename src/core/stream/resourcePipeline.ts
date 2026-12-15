@@ -16,8 +16,17 @@ export const createResourcePipeline = (
   const cache = createTileCache({ maxBytes: cacheBytes });
   const pressureListeners = new Set<() => void>();
   let saturated = false;
+  let totalReady = 0;
   let frame = 0;
   let timestamp = 0;
+  const finishSelection = () => {
+    cache.trim(frame);
+    const full = cache.isFull();
+    if (full === saturated) return;
+    saturated = full;
+    for (const listener of pressureListeners) listener();
+    invalidate();
+  };
   return {
     requests,
     uploads,
@@ -40,18 +49,21 @@ export const createResourcePipeline = (
       frame = next;
       timestamp = time;
     },
+    /** Request a frame for a newly resident tile. */
+    tileReady() {
+      totalReady += 1;
+      invalidate();
+    },
     submit(moving: boolean) {
       requests.pump();
-      return uploads.flush(moving ? 2 : 7);
+      const before = totalReady;
+      const drained = uploads.flush(moving ? 2 : 7);
+      return { ...drained, readyTiles: totalReady - before };
     },
+    /** Trim the cache even when device setup still blocks uploads. */
+    endSelection: finishSelection,
     endFrame() {
-      cache.trim(frame);
-      const pressure = cache.isFull();
-      if (pressure !== saturated) {
-        saturated = pressure;
-        for (const listener of pressureListeners) listener();
-        invalidate();
-      }
+      finishSelection();
       if (uploads.pending) invalidate();
     },
     dispose() {

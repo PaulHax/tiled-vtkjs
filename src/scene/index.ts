@@ -18,6 +18,13 @@ export {
   type SceneContentContext,
   type TilesetOptions,
 } from "./content";
+export {
+  vectorBasemap,
+  type LoadedVectorBasemap,
+  type VectorBasemap,
+  type VectorBasemapOptions,
+} from "./vectorBasemap";
+export type { StyleSpecification, UnsupportedFeature } from "../vector/index";
 export type { Attribution } from "../core/attribution";
 export {
   createSelectionEngine,

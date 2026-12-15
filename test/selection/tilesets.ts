@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { createTiles3dFixtureTileset } from "../../scripts/generateTiles3dFixture.mjs";
+import { createTiles3dFixtureTileset } from "../../scripts/generateTiles3dFixture.ts";
 import { IDENTITY, invert } from "../../src/core/mat4";
 import { parseSubtree } from "../../src/tiles3d/subtree";
 import {

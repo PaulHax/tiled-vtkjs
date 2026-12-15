@@ -5,7 +5,6 @@ import {
   childKeys,
   keyFromString,
   keyToString,
-  levelFromString,
   nodeBounds,
   nodeCube,
   pointSpacing,
@@ -28,20 +27,6 @@ describe("key string codec", () => {
     for (const key of keys) {
       expect(keyFromString(keyToString(key))).toEqual(key);
     }
-  });
-
-  it("reads a level off an encoded key without decoding the rest", () => {
-    for (const key of [
-      ROOT_KEY,
-      { level: 1, x: 1, y: 0, z: 1 },
-      { level: 10, x: 1023, y: 512, z: 0 },
-    ]) {
-      expect(levelFromString(keyToString(key))).toBe(key.level);
-    }
-    // Sorting is not the place to reject a key: unreadable input compares
-    // equal rather than throwing out of a comparator.
-    expect(levelFromString("nonsense")).toBeNaN();
-    expect(levelFromString("")).toBeNaN();
   });
 
   it("rejects malformed strings", () => {

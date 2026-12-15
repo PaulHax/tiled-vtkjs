@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import { transformPoint, type Mat4 } from "../../../src/core/mat4";
-import { wgs84ToEcef } from "../../../src/tiles3d/rtc";
+import {
+  geodeticFromDegrees,
+  geodeticToEcef,
+} from "../../../src/core/ellipsoid";
 import { PLACES, ecefToEnu, rdToScene } from "./places";
 
 const ROTTERDAM = PLACES[0]!;
@@ -45,7 +48,9 @@ describe("scene placement", () => {
     for (const truth of GROUND_TRUTH) {
       const viaMesh = transformPoint(
         meshPlacement,
-        wgs84ToEcef(truth.longitude, truth.latitude, truth.height),
+        geodeticToEcef(
+          geodeticFromDegrees(truth.longitude, truth.latitude, truth.height),
+        ),
       );
       const viaCloud = transformPoint(cloudPlacement, [
         truth.rd[0],
@@ -78,12 +83,14 @@ describe("scene placement", () => {
   });
 
   it("places ECEF tile coordinates into the Z-up scene frame", () => {
-    const ecef = wgs84ToEcef(
-      ROTTERDAM.longitude,
-      ROTTERDAM.latitude,
-      ROTTERDAM.napZeroHeight + 1,
+    const earthPosition = geodeticToEcef(
+      geodeticFromDegrees(
+        ROTTERDAM.longitude,
+        ROTTERDAM.latitude,
+        ROTTERDAM.napZeroHeight + 1,
+      ),
     );
-    const placed = transformPoint(ecefToEnu(ROTTERDAM), ecef);
+    const placed = transformPoint(ecefToEnu(ROTTERDAM), earthPosition);
     expect(placed[0]).toBeCloseTo(0, 6);
     expect(placed[1]).toBeCloseTo(0, 6);
     expect(placed[2]).toBeCloseTo(1, 6);

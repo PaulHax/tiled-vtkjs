@@ -7,6 +7,7 @@ import {
   decodeCopcTile,
   type CopcDecodeState,
   type CopcNodeEntry,
+  type CopcPageEntry,
   type CopcTileSource,
 } from "./copcTileSource";
 import type {
@@ -96,11 +97,23 @@ export const serveCopcTileSourceWorker = (
         });
         operation.signal.throwIfAborted();
         const entries: (readonly [string, CopcNodeEntry])[] = [];
-        for (const node of nodes) {
-          const entry = node.pageRef ? undefined : source.entry(node.key);
-          if (entry !== undefined) entries.push([keyToString(node.key), entry]);
+        const pageList: (readonly [string, CopcPageEntry])[] = [];
+        for (const { key, pageRef } of nodes) {
+          if (pageRef) {
+            const page = source.page(key);
+            if (page) pageList.push([keyToString(key), page]);
+          } else {
+            const entry = source.entry(key);
+            if (entry) entries.push([keyToString(key), entry]);
+          }
         }
-        scope.postMessage({ type: "nodes", id: request.id, nodes, entries });
+        scope.postMessage({
+          type: "nodes",
+          id: request.id,
+          nodes,
+          entries,
+          pages: pageList,
+        });
       } else {
         const signal = operation.signal;
         let tile;

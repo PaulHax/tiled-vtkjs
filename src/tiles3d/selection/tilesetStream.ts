@@ -31,14 +31,18 @@ import type {
   PreparedTileset,
   TextureCapabilities,
 } from "../decode/types";
-import type { SplatColorUpdate, SplatTilePages } from "../splatPageData";
+import type {
+  HarmonicDegree,
+  SplatColorUpdate,
+  SplatTilePages,
+} from "../splatPageData";
 import {
   createTilesetRequestPolicy,
   tilesetDocumentUrl,
   withTilesetRequestRules,
   type TilesetRequestOptions,
-  type TilesetRequestRules,
 } from "../requestPolicy";
+import type { RequestRules } from "../../core/stream/requestPolicy";
 import {
   TilesetUnsupportedError,
   type GeometricErrorScale,
@@ -85,7 +89,8 @@ export type TilesetStreamOptions = TilesetRequestOptions & {
   readonly tilesetToScene: readonly number[];
   readonly workers: DecodeWorkerPoolHandle;
   readonly geometricErrorScale?: GeometricErrorScale;
-  readonly textureCapabilities?: () => TextureCapabilities;
+  /** Wait for device formats before decoding images. */
+  readonly textureCapabilities?: () => TextureCapabilities | undefined;
   readonly wasm?: DecodeTileRequest["wasm"];
   readonly maximumErrorCssPx?: number;
   readonly budget: BudgetGroup;
@@ -94,11 +99,18 @@ export type TilesetStreamOptions = TilesetRequestOptions & {
   readonly resources: ResourcePipeline;
   readonly isReady: (data: TilesetPageTile) => boolean;
   readonly rendererBytes: (data: TilesetPageTile) => number;
+  /**
+   * GPU harmonic limit per tileset. At the default zero, upload only the
+   * constant term and update colors on the CPU at rest.
+   */
+  readonly splatHarmonicDegree?: HarmonicDegree;
   readonly retainContent?: (data: TilesetPageTile) => void;
   readonly applyColors?: (
     data: SplatTilePages,
     updates: readonly SplatColorUpdate[],
   ) => void;
+  /** Terrain mask cutoff expected by the layer. */
+  readonly splatCoverageCutoff: number;
   readonly fetchTileset?: TilesetFetch;
   readonly fetchContent?: TilesetContentFetch;
   readonly fetchSubtree?: TilesetContentFetch;
@@ -128,7 +140,7 @@ export const createTilesetStream = (
   readonly engine: SelectionEngine;
   changed(): void;
   setErrorTarget(value: number): void;
-  setRequestRules(rules: TilesetRequestRules): void;
+  setRequestRules(requestRules: RequestRules): void;
   memoryLimited(): boolean;
   sceneBounds(): Bounds | undefined;
 } => {
@@ -169,6 +181,11 @@ export const createTilesetStream = (
   let moving = false;
   let memoryLimited = false;
   let admitted = new Set<string>();
+  let retainedSelection: {
+    readonly contents: () => void;
+    readonly subtrees: () => void;
+    readonly pages: readonly TilesetPageTile[];
+  } = { contents() {}, subtrees() {}, pages: [] };
   let lastEye: Vec3 | undefined;
   let relighting: RequestTicket<readonly SplatColorUpdate[]> | undefined;
   const coloredFrom = new WeakMap<SplatTilePages, Vec3>();
@@ -208,10 +225,17 @@ export const createTilesetStream = (
   };
   const geometrySlots = (tile: TilesetTile) => {
     const available = slots(tile);
-    const visible = ({ key, volume }: Slot) =>
-      !contents.get(key)?.external &&
-      (!volume || volumeInFrustum(volume, planes));
-    return available.every(visible) ? available : available.filter(visible);
+    let chosen: Slot[] | undefined;
+    for (let itemIndex = 0; itemIndex < available.length; itemIndex += 1) {
+      const slot = available[itemIndex]!;
+      if (
+        !contents.get(slot.key)?.external &&
+        (!slot.volume || volumeInFrustum(slot.volume, planes))
+      )
+        chosen?.push(slot);
+      else chosen ??= available.slice(0, itemIndex);
+    }
+    return chosen ?? available;
   };
 
   let errorTarget = options.maximumErrorCssPx ?? 16;
@@ -612,20 +636,35 @@ export const createTilesetStream = (
           if (!entry.node.costKnown) break;
         }
       }
-      for (let index = 0; index < engine.used.size; index += 1) {
-        const entry = engine.used.get(index);
-        if (!owns(entry.key)) continue;
-        const tile = tree.tileOf(entry.key);
-        if (!tile) continue;
-        const subtree = documents.residentSubtree(tile);
-        if (subtree) subtreeRecords.use(subtree.id);
-        const retain = !additiveBranch(entry) || admitted.has(entry.key);
-        for (const { key } of slots(tile)) {
-          const record = contents.get(key);
-          if (record?.external || retain) contents.use(key);
-          if (retain && record?.page) options.retainContent?.(record.page);
+      if (updated) {
+        const contentIds: string[] = [];
+        const subtreeIds: string[] = [];
+        const pageList: TilesetPageTile[] = [];
+        for (let itemIndex = 0; itemIndex < engine.used.size; itemIndex += 1) {
+          const item = engine.used.get(itemIndex);
+          if (!owns(item.key)) continue;
+          const mapTile = tree.tileOf(item.key);
+          if (!mapTile) continue;
+          const subtree = documents.residentSubtree(mapTile);
+          if (subtree) subtreeIds.push(subtree.id);
+          const retain = !additiveBranch(item) || admitted.has(item.key);
+          for (const { key: tileKey } of slots(mapTile)) {
+            const row = contents.get(tileKey);
+            if (row?.external || retain) contentIds.push(tileKey);
+            if (retain && row?.page) pageList.push(row.page);
+          }
         }
+        retainedSelection = {
+          contents: contents.retainer(contentIds),
+          subtrees: subtreeRecords.retainer(subtreeIds),
+          pages: pageList,
+        };
       }
+      // Changed inputs invalidate selection, so unchanged passes can share a
+      // result.
+      retainedSelection.contents();
+      retainedSelection.subtrees();
+      for (const page of retainedSelection.pages) options.retainContent?.(page);
       if (!updated) {
         updateColors(camera.eye);
         return;
@@ -710,7 +749,6 @@ export const createTilesetStream = (
     drawSet: () => current,
     workInputs() {
       return {
-        residentBytes: 0,
         physicalTileOperations: contents.pending,
         physicalHierarchyOperations:
           Number(Boolean(source)) + subtreeRecords.pending,

@@ -1,5 +1,6 @@
 import type { Vec3 } from "./geometry";
 import type { Plane, Ray } from "./sceneCamera";
+import { dot } from "./vec3";
 
 /** A box with an orthonormal basis and half extents along it. */
 export type OrientedBox = {
@@ -7,9 +8,6 @@ export type OrientedBox = {
   readonly axes: readonly [Vec3, Vec3, Vec3];
   readonly halfExtents: Vec3;
 };
-
-const dot = (a: Vec3, b: Vec3): number =>
-  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 /**
  * The tightest box along `axes` around packed xyz points. The drawn triangles
@@ -45,12 +43,12 @@ export const orientedBoxOfPoints = (
   };
 };
 
-export const boxOutsidePlane = (box: OrientedBox, plane: Plane): boolean => {
+const boxOutsidePlane = (rect: OrientedBox, plane: Plane): boolean => {
   const radius =
-    box.halfExtents[0] * Math.abs(dot(plane.normal, box.axes[0])) +
-    box.halfExtents[1] * Math.abs(dot(plane.normal, box.axes[1])) +
-    box.halfExtents[2] * Math.abs(dot(plane.normal, box.axes[2]));
-  return dot(plane.normal, box.center) + plane.d < -radius;
+    rect.halfExtents[0] * Math.abs(dot(plane.normal, rect.axes[0])) +
+    rect.halfExtents[1] * Math.abs(dot(plane.normal, rect.axes[1])) +
+    rect.halfExtents[2] * Math.abs(dot(plane.normal, rect.axes[2]));
+  return dot(plane.normal, rect.center) + plane.d < -radius;
 };
 
 export const boxIntersectsPlanes = (

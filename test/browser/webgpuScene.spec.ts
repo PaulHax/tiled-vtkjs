@@ -71,8 +71,7 @@ beforeAll(async () => {
     (path, headers) => responseStatus?.(path, headers),
   );
   if (requireHardware) {
-    const { launchHeadlessGpu } =
-      await import("../reference-viewers/headless-gpu.mjs");
+    const { launchHeadlessGpu } = await import("./headlessGpu");
     const launched = await launchHeadlessGpu(chromium);
     browser = launched.browser;
     closeBrowser = launched.close;
@@ -83,7 +82,7 @@ beforeAll(async () => {
       await probe.goto(
         `${server.origin}/webgpu/fixtures.html?scenario=source-over`,
       );
-      await settled(probe);
+      await stableFrame(probe);
       const adapter = await probe.evaluate(
         () => JSON.parse(document.body.dataset.report ?? "{}").adapter,
       );
@@ -116,7 +115,7 @@ afterAll(async () => {
 
 type Pixels = { data: Buffer; width: number; height: number };
 
-const settled = async (page: Page, previous?: string) => {
+const stableFrame = async (page: Page, previous?: string) => {
   await page.waitForFunction(
     (prev) =>
       document.body.dataset.error ||
@@ -229,12 +228,12 @@ describe("WebGPU scene precision 1 cm above ground, 2,000 km from the origin", (
         waitUntil: "commit",
       });
       try {
-        let frame = await settled(page);
+        let frame = await stableFrame(page);
         for (const offset of OFFSETS) {
           await page.evaluate((o) => {
             window.location.hash = `offset=${o}`;
           }, offset);
-          frame = await settled(page, frame);
+          frame = await stableFrame(page, frame);
           const measured = measuredEdge(await pixels(page));
           expect(
             Math.abs(measured - expectedEdge(zoom, offset)),
@@ -251,7 +250,7 @@ describe("WebGPU calibrated camera", () => {
   it("renders and picks an off-center marker inside the image viewport", async () => {
     const page = await open("scenario=calibrated");
     try {
-      await settled(page);
+      await stableFrame(page);
       const image = await pixels(page);
       // Native pixel (500, 88) scaled to the 480 x 320 viewport at (80, 80).
       expect(isBlue(rgb(image, 330, 124))).toBe(true);
@@ -340,11 +339,12 @@ describe("WebGPU source-over composition", () => {
             ).toBeLessThanOrEqual(8);
         }
       };
+      const frameState = await stableFrame(page);
       await expectComposition(true);
       await page.evaluate(() => {
         window.location.hash = "meshLast=1";
       });
-      await settled(page);
+      await stableFrame(page, frameState);
       await expectComposition(false);
     } finally {
       await page.close();
@@ -354,6 +354,7 @@ describe("WebGPU source-over composition", () => {
   it("blends translucent splats while keeping the opaque depth test", async () => {
     const page = await open("scenario=source-over");
     try {
+      await stableFrame(page);
       const image = await pixels(page);
       const [r, g, b] = rgb(image, 168, 190);
       expect(r).toBeLessThan(10);
@@ -901,6 +902,7 @@ const compressSplats = async (
   sigma: number,
   logit: number,
   opacity?: readonly number[],
+  antialiased = false,
 ) => {
   const count = positions.length / 3;
   const spz = await createSpzModule();
@@ -908,7 +910,7 @@ const compressSplats = async (
     {
       numPoints: count,
       shDegree: 0,
-      antialiased: false,
+      antialiased,
       extensions: [],
       positions,
       scales: new Float32Array(count * 3).fill(Math.log(sigma)),
@@ -1079,6 +1081,75 @@ describe("WebGPU streamed splats", () => {
       expect(nonlinear[0] - standard[0]).toBeGreaterThan(8);
     } finally {
       await page.close();
+    }
+  });
+
+  it("picks antialiased SPZ splats", async () => {
+    const tab = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    const { east: eastward, north: northward, up, originEcef } = sceneFrame();
+    const shade = Float32Array.from(
+      [230, 16, 110],
+      (component) => (component / 255 - 0.5) / 0.2820947918,
+    );
+    try {
+      const responseBody = Buffer.from(
+        await compressSplats(
+          Float32Array.of(-3, 15, 0),
+          shade,
+          Float32Array.of(0, 0, 0, 1),
+          0.055,
+          Infinity,
+          undefined,
+          true,
+        ),
+      );
+      await tab.route("**/splat-fixture/antialiased.glb", (intercept) =>
+        intercept.fulfill({
+          body: responseBody,
+          contentType: "model/gltf-binary",
+        }),
+      );
+      await tab.route("**/splat-fixture/tileset.json", (intercept) =>
+        intercept.fulfill({
+          json: {
+            asset: { version: "1.1" },
+            geometricError: 0,
+            root: {
+              geometricError: 0,
+              refine: "REPLACE",
+              boundingVolume: { sphere: [-3, 0, 15, 1] },
+              transform: [
+                ...eastward,
+                0,
+                ...northward,
+                0,
+                ...up,
+                0,
+                ...originEcef,
+                1,
+              ],
+              content: { uri: "antialiased.glb" },
+            },
+          },
+        }),
+      );
+      await tab.goto(server.origin + "/webgpu/fixtures.html?scenario=splats");
+      const ready = tab.getByText("Splats ready", { exact: true });
+      const cause = tab.getByRole("alert");
+      await ready.or(cause).first().waitFor();
+      if (await cause.isVisible())
+        throw new Error(
+          (await cause.textContent()) ?? "Splat streaming failed",
+        );
+      await tab
+        .locator("#viewer canvas")
+        .click({ position: { x: 130, y: 190 } });
+      expect(await tab.locator("#hit").textContent()).toBe("Splat 15.00 m");
+      expect(rgb(await pixels(tab), 130, 190)[0]).toBeGreaterThan(90);
+    } finally {
+      await tab.close();
     }
   });
 
@@ -1568,7 +1639,7 @@ describe("WebGPU decoded terrain", () => {
       expect(r).toBeLessThan(50);
       expect(b).toBeLessThan(100);
 
-      const frame = await settled(page);
+      const frame = await stableFrame(page);
       const viewport = { width: 920, height: 600 };
       await page.setViewportSize(viewport);
       await page.waitForFunction(({ width, height }) => {
@@ -1577,7 +1648,7 @@ describe("WebGPU decoded terrain", () => {
           ?.getBoundingClientRect();
         return bounds?.width === width && bounds.height === height;
       }, viewport);
-      await settled(page, frame);
+      await stableFrame(page, frame);
       await detailStatus.waitFor();
       await waitForSurface(page);
       await waitForDetailed([detail, detail, undefined]);
@@ -1587,7 +1658,7 @@ describe("WebGPU decoded terrain", () => {
       await requested;
       await page.getByText(/Altitude [6-8][0-9]{4}\./).waitFor();
       // Both anchors must be painted in the settled wide view before reversing.
-      await settled(page);
+      await stableFrame(page);
       await waitForSurface(page);
       await waitForDetailed([detail, detail, undefined]);
       const stillDetailed = await pixels(page);
@@ -1603,10 +1674,10 @@ describe("WebGPU decoded terrain", () => {
       holdTerrain = true;
       const beforeReversal = (await readFrames()).length;
       await page.mouse.move(zoomAnchor, 300);
-      let last = await settled(page);
+      let last = await stableFrame(page);
       for (const step of [-475, -475, -475]) {
         await page.mouse.wheel(0, step);
-        last = await settled(page, last);
+        last = await stableFrame(page, last);
         const [red, green, blue] = rgb(await pixels(page), zoomAnchor, 300);
         expect(green).toBeGreaterThan(120);
         expect(red).toBeLessThan(50);
@@ -1614,7 +1685,7 @@ describe("WebGPU decoded terrain", () => {
       }
       for (const step of [475, 475, 475]) {
         await page.mouse.wheel(0, step);
-        last = await settled(page, last);
+        last = await stableFrame(page, last);
         expect(rgb(await pixels(page), zoomAnchor, 300)[2]).toBeLessThan(100);
       }
       const reversal = (await readFrames()).slice(beforeReversal);
@@ -1761,7 +1832,7 @@ describe("WebGPU decoded terrain", () => {
       await page.goto(
         `${server.origin}/webgpu/fixtures.html?scenario=presidio`,
       );
-      await settled(page);
+      await stableFrame(page);
       // Establish a coarse terrain cut without warming the fine DEM or imagery.
       await page.mouse.move(320, 240);
       await page.mouse.wheel(0, 1200);
@@ -2835,17 +2906,14 @@ describe("WebGPU XYZ imagery", () => {
           });
         },
       );
-      // The cut admits some finer requests and reserves the center's
-      // intermediate coverage under the same slot budget.
       const finerTile = /\/webgpu-fixtures\/imagery\/4\.png\?/;
       await Promise.all([
         page.waitForRequest(finerTile),
         page.goto(
           server.origin +
-            "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=15",
+            "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=15&falloff=0",
         ),
       ]);
-      await page.getByText(/^Imagery z3(?: loading)?$/).waitFor();
       await centerPixels.waitFor([colors[1]]);
 
       const heldFrame = await fixtureFrame(page);
@@ -3122,7 +3190,7 @@ describe("WebGPU globe navigation", () => {
   it("keeps the globe in view through an off-center horizontal and vertical right drag", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
-      let frame = await settled(page);
+      let frame = await stableFrame(page);
       const readCenter = () =>
         page.evaluate(() => {
           document.querySelector("#viewer")!.dispatchEvent(
@@ -3144,7 +3212,7 @@ describe("WebGPU globe navigation", () => {
         [471, 113],
       ] as const) {
         await page.mouse.move(x, y);
-        frame = await settled(page, frame);
+        frame = await stableFrame(page, frame);
         const status = await page.locator("#navigation-status").textContent();
         const values = status?.match(
           /Altitude ([0-9.]+) m \| Roll ([0-9.]+) deg/,
@@ -3156,7 +3224,7 @@ describe("WebGPU globe navigation", () => {
         expect(await readCenter()).not.toEqual(first);
       }
       await page.mouse.move(397, 261);
-      await settled(page, frame);
+      await stableFrame(page, frame);
       expect(await readCenter()).toEqual(first);
       await page.mouse.up({ button: "right" });
     } finally {
@@ -3167,7 +3235,7 @@ describe("WebGPU globe navigation", () => {
   it("softens a one-pixel pan near the globe's limb", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
-      const frame = await settled(page);
+      const frame = await stableFrame(page);
       const image = await pixels(page);
       let edge = 320;
       for (let x = edge; x < image.width; x += 1) {
@@ -3187,7 +3255,7 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.down();
       await page.mouse.move(edge, 240);
       await page.mouse.up();
-      await settled(page, frame);
+      await stableFrame(page, frame);
       const movement = Math.abs((await longitudeAtCenter()) - before);
       expect(movement).toBeGreaterThan(0.05);
       expect(movement).toBeLessThan(2);
@@ -3199,7 +3267,7 @@ describe("WebGPU globe navigation", () => {
   it("preserves the image heading on the first drag pixel after an off-center zoom", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
-      await settled(page);
+      await stableFrame(page);
       await page.evaluate(() => {
         const viewer = document.querySelector("#viewer")!;
         let wheel = false;
@@ -3256,7 +3324,7 @@ describe("WebGPU globe navigation", () => {
   it("keeps a grabbed ground point under the cursor through a pan and off-center orbit", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=160000");
     try {
-      const frame = await settled(page);
+      const frame = await stableFrame(page);
       const hit = page.locator("#hit");
       const canvas = page.locator("#viewer canvas");
       const readGround = async (x: number, y: number) => {
@@ -3282,7 +3350,7 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.move(408, 255);
       await page.mouse.down();
       await page.mouse.move(463, 291, { steps: 4 });
-      const pannedFrame = await settled(page, frame);
+      const pannedFrame = await stableFrame(page, frame);
       const moved = await readGround(463, 291);
       expect(Math.abs(moved[0] - origin[0])).toBeLessThan(0.0002);
       expect(Math.abs(moved[1] - origin[1])).toBeLessThan(0.0002);
@@ -3290,7 +3358,7 @@ describe("WebGPU globe navigation", () => {
 
       await page.mouse.move(463, 291);
       await page.mouse.wheel(0, -300);
-      const zoomedFrame = await settled(page, pannedFrame);
+      const zoomedFrame = await stableFrame(page, pannedFrame);
       const zoomed = await readGround(463, 291);
       const right = await readGround(464, 291);
       const down = await readGround(463, 292);
@@ -3298,7 +3366,7 @@ describe("WebGPU globe navigation", () => {
       await page.mouse.move(463, 291);
       await page.mouse.down({ button: "right" });
       await page.mouse.move(511, 234, { steps: 4 });
-      await settled(page, zoomedFrame);
+      await stableFrame(page, zoomedFrame);
       const rotated = await readGround(463, 291);
       const latitude = rotated[0] - zoomed[0];
       const longitude = rotated[1] - zoomed[1];
@@ -3326,7 +3394,7 @@ describe("WebGPU globe navigation", () => {
   it("keeps the local image heading through an off-center globe zoom", async () => {
     const page = await open("scenario=navigation&lon=5&lat=35&alt=20000000");
     try {
-      await settled(page);
+      await stableFrame(page);
       const canvas = page.locator("#viewer canvas");
       const ground = async (x: number) => {
         await canvas.click({ position: { x, y: 278 } });
@@ -3371,7 +3439,7 @@ describe("WebGPU globe navigation", () => {
   it("zooms from orbit to a centimeter above ground and back", async () => {
     const page = await open("scenario=navigation&lon=0&lat=0&alt=20000000");
     try {
-      await settled(page);
+      await stableFrame(page);
       const status = page.locator("#navigation-status");
       expect(await status.textContent()).toContain("Altitude 20000000.000 m");
       await page.mouse.move(320, 240);
@@ -3391,7 +3459,7 @@ describe("WebGPU globe navigation", () => {
   it("flies across the antimeridian and fits the target extent", async () => {
     const page = await open("scenario=navigation&lon=120&lat=20&alt=20000000");
     try {
-      await settled(page);
+      await stableFrame(page);
       await page.getByRole("button", { name: "Fly to site" }).click();
       await page.getByText(/Altitude 105\.000 m/).waitFor();
       const image = await pixels(page);
@@ -3414,7 +3482,7 @@ describe("WebGPU globe navigation", () => {
   it("keeps the horizon level throughout an off-center upward orbit", async () => {
     const page = await open("scenario=navigation&lon=-30&lat=55&alt=1000000");
     try {
-      await settled(page);
+      await stableFrame(page);
       const status = page.locator("#navigation-status");
       await page.mouse.move(500, 350);
       await page.mouse.down({ button: "right" });
@@ -3447,13 +3515,13 @@ describe("WebGPU globe navigation", () => {
   it("keeps the horizon level across successive orbits", async () => {
     const page = await open("scenario=navigation&lon=-30&lat=55&alt=1000000");
     try {
-      let frame = await settled(page);
+      let frame = await stableFrame(page);
       for (const dx of [95, -130, 61]) {
         await page.mouse.move(320, 240);
         await page.mouse.down({ button: "right" });
         await page.mouse.move(320 + dx, 168, { steps: 3 });
         await page.mouse.up({ button: "right" });
-        frame = await settled(page, frame);
+        frame = await stableFrame(page, frame);
         const status = await page.locator("#navigation-status").textContent();
         expect(status).toMatch(/Roll 0\.000 deg/);
         expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(false);
@@ -3480,8 +3548,14 @@ describe("WebGPU startup", () => {
         }, failure);
         await page.goto(server.origin);
         const message = page.locator("#message");
-        await message.waitFor({ state: "visible" });
-        expect(await message.textContent()).toMatch(/WebGPU required/i);
+        await page.waitForFunction(() => {
+          const element = document.querySelector<HTMLElement>("#message");
+          return (
+            element && !element.hidden && element.textContent !== "Loading…"
+          );
+        });
+        expect(await message.isVisible()).toBe(true);
+        expect(await message.textContent()).toMatch(/needs a WebGPU adapter/i);
         expect(await page.locator("#viewer canvas").count()).toBe(0);
       } finally {
         await page.close();
@@ -3519,7 +3593,7 @@ describe("WebGPU surface coverage", () => {
   it("keeps the visible globe covered with a four-patch budget", async () => {
     const page = await open("scenario=budget&lon=0&lat=0&alt=1000000");
     try {
-      await settled(page);
+      await stableFrame(page);
       const image = await pixels(page);
       for (let y = 30; y < image.height; y += 60) {
         for (let x = 30; x < image.width; x += 60) {
@@ -3538,7 +3612,7 @@ describe("WebGPU surface coverage", () => {
     const base = await open(`${query}&dataError=0`);
     const coarse = await open(`${query}&dataError=100`);
     try {
-      await Promise.all([settled(base), settled(coarse)]);
+      await Promise.all([stableFrame(base), stableFrame(coarse)]);
       const reference = await pixels(base);
       const actual = await pixels(coarse);
       for (const [x, y] of [
@@ -3585,7 +3659,7 @@ describe("WebGPU surface coverage", () => {
         .click({ position: { x: 420, y: 360 } });
       expect(await page.locator("#hit").textContent()).toBe("Ground zoom 0");
       releaseHeld();
-      await page.getByText("Detailed surface", { exact: true }).waitFor();
+      await page.getByText("Terrain ready", { exact: true }).waitFor();
       expect(isBlue(rgb(await pixels(page), 420, 360))).toBe(true);
       await page
         .locator("#viewer canvas")
@@ -3600,12 +3674,12 @@ describe("WebGPU surface coverage", () => {
   it("draws revised geometry for a patch that keeps the same ID", async () => {
     const page = await open("scenario=replacement");
     try {
-      const frame = await settled(page);
+      const frame = await stableFrame(page);
       expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(false);
       await page.evaluate(() => {
         window.location.hash = "height=0.5";
       });
-      await settled(page, frame);
+      await stableFrame(page, frame);
       expect(isBackground(rgb(await pixels(page), 320, 240))).toBe(true);
     } finally {
       await page.close();
@@ -3662,7 +3736,7 @@ describe("WebGPU scene depth", () => {
   it("keeps a surface 1 m above another in front of it from 10 km", async () => {
     const page = await open("scenario=depth");
     try {
-      await settled(page);
+      await stableFrame(page);
       const image = await pixels(page);
       const cx = image.width / 2;
       const cy = image.height / 2;
@@ -3710,7 +3784,7 @@ describe("WebGPU scene at globe scale", () => {
   it("draws the whole earth with the ellipsoid's true silhouette", async () => {
     const page = await open("scenario=globe&alt=20000000");
     try {
-      await settled(page);
+      await stableFrame(page);
       const image = await pixels(page);
       const camera = globeCamera(sceneFrame(), -122.4194, 37.7749, 2e7);
       for (let i = 0; i < 12; i += 1) {
@@ -3743,7 +3817,7 @@ describe("WebGPU scene at globe scale", () => {
         `scenario=globe&lat=90&lon=0&alt=3000000&cap=${cap}`,
       );
       try {
-        await settled(page);
+        await stableFrame(page);
         const image = await pixels(page);
         for (let r = 0; r <= 200; r += 5) {
           for (let i = 0; i < 24; i += 1) {
@@ -3765,4 +3839,90 @@ describe("WebGPU scene at globe scale", () => {
       }
     },
   );
+});
+
+describe("imagery memory limits", () => {
+  it("keeps existing imagery under budget pressure after motion stops", async () => {
+    const tab = await browser.newPage({
+      viewport: { width: 920, height: 600 },
+    });
+    const observations = [
+      { x: 460, y: 300 },
+      { x: 420, y: 300 },
+      { x: 500, y: 300 },
+      { x: 460, y: 270 },
+      { x: 460, y: 330 },
+    ];
+    const { read: readFrames, waitFor: waitForPixels } =
+      await captureWebGpuFramePixels(tab, observations);
+    const [detail, overview, terrain] = await Promise.all(
+      [
+        { r: 32, g: 160, b: 70 },
+        { r: 32, g: 90, b: 200 },
+        { r: 128, g: 64, b: 0 },
+      ].map((backdrop) =>
+        sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: backdrop,
+          },
+        })
+          .png()
+          .toBuffer(),
+      ),
+    );
+    const geoidModel = Buffer.concat([
+      Buffer.from("P5\n# Offset -32\n# Scale 1\n4 3\n65535\n"),
+      Buffer.alloc(24),
+    ]);
+    let paused = false;
+    const blocked = new Promise<void>(() => {});
+    try {
+      await tab.route("**/presidio-data/imagery/**", async (intercept) => {
+        const { z: tileZ } = presidioTileFromUrl(intercept.request().url());
+        // Delay levels 9 to 11.
+        if (tileZ >= 9 && (tileZ <= 11 || (tileZ === 12 && paused)))
+          await blocked;
+        return intercept.fulfill({
+          body: tileZ >= 12 ? detail : overview,
+          contentType: "image/png",
+        });
+      });
+      await tab.route("**/presidio-data/terrain/**", (intercept) =>
+        intercept.fulfill({ body: terrain, contentType: "image/png" }),
+      );
+      await tab.route("**/presidio-data/egm96-15.pgm", (intercept) =>
+        intercept.fulfill({
+          body: geoidModel,
+          contentType: "application/octet-stream",
+        }),
+      );
+      await tab.goto(
+        `${server.origin}/webgpu/fixtures.html?scenario=presidio&falloff=0&rasterCapacity=30#zoom=14.5`,
+      );
+      const close = await stableFrame(tab);
+      await waitForFixtureIdle(tab);
+      await waitForPixels(observations.map(() => [32, 160, 70]));
+      paused = true;
+      const before = (await readFrames()).length;
+      await tab.evaluate((zoomLevel) => {
+        window.location.hash = "zoom=" + zoomLevel;
+      }, 13);
+      await stableFrame(tab, close);
+      await waitForSurface(tab);
+      await waitForFixtureIdle(tab);
+      const updated = (await readFrames()).slice(before);
+      expect(updated.length).toBeGreaterThan(0);
+      for (const { pixels: pixelData } of updated)
+        for (const [red, green, blue] of pixelData) {
+          expect(green).toBeGreaterThan(120);
+          expect(red).toBeLessThan(50);
+          expect(blue).toBeLessThan(100);
+        }
+    } finally {
+      await tab.close();
+    }
+  });
 });

@@ -118,7 +118,7 @@ describe("Gaussian glTF content decoding", () => {
     if (primitive.kind !== "gaussian")
       throw new Error("expected Gaussian primitive");
     expect([...primitive.positions]).toEqual([
-      0.125, 0.25, 0.5, 1, 2, 3, -1, -2, -3,
+      0.125, 0.375, 0.625, 2, 1, 3, -2, -1, -3,
     ]);
     expect([...primitive.rotations]).toEqual([
       0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
@@ -300,7 +300,7 @@ describe("Gaussian glTF content decoding", () => {
           },
         }),
       ),
-    ).rejects.toThrow(/missing KHR_gaussian_splatting:SCALE accessor/);
+    ).rejects.toThrow(/no accessor for KHR_gaussian_splatting:SCALE/);
     await expect(
       decodeTileContent(
         request({

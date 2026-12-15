@@ -1,5 +1,12 @@
 import { TileAttemptsExhausted } from "../core/retryPolicy";
-import { copcByteRanges, type CopcNodeEntry } from "./copcTileSource";
+import {
+  copcByteRanges,
+  describeCopcHierarchyPage,
+  readCopcHierarchyPage,
+  type CopcNodeEntry,
+  type CopcPageEntry,
+} from "./copcTileSource";
+import { createHierarchyPageReads } from "./copcPageReads";
 import type {
   CopcWorkerError,
   CopcWorkerRequest,
@@ -9,6 +16,7 @@ import { ROOT_KEY, keyToString, type VoxelKey } from "./octree";
 import type {
   LoadOptions,
   NodeInfo,
+  StagedNodesRead,
   StagedTileRead,
   TileData,
   TileSource,
@@ -258,14 +266,15 @@ export const createCopcWorkerTileSource = async (
   )
     void openDecoder();
 
-  /** The file location of each node the hierarchy reads have described. */
+  // File offsets let any available decoder load a node.
   const entries = new Map<string, CopcNodeEntry>();
+  const pageList = new Map<string, CopcPageEntry>();
   const rootKey = keyToString(ROOT_KEY);
 
   const channelFor = (key: VoxelKey): Channel => {
     const keyString = keyToString(key);
     let channel = hierarchy;
-    // The hierarchy worker holds the root sample and the only hierarchy state.
+    // The worker that opened the file keeps the root sample.
     if (keyString !== rootKey && entries.has(keyString)) {
       for (const decoder of decoders)
         if (decoder.inFlight() < channel.inFlight()) channel = decoder;
@@ -273,7 +282,9 @@ export const createCopcWorkerTileSource = async (
     return channel;
   };
 
+  const url = typeof options.source === "string" ? options.source : undefined;
   const readRange = copcByteRanges(options.source);
+  const pageRequests = createHierarchyPageReads(readRange);
   const withLifetime = (signal?: AbortSignal) =>
     signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal;
   const requestTile = async (
@@ -296,7 +307,7 @@ export const createCopcWorkerTileSource = async (
     const entry = entries.get(keyString);
     if (!entry || keyString === rootKey) return;
     return {
-      url: typeof options.source === "string" ? options.source : undefined,
+      url,
       async read(signal) {
         const bytes = (
           await readRange(
@@ -316,6 +327,40 @@ export const createCopcWorkerTileSource = async (
     };
   };
 
+  const indexHierarchy = (
+    nodeEntries: readonly (readonly [string, CopcNodeEntry])[],
+    pageEntries: readonly (readonly [string, CopcPageEntry])[],
+  ) => {
+    for (const [keyString, item] of nodeEntries) entries.set(keyString, item);
+    for (const [keyString, storagePage] of pageEntries) {
+      pageList.set(keyString, storagePage);
+      pageRequests.register({
+        begin: storagePage.pageOffset,
+        end: storagePage.pageOffset + storagePage.pageLength,
+      });
+    }
+  };
+
+  // Only the root needs a worker. Child page offsets let us bypass busy decoders.
+  const stagedNodes = (lookupKey: VoxelKey): StagedNodesRead | undefined => {
+    const keyString = keyToString(lookupKey);
+    const page = pageList.get(keyString);
+    if (!page || keyString === rootKey) return;
+    return {
+      url,
+      async read(abortSignal) {
+        const branchData = await readCopcHierarchyPage(
+          pageRequests.read,
+          page,
+          withLifetime(abortSignal),
+        );
+        const hierarchyPage = describeCopcHierarchyPage(state.copc, branchData);
+        indexHierarchy(hierarchyPage.nodes, hierarchyPage.pages);
+        return hierarchyPage.infos;
+      },
+    };
+  };
+
   return {
     canRead: (kind, key) => {
       const channel = kind === "hierarchy" ? hierarchy : channelFor(key);
@@ -323,8 +368,11 @@ export const createCopcWorkerTileSource = async (
     },
     metadata: () => metadata,
     stagedTile,
+    stagedNodes,
 
     async nodes(key: VoxelKey, load?: LoadOptions): Promise<NodeInfo[]> {
+      const prepared = stagedNodes(key);
+      if (prepared) return prepared.read(load?.signal);
       const response = await hierarchy.send(
         { type: "nodes", id: ++nextId, key },
         load?.signal,
@@ -332,9 +380,7 @@ export const createCopcWorkerTileSource = async (
       if (response.type !== "nodes") {
         throw new Error(`COPC worker returned ${response.type} for hierarchy`);
       }
-      for (const [keyString, entry] of response.entries) {
-        entries.set(keyString, entry);
-      }
+      indexHierarchy(response.entries, response.pages);
       return response.nodes;
     },
 

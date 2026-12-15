@@ -12,15 +12,17 @@ import {
   DEFAULT_SEGMENTS,
   describeFlatPatch,
   exaggerateHeight,
-  samplePatchHeights,
   patchSampleHeight,
+  samplePatchHeights,
+  tessellatePatch,
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
-import { readTileTransport, TileResponseError } from "../core/tileResponse";
-import { rasterCovers, type SurfaceNode } from "./surfaceCut";
+import { readTileBody } from "../core/tileResponse";
+import { rasterCovers } from "./surfaceCut";
 import {
   latitudeToMercatorY,
+  tileContaining,
   tileKey,
   tileRectangle,
   type TileId,
@@ -118,7 +120,7 @@ const elevationEdges = (
   };
 };
 
-export const sampleElevation = (
+const readElevation = (
   tile: ElevationTile,
   longitude: number,
   latitude: number,
@@ -185,6 +187,59 @@ const pad = (
   ],
 });
 
+/** Blended elevation in ellipsoidal meters. */
+const sampleHeight = (
+  inputSource: TerrainSource,
+  elevationModel: ElevationTile,
+  lon: number,
+  lat: number,
+  neighbor?: (mapTile: TileId) => ElevationTile | ElevationEdges | undefined,
+): number | undefined => {
+  const local = inputSource.sampleOverlay?.(lon, lat);
+  if (local?.weight === 1) return local.height;
+  const rawData = readElevation(elevationModel, lon, lat, neighbor);
+  if (rawData === undefined) return local?.height;
+  const cursor =
+    inputSource.reference.kind === "orthometric"
+      ? inputSource.reference.geoidOffset(lon, lat)
+      : 0;
+  if (cursor === undefined) return local?.height;
+  const base = rawData + cursor;
+  return local ? base + local.weight * (local.height - base) : base;
+};
+
+/**
+ * Read the finest exaggerated ellipsoidal height in meters. Outside coverage
+ * returns zero. Missing samples return undefined.
+ */
+export const sampleTerrainHeight = async (
+  inputSource: TerrainSource,
+  lon: number,
+  lat: number,
+  abortSignal: AbortSignal,
+): Promise<number | undefined> => {
+  const mapTile = tileContaining(lon, lat, inputSource.maxZoom);
+  if (!rasterCovers(inputSource, mapTile)) return 0;
+  const href = rasterTileUrl(inputSource, mapTile);
+  const body = await readTileBody(
+    href,
+    "Elevation " + tileKey(mapTile),
+    abortSignal,
+    (reply) => reply.blob(),
+  );
+  const elevationModel = await decodeElevationTile(
+    body,
+    mapTile,
+    inputSource.tileSize,
+    inputSource.encoding,
+    inputSource.noDataAlpha,
+  );
+  const height = sampleHeight(inputSource, elevationModel, lon, lat);
+  return height === undefined
+    ? undefined
+    : exaggerateHeight(height, inputSource.exaggeration);
+};
+
 export const createTerrainSurfaceSource = (
   frame: SceneFrame,
   source: TerrainSource,
@@ -215,10 +270,6 @@ export const createTerrainSurfaceSource = (
     0,
     exaggerateHeight(source.maximumHeight, source.exaggeration),
   );
-  const boundsPadding = Math.max(-minimum, maximum);
-  const metadata = createLruCache<string, SurfaceNode>({
-    maxBytes: 512 * 1024,
-  });
   const flatMetadata = createLruCache<
     string,
     ReturnType<typeof describeFlatPatch>
@@ -237,19 +288,8 @@ export const createTerrainSurfaceSource = (
     dataError: dataError(tile),
     exaggeration: source.exaggeration,
     horizonMinimumHeight: minimum,
-    height(longitude: number, latitude: number) {
-      const local = source.sampleOverlay?.(longitude, latitude);
-      if (local?.weight === 1) return local.height;
-      const raw = sampleElevation(dem, longitude, latitude, neighbor);
-      if (raw === undefined) return local?.height;
-      const offset =
-        source.reference.kind === "orthometric"
-          ? source.reference.geoidOffset(longitude, latitude)
-          : 0;
-      if (offset === undefined) return local?.height;
-      const base = raw + offset;
-      return local ? base + local.weight * (local.height - base) : base;
-    },
+    height: (lon: number, lat: number) =>
+      sampleHeight(source, dem, lon, lat, neighbor),
   });
   type PatchElevation = {
     readonly serial: number;
@@ -312,48 +352,58 @@ export const createTerrainSurfaceSource = (
     signal: AbortSignal,
   ) => preparation.patch({ frame, tile, options: { segments } }, signal);
 
+  const verticalScale = Math.max(1, source.exaggeration?.scale ?? 1);
+
   return {
-    async upsample(tile, ancestor, preparation, signal) {
-      if (!covers(tile)) return flat(tile, preparation, signal);
-      const count = 2 ** ancestor.tile.z;
-      const west = ancestor.tile.x / count;
-      const east = (ancestor.tile.x + 1) / count;
-      const north = ancestor.tile.y / count;
-      const south = (ancestor.tile.y + 1) / count;
-      const { height, ...geometry } = {
-        segments: ancestor.segments,
-        dataError: ancestor.errors.data,
-        exaggeration: ancestor.exaggeration,
-        horizonMinimumHeight: minimum,
-        height(longitude: number, latitude: number) {
-          const overlay = source.sampleOverlay?.(longitude, latitude);
-          if (overlay?.weight === 1) return overlay.height;
-          // A descendant includes its ancestor's shared boundary despite projection roundoff.
-          const x = Math.max(
-            west,
-            Math.min(east, (longitude + Math.PI) / (2 * Math.PI)),
-          );
-          const y = Math.max(
-            north,
-            Math.min(south, latitudeToMercatorY(latitude)),
-          );
-          return patchSampleHeight(ancestor, x, y) ?? overlay?.height;
-        },
-      };
-      const heights = samplePatchHeights(tile, ancestor.segments, height);
-      const patch = await preparation.patch(
-        {
-          frame,
-          tile,
-          options: geometry,
-          heights,
-        },
-        signal,
+    provisional(mapTile, from, prior) {
+      const { scale: scaleFactor = 1, relativeHeight = 0 } =
+        source.exaggeration ?? {};
+      // At scale zero all heights coincide at relativeHeight.
+      const rawData =
+        scaleFactor > 0
+          ? (prior - relativeHeight) / scaleFactor + relativeHeight
+          : prior;
+      const lastHeight = Math.max(
+        source.minimumHeight,
+        Math.min(source.maximumHeight, rawData),
       );
-      return {
-        ...patch,
-        elevationAncestor: ancestor.elevationAncestor ?? ancestor.tile,
+      // Constrain the estimate to the parent's uncertainty range so finer
+      // samples carry more weight.
+      const heightTolerance = from ? from.errors.data / verticalScale : 0;
+      const height = (lon: number, lat: number) => {
+        if (!from) return lastHeight;
+        const count = 2 ** from.tile.z;
+        // Keep projected edge points within the parent grid.
+        const localX = Math.max(
+          from.tile.x / count,
+          Math.min((from.tile.x + 1) / count, (lon + Math.PI) / (2 * Math.PI)),
+        );
+        const localY = Math.max(
+          from.tile.y / count,
+          Math.min((from.tile.y + 1) / count, latitudeToMercatorY(lat)),
+        );
+        const sample = patchSampleHeight(from, localX, localY);
+        return sample === undefined
+          ? lastHeight
+          : Math.max(
+              sample - heightTolerance,
+              Math.min(sample + heightTolerance, lastHeight),
+            );
       };
+      const exaggeratedPrior = exaggerateHeight(
+        lastHeight,
+        source.exaggeration,
+      );
+      return tessellatePatch(frame, mapTile, {
+        segments,
+        // The full interval spans two error radii.
+        dataError: from
+          ? 2 * from.errors.data
+          : Math.max(maximum - exaggeratedPrior, exaggeratedPrior - minimum),
+        exaggeration: source.exaggeration,
+        horizonMinimumHeight: minimum,
+        height,
+      });
     },
     referenceHeight(longitude, latitude, patchHeight) {
       const overlay = source.sampleOverlay?.(longitude, latitude);
@@ -365,8 +415,6 @@ export const createTerrainSurfaceSource = (
     maxZoom,
     describe(tile, envelope) {
       const key = tileKey(tile);
-      const saved = envelope ? undefined : metadata.get(key);
-      if (saved) return saved;
       let patch = flatMetadata.get(key);
       if (!patch) {
         patch = describeFlatPatch(
@@ -377,62 +425,63 @@ export const createTerrainSurfaceSource = (
         );
         flatMetadata.set(key, patch, 224);
       }
-      if (!covers(tile))
-        return {
-          tile,
-          ...patch,
-          occludee: boxOccludee(frame, patch.bounds, -patch.errors.chordSag),
-        };
+      // An uncovered tile can inherit covered samples. Bound both ends by the
+      // source limits.
+      const lowerBound = covers(tile) ? Infinity : 0;
+      const surfaceLow = Math.max(
+        minimum,
+        Math.min(lowerBound, envelope.minimum),
+      );
+      const surfaceHigh = Math.min(
+        maximum,
+        Math.max(-lowerBound, envelope.maximum),
+      );
+      const lower = Math.max(minimum, surfaceLow - envelope.margin);
+      const upper = Math.min(maximum, surfaceHigh + envelope.margin);
       // Elevation displaces a point along its geodetic normal. Near a tile's
       // center almost all that displacement lies on the box's vertical axis.
       const rect = tileRectangle(tile);
       const angle = (rect.east - rect.west) / 2 + rect.north - rect.south;
       const cap = tile.y === 0 || tile.y === 2 ** tile.z - 1;
-      if (
-        envelope &&
-        (envelope[0] > boundsPadding || envelope[1] < -boundsPadding)
-      )
-        envelope = undefined;
-      const low =
-        cap || !envelope
-          ? -boundsPadding
-          : Math.max(-boundsPadding, envelope[0]);
-      const high =
-        cap || !envelope ? boundsPadding : Math.min(boundsPadding, envelope[1]);
-      const halfRange = (high - low) / 2;
-      const centerHeight = (high + low) / 2;
-      const lateral = Math.max(-low, high);
+      const lateral = Math.max(-lower, upper);
       const tangent = lateral * Math.sin(Math.min(Math.PI / 2, angle));
-      const expand = (box: OrientedBox) => {
+      const expand = (
+        box: OrientedBox,
+        bottomEdge: number,
+        topEdge: number,
+      ) => {
         const {
           center,
           axes: [, , up],
         } = box;
+        const mid = (topEdge + bottomEdge) / 2;
         const shifted: OrientedBox = {
           ...box,
           center: [
-            center[0] + up[0] * centerHeight,
-            center[1] + up[1] * centerHeight,
-            center[2] + up[2] * centerHeight,
+            center[0] + up[0] * mid,
+            center[1] + up[1] * mid,
+            center[2] + up[2] * mid,
           ],
         };
-        return pad(shifted, cap ? lateral : tangent, halfRange);
+        return pad(
+          shifted,
+          cap ? lateral : tangent,
+          (topEdge - bottomEdge) / 2,
+        );
       };
-      const bounds = expand(patch.bounds);
-      const description: SurfaceNode = {
+      const extent = expand(patch.bounds, lower, upper);
+      return {
         tile,
-        bounds,
-        surfaceBounds: expand(patch.surfaceBounds),
+        bounds: extent,
+        surfaceBounds: expand(patch.surfaceBounds, surfaceLow, surfaceHigh),
         occludee: boxOccludee(
           frame,
-          bounds,
-          Math.min(0, low) - patch.errors.chordSag,
+          extent,
+          Math.min(0, lower) - patch.errors.chordSag,
         ),
         errors: patch.errors,
         geometricError: patch.geometricError,
       };
-      if (!envelope) metadata.set(key, description, 256);
-      return description;
     },
     extraBytes(patch) {
       const elevation = samples.get(patch);
@@ -474,15 +523,12 @@ export const createTerrainSurfaceSource = (
         lane: "network",
         url,
         async run(signal) {
-          const response = await readTileTransport(url, () =>
-            fetch(url, { signal }),
+          const body = await readTileBody(
+            url,
+            "Elevation " + tileKey(tile),
+            signal,
+            (reply) => reply.blob(),
           );
-          if (!response.ok)
-            throw new TileResponseError(
-              "Elevation " + tileKey(tile),
-              response.status,
-            );
-          const body = await readTileTransport(url, () => response.blob());
           return {
             next: {
               lane: "decode",

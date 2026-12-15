@@ -1,21 +1,23 @@
 import "@kitware/vtk.js/Rendering/WebGPU/Profiles/Geometry";
-// Registers the "WebGPU" view constructor; the profile only registers nodes.
+// Register the WebGPU view separately from the profile nodes.
 import "@kitware/vtk.js/Rendering/WebGPU/RenderWindow";
 import vtkRenderer from "@kitware/vtk.js/Rendering/Core/Renderer";
 import vtkWebGPUConfiguration from "@kitware/vtk.js/Rendering/WebGPU/Configuration";
 import { createTerrainCoverage } from "./terrainCoverage";
 import vtkWebGPUForwardPass from "@kitware/vtk.js/Rendering/WebGPU/ForwardPass";
 import vtkWebGPUSourceOverTranslucentPass from "@kitware/vtk.js/Rendering/WebGPU/SourceOverTranslucentPass";
+import vtkWebGPUEDLPass from "@kitware/vtk.js/Rendering/WebGPU/EDLPass";
 import type { WebGPUFrameTimes } from "@kitware/vtk.js/Rendering/WebGPU/FrameTimer";
 import type vtkWebGPUDevice from "@kitware/vtk.js/Rendering/WebGPU/Device";
 import vtkRenderWindow from "@kitware/vtk.js/Rendering/Core/RenderWindow";
 
 import {
   deviceBudgets,
+  fallbackBudgets,
   framebufferPixelRatio,
   type DeviceBudgets,
 } from "../core/deviceBudgets";
-import type { RenderLayer } from "../core/renderLayer";
+import type { OverlayContext, RenderLayer } from "../core/renderLayer";
 import { projectionMatrix, type SceneCamera } from "../core/sceneCamera";
 import type {
   SceneStreamedMember,
@@ -31,6 +33,24 @@ import {
   type ResourcePipeline,
 } from "../core/stream/resourcePipeline";
 import type { RenderTick } from "./frameLoop";
+import { warmRasterMipmaps } from "./rasterMipmaps";
+import {
+  onRenderPipelinesReady,
+  pendingRenderPipelines,
+  renderPipelinesSettled,
+  setRenderPipelineCompileMode,
+  type PipelineCompileMode,
+} from "./renderPipelines";
+
+/** Accentuate depth edges by shading pixels behind closer neighbors. Requires single sampling. */
+export type EyeDomeLighting = Readonly<{
+  /** Shading intensity. Use 0 to disable or 1 for the default. */
+  strength?: number;
+  /** Distance to neighboring samples, in canvas pixels. Default 1. */
+  radius?: number;
+  /** Include diagonals by default. Use 4 for axial neighbors only. */
+  neighbourCount?: 4 | 8;
+}>;
 
 export type SceneHostOptions = {
   readonly container: HTMLElement;
@@ -38,14 +58,23 @@ export type SceneHostOptions = {
   readonly renderer?: ReturnType<typeof vtkRenderer.newInstance>;
   readonly renderWindow?: ReturnType<typeof vtkRenderWindow.newInstance>;
   readonly background?: readonly [number, number, number];
-  /** Use traversal order across translucent actors and depth-test against opaque geometry. */
+  /** Draw translucent actors in traversal order with opaque depth testing. */
   readonly translucency?: "source-over";
   readonly cacheBytes?: number;
-  /** Supply a fixed profile for an explicitly configured view. */
+  /** Use these limits from the first selection, even during device setup. */
+  readonly budgets?: Partial<DeviceBudgets["budgets"]>;
+  /**
+   * The default sync mode compiles on demand. Async startup defers draws
+   * until compilation finishes and requests a new frame for each completion.
+   */
+  readonly pipelineCompileMode?: PipelineCompileMode;
+  /** Opt into depth shading for opaque geometry. */
+  readonly eyeDomeLighting?: EyeDomeLighting;
+  /** Use a fixed budget profile for this view. */
   readonly deviceProfile?: DeviceBudgets;
   readonly scheduleRender?: () => void;
   readonly onError?: (error: unknown) => void;
-  /** Observe render ticks while this view is active. */
+  /** Report frame cadence while the document is visible. */
   readonly onFrameCadence?: (
     timestamp: number,
     intervalMs: number | null,
@@ -55,23 +84,35 @@ export type SceneHostOptions = {
 export type FrameReport = {
   readonly frame: number;
   readonly uploadsPending: boolean;
+  /** The device still has pipelines compiling. */
+  readonly pipelinesPending: boolean;
   readonly uploadJobs: number;
   readonly residentBytes: number;
   readonly cpuPrepareMs: number;
   readonly cpuSubmitMs: number;
   readonly surfaceLayerMs: number;
   readonly uploadMs: number;
-  /** Time from submit to the most recently observed GPU completion. */
+  /** Elapsed time from submission to the last reported GPU completion. */
   readonly queueWaitMs: number | null;
 };
 
+export type InteractionLimits = {
+  readonly maxSplats: number;
+  readonly maxPatches: number;
+  readonly alphaCutoff: number;
+};
+
 export type SceneHost = {
+  /** Limit detail during interaction without resizing buffers or the canvas. */
+  interactionLimits(): InteractionLimits | undefined;
+  setInteractionLimits(limits?: InteractionLimits): void;
   readonly terrainCoverage: ReturnType<typeof createTerrainCoverage>;
   readonly renderer: ReturnType<typeof vtkRenderer.newInstance>;
   readonly resources: ResourcePipeline;
   device(): GPUDevice | undefined;
   webGpuDevice(): vtkWebGPUDevice | undefined;
   memberContext(): {
+    readonly patchLimit: () => number | undefined;
     readonly resources: ResourcePipeline;
     readonly scheduleRender: () => void;
   };
@@ -91,28 +132,38 @@ export type SceneHost = {
   addLayer(layer: RenderLayer): void;
   removeLayer(layer: RenderLayer): void;
   setCamera(camera: SceneCamera): void;
+  /** Pass undefined to remove the lighting pass. */
+  setEyeDomeLighting(settings: EyeDomeLighting | undefined): void;
   beginInteraction(): void;
   endInteraction(): void;
-  /** Replace this view's device at the next frame without resetting its members. */
+  /** Keep members registered while replacing the device on the next frame. */
   requestDeviceReset(): void;
-  /** Initialize the current device, recreating it if a reset was requested. */
+  /**
+   * Concurrent callers share device setup. A reset triggers a fresh setup.
+   * Disposal rejects calls with AbortError.
+   */
   ready(): Promise<void>;
-  /** Prepares and submits synchronously. Returns null while a device is needed. */
+  /** Submit a frame, or start selection and return null during device setup. */
   render(tick: RenderTick): FrameReport | null;
   gpuTelemetry(): GpuTelemetry;
-  /** Backing bytes allocated by the streamed layers. */
+  /** Storage held by all streamed layers, in bytes. */
   gpuBackingBytes(): number;
   onGpuFrameTimes(listener: (times: WebGPUFrameTimes) => void): () => void;
+  /** During setup, return overrides with fallback values or undefined without overrides. */
   budgets(): DeviceBudgets | undefined;
   setBudgets(budgets: DeviceBudgets): void;
   onBudgets(listener: (budgets: DeviceBudgets) => void): () => void;
-  /** Read the resolved color attachment after rendering a frame. */
+  /** Scale the forward pass by 1/factor (1 to 4). Overlays keep canvas resolution. */
+  setImageReductionFactor(factor: number): void;
+  /** Finish deferred draws before copying color pixels. */
   readColorPixels(): Promise<ImageData>;
   adapterInfo(): Record<string, unknown> | null;
   dispose(): void;
 };
 
 type Api = Record<string, any>;
+type ForwardPass = ReturnType<typeof vtkWebGPUForwardPass.newInstance>;
+type FailureStage = "prepare" | "commit" | "overlay";
 
 export type GpuTelemetry = {
   readonly framesInFlight: number;
@@ -127,6 +178,8 @@ const emptyGpuTelemetry = () => ({
   completedFrames: 0,
   lastCompletionMs: null as number | null,
 });
+
+const disposedError = () => new DOMException("Scene host closed", "AbortError");
 
 export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const renderWindow = options.renderWindow ?? vtkRenderWindow.newInstance();
@@ -148,25 +201,28 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   ]);
   let view: Api;
   let deviceLoss: { unsubscribe(): void };
-  let deleteTranslucentPass: (() => void) | undefined;
+  let viewPipelinesReady: { unsubscribe(): void };
+  let disposePasses: (() => void) | undefined;
+  let edl = options.eyeDomeLighting;
+  let updateLightingPass = () => {};
   const layers: RenderLayer[] = [];
   const terrainCoverage = createTerrainCoverage();
   const gpuBackingBytes = () =>
     terrainCoverage.bytes() +
     layers.reduce((sum, layer) => sum + layer.residentBytes(), 0);
   const prepareFailures = new Set<RenderLayer>();
-  const reportedFailures = new WeakMap<RenderLayer, "prepare" | "commit">();
+  const reportedFailures = new WeakMap<RenderLayer, FailureStage>();
   const frameErrors: Error[] = [];
   const recordFailure = (
     layer: RenderLayer,
-    phase: "prepare" | "commit",
+    stage: FailureStage,
     cause: unknown,
   ) => {
-    if (reportedFailures.get(layer) === phase) return;
-    reportedFailures.set(layer, phase);
+    if (reportedFailures.get(layer) === stage) return;
+    reportedFailures.set(layer, stage);
     const detail = cause instanceof Error ? cause.message : String(cause);
     frameErrors.push(
-      new Error(layer.pass + " layer " + phase + " failed: " + detail, {
+      new Error(layer.pass + " layer " + stage + " failed: " + detail, {
         cause,
       }),
     );
@@ -185,6 +241,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let deviceSeen: GPUDevice | undefined;
   let surfaceLayerMs = 0;
   let resetRequested: "loss" | "explicit" | undefined;
+  let interactionLimits: InteractionLimits | undefined;
+  let reductionFactor = 1;
+  let forwardPass: ForwardPass | undefined;
 
   const scheduleRender = options.scheduleRender ?? (() => {});
   const resources = createResourcePipeline(
@@ -214,6 +273,10 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       });
   };
   let unbindDeviceError: (() => void) | undefined;
+  let unsubscribePipelines: (() => void) | undefined;
+  const startupCompileMode = options.pipelineCompileMode ?? "sync";
+  let compileMode = startupCompileMode;
+  let deferredDraws = false;
 
   const budgetListeners = new Set<(budgets: DeviceBudgets) => void>();
   const setBudgets = (next: DeviceBudgets) => {
@@ -295,6 +358,19 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   });
   observer.observe(options.container);
 
+  const compiling = (current: GPUDevice) =>
+    !!webGpuDevice()?.hasPendingPipelines() ||
+    pendingRenderPipelines(current) > 0;
+  // Compile later variants synchronously to avoid gaps after startup.
+  const finishStartup = (current: GPUDevice) => {
+    if (compileMode !== "async") return;
+    const pending = webGpuDevice()?.hasPendingPipelines();
+    if (pending) deferredDraws = true;
+    if (!deferredDraws || pending || pendingRenderPipelines(current)) return;
+    compileMode = "sync";
+    view.setPipelineCompileMode(compileMode);
+    setRenderPipelineCompileMode(current, compileMode);
+  };
   const webGpuDevice = (): vtkWebGPUDevice | undefined =>
     !disposed && view.getInitialized()
       ? (view.getDevice() ?? undefined)
@@ -303,7 +379,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
 
   const initialize = async () => {
     const initialized = await configuration.initialize();
-    if (disposed) return;
+    if (disposed) throw disposedError();
     if (!initialized) {
       throw new Error("WebGPU is unavailable. A WebGPU device is required.");
     }
@@ -316,8 +392,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       });
       view.initialize();
     });
+    if (disposed) throw disposedError();
     const current = device();
-    if (!current || disposed) return;
+    if (!current) return;
     if (!profile) {
       const environment = navigator as Navigator & { deviceMemory?: number };
       const selected = deviceBudgets(
@@ -334,12 +411,17 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       setBudgets({
         ...selected,
         cacheBytes: options.cacheBytes ?? selected.cacheBytes,
+        budgets: { ...selected.budgets, ...options.budgets },
       });
     }
     const onDeviceError = (event: GPUUncapturedErrorEvent) => {
       if (event.error instanceof GPUOutOfMemoryError) reduceBudgets();
     };
     current.addEventListener("uncapturederror", onDeviceError);
+    setRenderPipelineCompileMode(current, compileMode);
+    unsubscribePipelines?.();
+    unsubscribePipelines = onRenderPipelinesReady(current, scheduleRender);
+    if (compileMode === "async") warmRasterMipmaps(current);
     unbindDeviceError = () =>
       current.removeEventListener("uncapturederror", onDeviceError);
   };
@@ -350,6 +432,50 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     deviceSeen = undefined;
     telemetry = emptyGpuTelemetry();
   };
+  const encodeOverlays = (renderView: Api, forward: ForwardPass) => {
+    const overlays = layers.filter(
+      (mapLayer) => mapLayer.encodeOverlay && !prepareFailures.has(mapLayer),
+    );
+    if (!overlays.length) return;
+    const resource = device();
+    const commandEncoder: GPUCommandEncoder | undefined =
+      renderView.getCommandEncoder();
+    const depth = forward.getOpaquePass()?.getDepthTextureView()?.getHandle();
+    if (!resource || !commandEncoder || !depth) return;
+    const imageTexture: GPUTexture = renderView.getCurrentTexture();
+    const pass = commandEncoder.beginRenderPass({
+      label: "scene overlays",
+      colorAttachments: [
+        {
+          view: imageTexture.createView(),
+          loadOp: renderView.beginPresentationWrite(),
+          storeOp: "store",
+          clearValue: [0, 0, 0, 0],
+        },
+      ],
+    });
+    const [fullWidth, fullHeight] = forward.getFullImageSize();
+    const [reducedWidth, reducedHeight] = forward.getReducedImageSize();
+    const ctx: OverlayContext = {
+      device: resource,
+      pass,
+      format: renderView.getPresentationFormat(),
+      canvasSize: [imageTexture.width, imageTexture.height],
+      depth,
+      depthScale: [
+        fullWidth > 0 ? reducedWidth / fullWidth : 1,
+        fullHeight > 0 ? reducedHeight / fullHeight : 1,
+      ],
+    };
+    for (const layer of overlays) {
+      try {
+        layer.encodeOverlay!(ctx);
+      } catch (failure) {
+        recordFailure(layer, "overlay", failure);
+      }
+    }
+    pass.end();
+  };
   const attachView = () => {
     appliedWidth = 0;
     appliedHeight = 0;
@@ -358,6 +484,10 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       options.canvas ? { canvas: options.canvas } : undefined,
     ) as unknown as Api;
     view.setWebGPUConfiguration(configuration);
+    compileMode = startupCompileMode;
+    deferredDraws = false;
+    view.setPipelineCompileMode(compileMode);
+    viewPipelinesReady = view.onPipelinesReady(scheduleRender);
     const translucentPass =
       options.translucency === "source-over"
         ? vtkWebGPUSourceOverTranslucentPass.newInstance()
@@ -380,10 +510,41 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         },
       },
     ]);
-    view.setRenderPasses([forward]);
-    deleteTranslucentPass = () => {
+    forward.setImageReductionFactor(reductionFactor);
+    forwardPass = forward;
+    view.setRenderPasses([
+      forward,
+      {
+        traverse: (renderView: Api) => encodeOverlays(renderView, forward),
+      },
+    ]);
+    let lightingPass:
+      | ReturnType<typeof vtkWebGPUEDLPass.newInstance>
+      | undefined;
+    updateLightingPass = () => {
+      if (!edl) {
+        if (!lightingPass) return;
+        forward.setPostOpaquePasses(renderer, []);
+        lightingPass.releaseGraphicsResources();
+        lightingPass.delete();
+        lightingPass = undefined;
+        return;
+      }
+      const { strength = 1, radius = 1, neighbourCount = 8 } = edl;
+      lightingPass ??= vtkWebGPUEDLPass.newInstance();
+      lightingPass.setStrength(strength);
+      lightingPass.setRadius(radius);
+      lightingPass.setNeighbourCount(neighbourCount);
+      forward.setPostOpaquePasses(renderer, [lightingPass]);
+    };
+    updateLightingPass();
+    disposePasses = () => {
+      forwardPass = undefined;
       forward.delete();
       translucentPass?.delete();
+      lightingPass?.delete();
+      lightingPass = undefined;
+      updateLightingPass = () => {};
     };
     view.setContainer(options.container);
     renderWindow.addView(view as never);
@@ -405,13 +566,16 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     gpuTimingSubscription = undefined;
     unbindDeviceError?.();
     unbindDeviceError = undefined;
+    unsubscribePipelines?.();
+    unsubscribePipelines = undefined;
+    viewPipelinesReady.unsubscribe();
     deviceLoss.unsubscribe();
     renderWindow.removeView(view as never);
     view.releaseGraphicsResources();
     view.setContainer(null);
     view.delete();
-    deleteTranslucentPass?.();
-    deleteTranslucentPass = undefined;
+    disposePasses?.();
+    disposePasses = undefined;
   };
   attachView();
 
@@ -434,19 +598,41 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       1 - top / height,
     );
 
-    // vtk.js accepts an explicit matrix in GL clip space and remaps its depth
-    // to reversed Z. Convert the infinite projection's depth row back for it.
+    // Undo reversed Z before vtk.js converts the GL projection to WebGPU.
     const projection = projectionMatrix(c);
     vtkCamera.setParallelProjection(c.far !== undefined);
     for (let col = 0; col < projection.length; col += 4)
       projection[col + 2] = projection[col + 3]! - 2 * projection[col + 2]!;
     vtkCamera.setExplicitProjectionMatrix(projection);
-    // WebGPU's perspective has no far plane, so far only feeds vtk.js's
-    // stabilized center, placed halfway between near and far and moved once
-    // it drifts 20 clipping ranges away. A far of twice the near plane keeps
-    // that center within centimeters of the eye, which gives stock mappers
-    // camera-relative precision too.
+    // Infinite perspective uses far only to stabilize the origin. Keep it
+    // close to the eye for camera-relative precision in standard mappers.
     vtkCamera.setClippingRange(c.near, c.far ?? 2 * c.near);
+  };
+
+  const setupView = async () => {
+    const reset = resetRequested;
+    if (reset) {
+      resetRequested = undefined;
+      releaseLayers();
+      detachView();
+      // Only an explicit reset gives up the shared device.
+      if (reset === "explicit") configuration.finalize();
+      attachView();
+    }
+    if (!view.getInitialized()) await initialize();
+  };
+
+  const beginSelection = (timestamp: number, current: SceneCamera) => {
+    frame += 1;
+    resources.beginFrame(frame, timestamp);
+    const dpr = pixelRatio();
+    const camera =
+      dpr === current.devicePixelRatio
+        ? current
+        : { ...current, devicePixelRatio: dpr };
+    for (const member of members.values()) member.setCamera(camera);
+    for (const member of workMembers) member.setSceneCamera(camera);
+    return { camera, frame, timestamp };
   };
 
   return {
@@ -454,7 +640,30 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     resources,
     device,
     webGpuDevice,
-    memberContext: () => ({ resources, scheduleRender }),
+    interactionLimits: () => interactionLimits,
+    setInteractionLimits(limits) {
+      if (limits) {
+        const { maxPatches, maxSplats, alphaCutoff } = limits;
+        const validCount = (count: number) =>
+          Number.isSafeInteger(count) && count > 0;
+        if (
+          !validCount(maxPatches) ||
+          !validCount(maxSplats) ||
+          !(alphaCutoff >= 0 && alphaCutoff <= 1)
+        )
+          throw new RangeError(
+            "Use positive integer counts for patches and splats and an alpha cutoff from 0 to 1",
+          );
+      }
+      interactionLimits = limits;
+      if (profile) for (const listener of budgetListeners) listener(profile);
+      scheduleRender();
+    },
+    memberContext: () => ({
+      resources,
+      scheduleRender,
+      patchLimit: () => interactionLimits?.maxPatches,
+    }),
     addLayer,
     removeLayer,
     addMember<DrawSet>(
@@ -517,6 +726,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     setCamera(next) {
       camera = next;
     },
+    setEyeDomeLighting(settings) {
+      edl = settings;
+      updateLightingPass();
+      scheduleRender();
+    },
     diagnostics: coordinator.stats,
     beginInteraction: coordinator.beginInteraction,
     endInteraction: coordinator.endInteraction,
@@ -524,28 +738,12 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       resetRequested = "explicit";
       scheduleRender();
     },
-    async ready() {
-      if (disposed) return;
-      // Keep one initialization per view. A reset requested during this
-      // initialization will be applied when the next tick calls ready.
-      if (initialization) return initialization;
-      const reset = resetRequested;
-      if (reset) {
-        resetRequested = undefined;
-        releaseLayers();
-        detachView();
-        // The previous view and its replacement share native recovery's
-        // configuration initialization. An explicit reset needs a new device.
-        if (reset === "explicit") configuration.finalize();
-        attachView();
-      }
-      if (view.getInitialized()) return;
-      initialization = initialize();
-      try {
-        await initialization;
-      } finally {
+    ready() {
+      if (disposed) return Promise.reject(disposedError());
+      // Defer resets requested during setup until the next call.
+      return (initialization ??= setupView().finally(() => {
         initialization = undefined;
-      }
+      }));
     },
     gpuTelemetry: () => ({ ...telemetry }),
     gpuBackingBytes,
@@ -560,7 +758,13 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         attachGpuTimer();
       };
     },
-    budgets: () => profile,
+    budgets: () =>
+      profile ??
+      (options.budgets && {
+        cacheBytes: resources.cache.maxBytes,
+        budgets: { ...fallbackBudgets, ...options.budgets },
+        maxPixelRatio: Infinity,
+      }),
     onBudgets(listener) {
       budgetListeners.add(listener);
       return () => {
@@ -572,10 +776,17 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       setBudgets(next);
     },
     render({ timestamp, intervalMs }) {
-      if (disposed || resetRequested || !view.getInitialized()) return null;
+      if (disposed) return null;
+      const current = resetRequested ? undefined : device();
+      if (!current) {
+        // Fetch and decode while the device starts.
+        if (!camera) return null;
+        beginSelection(timestamp, camera);
+        coordinator.prepareFrame();
+        resources.endSelection();
+        return null;
+      }
       if (!camera) throw new Error("set a camera before rendering");
-      const current = device();
-      if (!current) return null;
       const start = performance.now();
       resize();
       if (current !== deviceSeen) {
@@ -583,74 +794,81 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
           for (const layer of layers) layer.releaseGraphicsResources();
         deviceSeen = current;
       }
-      frame += 1;
-      resources.beginFrame(frame, timestamp);
-      const dpr = pixelRatio();
-      const context = {
-        camera:
-          dpr === camera.devicePixelRatio
-            ? camera
-            : { ...camera, devicePixelRatio: dpr },
-        frame,
-        timestamp,
-      };
+      // Selection-only ticks do not advance the camera baseline.
       if (lastCamera && lastCamera !== camera) coordinator.cameraChanged();
       lastCamera = camera;
-      for (const member of members.values()) member.setCamera(context.camera);
-      for (const member of workMembers) member.setSceneCamera(context.camera);
+      const ctx = {
+        ...beginSelection(timestamp, camera),
+        moving: coordinator.motion().moving,
+      };
       surfaceLayerMs = 0;
-      coordinator.prepareFrame();
       prepareFailures.clear();
       frameErrors.length = 0;
-      for (const layer of layers) {
-        const start = performance.now();
-        try {
-          members.get(layer)?.publish();
-          layer.prepare(context);
-        } catch (error) {
-          prepareFailures.add(layer);
-          recordFailure(layer, "prepare", error);
+      const runLayers = (phase: "prepare" | "commit") => {
+        if (phase === "prepare") coordinator.prepareFrame();
+        for (const mapLayer of layers) {
+          if (prepareFailures.has(mapLayer)) continue;
+          const ground = mapLayer.pass === "ground";
+          const startedAt = ground ? performance.now() : 0;
+          try {
+            if (phase === "prepare") members.get(mapLayer)?.publish();
+            mapLayer[phase](ctx);
+            if (phase === "commit") reportedFailures.delete(mapLayer);
+          } catch (failure) {
+            if (phase === "prepare") prepareFailures.add(mapLayer);
+            recordFailure(mapLayer, phase, failure);
+          }
+          if (ground) surfaceLayerMs += performance.now() - startedAt;
         }
-        if (layer.pass === "ground")
-          surfaceLayerMs += performance.now() - start;
-      }
+      };
+      runLayers("prepare");
       const upload = resources.submit(coordinator.motion().moving);
-      for (const layer of layers) {
-        if (prepareFailures.has(layer)) continue;
-        const start = performance.now();
-        try {
-          layer.commit(context);
-          reportedFailures.delete(layer);
-        } catch (error) {
-          recordFailure(layer, "commit", error);
-        }
-        if (layer.pass === "ground")
-          surfaceLayerMs += performance.now() - start;
-      }
+      // Include uploads that finished in this frame.
+      if (upload.readyTiles) runLayers("prepare");
+      runLayers("commit");
       resources.endFrame();
-      applyCamera(context.camera);
+      applyCamera(ctx.camera);
       const ready = performance.now();
       renderWindow.render();
       const sent = performance.now();
       watchSubmission(current, sent);
+      finishStartup(current);
       if (!document.hidden) onFrameCadence?.(timestamp, intervalMs);
       for (const error of frameErrors) options.onError?.(error);
       return {
-        frame: context.frame,
+        frame: ctx.frame,
         cpuPrepareMs: ready - start,
         cpuSubmitMs: sent - ready,
         surfaceLayerMs,
         uploadMs: upload.elapsedMs,
         queueWaitMs: telemetry.lastCompletionMs,
         uploadsPending: resources.uploads.pending > 0,
+        pipelinesPending: compiling(current),
         uploadJobs: upload.jobs,
         residentBytes: gpuBackingBytes(),
       };
     },
     terrainCoverage,
+    setImageReductionFactor(factor) {
+      reductionFactor = factor;
+      if (forwardPass?.setImageReductionFactor(factor)) scheduleRender();
+    },
     async readColorPixels() {
-      if (!device() || !frame)
+      const current = device();
+      if (!current || current !== deviceSeen || !frame)
         throw new Error("Render a frame before reading color");
+      finishStartup(current);
+      while (compiling(current)) {
+        await Promise.all([
+          webGpuDevice()?.waitForPendingPipelines(),
+          renderPipelinesSettled(current),
+        ]);
+        if (device() !== current)
+          throw new Error("GPU device changed while reading pixels");
+        renderWindow.render();
+        watchSubmission(current, performance.now());
+      }
+      finishStartup(current);
       const { colorValues, width, height } = await view.getPixelsAsync();
       return new ImageData(colorValues, width, height);
     },
@@ -698,5 +916,12 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   };
 };
 
-const PASS_ORDER = ["ground", "opaque", "alphaMask", "translucent", "splat"];
-const passOrder = (pass: string) => PASS_ORDER.indexOf(pass);
+const RENDER_ORDER = [
+  "ground",
+  "opaque",
+  "alphaMask",
+  "translucent",
+  "splat",
+  "overlay",
+];
+const passOrder = (pass: string) => RENDER_ORDER.indexOf(pass);

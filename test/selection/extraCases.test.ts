@@ -263,16 +263,14 @@ describe("one engine, other kinds", () => {
           const { voxel, count: own } = nodes.get(key)!;
           count += own;
           if (voxel.level === 0) continue;
-          expect(
-            set.has(
-              keyToString({
-                level: voxel.level - 1,
-                x: Math.floor(voxel.x / 2),
-                y: Math.floor(voxel.y / 2),
-                z: Math.floor(voxel.z / 2),
-              }),
-            ),
-          ).toBe(true);
+          const parent = keyToString({
+            level: voxel.level - 1,
+            x: Math.floor(voxel.x / 2),
+            y: Math.floor(voxel.y / 2),
+            z: Math.floor(voxel.z / 2),
+          });
+          if (!set.has(parent))
+            throw new Error(`Frame ${frame} lacks parent ${parent} of ${key}`);
         }
         expect(count).toBeLessThanOrEqual(budget);
         return set;

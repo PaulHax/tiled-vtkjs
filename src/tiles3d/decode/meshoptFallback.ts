@@ -16,8 +16,8 @@
  * says was intended, is enough, and it touches only the JSON chunk.
  */
 
-const GLB_MAGIC = 0x46546c67;
-const JSON_CHUNK = 0x4e4f534a;
+import { GLB_JSON_CHUNK, GLB_MAGIC } from "./gltfTypes";
+
 const HEADER_BYTES = 12;
 const CHUNK_HEADER_BYTES = 8;
 
@@ -141,7 +141,7 @@ export const repairMeshoptFallbackOffsets = (
   const view = new DataView(content);
   if (view.getUint32(0, true) !== GLB_MAGIC) return repairJsonAsset(content);
   const jsonLength = view.getUint32(HEADER_BYTES, true);
-  if (view.getUint32(HEADER_BYTES + 4, true) !== JSON_CHUNK) return content;
+  if (view.getUint32(HEADER_BYTES + 4, true) !== GLB_JSON_CHUNK) return content;
 
   const jsonStart = HEADER_BYTES + CHUNK_HEADER_BYTES;
   const jsonEnd = jsonStart + jsonLength;
@@ -167,7 +167,7 @@ export const repairMeshoptFallbackOffsets = (
   outputView.setUint32(0, GLB_MAGIC, true);
   outputView.setUint32(8, output.byteLength, true);
   outputView.setUint32(HEADER_BYTES, paddedLength, true);
-  outputView.setUint32(HEADER_BYTES + 4, JSON_CHUNK, true);
+  outputView.setUint32(HEADER_BYTES + 4, GLB_JSON_CHUNK, true);
   output.set(encoded, jsonStart);
   output.fill(0x20, jsonStart + encoded.byteLength, jsonStart + paddedLength);
   output.set(rest, jsonStart + paddedLength);

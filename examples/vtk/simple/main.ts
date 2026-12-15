@@ -16,13 +16,14 @@ const reportError = (error: unknown) => {
   status.value = error instanceof Error ? error.message : String(error);
   status.classList.add("error");
 };
-const scene = await createStreamingScene({
+const streamingView = createStreamingScene({
   container: viewer,
   frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
   assets,
   budgets: { points: 2_000_000 },
   onError: reportError,
 });
+streamingView.ready().catch(reportError);
 let pending: AbortController | undefined;
 let cloud: { release(): void } | undefined;
 const load = async (input: string | File) => {
@@ -46,14 +47,14 @@ const load = async (input: string | File) => {
       return;
     }
     cloud?.release();
-    const mounted = scene.add(copcPointCloud({ source }));
+    const mounted = streamingView.add(copcPointCloud({ source }));
     cloud = mounted;
     const bounds = source.metadata().bounds;
     if (bounds) {
       const center = bounds.min.map(
         (low, axis) => (low + bounds.max[axis]!) / 2,
       ) as [number, number, number];
-      scene.navigation.fit(
+      streamingView.navigation.fit(
         {
           center,
           radius: Math.max(
@@ -68,7 +69,7 @@ const load = async (input: string | File) => {
     }
     const member = await mounted.ready;
     if (cloud !== mounted) return;
-    const stop = scene.onFrame(() => {
+    const stop = streamingView.onFrame(() => {
       if (cloud !== mounted) {
         stop();
         return;
@@ -79,7 +80,7 @@ const load = async (input: string | File) => {
         stop();
       }
     });
-    scene.invalidate();
+    streamingView.invalidate();
   } catch (error) {
     if (!operation.signal.aborted) reportError(error);
   }
@@ -96,7 +97,7 @@ window.addEventListener(
   "pagehide",
   () => {
     pending?.abort();
-    scene.dispose();
+    streamingView.dispose();
   },
   { once: true },
 );

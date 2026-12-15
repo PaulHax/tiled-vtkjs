@@ -9,28 +9,28 @@ export type GooglePhotorealisticSession = {
   dispose(): void;
 };
 
-export type GooglePhotorealisticRootPacket = Omit<PackedTileset, "placed"> & {
+type GoogleRootData = Omit<PackedTileset, "placed"> & {
   readonly placed?: never;
 };
 
-export type GooglePhotorealisticRootLease = {
-  readonly generation: number;
-  readonly packet: GooglePhotorealisticRootPacket;
-  readonly retired: AbortSignal;
-};
+type GoogleRootLease = Readonly<{
+  generation: number;
+  packet: GoogleRootData;
+  retired: AbortSignal;
+}>;
 
 type LoadRoot = (options: {
   readonly signal: AbortSignal;
   recordDispatch(): void;
-}) => Promise<GooglePhotorealisticRootPacket>;
+}) => Promise<GoogleRootData>;
 
 type SessionInternals = {
   open(
     apiKey: string,
     loadRoot: LoadRoot,
     signal?: AbortSignal,
-  ): Promise<GooglePhotorealisticRootLease>;
-  expire(root: GooglePhotorealisticRootLease): boolean;
+  ): Promise<GoogleRootLease>;
+  expire(root: GoogleRootLease): boolean;
 };
 
 type SessionErrorKind = "credentials" | "disposed" | "expired";
@@ -68,9 +68,9 @@ type RootState =
   | { readonly kind: "idle" }
   | {
       readonly kind: "opening";
-      readonly result: Promise<GooglePhotorealisticRootLease>;
+      readonly result: Promise<GoogleRootLease>;
     }
-  | { readonly kind: "ready"; readonly lease: GooglePhotorealisticRootLease }
+  | { readonly kind: "ready"; readonly lease: GoogleRootLease }
   | {
       readonly kind: "failed";
       readonly error: GooglePhotorealisticRootError;

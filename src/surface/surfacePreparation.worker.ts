@@ -25,7 +25,6 @@ globalThis.addEventListener(
           });
           const buffers = [
             value.offsets,
-            value.uvs,
             value.scenePositions,
             value.heights,
             value.renderedPositions,

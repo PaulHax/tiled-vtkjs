@@ -29,19 +29,19 @@ const detailBounds = { min: [0, -1, -0.1], max: [1.3, 1, 0.1] } as const;
 const presentation = { mode: "fixed", diameterCssPx: 7 } as const;
 
 const afterPaint = (
-  scene: Awaited<ReturnType<typeof createStreamingScene>>,
+  viewer: ReturnType<typeof createStreamingScene>,
   errors: readonly string[],
   act: () => void,
 ) =>
   new Promise<SceneCamera>((resolve, reject) => {
-    const off = scene.onFrame((camera, report) => {
+    const off = viewer.onFrame((camera, report) => {
       queueMicrotask(() =>
         requestAnimationFrame(() => {
           if (
             !errors.length &&
             (report.uploadsPending ||
-              scene.stats().requests.pending ||
-              scene.stats().loop?.running)
+              viewer.stats().requests.pending ||
+              viewer.stats().loop?.running)
           )
             return;
           off();
@@ -51,7 +51,7 @@ const afterPaint = (
       );
     });
     act();
-    scene.invalidate();
+    viewer.invalidate();
   });
 
 const run = async () => {
@@ -59,14 +59,14 @@ const run = async () => {
   const errors: string[] = [];
   const loaded = new Set<string>();
   const held = new URLSearchParams(location.search).has("held");
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container: document.querySelector<HTMLElement>("#view")!,
     frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
     initialCamera: view(20),
     background: [0, 0, 0],
     onError: (error) => errors.push(String(error)),
   });
-  const cloud = scene.add(
+  const cloud = viewer.add(
     copcPointCloud({
       errorTarget: 5,
       presentation,
@@ -101,10 +101,11 @@ const run = async () => {
     }),
   );
   const points = await cloud.ready;
-  scene.setBudgets({ ...scene.host.budgets()!, maxPixelRatio: 2 });
-  const settled = (act: () => void) => afterPaint(scene, errors, act);
+  await viewer.ready();
+  viewer.setBudgets({ ...viewer.host.budgets()!, maxPixelRatio: 2 });
+  const settled = (act: () => void) => afterPaint(viewer, errors, act);
   const sample = async (camera: SceneCamera) => {
-    const { data, width, height } = await scene.host.readColorPixels();
+    const { data, width, height } = await viewer.host.readColorPixels();
     const colorAndPick = (position: Vec3) => {
       const [x, y] = projectToCssPx(camera, position)!;
       const index =
@@ -127,38 +128,38 @@ const run = async () => {
   };
 
   const overview = await sample(await settled(() => {}));
-  if (held) scene.host.beginInteraction();
+  if (held) viewer.host.beginInteraction();
   let near;
   try {
     near = await sample(
-      await settled(() => scene.navigation.setCamera(view(4))),
+      await settled(() => viewer.navigation.setCamera(view(4))),
     );
   } finally {
-    if (held) scene.host.endInteraction();
+    if (held) viewer.host.endInteraction();
   }
   const pixelRatio = await sample(
-    await settled(() => scene.navigation.setCamera(view(4, 2))),
+    await settled(() => viewer.navigation.setCamera(view(4, 2))),
   );
   const orthographic = await sample(
-    await settled(() => scene.navigation.setCamera(view(4, 2, true))),
+    await settled(() => viewer.navigation.setCamera(view(4, 2, true))),
   );
   const hidden = await sample(await settled(() => cloud.setVisible(false)));
   const restored = await sample(await settled(() => cloud.setVisible(true)));
-  const previousDevice = scene.host.device();
+  const previousDevice = viewer.host.device();
   const recreated = await sample(
-    await settled(() => scene.host.requestDeviceReset()),
+    await settled(() => viewer.host.requestDeviceReset()),
   );
   if (
     !previousDevice ||
-    !scene.host.device() ||
-    scene.host.device() === previousDevice
+    !viewer.host.device() ||
+    viewer.host.device() === previousDevice
   )
     throw new Error("Explicit device reset must replace the GPU device");
   const local = createLocalSceneNavigation();
   const start = view(4);
   const [grabX, grabY] = projectToCssPx(start, rootPoint)!;
   const moved = local.beginPan(start, grabX, grabY)(grabX + 24, grabY - 9);
-  const shifted = await settled(() => scene.navigation.setCamera(moved));
+  const shifted = await settled(() => viewer.navigation.setCamera(moved));
   const panPick = points.pick(shifted, grabX + 24, grabY - 9)?.status;
   output.value = JSON.stringify({
     overview,
@@ -175,7 +176,7 @@ const run = async () => {
 
 const measureResidency = async (hidden: number) => {
   const errors: string[] = [];
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container: document.querySelector<HTMLElement>("#view")!,
     frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
     initialCamera: view(4),
@@ -186,7 +187,7 @@ const measureResidency = async (hidden: number) => {
   const count = hidden ? 1 : 4096;
   const make = (color: number[]) => {
     let loads = 0;
-    const cloud = scene.add(
+    const cloud = viewer.add(
       copcPointCloud({
         presentation,
         source: {
@@ -223,9 +224,9 @@ const measureResidency = async (hidden: number) => {
     red.cloud.ready,
     ...green.map(({ cloud }) => cloud.ready),
   ]);
-  const paint = (action: () => void) => afterPaint(scene, errors, action);
+  const paint = (action: () => void) => afterPaint(viewer, errors, action);
   const color = async () => {
-    const { data, height, width } = await scene.host.readColorPixels();
+    const { data, height, width } = await viewer.host.readColorPixels();
     const i = 4 * (Math.floor(height / 2) * width + Math.floor(width / 2));
     return Array.from(data.subarray(i, i + 3));
   };
@@ -241,7 +242,7 @@ const measureResidency = async (hidden: number) => {
       draws += 1;
       draw.apply(this, args);
     };
-    const off = scene.onFrame(() => {
+    const off = viewer.onFrame(() => {
       submitted = draws - baseline;
       baseline = draws;
     });
@@ -250,7 +251,7 @@ const measureResidency = async (hidden: number) => {
       await paint(() => green.forEach(({ cloud }) => cloud.setVisible(false)));
       result = {
         draws: submitted,
-        props: scene.host.renderer.getActors().length,
+        props: viewer.host.renderer.getActors().length,
         warmed: green.reduce((sum, item) => sum + item.loads(), 0),
         pixel: await color(),
       };
@@ -275,7 +276,7 @@ const measureResidency = async (hidden: number) => {
       other,
       restored: await color(),
       redLoads: red.loads(),
-      cache: scene.stats().cacheBytes,
+      cache: viewer.stats().cacheBytes,
     };
   }
   output.value = JSON.stringify(result);
@@ -287,7 +288,7 @@ const measureMemoryCut = async () => {
   const cacheLimit = 150 * 1024;
   const near = view(4);
   const far = view(20);
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container: document.querySelector<HTMLElement>("#view")!,
     frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
     initialCamera: far,
@@ -296,6 +297,7 @@ const measureMemoryCut = async () => {
     budgets: { points: 50_000 },
     onError: (error) => errors.push(String(error)),
   });
+  await viewer.ready();
   const positions = [rootPoint, [0, 0, 0], detailPoint] as const;
   const colors = [
     [255, 0, 0],
@@ -303,7 +305,7 @@ const measureMemoryCut = async () => {
     [0, 0, 255],
   ] as const;
   const keys = [root, child, { level: 2, x: 3, y: 0, z: 0 }];
-  const cloud = await scene.add(
+  const cloud = await viewer.add(
     copcPointCloud({
       errorTarget: 5,
       presentation,
@@ -327,10 +329,10 @@ const measureMemoryCut = async () => {
     }),
   ).ready;
   const sample = async (camera: SceneCamera) => {
-    const painted = await afterPaint(scene, errors, () =>
-      scene.navigation.setCamera(camera),
+    const painted = await afterPaint(viewer, errors, () =>
+      viewer.navigation.setCamera(camera),
     );
-    const { data, height, width } = await scene.host.readColorPixels();
+    const { data, height, width } = await viewer.host.readColorPixels();
     const stats = cloud.stats();
     return {
       pixels: positions.map((position) => {
@@ -341,7 +343,7 @@ const measureMemoryCut = async () => {
             Math.floor((x * width) / viewport[0]));
         return Array.from(data.subarray(i, i + 3));
       }),
-      cacheBytes: scene.stats().cacheBytes,
+      cacheBytes: viewer.stats().cacheBytes,
       pointBudget: stats.pointBudget,
       memoryLimited: stats.memoryLimited,
       tiles: stats.renderer.drawnTileIds,
@@ -355,7 +357,7 @@ const measureMemoryCut = async () => {
   const output = document.querySelector("output")!;
   output.value = JSON.stringify({ farCut, fromFar, fromMiddle });
   output.dataset.ready = "true";
-  scene.dispose();
+  viewer.dispose();
 };
 
 const params = new URLSearchParams(location.search);

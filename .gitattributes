@@ -1,0 +1,2 @@
+test/reference-viewers/** linguist-vendored
+*.mvt binary

@@ -1,14 +1,25 @@
 import { decodeAssets } from "tiled-vtkjs/assets";
-import { createStreamingScene, globe, terrainRgb } from "tiled-vtkjs/scene";
-import { decodeGeoidGrid, type RasterSource } from "tiled-vtkjs/surface";
+import {
+  createStreamingScene,
+  globe,
+  terrainRgb,
+  vectorBasemap,
+} from "tiled-vtkjs/scene";
+import {
+  decodeGeoidGrid,
+  sampleTerrainHeight,
+  type RasterSource,
+} from "tiled-vtkjs/surface";
 import {
   createSceneFrame,
+  ecefToSceneMatrix,
   geodeticFromDegrees,
+  geodeticToScene,
   lookAt,
+  sceneToGeodetic,
   type Vec3,
 } from "tiled-vtkjs/webgpu";
 import type { GeodeticRectangle } from "../../../src/core/webMercator";
-import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
 import { loadLuxembourgTerrain } from "./luxembourgTerrain";
 import { AMSTERDAM } from "./places";
 import { AUTZEN, LUXEMBOURG_CITY } from "./pointPlaces";
@@ -17,9 +28,32 @@ export type MapRegion =
   | "amsterdam"
   | "jastrzebia-gora"
   | "luxembourg"
+  | "open-sea"
   | "united-states";
 
 type RasterSourceDefinition = Omit<RasterSource, "maximumTiles">;
+
+export type BasemapStyle = "satellite" | "positron" | "carto-positron";
+
+const POSITRON_URL = "https://tiles.openfreemap.org/styles/positron";
+
+/** Keep the style credits for OpenStreetMap and CARTO. Keyless tiles can carry a watermark. */
+const CARTO_STYLE_URL =
+  "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json";
+const CARTO_TILE_ORIGINS = ["https://tiles.basemaps.cartocdn.com"];
+
+const basemapStyle = (inputValue: string | null | undefined): BasemapStyle =>
+  inputValue === "positron" || inputValue === "carto-positron"
+    ? inputValue
+    : "satellite";
+
+const vectorLayer = (style: Exclude<BasemapStyle, "satellite">) =>
+  style === "positron"
+    ? vectorBasemap({ style: POSITRON_URL })
+    : vectorBasemap({
+        style: CARTO_STYLE_URL,
+        allowedOrigins: CARTO_TILE_ORIGINS,
+      });
 
 const globalImagery: RasterSourceDefinition = {
   template:
@@ -97,6 +131,22 @@ const presets = {
     credit:
       "https://www.usgs.gov/programs/national-geospatial-program/national-map",
   },
+  "open-sea": {
+    origin: [2.3, 54.7, 0] as const,
+    distance: 1100,
+    // A zero-area region leaves only global imagery.
+    source: {
+      ...globalImagery,
+      coverage: {
+        west: 0,
+        south: Math.PI / 2,
+        east: 0,
+        north: Math.PI / 2,
+      },
+    } satisfies RasterSourceDefinition,
+    provider: "Global imagery only",
+    credit: "https://maps.eox.at/",
+  },
   amsterdam: {
     origin: [
       AMSTERDAM.longitude,
@@ -141,13 +191,6 @@ export const createExplorerBasemap = async (
   onCoordinateMode: (mapped: boolean) => void,
   basemapEnabled: boolean,
 ) => {
-  const [response, sampleLuxembourgTerrain] = await Promise.all([
-    fetch(new URL("./egm96-15.pgm", import.meta.url)),
-    loadLuxembourgTerrain(),
-  ]);
-  if (!response.ok)
-    throw new Error(`Elevation datum grid returned HTTP ${response.status}`);
-  const geoid = decodeGeoidGrid(await response.arrayBuffer());
   let region = initialLocation?.region ?? "luxembourg";
   const preset = presets[region];
   let georeferenced = initialLocation !== null;
@@ -156,7 +199,7 @@ export const createExplorerBasemap = async (
   const frame = createSceneFrame(
     geodeticFromDegrees(longitude, latitude, height),
   );
-  const ecefToScene = createEcefToEnuTransform(longitude, latitude, height);
+  const earthToScene = ecefToSceneMatrix(frame);
   const regionalSource = ({
     source,
     provider,
@@ -182,7 +225,7 @@ export const createExplorerBasemap = async (
       devicePixelRatio: window.devicePixelRatio,
     },
   );
-  const scene = await createStreamingScene({
+  const viewer = createStreamingScene({
     container,
     frame,
     memory: cacheBytes === undefined ? undefined : { cacheBytes },
@@ -191,9 +234,23 @@ export const createExplorerBasemap = async (
       tilesetWorker: "tiles3d-decode-worker.js",
     }),
     initialCamera,
+    pipelineCompileMode: "async",
     onError,
   });
-  const { host, navigation, invalidate: scheduleRender } = scene;
+  const loadGeoid = async () => {
+    const response = await fetch(new URL("./egm96-15.pgm", import.meta.url));
+    if (!response.ok)
+      throw new Error(`Geoid grid unavailable (HTTP ${response.status})`);
+    return decodeGeoidGrid(await response.arrayBuffer());
+  };
+  const [geoid, sampleLuxembourgTerrain] = await Promise.all([
+    loadGeoid(),
+    loadLuxembourgTerrain(),
+  ]).catch((error: unknown) => {
+    viewer.dispose();
+    throw error;
+  });
+  const { host, navigation, invalidate: scheduleRender } = viewer;
   const terrain = terrainRgb({
     url: "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
     encoding: "terrarium",
@@ -208,45 +265,62 @@ export const createExplorerBasemap = async (
       url: "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
     },
   });
-  const mountBasemap = (withTerrain: boolean) =>
-    scene.add(
+  const stylePicker =
+    document.querySelector<HTMLSelectElement>("#basemap-style")!;
+  const startupStyle = basemapStyle(
+    new URLSearchParams(window.location.search).get("basemapStyle"),
+  );
+  stylePicker.value = startupStyle;
+  const mountBasemap = (withTerrain: boolean, mapStyle: BasemapStyle) =>
+    viewer.add(
       globe({
         terrain: withTerrain ? terrain : undefined,
         depth: withTerrain ? "occluding" : "backdrop",
-        imagery: [
-          { ...globalImagery, maximumTiles: 128 },
-          regionalSource(presets[region]),
-        ],
+        imagery:
+          mapStyle !== "satellite"
+            ? [vectorLayer(mapStyle)]
+            : [
+                { ...globalImagery, maximumTiles: 128 },
+                regionalSource(presets[region]),
+              ],
       }),
       withTerrain ? "basemap" : "basemap-flat",
     );
-  const initial = mountBasemap(true);
+  const initial = mountBasemap(true, startupStyle);
   initial.setVisible(basemapEnabled && georeferenced);
   let current = {
     handle: initial,
     withTerrain: true,
+    style: startupStyle,
     content: await initial.ready,
   };
   type PendingBasemap = {
     handle: typeof initial;
     withTerrain: boolean;
+    style: BasemapStyle;
     content?: typeof current.content;
   };
   let pending: PendingBasemap | undefined;
   let paintCount = 0;
   let lastFrame = 0;
   let rendererName = "WebGPU";
+  let hasPendingWork = () => false;
   const toggle = document.querySelector<HTMLInputElement>("#show-basemap")!;
   const terrainToggle =
     document.querySelector<HTMLInputElement>("#show-terrain")!;
   const status = document.querySelector<HTMLOutputElement>("#basemap-status")!;
+  const lightingToggle =
+    document.querySelector<HTMLInputElement>("#eye-dome-lighting")!;
+  const updateLighting = () =>
+    viewer.setEyeDomeLighting(lightingToggle.checked ? {} : undefined);
+  lightingToggle.addEventListener("change", updateLighting);
   const controls = document.querySelector<HTMLElement>("#basemap-controls")!;
   controls.hidden = !basemapEnabled;
   const credit = document.createElement("aside");
   credit.className = "basemap-credit";
   credit.setAttribute("aria-label", "Imagery attribution");
   container.append(credit);
-  scene.onAttributionsChanged((values) => {
+  viewer.onAttributionsChanged((values) => {
     const nodes = values.flatMap(({ text, url }, i) => {
       const item = document.createElement(url ? "a" : "span");
       item.textContent = text;
@@ -255,7 +329,7 @@ export const createExplorerBasemap = async (
     });
     credit.replaceChildren(...nodes);
   });
-  scene.onFrame((_camera, report) => {
+  viewer.onFrame((_camera, report) => {
     paintCount = report.frame;
     lastFrame = report.cpuPrepareMs + report.cpuSubmitMs;
     container.dataset.sceneFrame = String(report.frame);
@@ -264,10 +338,17 @@ export const createExplorerBasemap = async (
       requestAnimationFrame(() => {
         if (
           paintCount === report.frame &&
-          !scene.stats().loop?.running &&
-          !host.diagnostics().workPending
-        )
+          !report.pipelinesPending &&
+          !viewer.stats().loop?.running &&
+          !host.diagnostics().workPending &&
+          !hasPendingWork()
+        ) {
+          // Report storage for the frame that settled.
+          container.dataset.basemapBytes = String(
+            current.content.layer.residentBytes(),
+          );
           container.dataset.scenePending = "false";
+        }
       }),
     );
     rendererName = ["WebGPU", host.device()?.adapterInfo?.vendor]
@@ -285,6 +366,7 @@ export const createExplorerBasemap = async (
       current = {
         handle: pending.handle,
         withTerrain: pending.withTerrain,
+        style: pending.style,
         content: pending.content,
       };
       pending = undefined;
@@ -304,6 +386,7 @@ export const createExplorerBasemap = async (
     pending?.handle.setVisible(visible);
     toggle.disabled = !georeferenced;
     terrainToggle.disabled = !visible;
+    stylePicker.disabled = !visible;
     credit.hidden = !visible;
     status.value = !georeferenced
       ? "Local coordinates"
@@ -313,33 +396,42 @@ export const createExplorerBasemap = async (
     status.setAttribute("aria-busy", String(toggle.checked && georeferenced));
     scheduleRender();
   };
-  const syncTerrain = () => {
+  const mountAgain = () => {
     pending?.handle.release();
     pending = undefined;
-    if (terrainToggle.checked === current.withTerrain) return;
-    const mountedRegion = region;
+    const style = basemapStyle(stylePicker.value);
     const withTerrain = terrainToggle.checked;
+    if (withTerrain === current.withTerrain && style === current.style) return;
+    const mountedRegion = region;
     const next: PendingBasemap = {
-      handle: mountBasemap(withTerrain),
+      handle: mountBasemap(withTerrain, style),
       withTerrain,
+      style,
     };
     pending = next;
     void next.handle.ready.then(
       (content) => {
         if (pending !== next) return;
         next.content = content;
-        if (mountedRegion !== region)
+        if (mountedRegion !== region && style === "satellite")
           content.setImagery(1, regionalSource(presets[region]));
       },
       () => {
         if (pending !== next) return;
         pending = undefined;
         terrainToggle.checked = current.withTerrain;
+        stylePicker.value = current.style;
       },
     );
   };
+  const groundObservers = new Set<() => void>();
+  const notifyGroundChange = () => {
+    for (const listener of groundObservers) listener();
+  };
   toggle.addEventListener("change", syncBasemap);
-  terrainToggle.addEventListener("change", syncTerrain);
+  terrainToggle.addEventListener("change", mountAgain);
+  terrainToggle.addEventListener("change", notifyGroundChange);
+  stylePicker.addEventListener("change", mountAgain);
   syncBasemap();
 
   const setRegion = (next: MapRegion | null) => {
@@ -348,8 +440,9 @@ export const createExplorerBasemap = async (
     if (next && next !== region) {
       region = next;
       const source = regionalSource(presets[region]);
-      current.content.setImagery(1, source);
-      pending?.content?.setImagery(1, source);
+      if (current.style === "satellite") current.content.setImagery(1, source);
+      if (pending?.style === "satellite")
+        pending.content?.setImagery(1, source);
     }
     if (needsSync) {
       onCoordinateMode(georeferenced);
@@ -389,8 +482,9 @@ export const createExplorerBasemap = async (
   };
   return {
     host,
-    add: scene.add,
-    ecefToScene,
+    ready: viewer.ready,
+    add: viewer.add,
+    ecefToScene: earthToScene,
     camera: navigation.camera,
     animating: navigation.animating,
     setCamera(eye: Vec3, target: Vec3, up: Vec3) {
@@ -402,12 +496,12 @@ export const createExplorerBasemap = async (
         }),
       );
     },
-    onFrame: scene.onFrame,
+    onFrame: viewer.onFrame,
     paintCount: () => paintCount,
-    frameLoopStats: () => scene.stats().loop,
+    frameLoopStats: () => viewer.stats().loop,
     scheduleRender,
-    onPresentation: scene.onPresentation,
-    renderPending: () => scene.stats().loop?.running ?? false,
+    onPresentation: viewer.onPresentation,
+    renderPending: () => viewer.stats().loop?.running ?? false,
     lastFrameMs: () => lastFrame,
     diagnostics: () => ({
       residentBytes: current.content.layer.residentBytes(),
@@ -415,13 +509,49 @@ export const createExplorerBasemap = async (
     }),
     rendererName: () => rendererName,
     lookAt: lookAtExtent,
+    holdSettledWhile(validate: () => boolean) {
+      hasPendingWork = validate;
+    },
     frameVisible,
     setRegion,
+    /** Sample ellipsoidal meters at a lon/lat pair in degrees. Flat ground is zero. */
+    async groundHeightAt(lon: number, lat: number, abortSignal: AbortSignal) {
+      if (!terrainToggle.checked) return 0;
+      const toRadians = Math.PI / 180;
+      return (
+        (await sampleTerrainHeight(
+          terrain,
+          lon * toRadians,
+          lat * toRadians,
+          abortSignal,
+        )) ?? 0
+      );
+    },
+    /** Raise the eye without shifting its longitude or latitude. */
+    liftCamera(meters: number) {
+      const viewCamera = navigation.camera();
+      const place = sceneToGeodetic(frame, viewCamera.eye);
+      navigation.setCamera({
+        ...viewCamera,
+        eye: geodeticToScene(frame, {
+          ...place,
+          height: place.height + meters,
+        }),
+      });
+    },
+    onGroundChange(listener: () => void) {
+      groundObservers.add(listener);
+      return () => groundObservers.delete(listener);
+    },
     dispose() {
       toggle.removeEventListener("change", syncBasemap);
-      terrainToggle.removeEventListener("change", syncTerrain);
+      terrainToggle.removeEventListener("change", mountAgain);
+      terrainToggle.removeEventListener("change", notifyGroundChange);
+      stylePicker.removeEventListener("change", mountAgain);
+      lightingToggle.removeEventListener("change", updateLighting);
+      groundObservers.clear();
       credit.remove();
-      scene.dispose();
+      viewer.dispose();
     },
   };
 };

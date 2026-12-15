@@ -1,4 +1,4 @@
-import { createEcefToEnuTransform } from "../../../src/tiles3d/rtc";
+import { ecefToEnuAt } from "./places";
 /** NYT Freeman Alley example: expand external indexes and unwrap unbatched GLBs. */
 import {
   parseTilesetDocument,
@@ -9,7 +9,10 @@ import {
 
 export const FREEMAN_URL =
   "https://int.nyt.com/data/3dscenes/ONA360/TILESET/0731_FREEMAN_ALLEY_10M_A_36x8K__10K-PN_50P_DB/tileset_tileset.json";
-export const FREEMAN_MAP_ORIGIN = [-73.99265, 40.72115, -28] as const;
+/** Map position as longitude and latitude in degrees. */
+export const FREEMAN_ANCHOR = [2.3, 54.7] as const;
+/** Approximate floor elevation in the local scan. */
+export const FREEMAN_FLOOR_HEIGHT = -0.6;
 export const FREEMAN_LABEL = "Freeman Alley · textured mesh (NYT)";
 const endpoint = new URL("./", FREEMAN_URL).href.replace(/\/$/, "");
 
@@ -138,15 +141,13 @@ export const createFreemanSource = () => {
     label: FREEMAN_LABEL,
     endpoint: FREEMAN_URL,
     // Local ENU at the source's published root origin, not a relocation.
-    tilesetToScene: createEcefToEnuTransform(
-      16.7868877262,
-      47.8752391091,
-      1.29264,
-    ),
-    // The reconstruction's published origin is a local reference for its geometry.
-    // This street-level anchor provides an approximate map placement in Manhattan.
-    mapRegion: "united-states" as const,
-    mapOrigin: FREEMAN_MAP_ORIGIN,
+    tilesetToScene: ecefToEnuAt(16.7868877262, 47.8752391091, 1.29264),
+    mapRegion: "open-sea" as const,
+    mapNote: "Shown offshore because the scan has no map coordinates.",
+    mapOrigin: [...FREEMAN_ANCHOR, 0] as const,
+    floorHeight: FREEMAN_FLOOR_HEIGHT,
+    // Measure clearance from the alley floor.
+    replacesTerrain: true,
     view: { center: [0, 0, 10] as [number, number, number], distance: 100 },
     fetchTileset,
     fetchContent,

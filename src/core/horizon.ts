@@ -2,6 +2,7 @@ import { WGS84_A, WGS84_B } from "./ellipsoid";
 import type { Vec3 } from "./geometry";
 import type { OrientedBox } from "./orientedBox";
 import { sceneToEcef, type SceneFrame } from "./sceneFrame";
+import { dot } from "./vec3";
 
 /**
  * Horizon culling against the WGS84 ellipsoid, after CesiumJS's
@@ -27,8 +28,14 @@ const toScaled = (p: Vec3, r: Vec3): Vec3 => [
   p[2] / r[2],
 ];
 
-const dot = (a: Vec3, b: Vec3): number =>
-  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+/** The ECEF point must lie on or above the occluding ellipsoid. */
+export const pointOccludee = (
+  pointEcef: Vec3,
+  minimumHeight: number,
+): Occludee => ({
+  point: toScaled(pointEcef, radii(minimumHeight)),
+  minimumHeight,
+});
 
 /**
  * Builds an occludee from packed ECEF positions. `direction` is any ECEF

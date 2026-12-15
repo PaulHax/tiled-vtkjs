@@ -1,8 +1,7 @@
+import type { Vec3 } from "../core/geometry";
 import { affineProblem, multiply, type Mat4 } from "../core/mat4";
 
-export type Vec3 = [number, number, number];
-
-export type RtcPrimitiveInput = {
+type PrimitiveCoordinates = {
   positions: Float32Array | Float64Array;
   normals?: Float32Array | Float64Array;
   uvs?: Float32Array;
@@ -18,8 +17,6 @@ export type RtcPrimitiveResult = {
 };
 
 const AFFINE_EPSILON = 1e-12;
-const WGS84_SEMIMAJOR_METERS = 6_378_137;
-const WGS84_ECCENTRICITY_SQUARED = 6.69437999014e-3;
 
 /**
  * Check the determinant of the combined transform when deriving the normal
@@ -52,107 +49,6 @@ export const multiplyMat4 = (
 export const Y_UP_TO_Z_UP: Mat4 = [
   1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1,
 ];
-
-/**
- * Scene-Z vertical exaggeration, in column-major convention.
- * The pivot is invariant: `z' = pivotZ + exaggeration * (z - pivotZ)`.
- * The member config validates both values.
- */
-export const createVerticalExaggerationTransform = (
-  exaggeration = 1,
-  pivotZ = 0,
-): Mat4 => [
-  1,
-  0,
-  0,
-  0,
-  0,
-  1,
-  0,
-  0,
-  0,
-  0,
-  exaggeration,
-  0,
-  0,
-  0,
-  pivotZ * (1 - exaggeration),
-  1,
-];
-
-export const wgs84ToEcef = (
-  longitudeDegrees: number,
-  latitudeDegrees: number,
-  altitudeMeters: number,
-): Vec3 => {
-  if (
-    !Number.isFinite(longitudeDegrees) ||
-    !Number.isFinite(latitudeDegrees) ||
-    !Number.isFinite(altitudeMeters) ||
-    longitudeDegrees < -180 ||
-    longitudeDegrees > 180 ||
-    latitudeDegrees < -90 ||
-    latitudeDegrees > 90
-  ) {
-    throw new Error("WGS84 coordinates must be finite and in range");
-  }
-  const longitude = (longitudeDegrees * Math.PI) / 180;
-  const latitude = (latitudeDegrees * Math.PI) / 180;
-  const sinLatitude = Math.sin(latitude);
-  const primeVertical =
-    WGS84_SEMIMAJOR_METERS /
-    Math.sqrt(1 - WGS84_ECCENTRICITY_SQUARED * sinLatitude * sinLatitude);
-  return [
-    (primeVertical + altitudeMeters) * Math.cos(latitude) * Math.cos(longitude),
-    (primeVertical + altitudeMeters) * Math.cos(latitude) * Math.sin(longitude),
-    (primeVertical * (1 - WGS84_ECCENTRICITY_SQUARED) + altitudeMeters) *
-      sinLatitude,
-  ];
-};
-
-export const createEcefToEnuTransform = (
-  longitudeDegrees: number,
-  latitudeDegrees: number,
-  altitudeMeters: number,
-): Mat4 => {
-  const origin = wgs84ToEcef(longitudeDegrees, latitudeDegrees, altitudeMeters);
-  const longitude = (longitudeDegrees * Math.PI) / 180;
-  const latitude = (latitudeDegrees * Math.PI) / 180;
-  const sinLongitude = Math.sin(longitude);
-  const cosLongitude = Math.cos(longitude);
-  const sinLatitude = Math.sin(latitude);
-  const cosLatitude = Math.cos(latitude);
-  const east: Vec3 = [-sinLongitude, cosLongitude, 0];
-  const north: Vec3 = [
-    -sinLatitude * cosLongitude,
-    -sinLatitude * sinLongitude,
-    cosLatitude,
-  ];
-  const up: Vec3 = [
-    cosLatitude * cosLongitude,
-    cosLatitude * sinLongitude,
-    sinLatitude,
-  ];
-
-  return [
-    east[0],
-    north[0],
-    up[0],
-    0,
-    east[1],
-    north[1],
-    up[1],
-    0,
-    east[2],
-    north[2],
-    up[2],
-    0,
-    -(east[0] * origin[0] + east[1] * origin[1] + east[2] * origin[2]),
-    -(north[0] * origin[0] + north[1] * origin[1] + north[2] * origin[2]),
-    -(up[0] * origin[0] + up[1] * origin[1] + up[2] * origin[2]),
-    1,
-  ];
-};
 
 const inverseTransposeLinear = (matrix: Mat4) => {
   const a00 = matrix[0];
@@ -204,19 +100,27 @@ const transformNormal = (
   if (!Number.isFinite(length) || length <= AFFINE_EPSILON) {
     throw new Error("normal transform produced a degenerate normal");
   }
-  return transformed.map((value) => value / length) as Vec3;
+  return [
+    transformed[0] / length,
+    transformed[1] / length,
+    transformed[2] / length,
+  ];
 };
 
 const transformPositions = (
-  positions: RtcPrimitiveInput["positions"],
+  positions: PrimitiveCoordinates["positions"],
   combined: Mat4,
 ): Pick<RtcPrimitiveResult, "positions" | "origin"> => {
   if (positions.length === 0 || positions.length % 3 !== 0) {
     throw new Error("positions must contain complete XYZ tuples");
   }
   const transformed = new Float64Array(positions.length);
-  const minimum: Vec3 = [Infinity, Infinity, Infinity];
-  const maximum: Vec3 = [-Infinity, -Infinity, -Infinity];
+  const lowerBound: [number, number, number] = [Infinity, Infinity, Infinity];
+  const upperBound: [number, number, number] = [
+    -Infinity,
+    -Infinity,
+    -Infinity,
+  ];
   // `combined` is already validated, so the per-vertex path stays pure
   // arithmetic: no matrix revalidation, copy, or tuple allocation per vertex.
   const [m0, m1, m2, , m4, m5, m6, , m8, m9, m10, , m12, m13, m14] = combined;
@@ -233,17 +137,17 @@ const transformPositions = (
     transformed[offset] = px;
     transformed[offset + 1] = py;
     transformed[offset + 2] = pz;
-    minimum[0] = Math.min(minimum[0], px);
-    minimum[1] = Math.min(minimum[1], py);
-    minimum[2] = Math.min(minimum[2], pz);
-    maximum[0] = Math.max(maximum[0], px);
-    maximum[1] = Math.max(maximum[1], py);
-    maximum[2] = Math.max(maximum[2], pz);
+    lowerBound[0] = Math.min(lowerBound[0], px);
+    lowerBound[1] = Math.min(lowerBound[1], py);
+    lowerBound[2] = Math.min(lowerBound[2], pz);
+    upperBound[0] = Math.max(upperBound[0], px);
+    upperBound[1] = Math.max(upperBound[1], py);
+    upperBound[2] = Math.max(upperBound[2], pz);
   }
   const origin: Vec3 = [
-    minimum[0] + (maximum[0] - minimum[0]) / 2,
-    minimum[1] + (maximum[1] - minimum[1]) / 2,
-    minimum[2] + (maximum[2] - minimum[2]) / 2,
+    lowerBound[0] + (upperBound[0] - lowerBound[0]) / 2,
+    lowerBound[1] + (upperBound[1] - lowerBound[1]) / 2,
+    lowerBound[2] + (upperBound[2] - lowerBound[2]) / 2,
   ];
   const localPositions = new Float32Array(positions.length);
   for (let offset = 0; offset < transformed.length; offset += 3) {
@@ -256,14 +160,14 @@ const transformPositions = (
 };
 
 export const flattenPointsToRtc = (
-  positions: RtcPrimitiveInput["positions"],
+  positions: PrimitiveCoordinates["positions"],
   sceneTransform: readonly number[],
   localTransform: readonly number[],
 ): Pick<RtcPrimitiveResult, "positions" | "origin"> =>
   transformPositions(positions, multiplyMat4(sceneTransform, localTransform));
 
 export const flattenPrimitiveToRtc = (
-  primitive: RtcPrimitiveInput,
+  primitive: PrimitiveCoordinates,
   sceneTransformInput: readonly number[],
   nodeTransformInput: readonly number[],
 ): RtcPrimitiveResult => {

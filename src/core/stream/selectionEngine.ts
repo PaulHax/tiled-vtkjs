@@ -37,7 +37,7 @@ import {
 import type { SceneCamera } from "../sceneCamera";
 import { volumeDistance, volumeInFrustum, type TileVolume } from "./tileVolume";
 
-export type Refine = "replace" | "add";
+type Refine = "replace" | "add";
 
 /** A node as a tree adapter presents it. Immutable; replace it to change it. */
 export type StreamNode = {
@@ -86,7 +86,7 @@ export type StreamTree = {
 /** `ready` is drawable content; `failed` is final and never stands in. */
 export type ContentState = "unloaded" | "loading" | "ready" | "failed";
 
-export type ErrorMetric = (
+type MeasureError = (
   node: StreamNode,
   distance: number,
   view: PreparedSelectionCamera,
@@ -107,30 +107,30 @@ export type BudgetGroup = {
 
 export type SelectionBudget = BudgetGroup;
 
-export type SelectionEngineOptions = {
-  readonly trees: readonly StreamTree[];
-  readonly errorTargetPx: number;
+type SelectionConfig = Readonly<{
+  trees: readonly StreamTree[];
+  errorTargetPx: number;
   /** Default: projected `geometricError` at the node's distance. */
-  readonly errorMetric?: ErrorMetric;
+  errorMetric?: MeasureError;
   /** Mark every sibling of a used `replace` node as used. Default true. */
-  readonly loadSiblings?: boolean;
+  loadSiblings?: boolean;
   /**
    * A node refined in the previous pass stays refined until its error drops
    * below `errorTargetPx * mergeRatio`. Default 1: no hysteresis.
    */
-  readonly mergeRatio?: number;
-  readonly budget?: SelectionBudget;
+  mergeRatio?: number;
+  budget?: SelectionBudget;
   /** Decide refinement best-first even without a budget. */
-  readonly bestFirst?: boolean;
+  bestFirst?: boolean;
   /**
    * Also want every used ancestor level between the displayed cut and the
    * leaves, and let a drawable one stand in for its incomplete children even
    * if it was not displayed before, so detail arrives coarse to fine.
    */
-  readonly progressive?: boolean;
-  readonly contentState: (node: StreamNode) => ContentState;
-  readonly now?: () => number;
-};
+  progressive?: boolean;
+  contentState: (node: StreamNode) => ContentState;
+  now?: () => number;
+}>;
 
 export type SelectedNode = {
   readonly node: StreamNode;
@@ -146,24 +146,30 @@ export type SelectedNode = {
   readonly belowDisplayed: number;
   /** A leaf of the used set in the latest pass. */
   readonly leaf: boolean;
+  /** The visible leaf needs child metadata before it can split. */
+  readonly expanding: boolean;
+  /** Pin in cache without requesting content. */
+  readonly cached: boolean;
+  /** A descendant still covers a pending ancestor. */
+  readonly history: boolean;
 };
 
-export type NodeList = {
+type SelectedNodes = {
   readonly size: number;
   get(index: number): SelectedNode;
 };
 
-export type SelectionStats = {
-  readonly passes: number;
-  readonly skippedUpdates: number;
-  readonly nodesVisited: number;
-  readonly lastNodesVisited: number;
-  readonly lastPassMs: number;
-  readonly totalPassMs: number;
+type SelectionMetrics = Readonly<{
+  passes: number;
+  skippedUpdates: number;
+  nodesVisited: number;
+  lastNodesVisited: number;
+  lastPassMs: number;
+  totalPassMs: number;
   /** Summed count and node total of the budgeted refinement. */
-  readonly budgetCount: number;
-  readonly budgetNodes: number;
-};
+  budgetCount: number;
+  budgetNodes: number;
+}>;
 
 export type SelectionEngine = {
   /**
@@ -175,17 +181,17 @@ export type SelectionEngine = {
   invalidate(): void;
   setTrees(trees: readonly StreamTree[]): void;
   /** Drawable nodes to display, culled or not. */
-  readonly displayed: NodeList;
+  readonly displayed: SelectedNodes;
   /** Displayed or kicked nodes whose content is unloaded or loading. */
-  readonly wanted: NodeList;
+  readonly wanted: SelectedNodes;
   /** Nodes the cache must keep: used this pass, with their ancestors. */
-  readonly used: NodeList;
+  readonly used: SelectedNodes;
   /** Used nodes whose children are not known yet. */
-  readonly pendingChildren: NodeList;
+  readonly pendingChildren: SelectedNodes;
   isDisplayed(key: string): boolean;
   isUsed(key: string): boolean;
   selected(key: string): SelectedNode | undefined;
-  readonly stats: SelectionStats;
+  readonly stats: SelectionMetrics;
 };
 
 type State = {
@@ -198,7 +204,6 @@ type State = {
   tree: StreamTree;
   expansionPass: number;
   eligible: boolean;
-  slot: number;
   visitPass: number;
   usedPass: number;
   retainPass: number;
@@ -211,36 +216,28 @@ type State = {
   /** Pass in which this node or a descendant was displayed. */
   coverPass: number;
   refinePass: number;
+  content: ContentState;
+  contentPass: number;
   score: number;
   deltaCount: number;
   deltaTriangles: number;
   deltaNodes: number;
 };
 
-type MutableList = NodeList & {
-  items: State[];
-  size: number;
-  clear(): void;
-  push(state: State): void;
-};
-
-const createList = (): MutableList => {
-  const list: MutableList = {
-    items: [],
-    size: 0,
-    get(index) {
-      return list.items[index]!;
+const createList = () => {
+  const items: State[] = [];
+  return {
+    get size() {
+      return items.length;
     },
+    get: (index: number) => items[index]!,
     clear() {
-      list.size = 0;
+      items.length = 0;
     },
-    push(state) {
-      if (list.size < list.items.length) list.items[list.size] = state;
-      else list.items.push(state);
-      list.size += 1;
+    push(state: State) {
+      items.push(state);
     },
   };
-  return list;
 };
 
 /** Coarse-to-fine request order: nearest the displayed cut first. */
@@ -260,11 +257,11 @@ export const compareWanted = (a: SelectedNode, b: SelectedNode): number =>
   a.centerOffset - b.centerOffset ||
   a.depth - b.depth;
 
-const projectedError: ErrorMetric = (node, distance, view) =>
+const projectedError: MeasureError = (node, distance, view) =>
   view.screenSpaceError(node.geometricError, distance);
 
 export const createSelectionEngine = (
-  options: SelectionEngineOptions,
+  options: SelectionConfig,
 ): SelectionEngine => {
   const defaultTarget = options.errorTargetPx;
   if (!Number.isFinite(defaultTarget) || defaultTarget <= 0)
@@ -278,17 +275,9 @@ export const createSelectionEngine = (
     BudgetGroup,
     { count: number; triangles: number; nodes: number; unknownRoots: boolean }
   >();
-  let distances = new Float64Array(256);
-  let errors = new Float64Array(256);
-  let centerOffsets = new Float64Array(256);
-  const grow = (values: Float64Array) => {
-    const result = new Float64Array(values.length * 2);
-    result.set(values);
-    return result;
-  };
   const progressive = !!options.progressive;
   const now = options.now ?? (() => performance.now());
-  const contentState = options.contentState;
+  const { contentState: readContent } = options;
 
   let trees = options.trees;
   const states = new Map<string, State>();
@@ -302,7 +291,7 @@ export const createSelectionEngine = (
   const wanted = createList();
   const used = createList();
   const pendingChildren = createList();
-  const heap = createList();
+  const candidates: State[] = [];
 
   const stats = {
     passes: 0,
@@ -321,45 +310,27 @@ export const createSelectionEngine = (
     target: number,
     tree: StreamTree,
   ): State => {
+    const depth = parent ? parent.depth + 1 : 0;
     let state = states.get(node.key);
     if (!state) {
-      const slot = states.size;
-      if (slot === distances.length) {
-        distances = grow(distances);
-        errors = grow(errors);
-        centerOffsets = grow(centerOffsets);
-      }
       state = {
         node,
         key: node.key,
-        depth: parent ? parent.depth + 1 : 0,
+        depth,
         parent,
         inFrustum: false,
-        get error() {
-          return errors[this.slot]!;
-        },
-        set error(value) {
-          errors[this.slot] = value;
-        },
-        get distance() {
-          return distances[this.slot]!;
-        },
-        set distance(value) {
-          distances[this.slot] = value;
-        },
-        get centerOffset() {
-          return centerOffsets[this.slot]!;
-        },
-        set centerOffset(value) {
-          centerOffsets[this.slot] = value;
-        },
+        error: 0,
+        distance: 0,
+        centerOffset: 0,
         belowDisplayed: 0,
         leaf: false,
+        expanding: false,
+        cached: false,
+        history: false,
         children: [],
         childrenOf: null,
         target,
         tree,
-        slot,
         eligible: true,
         expansionPass: -1,
         visitPass: -1,
@@ -373,6 +344,8 @@ export const createSelectionEngine = (
         displayedPass: -1,
         coverPass: -1,
         refinePass: -1,
+        content: "unloaded",
+        contentPass: -1,
         score: 0,
         deltaCount: 0,
         deltaTriangles: 0,
@@ -380,11 +353,13 @@ export const createSelectionEngine = (
       };
       states.set(node.key, state);
     } else {
-      if (state.node !== node || state.tree !== tree) {
+      if (state.node !== node || state.tree !== tree || state.depth !== depth) {
         state.childrenOf = null;
         state.children.length = 0;
         state.expansionPass = -1;
+        state.contentPass = -1;
       }
+      state.depth = depth;
       state.node = node;
       state.parent = parent;
       state.target = target;
@@ -433,321 +408,327 @@ export const createSelectionEngine = (
     state.centerOffset = view.centerRayOffset(volume.center);
   };
 
-  const isUsed = (s: State) => s.usedPass === pass;
-  const isActive = (s: State) => s.activePass === pass;
-  const wasActive = (s: State) => s.activePass === pass - 1;
-  const usedLastPass = (s: State) => s.usedPass === pass - 1;
-  const unconditional = (s: State) => !s.node.hasContent;
-  const childrenKnown = (s: State) =>
-    s.node.children !== null || s.childrenOf !== null;
-  const additive = (s: State) => s.node.refine === "add";
+  // Residency can change between passes. Read it once per node in each pass.
+  const contentState = (state: State): ContentState => {
+    if (state.contentPass !== pass) {
+      state.content = readContent(state.node);
+      state.contentPass = pass;
+    }
+    return state.content;
+  };
+  const isUsed = (state: State) => state.usedPass === pass;
+  const isActive = (state: State) => state.activePass === pass;
+  const wasActive = (state: State) => state.activePass === pass - 1;
+  const wasUsed = (state: State) => state.usedPass === pass - 1;
+
+  const hasChildList = (state: State) =>
+    state.node.children !== null || state.childrenOf !== null;
+  const additive = (state: State) => state.node.refine === "add";
   const prefetchSibling = (parent: State, child: State) =>
     loadSiblings &&
     !additive(parent) &&
     (parent.tree.prefetchSibling?.(child.node, parent.children.length) ?? true);
-  const finished = (s: State) => contentState(s.node) === "ready";
-  const childReady = (s: State) => !unconditional(s) && finished(s);
+  const drawable = (state: State) =>
+    state.node.hasContent && contentState(state) === "ready";
   /** Error-target refinement with merge hysteresis. */
-  const wantsRefinement = (s: State) =>
-    unconditional(s) ||
-    s.error > (s.refinePass === pass - 1 ? s.target * merge : s.target);
+  const needsDetail = (state: State) =>
+    !state.node.hasContent ||
+    state.error >
+      (state.refinePass === pass - 1 ? state.target * merge : state.target);
 
-  const canTraverse = (s: State): boolean => {
-    if (bestFirst) return s.refinePass === pass;
-    if (!wantsRefinement(s) || childrenOf(s).length === 0) return false;
-    s.refinePass = pass;
+  const canTraverse = (state: State): boolean => {
+    if (bestFirst) return state.refinePass === pass;
+    if (!needsDetail(state) || childrenOf(state).length === 0) return false;
+    state.refinePass = pass;
     return true;
   };
 
-  const markUsedRecursively = (s: State, cacheOnly: boolean): void => {
-    reset(s);
-    if (!s.eligible) return;
-    if (cacheOnly) s.retainPass = pass;
-    else s.usedPass = pass;
-    if (unconditional(s) && childrenKnown(s)) {
-      const children = childrenOf(s);
-      for (let i = 0; i < children.length; i += 1) {
-        const child = children[i]!;
+  const retainBranch = (state: State, cacheOnly: boolean): void => {
+    reset(state);
+    if (!state.eligible) return;
+    if (cacheOnly) state.retainPass = pass;
+    else state.usedPass = pass;
+    if (!state.node.hasContent && hasChildList(state)) {
+      const children = childrenOf(state);
+      for (const child of children) {
         if (!cacheOnly) reset(child);
         if (
           cacheOnly ||
-          !s.tree.prefetchSibling ||
+          !state.tree.prefetchSibling ||
           child.inFrustum ||
-          prefetchSibling(s, child)
+          prefetchSibling(state, child)
         )
-          markUsedRecursively(child, cacheOnly);
+          retainBranch(child, cacheOnly);
       }
     }
   };
 
-  const markUsedTiles = (s: State): void => {
-    reset(s);
-    if (!s.inFrustum) return;
-    if (!canTraverse(s)) {
-      s.usedPass = pass;
+  const selectBranches = (state: State): void => {
+    reset(state);
+    if (!state.inFrustum) return;
+    if (!canTraverse(state)) {
+      state.usedPass = pass;
       return;
     }
-    const children = s.children;
+    const children = state.children;
     let anyUsed = false;
     let anyInFrustum = false;
-    for (let i = 0; i < children.length; i += 1) {
-      const child = children[i]!;
-      markUsedTiles(child);
+    for (const child of children) {
+      selectBranches(child);
       anyUsed ||= isUsed(child);
       anyInFrustum ||= child.inFrustum;
     }
-    if (!anyInFrustum && !additive(s)) {
+    if (!anyInFrustum && !additive(state)) {
       // The volume touches the view but its content lies in children that do
       // not. Keep the branch cached so it does not flicker in and out.
-      s.inFrustum = false;
-      s.retainPass = pass;
-      for (let i = 0; i < children.length; i += 1)
-        markUsedRecursively(children[i]!, true);
+      state.inFrustum = false;
+      state.retainPass = pass;
+      for (const child of children) retainBranch(child, true);
       return;
     }
-    s.usedPass = pass;
-    if (anyUsed && loadSiblings && !additive(s)) {
-      for (let i = 0; i < children.length; i += 1) {
-        const child = children[i]!;
-        if (child.inFrustum || prefetchSibling(s, child))
-          markUsedRecursively(child, false);
+    state.usedPass = pass;
+    if (anyUsed && loadSiblings && !additive(state)) {
+      for (const child of children) {
+        if (child.inFrustum || prefetchSibling(state, child))
+          retainBranch(child, false);
       }
     }
   };
 
-  const markLeaves = (s: State): void => {
-    if (!isUsed(s)) return;
-    const children = s.children;
-    let anyUsed = false;
-    if (s.childrenOf !== null)
-      for (let i = 0; i < children.length; i += 1)
-        anyUsed ||= isUsed(children[i]!);
-    if (!anyUsed) {
-      s.leafPass = pass;
+  const markLeaves = (state: State): void => {
+    if (!isUsed(state)) return;
+    if (!state.children.some(isUsed)) {
+      state.leafPass = pass;
       return;
     }
-    for (let i = 0; i < children.length; i += 1) markLeaves(children[i]!);
+    for (const child of state.children) markLeaves(child);
   };
 
-  const markPreviouslyUsed = (s: State): void => {
-    reset(s);
-    if (!s.eligible || !usedLastPass(s)) return;
-    const active = wasActive(s);
-    s.usedPass = pass;
-    if (active) s.activePass = pass;
-    if ((!active || unconditional(s)) && childrenKnown(s)) {
-      const children = childrenOf(s);
-      for (let i = 0; i < children.length; i += 1)
-        markPreviouslyUsed(children[i]!);
-    }
+  const restoreCoverage = (state: State): void => {
+    reset(state);
+    if (!state.eligible || !wasUsed(state)) return;
+    const active = wasActive(state);
+    state.usedPass = pass;
+    if (active) state.activePass = pass;
+    if (active && state.node.hasContent) return;
+    if (hasChildList(state))
+      for (const child of childrenOf(state)) restoreCoverage(child);
   };
 
-  const kickActiveChildren = (s: State): void => {
-    const children = s.children;
-    for (let i = 0; i < children.length; i += 1) {
-      const child = children[i]!;
+  const hideDescendants = (state: State): void => {
+    for (const child of state.children) {
       if (!isUsed(child)) continue;
       if (isActive(child)) {
         child.activePass = -1;
         child.kickedPass = pass;
       }
-      kickActiveChildren(child);
+      hideDescendants(child);
     }
   };
 
-  const markVisible = (s: State): void => {
-    if (!isUsed(s)) return;
-    if (additive(s)) {
-      if (!unconditional(s)) s.activePass = pass;
-      if (s.leafPass !== pass) {
-        const children = s.children;
-        for (let i = 0; i < children.length; i += 1) markVisible(children[i]!);
-      }
+  const chooseCoverage = (state: State): void => {
+    if (!isUsed(state)) return;
+    if (additive(state)) {
+      if (state.node.hasContent) state.activePass = pass;
+      if (state.leafPass !== pass)
+        for (const child of state.children) chooseCoverage(child);
       return;
     }
-    if (s.leafPass === pass) {
-      if (contentState(s.node) === "failed") {
-        s.readyChildrenPass = pass;
+    if (state.leafPass === pass) {
+      if (contentState(state) === "failed") {
+        state.readyChildrenPass = pass;
         return;
       }
-      if (unconditional(s)) {
-        if (childrenKnown(s) && childrenOf(s).length === 0)
-          s.readyChildrenPass = pass;
+      if (!state.node.hasContent) {
+        if (hasChildList(state) && childrenOf(state).length === 0)
+          state.readyChildrenPass = pass;
         return;
       }
-      s.activePass = pass;
-      if (childrenKnown(s) && s.node.hasContent && !finished(s)) {
-        const children = childrenOf(s);
-        for (let i = 0; i < children.length; i += 1)
-          markPreviouslyUsed(children[i]!);
-      }
+      state.activePass = pass;
+      if (hasChildList(state) && contentState(state) !== "ready")
+        for (const child of childrenOf(state)) restoreCoverage(child);
       return;
     }
-    const children = s.children;
+    const children = state.children;
     let allReady = children.length > 0;
     let hasReplacement = false;
-    for (let i = 0; i < children.length; i += 1) {
-      const child = children[i]!;
-      markVisible(child);
+    for (const child of children) {
       if (!isUsed(child)) continue;
-      const ready = isActive(child) && childReady(child);
-      hasReplacement ||= ready || contentState(child.node) !== "failed";
+      chooseCoverage(child);
+      const ready = isActive(child) && drawable(child);
+      hasReplacement ||= ready || contentState(child) !== "failed";
       if (!ready && child.readyChildrenPass !== pass) allReady = false;
     }
-    if (allReady && hasReplacement) s.readyChildrenPass = pass;
-    else if (
-      childReady(s) &&
-      (wasActive(s) ||
-        // A newly loaded parent may fill a hole, but never replaces finer
-        // content that was on screen last pass.
-        (progressive &&
-          s.coverPass !== pass - 1 &&
-          contentState(s.node) === "ready"))
-    ) {
-      s.activePass = pass;
-      kickActiveChildren(s);
+    if (allReady && hasReplacement) {
+      state.readyChildrenPass = pass;
+      return;
+    }
+    // A newly loaded parent may fill a gap without displacing finer coverage.
+    const fillsGap = progressive && state.coverPass !== pass - 1;
+    if ((wasActive(state) || fillsGap) && drawable(state)) {
+      state.activePass = pass;
+      hideDescendants(state);
     }
   };
 
-  const collect = (s: State, displayedDepth: number): void => {
-    const nodeUsed = isUsed(s);
-    const probing = s.costProbePass === pass;
-    if (!nodeUsed && s.retainPass !== pass && !probing) return;
-    used.push(s);
-    s.leaf = s.leafPass === pass || probing;
-    s.belowDisplayed = s.depth - displayedDepth;
-    if (probing && !nodeUsed) wanted.push(s);
-    if (nodeUsed) {
-      if (!childrenKnown(s) && wantsRefinement(s)) pendingChildren.push(s);
+  const gather = (
+    state: State,
+    ancestorDepth: number,
+    belowSelection: boolean,
+  ): void => {
+    const selectedForPass = isUsed(state);
+    const probing = state.costProbePass === pass;
+    if (!selectedForPass && state.retainPass !== pass && !probing) return;
+    used.push(state);
+    state.leaf = state.leafPass === pass || probing;
+    state.belowDisplayed = state.depth - ancestorDepth;
+    if (probing && !selectedForPass) wanted.push(state);
+    state.expanding = false;
+    state.cached = !selectedForPass && !probing;
+    state.history = belowSelection;
+    if (selectedForPass) {
+      if (!hasChildList(state) && needsDetail(state)) {
+        pendingChildren.push(state);
+        state.expanding = state.leaf && state.inFrustum;
+      }
       if (
-        s.node.hasContent &&
-        (isActive(s) || s.kickedPass === pass || progressive)
+        state.node.hasContent &&
+        (isActive(state) || state.kickedPass === pass || progressive)
       ) {
-        const content = contentState(s.node);
+        const content = contentState(state);
         if (content === "ready") {
-          if (isActive(s)) {
-            s.displayedPass = pass;
-            displayed.push(s);
+          if (isActive(state)) {
+            state.displayedPass = pass;
+            displayed.push(state);
             for (
-              let a: State | null = s;
-              a && a.coverPass !== pass;
-              a = a.parent
+              let ancestor: State | null = state;
+              ancestor && ancestor.coverPass !== pass;
+              ancestor = ancestor.parent
             )
-              a.coverPass = pass;
-            displayedDepth = s.depth;
+              ancestor.coverPass = pass;
+            ancestorDepth = state.depth;
           }
         } else {
           // Only displayed content stands in next pass.
-          s.activePass = -1;
-          if (content !== "failed") wanted.push(s);
+          state.activePass = -1;
+          if (content !== "failed") wanted.push(state);
         }
       }
     }
-    if (s.childrenOf === null) return;
-    const children = s.children;
-    for (let i = 0; i < children.length; i += 1)
-      collect(children[i]!, displayedDepth);
+    for (const child of state.children)
+      gather(child, ancestorDepth, belowSelection || state.leaf);
   };
 
-  // Max-heap on `score` over `heap.items[0..size)`.
-  const heapPush = (s: State): void => {
-    heap.push(s);
-    const items = heap.items;
-    let i = heap.size - 1;
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (items[p]!.score >= items[i]!.score) break;
-      const swap = items[p]!;
-      items[p] = items[i]!;
-      items[i] = swap;
-      i = p;
+  const pushCandidate = (candidate: State) => {
+    let index = candidates.length;
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+      if (candidates[parent]!.score >= candidate.score) break;
+      candidates[index] = candidates[parent]!;
+      index = parent;
     }
+    candidates[index] = candidate;
   };
-  const heapPop = (): State => {
-    const items = heap.items;
-    const top = items[0]!;
-    heap.size -= 1;
-    if (heap.size > 0) {
-      items[0] = items[heap.size]!;
-      let i = 0;
-      for (;;) {
-        const l = 2 * i + 1,
-          r = l + 1;
-        let m = i;
-        if (l < heap.size && items[l]!.score > items[m]!.score) m = l;
-        if (r < heap.size && items[r]!.score > items[m]!.score) m = r;
-        if (m === i) break;
-        const swap = items[m]!;
-        items[m] = items[i]!;
-        items[i] = swap;
-        i = m;
-      }
+
+  const popCandidate = (): State => {
+    const best = candidates[0]!;
+    const last = candidates.pop()!;
+    if (!candidates.length) return best;
+
+    let index = 0;
+    while (true) {
+      const left = 2 * index + 1;
+      if (left >= candidates.length) break;
+      const right = left + 1;
+      const child =
+        right < candidates.length &&
+        candidates[right]!.score > candidates[left]!.score
+          ? right
+          : left;
+      if (last.score >= candidates[child]!.score) break;
+      candidates[index] = candidates[child]!;
+      index = child;
     }
-    return top;
+    candidates[index] = last;
+    return best;
   };
 
-  const ownCount = (s: State) => (s.node.hasContent ? s.node.count : 0);
-  const ownTriangles = (s: State) =>
-    s.node.hasContent ? (s.node.triangles ?? 0) : 0;
-  const ownNodes = (s: State) => (s.node.hasContent ? 1 : 0);
+  const contentCount = (state: State) =>
+    state.node.hasContent ? state.node.count : 0;
+  const triangleCount = (state: State) =>
+    state.node.hasContent ? (state.node.triangles ?? 0) : 0;
+  const nodeCount = (state: State) => (state.node.hasContent ? 1 : 0);
 
-  const hasUnknownCost = (s: State, group: BudgetGroup | undefined) =>
+  const hasUnknownCost = (state: State, group: BudgetGroup | undefined) =>
     (group?.maxCount !== undefined || group?.maxTriangles !== undefined) &&
-    s.node.hasContent &&
-    s.node.costKnown === false &&
-    contentState(s.node) !== "failed";
+    state.node.hasContent &&
+    state.node.costKnown === false &&
+    contentState(state) !== "failed";
 
   /** Queue a node for refinement with its cost and score. */
-  const offer = (s: State): void => {
-    if (!wantsRefinement(s)) return;
-    const group = s.tree.budgetGroup ?? budget;
-    if (group && totals.get(group)?.unknownRoots && s.node.hasContent) return;
-    const children = childrenOf(s);
+  const considerRefinement = (state: State): void => {
+    if (!needsDetail(state)) return;
+    const group = state.tree.budgetGroup ?? budget;
+    if (group && totals.get(group)?.unknownRoots && state.node.hasContent)
+      return;
+    const children = childrenOf(state);
     if (children.length === 0) return;
     let count = 0;
     let triangles = 0;
     let nodes = 0;
-    let discoveringCost = false;
-    for (let i = 0; i < children.length; i += 1) {
-      const child = children[i]!;
+    let awaitingCost = false;
+    for (const child of children) {
       reset(child);
       if (!child.eligible) continue;
-      if (child.inFrustum) nodes += ownNodes(child);
-      if (child.inFrustum || prefetchSibling(s, child)) {
+      if (child.inFrustum) nodes += nodeCount(child);
+      if (child.inFrustum || prefetchSibling(state, child)) {
         if (hasUnknownCost(child, group)) {
           child.costProbePass = pass;
-          discoveringCost = true;
+          awaitingCost = true;
         }
-        count += ownCount(child);
-        triangles += ownTriangles(child);
+        count += contentCount(child);
+        triangles += triangleCount(child);
       }
     }
-    if (discoveringCost) {
-      if (!unconditional(s)) return;
+    if (awaitingCost) {
+      if (state.node.hasContent) {
+        // Fetch the whole replacement set while measuring its cost.
+        for (const child of children) {
+          if (
+            child.eligible &&
+            child.node.hasContent &&
+            (child.inFrustum || prefetchSibling(state, child)) &&
+            contentState(child) !== "failed"
+          )
+            child.costProbePass = pass;
+        }
+        return;
+      }
       // A contentless root needs its children to provide the first coverage.
       // Reserve the budget for that coverage before spending it on refinements.
       const total = group && totals.get(group);
       if (total) total.unknownRoots = true;
     }
-    const replaces = !additive(s);
-    s.deltaCount = count - (replaces ? ownCount(s) : 0);
-    s.deltaTriangles = triangles - (replaces ? ownTriangles(s) : 0);
-    s.deltaNodes = nodes - (replaces ? ownNodes(s) : 0);
-    const kept = s.refinePass === pass - 1 ? 1 + (group?.hysteresis ?? 0) : 1;
-    s.score = unconditional(s)
+    const replaces = !additive(state);
+    state.deltaCount = count - (replaces ? contentCount(state) : 0);
+    state.deltaTriangles = triangles - (replaces ? triangleCount(state) : 0);
+    state.deltaNodes = nodes - (replaces ? nodeCount(state) : 0);
+    const priorityBoost =
+      state.refinePass === pass - 1 ? 1 + (group?.hysteresis ?? 0) : 1;
+    state.score = !state.node.hasContent
       ? Number.POSITIVE_INFINITY
-      : (kept * s.error) /
+      : (priorityBoost * state.error) /
         Math.max(
           1,
-          group?.maxCount ? s.deltaCount : 1,
-          group?.maxTriangles ? s.deltaTriangles : 1,
+          group?.maxCount ? state.deltaCount : 1,
+          group?.maxTriangles ? state.deltaTriangles : 1,
         );
-    heapPush(s);
+    pushCandidate(state);
   };
 
   /** Best-first refinement across all trees under the shared budget. */
   const refineBestFirst = (roots: readonly State[]): void => {
-    heap.clear();
+    candidates.length = 0;
     for (const total of totals.values()) {
       total.count = 0;
       total.triangles = 0;
@@ -756,12 +737,11 @@ export const createSelectionEngine = (
     }
     let count = 0;
     let nodes = 0;
-    for (let i = 0; i < roots.length; i += 1) {
-      const root = roots[i]!;
+    for (const root of roots) {
       reset(root);
       if (!root.inFrustum) continue;
-      const rootCount = ownCount(root);
-      const rootNodes = ownNodes(root);
+      const rootCount = contentCount(root);
+      const rootNodes = nodeCount(root);
       count += rootCount;
       nodes += rootNodes;
       const group = root.tree.budgetGroup ?? budget;
@@ -772,40 +752,35 @@ export const createSelectionEngine = (
           totals.set(group, total);
         }
         total.count += rootCount;
-        total.triangles += ownTriangles(root);
+        total.triangles += triangleCount(root);
         total.nodes += rootNodes;
         total.unknownRoots ||= hasUnknownCost(root, group);
       }
     }
-    for (const root of roots) if (root.inFrustum) offer(root);
-    while (heap.size > 0) {
-      const s = heapPop();
-      const group = s.tree.budgetGroup ?? budget;
-      if (group && !unconditional(s)) {
-        const total = totals.get(group)!;
-        if (
-          total.unknownRoots ||
-          total.count + s.deltaCount > (group.maxCount ?? Infinity) ||
-          total.triangles + s.deltaTriangles >
-            (group.maxTriangles ?? Infinity) ||
-          total.nodes + s.deltaNodes > (group.maxNodes ?? Infinity)
-        )
-          continue;
-      }
+    for (const root of roots) if (root.inFrustum) considerRefinement(root);
+    while (candidates.length > 0) {
+      const state = popCandidate();
+      const group = state.tree.budgetGroup ?? budget;
       if (group) {
         const total = totals.get(group)!;
-        total.count += s.deltaCount;
-        total.triangles += s.deltaTriangles;
-        total.nodes += s.deltaNodes;
+        if (
+          state.node.hasContent &&
+          (total.unknownRoots ||
+            total.count + state.deltaCount > (group.maxCount ?? Infinity) ||
+            total.triangles + state.deltaTriangles >
+              (group.maxTriangles ?? Infinity) ||
+            total.nodes + state.deltaNodes > (group.maxNodes ?? Infinity))
+        )
+          continue;
+        total.count += state.deltaCount;
+        total.triangles += state.deltaTriangles;
+        total.nodes += state.deltaNodes;
       }
-      count += s.deltaCount;
-      nodes += s.deltaNodes;
-      s.refinePass = pass;
-      const children = s.children;
-      for (let i = 0; i < children.length; i += 1) {
-        const child = children[i]!;
-        if (child.inFrustum) offer(child);
-      }
+      count += state.deltaCount;
+      nodes += state.deltaNodes;
+      state.refinePass = pass;
+      for (const child of state.children)
+        if (child.inFrustum) considerRefinement(child);
     }
     stats.budgetCount = count;
     stats.budgetNodes = nodes;
@@ -844,10 +819,10 @@ export const createSelectionEngine = (
         !!options.bestFirst ||
         trees.some((tree) => !!tree.budgetGroup);
       if (bestFirst) refineBestFirst(roots);
-      for (let i = 0; i < roots.length; i += 1) markUsedTiles(roots[i]!);
-      for (let i = 0; i < roots.length; i += 1) markLeaves(roots[i]!);
-      for (let i = 0; i < roots.length; i += 1) markVisible(roots[i]!);
-      for (let i = 0; i < roots.length; i += 1) collect(roots[i]!, -1);
+      for (const root of roots) selectBranches(root);
+      for (const root of roots) markLeaves(root);
+      for (const root of roots) chooseCoverage(root);
+      for (const root of roots) gather(root, -1, false);
       stats.passes += 1;
       stats.lastNodesVisited = stats.nodesVisited - visitedBefore;
       stats.lastPassMs = now() - started;
@@ -868,8 +843,8 @@ export const createSelectionEngine = (
     pendingChildren,
     isDisplayed: (key) => states.get(key)?.displayedPass === pass,
     isUsed(key) {
-      const s = states.get(key);
-      return !!s && (s.usedPass === pass || s.retainPass === pass);
+      const state = states.get(key);
+      return !!state && (isUsed(state) || state.retainPass === pass);
     },
     selected: (key) => states.get(key),
     stats,

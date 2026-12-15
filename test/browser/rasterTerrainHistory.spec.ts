@@ -1,67 +1,29 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
-import { chromium, type Browser } from "playwright";
+import type { Browser } from "playwright";
 import sharp from "sharp";
-import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
-import { launchHeadlessGpu } from "../reference-viewers/headless-gpu.mjs";
-import { startStaticServer, type StaticServer } from "./server";
+import { openFixturePage, type FixturePage } from "./fixturePage";
+import type { StaticServer } from "./server";
 import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 
 let browser: Browser;
 let server: StaticServer;
-let closeGpu: (() => Promise<void>) | undefined;
-let directory: string;
+let servedPage: FixturePage | undefined;
 
 beforeAll(async () => {
-  directory = await mkdtemp(resolve(tmpdir(), "raster-terrain-history-"));
-  await build({
-    configFile: false,
-    base: "./",
-    logLevel: "silent",
-    build: {
-      outDir: directory,
-      lib: {
-        entry: resolve("test/browser/rasterTerrainHistoryPage.ts"),
-        fileName: "fixture",
-        formats: ["es"],
-      },
-    },
-  });
-  await writeFile(
-    resolve(directory, "index.html"),
-    `<!doctype html>
+  servedPage = await openFixturePage({
+    name: "raster-terrain-history",
+    entry: "test/browser/rasterTerrainHistoryPage.ts",
+    html: {
+      "index.html": `<!doctype html>
 <style>html,body,#view{margin:0;width:128px;height:128px}</style>
 <div id="view"></div><script type="module" src="fixture.js"></script>`,
-  );
-  server = await startStaticServer({ "/fixture": directory });
-  if (process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1") {
-    const launched = await launchHeadlessGpu(chromium);
-    browser = launched.browser;
-    closeGpu = launched.close;
-    return;
-  }
-  browser = await chromium.launch({
-    headless: true,
-    args: [
-      "--enable-unsafe-webgpu",
-      "--enable-features=Vulkan",
-      "--use-vulkan=swiftshader",
-      "--use-webgpu-adapter=swiftshader",
-      "--enable-unsafe-swiftshader",
-      "--use-angle=swiftshader",
-    ],
+    },
   });
+  ({ browser, server } = servedPage);
 });
 
-afterAll(async () => {
-  if (closeGpu) await closeGpu();
-  else await browser?.close();
-  await server?.close();
-  if (directory) await rm(directory, { recursive: true, force: true });
-});
+afterAll(() => servedPage?.close());
 
 it("clears the opened margins when the calibrated viewport changes within one paint", async () => {
   const page = await browser.newPage({ viewport: { width: 128, height: 128 } });

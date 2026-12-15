@@ -1,14 +1,13 @@
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import type { Browser, Page } from "playwright";
-import { build } from "vite";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { browserFor, closeBrowsers } from "./browserSession";
+import { buildFixturePage } from "./fixturePage";
 
 type Observation = {
   request: string;
@@ -48,29 +47,12 @@ let triangle: string;
 let vertices: Buffer;
 
 beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), "tileset-request-policy-"));
-  const vtk = resolve("node_modules/@kitware/vtk.js");
-  await build({
-    configFile: false,
-    logLevel: "silent",
-    build: {
-      outDir: directory,
-      target: "esnext",
-      lib: {
-        entry: resolve("test/browser/tilesetRequestPolicyPage.mjs"),
-        fileName: "request-policy",
-        formats: ["es"],
-      },
-    },
-    resolve: {
-      alias: [
-        { find: /^@kitware\/vtk\.js\/(.+)$/, replacement: vtk + "/$1.js" },
-        { find: "@kitware/vtk.js", replacement: join(vtk, "index.js") },
-      ],
-    },
+  directory = await buildFixturePage({
+    name: "tileset-request-policy",
+    entry: "test/browser/tilesetRequestPolicyPage.ts",
   });
   const worker = await readFile(resolve("dist/tiles3dDecodeWorker.classic.js"));
-  const entry = await readFile(join(directory, "request-policy.js"));
+  const sample = await readFile(join(directory, "fixture.js"));
   const gltf = JSON.parse(
     await readFile("test/fixtures/tiles3d-decode/unlit-triangle.gltf", "utf8"),
   );
@@ -103,7 +85,7 @@ beforeAll(async () => {
       ) {
         response
           .writeHead(200, { "Content-Type": "text/javascript" })
-          .end(path === "/worker.js" ? worker : entry);
+          .end(path === "/worker.js" ? worker : sample);
         return;
       }
       const seen = sourceRequests.get(path) ?? [];

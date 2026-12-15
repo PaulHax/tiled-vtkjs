@@ -6,7 +6,7 @@
     "declaration": true,
     "declarationMap": true,
     "rootDir": "src",
-    "outDir": "dist"
+    "outDir": "dist/types"
   },
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"]

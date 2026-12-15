@@ -1,4 +1,6 @@
 import type { FeatureTable, GeometryFeatureIds } from "../featureMetadata";
+import { accessorFloats } from "./gltfAccessors";
+import type { GltfJson, GltfPrimitive, ParsedGltf } from "./gltfTypes";
 import {
   TilesetUnsupportedError,
   TilesetValidationError,
@@ -97,4 +99,69 @@ export const readLegacyFeatureIds = (
     return id;
   });
   return { ids, count: table.count, table };
+};
+
+export const readLegacyMeshFeature = (
+  asset: ParsedGltf,
+  authored: GltfJson,
+  meshPrimitive: GltfPrimitive,
+  declaration: GltfPrimitive | undefined,
+  vertexData: number,
+  table: FeatureTable,
+  filePath: string,
+): GeometryFeatureIds | undefined => {
+  const dracoData = declaration?.extensions?.KHR_draco_mesh_compression as
+    | { attributes?: Record<string, unknown> }
+    | undefined;
+  const dracoAttributeId = dracoData?.attributes?._BATCHID;
+  const referenceValue = meshPrimitive.attributes._BATCHID;
+  if (dracoAttributeId === undefined) {
+    if (referenceValue === undefined) return undefined;
+    return readLegacyFeatureIds(
+      accessorFloats(referenceValue, "SCALAR", asset)!,
+      vertexData,
+      table,
+      filePath,
+    );
+  }
+  if (
+    typeof dracoAttributeId !== "number" ||
+    !Number.isSafeInteger(dracoAttributeId) ||
+    dracoAttributeId < 0 ||
+    dracoAttributeId > 0xffff_ffff
+  ) {
+    throw new TilesetValidationError(
+      filePath,
+      "Draco batch attribute ID must fit an unsigned 32-bit integer",
+    );
+  }
+  const authoredIndex = declaration?.attributes._BATCHID;
+  const attributeAccessor =
+    typeof authoredIndex === "number"
+      ? authored.accessors?.[authoredIndex]
+      : undefined;
+  if (
+    !attributeAccessor ||
+    attributeAccessor.type !== "SCALAR" ||
+    attributeAccessor.normalized
+  ) {
+    throw new TilesetValidationError(
+      filePath,
+      "Draco batch IDs need an unnormalized SCALAR accessor",
+    );
+  }
+  // Draco attribute IDs belong to the primitive.
+  const batchIdAttribute =
+    meshPrimitive.attributes["CUSTOM_ATTRIBUTE_" + dracoAttributeId] ??
+    referenceValue;
+  if (batchIdAttribute === undefined) {
+    throw new TilesetValidationError(filePath, "Draco batch attribute absent");
+  }
+  return readLegacyFeatureIds(
+    accessorFloats(batchIdAttribute, "SCALAR", asset)!,
+    vertexData,
+    table,
+    filePath,
+    attributeAccessor.componentType === 5126,
+  );
 };

@@ -6,7 +6,6 @@ import {
   inertiaActive,
   inertiaFromSamples,
   inertiaPointAt,
-  retargetEase,
 } from "./cameraAnimation";
 
 const frames = (from: number, to: number, step = 16) =>
@@ -17,26 +16,15 @@ const frames = (from: number, to: number, step = 16) =>
 
 describe("eased wheel zoom", () => {
   it("spreads one notch monotonically over several frames", () => {
-    const ease = retargetEase(null, 1, 0, 200);
-    const values = frames(0, 240).map((t) => easedValueAt(ease, t));
+    const zoom = { from: 0, to: 1, startedAt: 0, durationMs: 200 };
+    const values = frames(0, 240).map((t) => easedValueAt(zoom, t));
     expect(values[0]).toBe(0);
     expect(values.at(-1)).toBe(1);
     expect(values.filter((v) => v > 0 && v < 1).length).toBeGreaterThan(5);
     for (let i = 1; i < values.length; i++)
       expect(values[i]!).toBeGreaterThanOrEqual(values[i - 1]!);
-    expect(easeActive(ease, 199)).toBe(true);
-    expect(easeActive(ease, 200)).toBe(false);
-  });
-
-  it("continues from the current value when a second notch arrives", () => {
-    const first = retargetEase(null, 1, 0, 200);
-    const midway = easedValueAt(first, 50);
-    const second = retargetEase(first, 2, 50, 200);
-    expect(easedValueAt(second, 50)).toBeCloseTo(midway);
-    const values = frames(50, 260).map((t) => easedValueAt(second, t));
-    for (let i = 1; i < values.length; i++)
-      expect(values[i]!).toBeGreaterThanOrEqual(values[i - 1]!);
-    expect(values.at(-1)).toBe(2);
+    expect(easeActive(zoom, 199)).toBe(true);
+    expect(easeActive(zoom, 200)).toBe(false);
   });
 });
 

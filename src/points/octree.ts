@@ -55,20 +55,6 @@ export const keyFromString = (s: string): VoxelKey => {
   return key;
 };
 
-/**
- * The level of an encoded key, without decoding the rest of it.
- *
- * Request order is by level first, and both queues sort on every selection
- * pass. Reading the level directly avoids building whole key objects
- * and running a regex several times per key. Malformed input reads as `NaN`, which sorts as equal rather than
- * throwing: an ordering is not the place to reject a key `keyFromString`
- * refuses anyway.
- */
-export const levelFromString = (s: string): number => {
-  const end = s.indexOf("-");
-  return end === -1 ? Number.NaN : Number(s.slice(0, end));
-};
-
 /** Eight children in z-major bit order, or none at the safe grid's last level. */
 export const childKeys = (key: VoxelKey): VoxelKey[] => {
   if (key.level >= 53) return [];

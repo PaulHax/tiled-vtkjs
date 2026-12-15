@@ -395,3 +395,16 @@ describe("createSelectionEngine", () => {
     expect(cut.filter((key) => key.startsWith("separate:"))).toHaveLength(4);
   });
 });
+
+it("recomputes descendant depths after rerooting", () => {
+  const root = quadtree(3);
+  const child = root.children![0]!;
+  const engine = engineWith(root, () => "ready");
+  const view = camera([0, -900, 700], [0, 0, 0]);
+  engine.update(view, 0);
+  expect(engine.selected(child.key)?.depth).toBe(1);
+  engine.setTrees([{ root: child }]);
+  engine.update(view, 1);
+  expect(engine.selected(child.key)?.depth).toBe(0);
+  expect(engine.selected(child.children![0]!.key)?.depth).toBe(1);
+});

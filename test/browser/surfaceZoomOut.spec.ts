@@ -1,25 +1,18 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { sendEvent, waitForStatus } from "./pageEvents";
 import sharp from "sharp";
-import { build } from "vite";
 import { expect, it } from "vitest";
 
-import { browserFor, closeBrowsers } from "./browserSession";
-import { startStaticServer } from "./server";
+import { openFixturePage } from "./fixturePage";
 
 const width = 480;
 const height = 300;
 
 const gate = () => {
-  let open!: () => void;
-  const reached = new Promise<void>((done) => {
-    open = done;
-  });
+  const { promise: reached, resolve: open } = Promise.withResolvers<void>();
   return { reached, open };
 };
 
-const tile = (red: number, green: number, blue: number) =>
+const mapTile = (red: number, green: number, blue: number) =>
   sharp({
     create: {
       width: 64,
@@ -32,123 +25,98 @@ const tile = (red: number, green: number, blue: number) =>
     .toBuffer();
 
 it("keeps the ground covered when wider imagery waits behind a small patch budget", async () => {
-  const directory = await mkdtemp(resolve(tmpdir(), "surface-zoom-out-"));
-  try {
-    await build({
-      base: "./",
-      configFile: false,
-      logLevel: "silent",
-      build: {
-        outDir: directory,
-        lib: {
-          entry: resolve("test/browser/surfaceZoomOutPage.ts"),
-          fileName: "fixture",
-          formats: ["es"],
-        },
-      },
-    });
-    await writeFile(
-      resolve(directory, "index.html"),
-      `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+  const sample = await openFixturePage({
+    name: "surface-zoom-out",
+    entry: "test/browser/surfaceZoomOutPage.ts",
+    html: {
+      "index.html": `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <style>html,body{margin:0}main,canvas{width:${width}px;height:${height}px}</style>
 <main><canvas></canvas></main><button>Zoom out</button>
 <script type="module" src="fixture.js"></script>`,
-    );
-    const server = await startStaticServer({ "/fixture": directory });
-    try {
-      const browser = await browserFor("software");
-      const page = await browser.newPage({
-        viewport: { width, height: height + 40 },
-        deviceScaleFactor: 1,
-      });
-      const [seed, green, blue] = await Promise.all([
-        tile(128, 128, 128),
-        tile(24, 190, 67),
-        tile(27, 90, 222),
-      ]);
-      const arrivals = gate();
-      const responses = gate();
-      let hold = false;
-      const body = page.locator("body");
-      const painted = async (status: string) => {
-        await page
-          .locator(`body:is([data-status="${status}"],[data-error])`)
-          .waitFor({ state: "attached" });
-        expect(await body.getAttribute("data-error")).toBeNull();
-      };
-      const lowerGround = async () => {
-        const png = await page.locator("canvas").screenshot();
-        const raw = await sharp(png)
-          .extract({ left: 32, top: 236, width: width - 64, height: 44 })
-          .removeAlpha()
-          .raw()
-          .toBuffer();
-        let background = 0;
-        let green = 0;
-        let blue = 0;
-        for (let i = 0; i < raw.length; i += 3) {
-          const r = raw[i]!;
-          const g = raw[i + 1]!;
-          const b = raw[i + 2]!;
-          background += Number(r > 240 && g < 16 && b > 240);
-          green += Number(r === 24 && g === 190 && b === 67);
-          blue += Number(r === 27 && g === 90 && b === 222);
-        }
-        return { background, green, blue };
-      };
-      const signal = (event: string) =>
-        page.evaluate((name) => {
-          window.dispatchEvent(new Event(name));
-        }, event);
-      try {
-        await page.route("**/seed/**", (route) =>
-          route.fulfill({ body: seed, contentType: "image/png" }),
-        );
-        await page.route("**/imagery/**", async (route) => {
-          const delaying = hold;
-          if (delaying) {
-            arrivals.open();
-            await responses.reached;
-          }
-          await route.fulfill({
-            body: delaying ? blue : green,
-            contentType: "image/png",
-          });
-        });
-        await page.goto(server.origin + "/fixture/index.html");
-        await painted("seed");
-        expect((await lowerGround()).background).toBe(0);
-        await signal("visit-close-camera");
-        await painted("close");
-        expect((await lowerGround()).green).toBeGreaterThan(0);
-
-        hold = true;
-        await page.getByRole("button", { name: "Zoom out" }).click();
-        await arrivals.reached;
-        await signal("imagery-held");
-        await painted("wide");
-        const during = await lowerGround();
-        const stats = JSON.parse((await body.getAttribute("data-stats"))!);
-
-        responses.open();
-        await signal("imagery-released");
-        await painted("released");
-        const after = await lowerGround();
-
-        expect.soft(during.background).toBe(0);
-        expect.soft(stats.selected).toBe(stats.presented);
-        expect.soft(stats.dropped).toBe(0);
-        expect(after.background).toBe(0);
-        expect(after.blue).toBeGreaterThan(0);
-      } finally {
-        responses.open();
-        await page.close();
+    },
+  });
+  try {
+    const { browser: chromiumInstance, server: httpServer } = sample;
+    const tab = await chromiumInstance.newPage({
+      viewport: { width, height: height + 40 },
+      deviceScaleFactor: 1,
+    });
+    const [randomSeed, green, blue] = await Promise.all([
+      mapTile(128, 128, 128),
+      mapTile(24, 190, 67),
+      mapTile(27, 90, 222),
+    ]);
+    const arrivedTiles = gate();
+    const replies = gate();
+    let hold = false;
+    const responseBody = tab.locator("body");
+    const sampleGround = async () => {
+      const encodedImage = await tab.locator("canvas").screenshot();
+      const rawData = await sharp(encodedImage)
+        .extract({ left: 32, top: 236, width: width - 64, height: 44 })
+        .removeAlpha()
+        .raw()
+        .toBuffer();
+      let backdrop = 0;
+      let green = 0;
+      let blue = 0;
+      for (let index = 0; index < rawData.length; index += 3) {
+        const r = rawData[index]!;
+        const g = rawData[index + 1]!;
+        const b = rawData[index + 2]!;
+        backdrop += Number(r > 240 && g < 16 && b > 240);
+        green += Number(r === 24 && g === 190 && b === 67);
+        blue += Number(r === 27 && g === 90 && b === 222);
       }
+      return { background: backdrop, green, blue };
+    };
+    try {
+      await tab.route("**/seed/**", (intercept) =>
+        intercept.fulfill({ body: randomSeed, contentType: "image/png" }),
+      );
+      await tab.route("**/imagery/**", async (intercept) => {
+        const blocked = hold;
+        if (blocked) {
+          arrivedTiles.open();
+          await replies.reached;
+        }
+        await intercept.fulfill({
+          body: blocked ? blue : green,
+          contentType: "image/png",
+        });
+      });
+      await tab.goto(httpServer.origin + "/fixture/index.html");
+      await waitForStatus(tab, "seed");
+      expect((await sampleGround()).background).toBe(0);
+      await sendEvent(tab, "visit-close-camera");
+      await waitForStatus(tab, "close");
+      expect((await sampleGround()).green).toBeGreaterThan(0);
+
+      hold = true;
+      await tab.getByRole("button", { name: "Zoom out" }).click();
+      await arrivedTiles.reached;
+      await sendEvent(tab, "imagery-held");
+      await waitForStatus(tab, "wide");
+      const during = await sampleGround();
+      const summary = JSON.parse(
+        (await responseBody.getAttribute("data-stats"))!,
+      );
+
+      replies.open();
+      await sendEvent(tab, "imagery-released");
+      await waitForStatus(tab, "released");
+      const after = await sampleGround();
+
+      expect.soft(during.background).toBe(0);
+      expect.soft(summary.selected).toBe(summary.presented);
+      expect.soft(summary.dropped).toBe(0);
+      expect(after.background).toBe(0);
+      expect(after.blue).toBeGreaterThan(0);
     } finally {
-      await closeBrowsers();
-      await server.close();
+      replies.open();
+      await tab.close();
     }
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await sample.close();
   }
 });

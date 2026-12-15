@@ -3,9 +3,9 @@ import {
   type PointPageDraw,
   type PointPageTile,
 } from "./pointPageLayer";
+import { fallbackBudgets } from "../core/deviceBudgets";
 import type { SceneHost } from "./sceneHost";
-
-export const DEFAULT_POINT_BUDGET = 8_000_000;
+import { shareLayerPerHost, type HostLayerSources } from "./sharedHostLayer";
 
 type DrawSet = {
   readonly load: readonly PointPageTile[];
@@ -19,60 +19,64 @@ type Source = {
   readonly onError?: (error: unknown, tile: PointPageTile) => void;
 };
 
-const createSharedPointLayer = (host: SceneHost) => {
-  const sources = new Set<Source>();
-  const published = new Map<Source, DrawSet>();
-  let lastBudget: number | undefined;
-  let dirty = true;
-  const owners = new WeakMap<PointPageTile, Source>();
+const makePointLayer = (
+  viewHost: SceneHost,
+  {
+    sources: sourceList,
+    owners: resourceOwners,
+  }: HostLayerSources<PointPageTile, Source>,
+) => {
+  const drawSets = new Map<Source, DrawSet>();
+  let previousBudget: number | undefined;
+  let needsUpdate = true;
   const pages = createPointPageLayer({
-    renderer: host.renderer,
-    device: host.webGpuDevice,
-    resources: host.resources,
-    onReady: (tile) => owners.get(tile)?.onReady(),
-    onError: (error, tile) => owners.get(tile)?.onError?.(error, tile),
+    renderer: viewHost.renderer,
+    device: viewHost.webGpuDevice,
+    resources: viewHost.resources,
+    onReady: (tile) => resourceOwners.get(tile)?.onReady(),
+    onError: (error, tile) => resourceOwners.get(tile)?.onError?.(error, tile),
   });
   const layer = {
     ...pages,
     prepare() {
-      let configuredPoints: number | undefined;
-      for (const source of sources) {
-        configuredPoints ??= source.maximumPoints?.();
+      let pointLimit: number | undefined;
+      for (const source of sourceList) {
+        pointLimit ??= source.maximumPoints?.();
         const drawSet = source.drawSet();
-        if (published.get(source) !== drawSet) {
-          published.set(source, drawSet);
-          dirty = true;
+        if (drawSets.get(source) !== drawSet) {
+          drawSets.set(source, drawSet);
+          needsUpdate = true;
         }
       }
       const pointBudget =
-        configuredPoints ??
-        host.budgets()?.budgets.points ??
-        DEFAULT_POINT_BUDGET;
-      if (!dirty && lastBudget === pointBudget) {
+        pointLimit ??
+        viewHost.budgets()?.budgets.points ??
+        fallbackBudgets.points;
+      if (!needsUpdate && previousBudget === pointBudget) {
         pages.prepare();
         return;
       }
-      dirty = false;
-      lastBudget = pointBudget;
+      needsUpdate = false;
+      previousBudget = pointBudget;
       const load: PointPageTile[] = [];
-      const candidates: PointPageDraw[] = [];
-      for (const [source, drawSet] of published) {
+      const orderedDraws: PointPageDraw[] = [];
+      for (const [source, drawSet] of drawSets) {
         for (const tile of drawSet.load) {
-          owners.set(tile, source);
+          resourceOwners.set(tile, source);
           load.push(tile);
         }
         for (const entry of drawSet.draw) {
-          owners.set(entry.tile, source);
-          candidates.push(entry);
+          resourceOwners.set(entry.tile, source);
+          orderedDraws.push(entry);
         }
       }
-      // Keep a coarse-to-fine prefix across COPC and 3D Tiles; the last page
-      // may contribute only part of its deterministic progressive order.
-      candidates.sort((a, b) => a.tile.depth - b.tile.depth);
-      let remaining = pointBudget;
+      // Share the budget across sources, starting with coarse tiles.
+      // The last tile can draw a prefix of its progressive point order.
+      orderedDraws.sort((a, b) => a.tile.depth - b.tile.depth);
+      let remaining = Math.floor(pointBudget);
       const draw: PointPageDraw[] = [];
-      for (const entry of candidates) {
-        const count = Math.min(entry.count, Math.floor(remaining));
+      for (const entry of orderedDraws) {
+        const count = Math.min(entry.count, remaining);
         if (count <= 0) break;
         draw.push({ ...entry, count });
         remaining -= count;
@@ -81,44 +85,34 @@ const createSharedPointLayer = (host: SceneHost) => {
       pages.prepare();
     },
   };
-  host.addLayer(layer);
   return {
-    register(source: Source) {
-      sources.add(source);
-      const belongs = (tile: PointPageTile) => owners.get(tile) === source;
-      return {
-        ready: pages.ready,
-        retain: pages.retain,
-        presented: () => pages.presented().filter(({ tile }) => belongs(tile)),
-        residentBytes: () =>
-          sources.size === 1
-            ? pages.residentBytes()
-            : pages.residentBytesFor(belongs),
-        release() {
-          if (!sources.delete(source)) return;
-          published.delete(source);
-          dirty = true;
-          if (sources.size) host.resources.invalidate();
-          else {
-            shared.delete(host);
-            host.removeLayer(layer);
-          }
-        },
-      };
+    layer,
+    pages,
+    residentBytesFor: (belongs: (mapTile: PointPageTile) => boolean) =>
+      sourceList.size === 1
+        ? pages.residentBytes()
+        : pages.residentBytesFor(belongs),
+    left(inputSource: Source) {
+      drawSets.delete(inputSource);
+      needsUpdate = true;
+      viewHost.resources.invalidate();
     },
   };
 };
 
-const shared = new WeakMap<
-  SceneHost,
-  ReturnType<typeof createSharedPointLayer>
->();
+const attachPointLayer = shareLayerPerHost(makePointLayer);
 
 export const registerPointSource = (host: SceneHost, source: Source) => {
-  let layer = shared.get(host);
-  if (!layer) {
-    layer = createSharedPointLayer(host);
-    shared.set(host, layer);
-  }
-  return layer.register(source);
+  const { shared, belongs, leave } = attachPointLayer(host, source);
+  const { pages: pageList } = shared;
+  return {
+    ready: pageList.ready,
+    retain: pageList.retain,
+    presented: () =>
+      pageList.presented().filter(({ tile: mapTile }) => belongs(mapTile)),
+    residentBytes: () => shared.residentBytesFor(belongs),
+    release() {
+      leave();
+    },
+  };
 };

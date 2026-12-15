@@ -10,7 +10,7 @@ import draco3d from "draco3dgltf";
 import {
   FIXTURE_CODEC_TILES,
   generateTiles3dFixture,
-} from "../../../scripts/generateTiles3dFixture.mjs";
+} from "../../../scripts/generateTiles3dFixture.ts";
 
 import { ResourcePolicyError } from "../../core/memoryResources";
 import { createTilesetRequestPolicy } from "../requestPolicy";
@@ -23,13 +23,11 @@ import {
   type DecodedMeshTileContent,
   type TextureCapabilities,
 } from ".";
-import {
-  decodeTileContent,
-  dependencyUrl,
-  expandedIndices,
-  normalizeTextureCoordinates,
-  type DecodeTileOptions,
-} from "./decoder";
+import { decodeTileContent } from "./decoder";
+import { expandedIndices } from "./gltfAccessors";
+import { dependencyUrl } from "./gltfDependencies";
+import { normalizeTextureCoordinates } from "./gltfMaterials";
+import type { DecodeTileOptions } from "./gltfTypes";
 
 const decodeMeshTileContent = async (
   ...args: Parameters<typeof decodeTileContent>
@@ -269,8 +267,8 @@ describe("decoded tile contract", () => {
         ),
       ).rejects.toThrow(
         children[0] === 0
-          ? "node graph contains a cycle"
-          : "node 99 is missing",
+          ? "Cycle in the glTF node hierarchy"
+          : "No node at index 99",
       );
     }
   });
@@ -288,9 +286,7 @@ describe("decoded tile contract", () => {
           reserveMemory: async () => {},
         },
       ),
-    ).rejects.toThrow(
-      "decoded geometry estimate exceeds the safe integer range",
-    );
+    ).rejects.toThrow("Decoded geometry byte count exceeds safe integer range");
   });
 
   it("rejects an unimplemented required extension with a named tile/profile error", async () => {
@@ -383,7 +379,7 @@ describe("decoded tile contract", () => {
     ).rejects.toMatchObject({
       name: "TileDecodeError",
       stage: "decode",
-      reason: expect.stringMatching(/index exceeds.*3-vertex/),
+      reason: expect.stringMatching(/index out of bounds for 3 positions/),
     });
   });
 
@@ -422,7 +418,7 @@ describe("decoded tile contract", () => {
         },
         testOptions,
       ),
-    ).rejects.toThrow(/invalid magFilter/);
+    ).rejects.toThrow(/glTF sampler rejects magFilter = 7/);
   });
 
   it("applies glTF nodes, then mandatory Y-up correction, then tile and scene transforms", async () => {
@@ -631,7 +627,9 @@ describe("decoded tile contract", () => {
   ])(
     "rejects an expanded index that is negative in $label position",
     ({ source }) => {
-      expect(() => expandedIndices(source)).toThrow(/must be unsigned/u);
+      expect(() => expandedIndices(source)).toThrow(
+        /glTF indices cannot be negative/u,
+      );
     },
   );
 
@@ -648,7 +646,9 @@ describe("decoded tile contract", () => {
       Uint8ClampedArray.from([0, 1]),
       new DataView(new ArrayBuffer(8)),
     ]) {
-      expect(() => expandedIndices(invalid)).toThrow(/invalid typed value/u);
+      expect(() => expandedIndices(invalid)).toThrow(
+        /Expanded glTF indices require an integer array/u,
+      );
     }
   });
 
@@ -677,7 +677,9 @@ describe("decoded tile contract", () => {
     const negativeAtEnd = Int32Array.from({ length: count }, (_, index) =>
       index === count - 1 ? -1 : index % 500,
     );
-    expect(() => expandedIndices(negativeAtEnd)).toThrow(/must be unsigned/u);
+    expect(() => expandedIndices(negativeAtEnd)).toThrow(
+      /glTF indices cannot be negative/u,
+    );
   });
 
   it.each([
