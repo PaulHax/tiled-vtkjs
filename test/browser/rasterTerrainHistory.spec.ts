@@ -233,3 +233,21 @@ it("keeps navigation above resident terrain when the ground is outside the frust
     await page.close();
   }
 });
+
+it.each(["seam", "junction"])(
+  "covers the %s between adjacent globe tiles at different resolutions",
+  async (scenario) => {
+    const page = await browser.newPage({
+      viewport: { width: 128, height: 128 },
+    });
+    try {
+      await page.goto(server.origin + "/fixture/index.html?" + scenario);
+      const result = page.locator("body:is([data-result],[data-error])");
+      await result.waitFor({ state: "attached" });
+      expect(await result.getAttribute("data-error")).toBeNull();
+      expect(await result.getAttribute("data-result")).toBe("0");
+    } finally {
+      await page.close();
+    }
+  },
+);

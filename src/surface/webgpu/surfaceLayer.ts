@@ -1,3 +1,4 @@
+import { surfaceBridges } from "./surfaceBridges";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import type { TerrainCoverageBinding } from "../../webgpu/terrainCoverage";
 import { MAX_RASTER_LAYERS } from "../../webgpu/surfaceTextureSlots";
@@ -171,6 +172,7 @@ type InstanceData = {
   fades: Fade[];
   entry?: SurfaceEntry;
   geometry?: number;
+  bridges?: Uint32Array;
   clip?: readonly [number, number];
 };
 
@@ -287,6 +289,7 @@ export const createSurfaceLayer = (
     return interval;
   };
   let indexCount = 0;
+  let bridges: ReturnType<typeof surfaceBridges> | undefined;
   const visibleCredits = new Set<Attribution>();
   let cameraForCull: FrameContext["camera"] | undefined;
   let previousEntries: readonly SurfaceEntry[] | undefined;
@@ -328,6 +331,7 @@ export const createSurfaceLayer = (
     releaseInstances.length = 0;
     geometryCapacity = 0;
     indexCount = 0;
+    bridges = undefined;
     visibleCredits.clear();
     presented = null;
     visibleEntries = [];
@@ -475,6 +479,7 @@ export const createSurfaceLayer = (
   const writeRow = (
     entry: SurfaceEntry,
     record: InstanceData,
+    bridges: Uint32Array,
     frame: number,
     time: number,
   ) => {
@@ -492,7 +497,8 @@ export const createSurfaceLayer = (
       prior.colorB !== entry.colorB ||
       prior.split !== entry.split ||
       prior.checks !== entry.checks ||
-      record.geometry !== shape;
+      record.geometry !== shape ||
+      bridges.some((word, i) => record.bridges?.[i] !== word);
     let rasterTile: TileId | undefined;
     const bitmaps: (ImageryTile | undefined)[] = [];
     let fading = false;
@@ -542,6 +548,8 @@ export const createSurfaceLayer = (
     if (dirty && buffers) {
       record.entry = entry;
       record.geometry = shape;
+      record.bridges = bridges;
+      words.set(bridges, 32 + MAX_RASTER_LAYERS * 12);
       record.clip = interval;
       const { tile: mapTile, patch: surfacePatch } = entry;
       const baseOrigin = surfacePatch.origin;
@@ -740,6 +748,7 @@ export const createSurfaceLayer = (
         if (presented) mapper.setDrawState(null);
         presented = null;
         visibleEntries = [];
+        bridges = undefined;
         visibleCredits.clear();
         return;
       }
@@ -758,11 +767,30 @@ export const createSurfaceLayer = (
       const time = timestamp / 1000;
       let indicesChanged = pendingDraw.length !== indexCount;
       visibleCredits.clear();
-      const visible = pendingDraw.map((entry, i) => {
+      pendingDraw.forEach((entry, i) => {
         const record = recordFor(entry.id);
         indicesChanged ||= drawIndices[i] !== record.slot;
         drawIndices[i] = record.slot;
-        return { ...entry, ...writeRow(entry, record, frame, time) };
+      });
+      if (
+        !bridges ||
+        indicesChanged ||
+        pendingDraw.some((entry, i) => {
+          const previous = visibleEntries[i];
+          return (
+            entry.patch !== previous?.patch ||
+            entry.bounds !== previous.bounds ||
+            entry.tile !== previous.tile
+          );
+        })
+      )
+        bridges = surfaceBridges(pendingDraw, drawIndices, edges);
+      const { rows: links, bounds } = bridges;
+      const visible = pendingDraw.map((entry, i) => {
+        return {
+          ...entry,
+          ...writeRow(entry, records.get(entry.id)!, links[i]!, frame, time),
+        };
       });
       for (const layer of raster.layers) layer.finish(frame);
       if (indicesChanged && pendingDraw.length)
@@ -775,7 +803,10 @@ export const createSurfaceLayer = (
         );
       indexCount = pendingDraw.length;
       visibleEntries = visible;
-      presented = { ...context, entries: visible };
+      presented = {
+        ...context,
+        entries: visible.map((entry, i) => ({ ...entry, bounds: bounds[i]! })),
+      };
       const eyeHigh = camera.eye.map(Math.fround);
       const eyeLow = camera.eye.map((value, i) => value - eyeHigh[i]!);
       const rasterTextures = raster.layers.map((layer) => layer.textures());

@@ -1,3 +1,4 @@
+import { BRIDGE_WORDS } from "./surfaceBridges";
 import macro from "@kitware/vtk.js/macros";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 import { newStorageArray } from "@kitware/vtk.js/Rendering/WebGPU/Helpers/StorageArray";
@@ -45,7 +46,8 @@ type SurfaceFrame = Readonly<{
 /**
  * Each instance stores the origin, colors, grid, clip and image parameters.
  */
-export const PATCH_RECORD_BYTES = 128 + MAX_RASTER_LAYERS * 3 * 16;
+export const PATCH_RECORD_BYTES =
+  128 + 4 * BRIDGE_WORDS + MAX_RASTER_LAYERS * 3 * 16;
 
 // Use integer cell offsets and the mesh diagonal to keep adjoining windows
 // aligned. The outer ring supplies skirts and polar caps.
@@ -71,19 +73,60 @@ const vertexShader = `
   let corner = input.vertexId % 6u;
   var dx = array<u32, 6>(0u, 1u, 1u, 0u, 1u, 0u);
   var dy = array<u32, 6>(0u, 0u, 1u, 0u, 1u, 1u);
-  let column = cell % cells + dx[corner];
+  let cellX = cell % cells;
+  let cellY = cell / cells;
+  // Split each corner cell from the interior vertex to the shared anchor.
+  let flip = (cellX == 0u && cellY == cells-1u) || (cellY == 0u && cellX == cells-1u);
+  let column = cellX + select(dx[corner], 1u-dx[corner], flip);
   let row = cell / cells + dy[corner];
   let ci = clamp(column, 1u, segments + 1u) - 1u;
   let cj = clamp(row, 1u, segments + 1u) - 1u;
-  let shift = record.grid.z;
+  let capNorth = row == 0u && (record.grid.w & 1u) != 0u;
+  let capSouth = row == cells && (record.grid.w & 2u) != 0u;
+  let vertical = column == 0u || column == cells;
+  let horizontal = row == 0u || row == cells;
+  var src = patchIndex;
+  var sample = vec2u(ci, cj);
+  var skirt = false;
+  if ((vertical || horizontal) && !(capNorth || capSouth)) {
+    let east = u32(column == cells);
+    let south = u32(row == cells);
+    if (vertical && horizontal) {
+      let anchor = record.corners[east + 2u * south];
+      skirt = anchor.x == 0u;
+      if (!skirt) {
+        src = anchor.x - 1u;
+        sample = anchor.yz;
+      }
+    } else {
+      let edge = record.edges[select(2u + south, east, vertical)];
+      skirt = edge.x == 0u;
+      if (!skirt && edge.x != patchIndex + 1u) {
+        src = edge.x - 1u;
+        let index = select(ci, cj, vertical);
+        let step = edge.w & 0xffffu;
+        var along = edge.y + select(0u, 1u + (index - edge.z) / step, index >= edge.z);
+        let adjacent = select(0u, 2u, vertical);
+        if (index == 0u && (edge.w & 0x10000u) != 0u && record.edges[adjacent].x == 0u) {
+          along -= 1u;
+        }
+        if (index == segments && (edge.w & 0x20000u) != 0u && record.edges[adjacent+1u].x == 0u) {
+          along += 1u;
+        }
+        sample = select(vec2u(along, segments - cj), vec2u(segments - ci, along), vertical);
+      }
+    }
+  }
+  let source = surfacePatches[src];
+  let shift = source.grid.z;
   let unit = f32(1u << shift);
-  let px = record.grid.x + ci;
-  let py = record.grid.y + cj;
+  let px = source.grid.x + sample.x;
+  let py = source.grid.y + sample.y;
   let col = min(px >> shift, segments - 1u);
   let cellRow = min(py >> shift, segments - 1u);
   let u = f32(px - (col << shift)) / unit;
   let w = f32(py - (cellRow << shift)) / unit;
-  let topLeft = record.base.x + (cellRow + 1u) * side + col + 1u;
+  let topLeft = source.base.x + (cellRow + 1u) * side + col + 1u;
   let a = surfacePositions[topLeft].xyz;
   let c = surfacePositions[topLeft + side + 1u].xyz;
   var local: vec3f;
@@ -93,16 +136,14 @@ const vertexShader = `
     local = (1.0 - w) * a + (w - u) * surfacePositions[topLeft + side].xyz + u * c;
   }
   var v = f32(cj) / f32(segments);
-  let capNorth = row == 0u && (record.grid.w & 1u) != 0u;
-  let capSouth = row == cells && (record.grid.w & 2u) != 0u;
   if (capNorth || capSouth) {
     let ring = record.base.x + select(0u, (side - 1u) * side, capSouth) + col + 1u;
     local = mix(surfacePositions[ring].xyz, surfacePositions[ring + 1u].xyz, u);
     v = select(-1.0, 2.0, capSouth);
-  } else if (column != ci + 1u || row != cj + 1u) {
+  } else if (skirt) {
     local = local - record.skirt.xyz;
   }
-  let offset = (record.high.xyz - surfaceUBO.EyeHigh.xyz) + (record.low.xyz - surfaceUBO.EyeLow.xyz);
+  let offset = (source.high.xyz - surfaceUBO.EyeHigh.xyz) + (source.low.xyz - surfaceUBO.EyeLow.xyz);
   let view = surfaceUBO.ViewRotation * vec4f(offset + local, 1.0);
   output.Position = rendererUBO.VCPCMatrix * view;
   output.uv = vec2f(f32(ci) / f32(segments), v);
@@ -314,7 +355,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
           vtkWebGPUShaderCache.substitute(
             stage.getCode(),
             "//VTK::Surface::Dec",
-            `struct SurfacePatch { high: vec4f, low: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, grid: vec4u, skirt: vec4f, images: array<vec4f, ${MAX_RASTER_LAYERS * 3}> };`,
+            `struct SurfacePatch { high: vec4f, low: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, grid: vec4u, skirt: vec4f, images: array<vec4f, ${MAX_RASTER_LAYERS * 3}>, edges: array<vec4u, 4>, corners: array<vec4u, 4> };`,
           ).result,
         );
       }
@@ -322,7 +363,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
       addProjectionShaders(
         { vertex, fragment },
         model.projectedCount,
-        "patchIndex",
+        "src",
         "local",
       );
       {

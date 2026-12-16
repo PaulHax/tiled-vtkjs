@@ -1,3 +1,5 @@
+import { windowBounds } from "../../src/surface/surfaceGround";
+import { countBackground } from "./surfaceFixturePage";
 import vtkActor from "@kitware/vtk.js/Rendering/Core/Actor";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 import vtkPlaneSource from "@kitware/vtk.js/Filters/Sources/PlaneSource";
@@ -71,7 +73,144 @@ const changeViewportWithinFrame = async (container: HTMLElement) => {
   document.body.dataset.result = "viewport changed";
 };
 
+const globeSeam = async () => {
+  const host = createSceneHost({
+    container: document.querySelector<HTMLElement>("#view")!,
+    background: [1, 0, 1],
+  });
+  const segments = 16;
+  const layer = createSurfaceLayer({
+    renderer: host.renderer,
+    device: host.device,
+    resources: host.resources,
+    segments,
+    capacity: 2,
+  });
+  const origin = createSceneFrame({
+    longitude: Math.PI / 8,
+    latitude: 0,
+    height: 0,
+  });
+  const color = [0, 1, 0, 1] as const;
+  // Flat tiles meet at the equator. The finer edge rises above the coarse chord.
+  const tiles = [
+    { z: 2, x: 2, y: 2 },
+    { z: 3, x: 4, y: 3 },
+  ];
+  try {
+    host.addLayer(layer);
+    host.setCamera(
+      lookAt([0, -150_000, 150_000], [0, 0, 0], [0, 0, 1], {
+        viewportCssPx: viewport,
+        verticalFov: Math.PI / 4,
+      }),
+    );
+    await host.ready();
+    const draws = tiles.map((tile) =>
+      patchDraw(tessellatePatch(origin, tile, { segments })),
+    );
+    layer.setEntries(
+      draws.map((draw) => ({
+        ...draw,
+        id: tileKey(draw.tile),
+        colorA: color,
+        colorB: color,
+        checks: 0,
+        split: 0,
+      })),
+      [],
+    );
+    host.render({ timestamp: 0, intervalMs: null });
+    const { data } = await host.readColorPixels();
+    return countBackground(data);
+  } finally {
+    host.dispose();
+  }
+};
+
+const seamViews = async () => {
+  const host = createSceneHost({
+    container: document.querySelector<HTMLElement>("#view")!,
+    background: [1, 0, 1],
+  });
+  const segments = 16;
+  const layer = createSurfaceLayer({
+    renderer: host.renderer,
+    device: host.device,
+    resources: host.resources,
+    segments,
+    capacity: 4,
+  });
+  const color = [0, 1, 0, 1] as const;
+  let holes = 0;
+  try {
+    host.addLayer(layer);
+    await host.ready();
+    // Two adjacent children meet a poleward edge. The first window spans
+    // a complete coarse tile, the last is smaller than one coarse cell.
+    for (const gap of [1, 2, 5]) {
+      const scale = 2 ** gap;
+      const targetX = 4 * scale + scale / 2;
+      const origin = createSceneFrame({
+        longitude: Math.PI / 8,
+        latitude: mercatorYToLatitude(2 / 8),
+        height: 0,
+      });
+      const base = patchDraw(
+        tessellatePatch(origin, { z: 3, x: 4, y: 1 }, { segments }),
+      );
+      const tile = { z: 3 + gap - 1, x: Math.floor(targetX / 2), y: scale - 1 };
+      const other = { ...tile, x: tile.x - 1 };
+      const north = (baseTile: typeof tile) => ({
+        ...base,
+        tile: baseTile,
+        bounds: windowBounds(origin, base.patch, baseTile, base.skirt),
+      });
+      const fine = (x: number) =>
+        patchDraw(
+          tessellatePatch(
+            origin,
+            { z: 3 + gap, x, y: 2 * scale },
+            { segments },
+          ),
+        );
+      const draws = [base, fine(targetX - 1), fine(targetX)];
+      for (const draw of [
+        draws,
+        ...(gap === 1 ? [] : [[north(other), north(tile), ...draws.slice(1)]]),
+      ]) {
+        layer.setEntries(
+          draw.map((entry) => ({
+            ...entry,
+            id: tileKey(entry.tile),
+            colorA: color,
+            colorB: color,
+            checks: 0,
+            split: 0,
+          })),
+        );
+        for (const angle of [0, -1.5, 1.5]) {
+          const h = 180000 / scale;
+          host.setCamera(
+            lookAt([0, h * angle, h], [0, 0, 0], [0, 1, 0], {
+              viewportCssPx: viewport,
+              verticalFov: 0.39,
+            }),
+          );
+          host.render({ timestamp: performance.now(), intervalMs: null });
+          holes += countBackground((await host.readColorPixels()).data);
+        }
+      }
+    }
+    return holes;
+  } finally {
+    host.dispose();
+  }
+};
+
 const run = async () => {
+  if (new URLSearchParams(location.search).has("junction")) return seamViews();
+  if (new URLSearchParams(location.search).has("seam")) return globeSeam();
   const container = document.querySelector<HTMLElement>("#view")!;
   if (new URLSearchParams(location.search).has("viewportMargins")) {
     await changeViewportWithinFrame(container);

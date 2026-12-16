@@ -6,8 +6,13 @@ import {
 } from "../../src/webgpu";
 
 const viewRect = [192, 128] as const;
-const sceneFrame = createSceneFrame(geodeticFromDegrees(5, 52, 0));
 const testCase = new URLSearchParams(location.search).get("scenario");
+
+const sceneFrame = createSceneFrame(
+  testCase === "polar"
+    ? geodeticFromDegrees(22.5, 66.51326044311186, 0)
+    : geodeticFromDegrees(5, 52, 0),
+);
 
 const sceneView = (east: number, height: number) =>
   lookAt([east, -height, height], [east, 0, 0], [0, 0, 1], {
@@ -16,6 +21,11 @@ const sceneView = (east: number, height: number) =>
   });
 
 const moves: Record<string, (step: number) => ReturnType<typeof sceneView>> = {
+  polar: (step) =>
+    lookAt([0, (step - 0.5) * 180000, 90000], [0, 0, 0], [0, 1, 0], {
+      viewportCssPx: viewRect,
+      verticalFov: 0.39,
+    }),
   "zoom-in": (step) => sceneView(0, 3000 * 0.1 ** step),
   "zoom-out": (step) => sceneView(0, 300 * 10 ** step),
   pan: (step) => sceneView(4000 * step, 1000),

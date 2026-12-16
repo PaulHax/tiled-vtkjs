@@ -66,7 +66,7 @@ const sceneView = async (testCase: string) => {
   }
 };
 
-it.each(["startup", "zoom-in", "zoom-out", "pan", "turn"])(
+it.each(["polar", "startup", "zoom-in", "zoom-out", "pan", "turn"])(
   "leaves no gaps during %s",
   async (testCase) => {
     const observed = await sceneView(testCase);
