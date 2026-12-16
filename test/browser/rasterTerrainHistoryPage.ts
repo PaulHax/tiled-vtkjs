@@ -73,12 +73,12 @@ const changeViewportWithinFrame = async (container: HTMLElement) => {
   document.body.dataset.result = "viewport changed";
 };
 
-const globeSeam = async () => {
+const globeSeam = async (partial = false) => {
   const host = createSceneHost({
     container: document.querySelector<HTMLElement>("#view")!,
     background: [1, 0, 1],
   });
-  const segments = 16;
+  const segments = partial ? 64 : 16;
   const layer = createSurfaceLayer({
     renderer: host.renderer,
     device: host.device,
@@ -86,28 +86,40 @@ const globeSeam = async () => {
     segments,
     capacity: 2,
   });
+  const z = partial ? 14 : 2;
+  const size = 2 ** z;
   const origin = createSceneFrame({
-    longitude: Math.PI / 8,
+    longitude: Math.PI / (partial ? size : 2 * size),
     latitude: 0,
     height: 0,
   });
   const color = [0, 1, 0, 1] as const;
-  // Flat tiles meet at the equator. The finer edge rises above the coarse chord.
+  // The fine tile covers the western half of the coarse north edge.
   const tiles = [
-    { z: 2, x: 2, y: 2 },
-    { z: 3, x: 4, y: 3 },
+    { z, x: size / 2, y: size / 2 },
+    { z: z + 1, x: size, y: size - 1 },
   ];
   try {
     host.addLayer(layer);
     host.setCamera(
-      lookAt([0, -150_000, 150_000], [0, 0, 0], [0, 0, 1], {
-        viewportCssPx: viewport,
-        verticalFov: Math.PI / 4,
-      }),
+      partial
+        ? lookAt([0, 300, -40], [0, 0, -135], [0, 0, 1], {
+            viewportCssPx: viewport,
+            verticalFov: 1.2,
+          })
+        : lookAt([0, -150_000, 150_000], [0, 0, 0], [0, 0, 1], {
+            viewportCssPx: viewport,
+            verticalFov: Math.PI / 4,
+          }),
     );
     await host.ready();
     const draws = tiles.map((tile) =>
-      patchDraw(tessellatePatch(origin, tile, { segments })),
+      patchDraw(
+        tessellatePatch(origin, tile, {
+          segments,
+          dataError: partial && tile.z === z ? 100 : 0,
+        }),
+      ),
     );
     layer.setEntries(
       draws.map((draw) => ({
@@ -122,6 +134,12 @@ const globeSeam = async () => {
     );
     host.render({ timestamp: 0, intervalMs: null });
     const { data } = await host.readColorPixels();
+    // Looking south below the surface, the exposed eastern skirt is on the left.
+    if (partial)
+      return [32, 96].map((x) => {
+        const pixel = (64 * viewport[0] + x) * 4;
+        return Array.from(data.subarray(pixel, pixel + 3));
+      });
     return countBackground(data);
   } finally {
     host.dispose();
@@ -209,6 +227,8 @@ const seamViews = async () => {
 };
 
 const run = async () => {
+  if (new URLSearchParams(location.search).has("partial"))
+    return globeSeam(true);
   if (new URLSearchParams(location.search).has("junction")) return seamViews();
   if (new URLSearchParams(location.search).has("seam")) return globeSeam();
   const container = document.querySelector<HTMLElement>("#view")!;

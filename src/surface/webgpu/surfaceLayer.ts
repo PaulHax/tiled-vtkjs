@@ -546,10 +546,10 @@ export const createSurfaceLayer = (
     const interval = clipLayout?.ranges.get(tileKey(entry.tile));
     dirty ||=
       record.clip?.[0] !== interval?.[0] || record.clip?.[1] !== interval?.[1];
+    record.bridges = bridges;
     if (dirty && buffers) {
       record.entry = entry;
       record.geometry = shape;
-      record.bridges = bridges;
       words.set(bridges, 32 + MAX_RASTER_LAYERS * 12);
       record.clip = interval;
       const { tile: mapTile, patch: surfacePatch } = entry;
