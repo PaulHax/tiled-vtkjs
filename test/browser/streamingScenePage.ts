@@ -30,7 +30,8 @@ try {
   const region = parameters.has("region");
   const closeBackdrop = parameters.has("closeBackdropGround");
   const backdropGround = closeBackdrop || parameters.has("backdropGround");
-  const groundDepth = backdropGround || parameters.has("defaultGround");
+  const fade = parameters.has("fadedGround");
+  const groundDepth = fade || backdropGround || parameters.has("defaultGround");
   const grazingGround = parameters.has("grazingGround");
   const coverageOpacity = parameters.has("coverageOpacity");
   const textureBudget =
@@ -386,6 +387,7 @@ try {
     });
   }
   if (groundDepth) {
+    if (fade) (await surface.ready).layer.setDisplay("occluding", 0.5);
     const heightOffset = closeBackdrop ? -18 : 10;
     viewer.navigation.setCamera(
       closeBackdrop

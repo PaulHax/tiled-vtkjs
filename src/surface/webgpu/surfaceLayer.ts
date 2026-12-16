@@ -124,6 +124,8 @@ export type GroundHeightRange = {
 };
 
 export type SurfaceLayer = RenderLayer & {
+  /** Change depth and screen coverage without replacing resident tiles. Invalidate the scene after updating. */
+  setDisplay(depth: "occluding" | "backdrop", opacity: number): void;
   stats(): SurfaceLayerStats;
   setEntries(
     entries: readonly SurfaceEntry[],
@@ -237,6 +239,8 @@ export const createSurfaceLayer = (
   const rasterOptions = options.rasterLayers ?? [];
   if (rasterOptions.length > MAX_RASTER_LAYERS)
     throw new RangeError("Too many surface raster layers");
+  let depth = options.depth ?? "occluding";
+  let opacity = 1;
   const mapper = newSurfaceMapper();
   const actor = vtkActor.newInstance({ pickable: false, useBounds: false });
   actor.setMapper(mapper as never);
@@ -612,6 +616,12 @@ export const createSurfaceLayer = (
 
   return {
     pass: "ground",
+    setDisplay(mode, value) {
+      if (!Number.isFinite(value) || value < 0 || value > 1)
+        throw new RangeError("Surface opacity must be between 0 and 1");
+      depth = mode;
+      opacity = value;
+    },
     setEntries(next, images = []) {
       entries = next;
       imageryLayer = images;
@@ -835,7 +845,8 @@ export const createSurfaceLayer = (
         viewRotation: viewRotationMatrix(camera),
         rasterTextures,
         capMode: options.capMode ?? "flat",
-        depth: options.depth ?? "occluding",
+        depth,
+        opacity,
         capColor: options.capColor ?? white,
         eyeHigh,
         eyeLow,

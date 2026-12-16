@@ -17,6 +17,7 @@ const fixtures = [
   "backdropGround",
   "closeBackdropGround",
   "defaultGround",
+  "fadedGround",
   "grazingGround",
   "region",
   "projection",
@@ -37,7 +38,8 @@ it.each(fixtures)(
     const region = sample === "region";
     const backgroundColor =
       sample === "backdropGround" || sample === "closeBackdropGround";
-    const groundDepth = backgroundColor || sample === "defaultGround";
+    const groundDepth =
+      sample === "fadedGround" || backgroundColor || sample === "defaultGround";
     const projectionSource =
       sample === "closedProjectionFrame" || sample === "zeroSizeProjection";
     const coverageOpacity = sample === "coverageOpacity";
@@ -206,6 +208,21 @@ it.each(fixtures)(
           console.info("Hardware renderer:", sceneRenderer);
         }
         const encodedImage = await tab.locator("canvas").screenshot();
+        if (sample === "fadedGround") {
+          const pixels = await sharp(encodedImage)
+            .extract({ left: 58, top: 58, width: 12, height: 12 })
+            .removeAlpha()
+            .raw()
+            .toBuffer();
+          const reds = pixels.filter((_, i) => i % 3 === 0);
+          expect(reds.filter((value) => value === 255).length).toBeGreaterThan(
+            60,
+          );
+          expect(reds.filter((value) => value === 32).length).toBeGreaterThan(
+            60,
+          );
+          return;
+        }
         const midpoint = await sharp(encodedImage)
           .extract({ left: 64, top: 64, width: 1, height: 1 })
           .removeAlpha()
