@@ -1,0 +1,49 @@
+name: Examples
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Exercise the published package layout with the pinned vtk.js build.
+  # Native VTK declarations are installed before the package's prepare script.
+  example-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci --ignore-scripts
+      - run: npm rebuild
+      - uses: ./.github/actions/setup-vtk
+      - run: npm run prepare
+      - run: npm run typecheck
+      - run: npm run verify:boundaries
+      - run: npm run example:build
+      - run: npm run verify:chain
+      - name: Install Chromium for browser checks
+        run: npx playwright install --with-deps chromium
+      - name: Prove implicit refinement and quadrant identity in CesiumJS
+        run: npx vitest run --config vitest.browser.config.ts test/browser/cesiumImplicit.spec.ts
+      - name: Verify packed imports, workers and real VTK rendering
+        run: npm run verify:package
+      - name: Verify memory policy, texture realization and decoder codecs in Chromium
+        run: npx vitest run --config vitest.browser.config.ts test/browser/memoryPolicy.spec.ts test/browser/meshAlpha.spec.ts test/browser/tiles3dDecodeWorker.spec.ts test/browser/gaussianWorkers.spec.ts test/browser/gaussianTiles.spec.ts test/browser/explorerLifecycle.spec.ts
+
+      - name: Check splat and imagery rendering
+        run: >
+          npx vitest run --config vitest.browser.config.ts
+          test/browser/webgpuScene.spec.ts
+          -t 'WebGPU streamed splats|WebGPU XYZ imagery'
+
+      - name: Verify terrain transitions and basemap controls
+        run: >
+          npx vitest run --config vitest.browser.config.ts
+          test/browser/rasterTerrainHistory.spec.ts test/browser/explorerBasemap.spec.ts
