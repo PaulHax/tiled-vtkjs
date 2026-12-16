@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { gzipSync } from "node:zlib";
 
 import { spzGlb } from "../../../test/fixtures/spzGlb";
@@ -219,6 +219,48 @@ describe("SPZ Gaussian tile decoding", () => {
     });
     const next = await decodeTileContent(request(await spzGlb()));
     expect(next.primitives[0]!.positions.length).toBe(6);
+  });
+
+  it("decodes SPZ with missing appearance fields and warns once across tiles", async () => {
+    const warn = vi.spyOn(console, "warn");
+    try {
+      for (const degree of [0, 1] as const) {
+        const content = await spzGlb({
+          degree,
+          mutate(json) {
+            const profile =
+              json.meshes[0].primitives[0].extensions.KHR_gaussian_splatting;
+            delete profile.kernel;
+            delete profile.colorSpace;
+          },
+        });
+        const decoded = await decodeTileContent(request(content));
+        expect(decoded.primitives[0]).toMatchObject({
+          kind: "gaussian",
+          profile: { kernel: "ellipse", colorSpace: "srgb_rec709_display" },
+        });
+      }
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(
+          "kernel=ellipse, colorSpace=srgb_rec709_display",
+        ),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("rejects an explicit unsupported SPZ kernel", async () => {
+    const content = await spzGlb({
+      mutate(json) {
+        json.meshes[0].primitives[0].extensions.KHR_gaussian_splatting.kernel =
+          "unknown";
+      },
+    });
+    await expect(decodeTileContent(request(content))).rejects.toMatchObject({
+      name: "TileUnsupportedGaussianProfileError",
+      property: "kernel",
+    });
   });
 
   it("rejects unsupported declared color space instead of interpreting SPZ as linear", async () => {

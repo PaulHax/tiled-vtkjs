@@ -54,20 +54,40 @@ export const estimateSpzMemory = (count: number, compressed: number) => {
 const finiteArray = (array: Float32Array): boolean =>
   array.every(Number.isFinite);
 
+const spzDefaults = {
+  kernel: "ellipse",
+  colorSpace: "srgb_rec709_display",
+} as const;
+
+// Bound console output to one warning per missing-field combination per worker.
+const warnedDefaults = new Set<string>();
+
 export const spzProfileFor = (
   extension: Record<string, unknown>,
   tileUri: string,
 ) => {
-  const profile = gaussianProfileFor(
-    { colorSpace: "srgb_rec709_display", ...extension },
-    tileUri,
-  );
+  const profile = gaussianProfileFor({ ...spzDefaults, ...extension }, tileUri);
   if (profile.colorSpace !== "srgb_rec709_display") {
     throw new TileUnsupportedGaussianProfileError(
       tileUri,
       "SPZ colorSpace",
       profile.colorSpace,
     );
+  }
+  if (
+    !Object.hasOwn(extension, "kernel") ||
+    !Object.hasOwn(extension, "colorSpace")
+  ) {
+    const defaults = Object.entries(spzDefaults)
+      .filter(([key]) => !Object.hasOwn(extension, key))
+      .map(([key, value]) => `${key}=${value}`)
+      .join(", ");
+    if (!warnedDefaults.has(defaults)) {
+      warnedDefaults.add(defaults);
+      console.warn(
+        `SPZ tile omits Gaussian appearance fields. Assuming ${defaults}.`,
+      );
+    }
   }
   return profile;
 };
