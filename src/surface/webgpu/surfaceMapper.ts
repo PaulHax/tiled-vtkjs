@@ -65,7 +65,6 @@ const vertexShader = `
 {
   var output: vertexOutput;
   let patchIndex = surfaceIndices[input.instanceId];
-  let record = surfacePatches[patchIndex];
   let cells = surfaceUBO.Cells;
   let segments = cells - 2u;
   let side = cells + 1u;
@@ -78,11 +77,11 @@ const vertexShader = `
   // Split each corner cell from the interior vertex to the shared anchor.
   let flip = (cellX == 0u && cellY == cells-1u) || (cellY == 0u && cellX == cells-1u);
   let column = cellX + select(dx[corner], 1u-dx[corner], flip);
-  let row = cell / cells + dy[corner];
+  let row = cellY + dy[corner];
   let ci = clamp(column, 1u, segments + 1u) - 1u;
   let cj = clamp(row, 1u, segments + 1u) - 1u;
-  let capNorth = row == 0u && (record.grid.w & 1u) != 0u;
-  let capSouth = row == cells && (record.grid.w & 2u) != 0u;
+  let capNorth = row == 0u && (surfacePatches[patchIndex].grid.w & 1u) != 0u;
+  let capSouth = row == cells && (surfacePatches[patchIndex].grid.w & 2u) != 0u;
   let vertical = column == 0u || column == cells;
   let horizontal = row == 0u || row == cells;
   var src = patchIndex;
@@ -92,14 +91,14 @@ const vertexShader = `
     let east = u32(column == cells);
     let south = u32(row == cells);
     if (vertical && horizontal) {
-      let anchor = record.corners[east + 2u * south];
+      let anchor = surfacePatches[patchIndex].corners[east + 2u * south];
       skirt = anchor.x == 0u;
       if (!skirt) {
         src = anchor.x - 1u;
         sample = anchor.yz;
       }
     } else {
-      let edge = record.edges[select(2u + south, east, vertical)];
+      let edge = surfacePatches[patchIndex].edges[select(2u + south, east, vertical)];
       skirt = edge.x == 0u;
       if (!skirt && edge.x != patchIndex + 1u) {
         src = edge.x - 1u;
@@ -107,26 +106,25 @@ const vertexShader = `
         let step = edge.w & 0xffffu;
         var along = edge.y + select(0u, 1u + (index - edge.z) / step, index >= edge.z);
         let adjacent = select(0u, 2u, vertical);
-        if (index == 0u && (edge.w & 0x10000u) != 0u && record.edges[adjacent].x == 0u) {
+        if (index == 0u && (edge.w & 0x10000u) != 0u && surfacePatches[patchIndex].edges[adjacent].x == 0u) {
           along -= 1u;
         }
-        if (index == segments && (edge.w & 0x20000u) != 0u && record.edges[adjacent+1u].x == 0u) {
+        if (index == segments && (edge.w & 0x20000u) != 0u && surfacePatches[patchIndex].edges[adjacent+1u].x == 0u) {
           along += 1u;
         }
         sample = select(vec2u(along, segments - cj), vec2u(segments - ci, along), vertical);
       }
     }
   }
-  let source = surfacePatches[src];
-  let shift = source.grid.z;
+  let shift = surfacePatches[src].grid.z;
   let unit = f32(1u << shift);
-  let px = source.grid.x + sample.x;
-  let py = source.grid.y + sample.y;
+  let px = surfacePatches[src].grid.x + sample.x;
+  let py = surfacePatches[src].grid.y + sample.y;
   let col = min(px >> shift, segments - 1u);
   let cellRow = min(py >> shift, segments - 1u);
   let u = f32(px - (col << shift)) / unit;
   let w = f32(py - (cellRow << shift)) / unit;
-  let topLeft = source.base.x + (cellRow + 1u) * side + col + 1u;
+  let topLeft = surfacePatches[src].base.x + (cellRow + 1u) * side + col + 1u;
   let a = surfacePositions[topLeft].xyz;
   let c = surfacePositions[topLeft + side + 1u].xyz;
   var local: vec3f;
@@ -137,19 +135,19 @@ const vertexShader = `
   }
   var v = f32(cj) / f32(segments);
   if (capNorth || capSouth) {
-    let ring = record.base.x + select(0u, (side - 1u) * side, capSouth) + col + 1u;
+    let ring = surfacePatches[patchIndex].base.x + select(0u, (side - 1u) * side, capSouth) + col + 1u;
     local = mix(surfacePositions[ring].xyz, surfacePositions[ring + 1u].xyz, u);
     v = select(-1.0, 2.0, capSouth);
   } else if (skirt) {
-    local = local - record.skirt.xyz;
+    local = local - surfacePatches[patchIndex].skirt.xyz;
   }
-  let offset = (source.high.xyz - surfaceUBO.EyeHigh.xyz) + (source.low.xyz - surfaceUBO.EyeLow.xyz);
+  let offset = (surfacePatches[src].high.xyz - surfaceUBO.EyeHigh.xyz) + (surfacePatches[src].low.xyz - surfaceUBO.EyeLow.xyz);
   let view = surfaceUBO.ViewRotation * vec4f(offset + local, 1.0);
   output.Position = rendererUBO.VCPCMatrix * view;
   output.uv = vec2f(f32(ci) / f32(segments), v);
-  output.colorA = record.colorA;
-  output.colorB = record.colorB;
-  output.params = record.params;
+  output.colorA = surfacePatches[patchIndex].colorA;
+  output.colorB = surfacePatches[patchIndex].colorB;
+  output.params = surfacePatches[patchIndex].params;
   output.patchIndex = patchIndex;
   //VTK::ProjectedImage::Position
   //VTK::Surface::GroundPosition

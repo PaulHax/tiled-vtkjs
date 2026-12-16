@@ -498,7 +498,8 @@ export const createSurfaceLayer = (
       prior.split !== entry.split ||
       prior.checks !== entry.checks ||
       record.geometry !== shape ||
-      bridges.some((word, i) => record.bridges?.[i] !== word);
+      (bridges !== record.bridges &&
+        bridges.some((word, i) => record.bridges?.[i] !== word));
     let rasterTile: TileId | undefined;
     const bitmaps: (ImageryTile | undefined)[] = [];
     let fading = false;
