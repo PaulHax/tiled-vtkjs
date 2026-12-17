@@ -77,6 +77,7 @@ export function createBenchServer({
   latencyMs = 20,
   mbps = 0,
   offline = false,
+  levelTiles,
   link: anchor = null,
   beforeDelivery,
 }) {
@@ -293,6 +294,21 @@ export function createBenchServer({
       try {
         const entry = await cached(upstream);
         record.hit = entry.hit;
+        record.sourceStatus = entry.status;
+        if (
+          levelTiles &&
+          entry.status === 200 &&
+          path.includes("/USGSImageryOnly/MapServer/tile/")
+        ) {
+          const level = Number(path.split("/").at(-3));
+          const tile = levelTiles[level];
+          if (!tile || tile.length > entry.body.length)
+            throw new Error("Cannot match imagery response size");
+          entry.body = Buffer.alloc(entry.body.length);
+          tile.copy(entry.body);
+          entry.type = "image/png";
+          record.imageryLevel = level;
+        }
         if (entry.miss) record.miss = true;
         await beforeDelivery?.(record);
         await sendBody(request, response, entry, record);

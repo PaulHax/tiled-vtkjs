@@ -79,7 +79,13 @@ const tagCacheKinds = (sourceText, modulePath) => {
   return instrumented + sourceText.slice(from);
 };
 
-expect("probe", "bench-export", "proxy-sources");
+expect(
+  "terrain-source",
+  "terrain-height",
+  "probe",
+  "bench-export",
+  "proxy-sources",
+);
 if (diagnosePointCache)
   expect(
     "point-cache-bytes",
@@ -104,15 +110,29 @@ const plugin = {
     loading: () => loading,
     error: () => sceneError,
   };
-  void initial().catch(`,
+  if (!new URLSearchParams(location.search).has("terrainOnly")) void initial().catch(`,
         "probe",
       );
     }
     if (id.endsWith("/examples/vtk/scene/explorerBasemap.ts")) {
       instrumented = replace(
         instrumented,
+        "imagery:\n          mapStyle",
+        `imagery: new URLSearchParams(location.search).has("terrainParity")
+        ? [{ ...regionalSource(presets["united-states"]), minZoom: 0, coverage: undefined }]
+        : mapStyle`,
+        "terrain-source",
+      );
+      instrumented = replace(
+        instrumented,
+        "geoidOffset: geoid.offsetAt",
+        'geoidOffset: ((n) => n === null ? geoid.offsetAt : () => Number(n))(new URLSearchParams(location.search).get("terrainParity"))',
+        "terrain-height",
+      );
+      instrumented = replace(
+        instrumented,
         "    lookAt: lookAtExtent,\n",
-        "    lookAt: lookAtExtent,\n    bench: { frame, scene, basemap: () => current.content, lookAt, geodeticFromDegrees, geodeticToScene, sceneToGeodetic, navigation, verticalFov },\n",
+        "    lookAt: lookAtExtent,\n    bench: { frame, basemap: () => current.content, lookAt, geodeticFromDegrees, geodeticToScene, sceneToGeodetic, navigation, verticalFov },\n",
         "bench-export",
       );
       instrumented = replace(
