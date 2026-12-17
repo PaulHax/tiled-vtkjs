@@ -39,7 +39,7 @@ type SurfaceFrame = Readonly<{
   eyeLow: readonly number[];
   time: number;
   capMode: "stretch" | "flat";
-  opacity: number;
+  visible: () => boolean;
   depth: "occluding" | "backdrop";
   capColor: readonly [number, number, number, number];
 }>;
@@ -203,13 +203,6 @@ const fragmentShader = `
   }
   //VTK::ProjectedImage::Blend
   //VTK::Surface::TerrainCoverage
-  // All surface draws share a pixel threshold so overlap at seams cannot
-  // darken the ground. Discard frees both color and depth for buried geometry.
-  if (surfaceUBO.Opacity < 1.0) {
-    let pixel = floor(input.Position.xy);
-    let threshold = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
-    if (threshold >= surfaceUBO.Opacity) { discard; }
-  }
   //VTK::RenderEncoder::Impl
   return output;
 }
@@ -523,7 +516,13 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
 
   publicAPI.opaquePass = (prepass: boolean) => {
     const state: SurfaceFrame | null = model.renderable.getDrawState();
-    if (!prepass || !model.device || !state || state.instanceCount === 0) {
+    if (
+      !prepass ||
+      !model.device ||
+      !state ||
+      state.instanceCount === 0 ||
+      !state.visible()
+    ) {
       return;
     }
     if (model.WebGPURenderer.getSelector()) return;
@@ -573,7 +572,6 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     model.UBO.setValue("Cells", cells);
     // Reversed Z retains relative precision when scaled, leaving a 2^40 depth
     // range ahead of the backdrop.
-    model.UBO.setValue("Opacity", state.opacity);
     model.UBO.setValue("DepthScale", state.depth === "backdrop" ? 2 ** -40 : 1);
     model.UBO.setValue("CapMode", state.capMode === "flat" ? 1 : 0);
     model.UBO.sendIfNeeded(model.device);
@@ -600,7 +598,6 @@ const extendWebGPUSurfaceMapper = (
   model.UBO.addEntry("ViewRotation", "mat4x4<f32>");
   model.UBO.addEntry("CapColor", "vec4<f32>");
   model.UBO.addEntry("Cells", "u32");
-  model.UBO.addEntry("Opacity", "f32");
   model.UBO.addEntry("DepthScale", "f32");
   model.UBO.addEntry("CapMode", "u32");
   model.UBO.addEntry("EyeHigh", "vec4<f32>");

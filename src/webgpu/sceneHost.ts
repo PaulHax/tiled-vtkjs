@@ -33,6 +33,7 @@ import {
   type ResourcePipeline,
 } from "../core/stream/resourcePipeline";
 import type { RenderTick } from "./frameLoop";
+import { createGroundBlend } from "./groundBlend";
 import { warmRasterMipmaps } from "./rasterMipmaps";
 import {
   onRenderPipelinesReady,
@@ -512,8 +513,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     ]);
     forward.setImageReductionFactor(reductionFactor);
     forwardPass = forward;
+    const blend = createGroundBlend(forward, layers);
     view.setRenderPasses([
-      forward,
+      blend,
       {
         traverse: (renderView: Api) => encodeOverlays(renderView, forward),
       },

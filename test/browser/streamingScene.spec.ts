@@ -207,22 +207,32 @@ it.each(fixtures)(
           expect(sceneRenderer).not.toMatch(/SwiftShader|llvmpipe/i);
           console.info("Hardware renderer:", sceneRenderer);
         }
-        const encodedImage = await tab.locator("canvas").screenshot();
         if (sample === "fadedGround") {
-          const pixels = await sharp(encodedImage)
-            .extract({ left: 58, top: 58, width: 12, height: 12 })
-            .removeAlpha()
-            .raw()
-            .toBuffer();
-          const reds = pixels.filter((_, i) => i % 3 === 0);
-          expect(reds.filter((value) => value === 255).length).toBeGreaterThan(
-            60,
-          );
-          expect(reds.filter((value) => value === 32).length).toBeGreaterThan(
-            60,
-          );
+          for (const opacity of [0.1, 0.5, 0, 1]) {
+            await tab
+              .getByRole("button", { name: "Terrain " + opacity, exact: true })
+              .click();
+            await tab
+              .locator(`body[data-opacity="${opacity}"]`)
+              .waitFor({ state: "attached" });
+            const pixels = await sharp(await tab.locator("canvas").screenshot())
+              .extract({ left: 58, top: 58, width: 12, height: 12 })
+              .removeAlpha()
+              .raw()
+              .toBuffer();
+            // A dithered image can match the mean while every pixel is wrong.
+            const expected = [255 - 223 * opacity, 220 * opacity, 96 * opacity];
+            const errors = Array.from(pixels, (v, i) =>
+              Math.abs(v - expected[i % 3]!),
+            );
+            expect(
+              Math.max(...errors),
+              "opacity " + opacity,
+            ).toBeLessThanOrEqual(2);
+          }
           return;
         }
+        const encodedImage = await tab.locator("canvas").screenshot();
         const midpoint = await sharp(encodedImage)
           .extract({ left: 64, top: 64, width: 1, height: 1 })
           .removeAlpha()
