@@ -20,6 +20,7 @@ const fixtures = [
   "fadedGround",
   "grazingGround",
   "region",
+  "recoverElevation",
   "projection",
   "closedProjectionFrame",
   "zeroSizeProjection",
@@ -139,8 +140,31 @@ it.each(fixtures)(
         .png()
         .toBuffer();
       const outOfBounds: string[] = [];
+      const incomplete = new Set<string>();
+      const missing =
+        sample === "recoverElevation"
+          ? await sharp({
+              create: {
+                width: 1,
+                height: 1,
+                channels: 4,
+                background: { r: 0, g: 0, b: 0, alpha: 0 },
+              },
+            })
+              .png()
+              .toBuffer()
+          : undefined;
       await tab.route("**/terrain/**", (intercept) => {
-        const edges = new URL(intercept.request().url()).pathname.split("/");
+        const url = intercept.request().url();
+        if (missing && !incomplete.has(url)) {
+          incomplete.add(url);
+          return intercept.fulfill({
+            body: missing,
+            contentType: "image/png",
+            headers: { "Retry-After": "1", "Cache-Control": "no-store" },
+          });
+        }
+        const edges = new URL(url).pathname.split("/");
         const z = Number(edges[2]);
         const x = Number(edges[3]);
         if (z > 0 && x < 2 ** (z - 1)) outOfBounds.push(edges.join("/"));
@@ -539,6 +563,12 @@ it.each(fixtures)(
             .soft(cause?.trim(), "the invalid source is reported")
             .toBeTruthy();
         }
+      }
+      if (sample === "recoverElevation") {
+        await tab
+          .locator("body[data-recovered]")
+          .waitFor({ state: "attached" });
+        return;
       }
       if (region) {
         await tab.getByRole("button", { name: "Look west" }).click();
