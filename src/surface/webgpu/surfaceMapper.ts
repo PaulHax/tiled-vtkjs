@@ -1,4 +1,4 @@
-import { BRIDGE_WORDS } from "./surfaceBridges";
+import { BRIDGE_WORDS, MASK_WORDS } from "./surfaceBridges";
 import macro from "@kitware/vtk.js/macros";
 import vtkMapper from "@kitware/vtk.js/Rendering/Core/Mapper";
 import { newStorageArray } from "@kitware/vtk.js/Rendering/WebGPU/Helpers/StorageArray";
@@ -39,7 +39,7 @@ type SurfaceFrame = Readonly<{
   eyeLow: readonly number[];
   time: number;
   capMode: "stretch" | "flat";
-  opacity: number;
+  visible: () => boolean;
   depth: "occluding" | "backdrop";
   capColor: readonly [number, number, number, number];
 }>;
@@ -58,6 +58,13 @@ const vertexShader = `
 //VTK::Surface::Dec
 //VTK::ProjectedImage::Dec
 //VTK::IOStructs::Dec
+
+fn joined(patchIndex: u32, edge: u32, segment: u32) -> bool {
+  let slot = surfacePatches[patchIndex].edges[edge].x;
+  if (slot != patchIndex + 1u) { return slot != 0u; }
+  let word = surfacePatches[patchIndex].covered[edge * ${MASK_WORDS}u + segment / 32u];
+  return (word & (1u << (segment % 32u))) != 0u;
+}
 
 @vertex fn main(
 //VTK::IOStructs::Input
@@ -99,18 +106,21 @@ const vertexShader = `
         sample = anchor.yz;
       }
     } else {
-      let edge = surfacePatches[patchIndex].edges[select(2u + south, east, vertical)];
-      skirt = edge.x == 0u;
+      let sideIndex = select(2u + south, east, vertical);
+      let edge = surfacePatches[patchIndex].edges[sideIndex];
+      let segment = clamp(select(cellX, cellY, vertical), 1u, segments) - 1u;
+      skirt = !joined(patchIndex, sideIndex, segment);
       if (!skirt && edge.x != patchIndex + 1u) {
         src = edge.x - 1u;
         let index = select(ci, cj, vertical);
         let step = edge.w & 0xffffu;
         var along = edge.y + select(0u, 1u + (index - edge.z) / step, index >= edge.z);
         let adjacent = select(0u, 2u, vertical);
-        if (index == 0u && (edge.w & 0x10000u) != 0u && surfacePatches[patchIndex].edges[adjacent].x == 0u) {
+        let endpoint = (east + south) * (segments - 1u);
+        if (index == 0u && (edge.w & 0x10000u) != 0u && !joined(patchIndex, adjacent, endpoint)) {
           along -= 1u;
         }
-        if (index == segments && (edge.w & 0x20000u) != 0u && surfacePatches[patchIndex].edges[adjacent+1u].x == 0u) {
+        if (index == segments && (edge.w & 0x20000u) != 0u && !joined(patchIndex, adjacent+1u, endpoint)) {
           along += 1u;
         }
         sample = select(vec2u(along, segments - cj), vec2u(segments - ci, along), vertical);
@@ -193,13 +203,6 @@ const fragmentShader = `
   }
   //VTK::ProjectedImage::Blend
   //VTK::Surface::TerrainCoverage
-  // All surface draws share a pixel threshold so overlap at seams cannot
-  // darken the ground. Discard frees both color and depth for buried geometry.
-  if (surfaceUBO.Opacity < 1.0) {
-    let pixel = floor(input.Position.xy);
-    let threshold = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
-    if (threshold >= surfaceUBO.Opacity) { discard; }
-  }
   //VTK::RenderEncoder::Impl
   return output;
 }
@@ -364,7 +367,7 @@ function vtkWebGPUTiledSurfaceMapper(publicAPI: Api, model: Api) {
           vtkWebGPUShaderCache.substitute(
             stage.getCode(),
             "//VTK::Surface::Dec",
-            `struct SurfacePatch { high: vec4f, low: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, grid: vec4u, skirt: vec4f, images: array<vec4f, ${MAX_RASTER_LAYERS * 3}>, edges: array<vec4u, 4>, corners: array<vec4u, 4> };`,
+            `struct SurfacePatch { high: vec4f, low: vec4f, colorA: vec4f, colorB: vec4f, params: vec4f, base: vec4u, grid: vec4u, skirt: vec4f, images: array<vec4f, ${MAX_RASTER_LAYERS * 3}>, edges: array<vec4u, 4>, corners: array<vec4u, 4>, covered: array<u32, ${4 * MASK_WORDS}> };`,
           ).result,
         );
       }
@@ -513,7 +516,13 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
 
   publicAPI.opaquePass = (prepass: boolean) => {
     const state: SurfaceFrame | null = model.renderable.getDrawState();
-    if (!prepass || !model.device || !state || state.instanceCount === 0) {
+    if (
+      !prepass ||
+      !model.device ||
+      !state ||
+      state.instanceCount === 0 ||
+      !state.visible()
+    ) {
       return;
     }
     if (model.WebGPURenderer.getSelector()) return;
@@ -563,7 +572,6 @@ fn sampleSurface${layer}(binding: vec4f, uv: vec2f, dx: vec2f, dy: vec2f) -> vec
     model.UBO.setValue("Cells", cells);
     // Reversed Z retains relative precision when scaled, leaving a 2^40 depth
     // range ahead of the backdrop.
-    model.UBO.setValue("Opacity", state.opacity);
     model.UBO.setValue("DepthScale", state.depth === "backdrop" ? 2 ** -40 : 1);
     model.UBO.setValue("CapMode", state.capMode === "flat" ? 1 : 0);
     model.UBO.sendIfNeeded(model.device);
@@ -590,7 +598,6 @@ const extendWebGPUSurfaceMapper = (
   model.UBO.addEntry("ViewRotation", "mat4x4<f32>");
   model.UBO.addEntry("CapColor", "vec4<f32>");
   model.UBO.addEntry("Cells", "u32");
-  model.UBO.addEntry("Opacity", "f32");
   model.UBO.addEntry("DepthScale", "f32");
   model.UBO.addEntry("CapMode", "u32");
   model.UBO.addEntry("EyeHigh", "vec4<f32>");

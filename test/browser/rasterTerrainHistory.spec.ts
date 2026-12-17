@@ -234,20 +234,34 @@ it("keeps navigation above resident terrain when the ground is outside the frust
   }
 });
 
-it.each(["seam", "junction"])(
-  "covers the %s between adjacent globe tiles at different resolutions",
-  async (scenario) => {
-    const page = await browser.newPage({
-      viewport: { width: 128, height: 128 },
-    });
-    try {
-      await page.goto(server.origin + "/fixture/index.html?" + scenario);
-      const result = page.locator("body:is([data-result],[data-error])");
-      await result.waitFor({ state: "attached" });
-      expect(await result.getAttribute("data-error")).toBeNull();
-      expect(await result.getAttribute("data-result")).toBe("0");
-    } finally {
-      await page.close();
-    }
-  },
-);
+it.each([
+  ["seam", "covers the seam between adjacent globe tiles", 0],
+  [
+    "junction",
+    "covers the junction between globe tiles at different resolutions",
+    0,
+  ],
+  [
+    "partial",
+    "keeps the skirt only on the exposed half of a coarse edge",
+    [
+      [0, 255, 0],
+      [255, 0, 255],
+    ],
+  ],
+] as const)("%s: %s", async (scenario, _description, expected) => {
+  const page = await browser.newPage({
+    viewport: { width: 128, height: 128 },
+  });
+  try {
+    await page.goto(server.origin + "/fixture/index.html?" + scenario);
+    const result = page.locator("body:is([data-result],[data-error])");
+    await result.waitFor({ state: "attached" });
+    expect(await result.getAttribute("data-error")).toBeNull();
+    expect(JSON.parse((await result.getAttribute("data-result"))!)).toEqual(
+      expected,
+    );
+  } finally {
+    await page.close();
+  }
+});

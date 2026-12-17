@@ -5,7 +5,11 @@ import type { SurfaceDraw } from "../surfaceMember";
 
 // Four edges (west, east, north, south) and four corners (NW, NE, SW, SE).
 // A zero slot leaves the skirt in place.
-export const BRIDGE_WORDS = 32;
+// The u32 patch offset limit allows up to 255 segments per side.
+export const MASK_WORDS = 8;
+export const BRIDGE_WORDS = 32 + 4 * MASK_WORDS;
+const maskWord = (side: number, segment: number) =>
+  32 + side * MASK_WORDS + (segment >>> 5);
 
 type Vertex = { draw: number; x: number; y: number };
 
@@ -115,8 +119,19 @@ export function surfaceBridges(
             ],
             side * 4,
           );
-          // The coarser side collapses its ring onto its own boundary.
-          rows[other]!.set([slots[other]! + 1, 0, 1, 1], (side ^ 1) * 4);
+          // Only collapse coarse cells touched by a bridge. A partial cell
+          // is covered to its far endpoint by the exposed fine ring.
+          const owner = rows[other]!;
+          const opposite = side ^ 1;
+          owner[opposite * 4] = slots[other]! + 1;
+          for (
+            let k = Math.floor(begin / ratio);
+            k < Math.ceil(end / ratio);
+            k++
+          ) {
+            const word = maskWord(opposite, k);
+            owner[word] = owner[word]! | (1 << (k & 31));
+          }
           for (let end = 0; end <= 1; end++) {
             const corner = vertical ? side + 2 * end : 2 * (side - 2) + end;
             const along = Math.floor((origin + end * segments) / ratio);
@@ -140,9 +155,17 @@ export function surfaceBridges(
   // whose endpoint falls inside a coarse segment.
   for (const [i, { tile }] of draws.entries()) {
     const row = rows[i]!;
+    const joined = (side: number, end: number) => {
+      const slot = row[side * 4];
+      const k = end * (segments - 1);
+      return slot === slots[i]! + 1
+        ? row[maskWord(side, k)]! & (1 << (k & 31))
+        : slot;
+    };
     for (let corner = 0; corner < 4; corner++) {
-      if (!row[(corner % 2) * 4] || !row[(2 + Math.floor(corner / 2)) * 4])
-        continue;
+      const east = corner % 2;
+      const south = Math.floor(corner / 2);
+      if (!joined(east, south) || !joined(2 + south, east)) continue;
       const { draw, x, y } = corners.get(cornerKey(tile, corner))!;
       if (
         draw !== i &&

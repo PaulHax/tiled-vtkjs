@@ -387,7 +387,22 @@ try {
     });
   }
   if (groundDepth) {
-    if (fade) (await surface.ready).layer.setDisplay("occluding", 0.5);
+    if (fade) {
+      const { layer } = await surface.ready;
+      for (const opacity of [0.1, 0.5, 0, 1]) {
+        const button = document.createElement("button");
+        button.textContent = "Terrain " + opacity;
+        button.onclick = () => {
+          const stop = viewer.onFrame(() => {
+            stop();
+            document.body.dataset.opacity = String(opacity);
+          });
+          layer.setDisplay("occluding", opacity);
+          viewer.invalidate();
+        };
+        document.body.append(button);
+      }
+    }
     const heightOffset = closeBackdrop ? -18 : 10;
     viewer.navigation.setCamera(
       closeBackdrop

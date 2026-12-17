@@ -52,6 +52,11 @@ export type RenderLayer = {
   prepare(context: FrameContext): void;
   /** Write per-frame state, such as camera-relative offsets, for resident content. */
   commit(context: FrameContext): void;
+  /** Ground coverage for compositing. A zero opacity layer skips its draw. */
+  readonly groundBlend?: {
+    readonly opacity: number;
+    setExcluded(excluded: boolean): void;
+  };
   /** Encode overlays last, in layer order. */
   encodeOverlay?(ctx: OverlayContext): void;
   /** Bytes of GPU memory this layer has allocated, measured, not estimated. */
