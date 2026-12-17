@@ -12,6 +12,7 @@ export const terrainTile = (
   z: number,
   x: number,
   y: number,
+  heightAt = rampHeight,
 ) => {
   const pixels = Buffer.alloc(TERRAIN_SIZE * TERRAIN_SIZE * 3);
   const world = 2 ** z;
@@ -19,7 +20,7 @@ export const terrainTile = (
     for (let column = 0; column < TERRAIN_SIZE; column += 1) {
       const value =
         (relief
-          ? rampHeight(
+          ? heightAt(
               (x + (column + 0.5) / TERRAIN_SIZE) / world,
               (y + (row + 0.5) / TERRAIN_SIZE) / world,
             )
