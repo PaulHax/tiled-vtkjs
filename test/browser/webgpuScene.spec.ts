@@ -2863,7 +2863,8 @@ describe("WebGPU XYZ imagery", () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
-    const centerPixels = await captureWebGpuFramePixels(page, [
+    const framePixels = await captureWebGpuFramePixels(page, [
+      { x: 80, y: 60 },
       { x: 320, y: 240 },
     ]);
     const responses: string[] = [];
@@ -2911,10 +2912,11 @@ describe("WebGPU XYZ imagery", () => {
         page.waitForRequest(finerTile),
         page.goto(
           server.origin +
-            "/webgpu/fixtures.html?scenario=raster&lon=0.25&lat=-0.25&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=15&falloff=0",
+            "/webgpu/fixtures.html?scenario=raster&lon=0.001&lat=-0.001&alt=1800&dataError=10&geometryZoom=4&rasterZoom=4&rasterCapacity=15&falloff=0",
         ),
       ]);
-      await centerPixels.waitFor([colors[1]]);
+      // The two fine slots cover the eastern half, including the focus.
+      await framePixels.waitFor([colors[1], colors[0]]);
 
       const heldFrame = await fixtureFrame(page);
       expect(heldFrame).toMatch(/^\d+$/);
@@ -2926,12 +2928,14 @@ describe("WebGPU XYZ imagery", () => {
       await finerResponseFinished;
       await waitForFixtureIdle(page, heldFrame);
 
-      const center = rgb(await pixels(page), 320, 240);
+      const image = await pixels(page);
+      const center = rgb(image, 320, 240);
       expect(
         await page.locator("#surface-status").textContent(),
         JSON.stringify({ center, responses }),
       ).toBe("Imagery z3");
-      expect(center).toEqual(colors[1]);
+      expect(rgb(image, 80, 60)).toEqual(colors[1]);
+      expect(center).toEqual(colors[2]);
     } finally {
       release();
       await page.unrouteAll({ behavior: "wait" });
