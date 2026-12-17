@@ -65,7 +65,8 @@ const blockedNeighbor = () =>
     ],
     { viewportCssPx: viewRect, verticalFov: Math.PI / 3 },
   );
-const blocked = testCase === "held-neighbour" ? 1 : 0;
+const blocked =
+  testCase === "held-neighbour" || testCase?.startsWith("plateau-held") ? 1 : 0;
 
 const runFixture = async () => {
   const {
@@ -75,8 +76,13 @@ const runFixture = async () => {
     layer,
   } = createTestSurface(frameState, {
     relief: true,
+    fallbackHeight:
+      testCase === "plateau-plane" || testCase === "plateau-held"
+        ? 0
+        : undefined,
   });
 
+  let centre = 0;
   let coverage = false;
   let interiors = 0;
   let terrainBackground = 0;
@@ -87,6 +93,7 @@ const runFixture = async () => {
       intervalMs: null,
     });
     const { data: testData } = await viewHost.readColorPixels();
+    centre = testData[4 * (64 * 192 + 96)]!;
     const background = countBackground(testData);
     terrainBackground = countBackground(
       testData,
@@ -137,7 +144,13 @@ const runFixture = async () => {
   try {
     const move = testCase ? moves[testCase] : undefined;
     viewHost.setCamera(
-      blocked ? blockedNeighbor() : move ? move(0) : sceneView(0, 1000),
+      testCase?.startsWith("plateau")
+        ? sceneView(-5200, 3800)
+        : blocked
+          ? blockedNeighbor()
+          : move
+            ? move(0)
+            : sceneView(0, 1000),
     );
     await waitUntilStable();
     if (move) {
@@ -153,6 +166,7 @@ const runFixture = async () => {
       covered: coverage,
       holes: interiors,
       groundBackground: terrainBackground,
+      centre,
       picks: sampleGrid(),
     };
   } finally {
