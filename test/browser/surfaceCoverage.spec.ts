@@ -30,9 +30,16 @@ const rawData = (dimension: number, pixel: readonly number[]) =>
 
 // Flat terrain isolates changes in level.
 const flatTerrain = rawData(32, [128, 0, 0]);
-const imageryLayer = rawData(64, [40, 160, 90]);
+const imageryByLevel = Array.from({ length: 16 }, (_, z) =>
+  rawData(64, [16 + 14 * z, 160, 90]),
+);
 
-type Result = { covered: boolean; frames: number; holes: number };
+type Result = {
+  covered: boolean;
+  frames: number;
+  holes: number;
+  fullDetail: number;
+};
 
 const sceneView = async (testCase: string) => {
   const tab = await servedPage!.browser.newPage({
@@ -46,7 +53,7 @@ const sceneView = async (testCase: string) => {
       await intercept.fulfill({
         body: await (filePath.startsWith("/terrain/")
           ? flatTerrain
-          : imageryLayer),
+          : imageryByLevel[Number(filePath.split("/")[2])]!),
         contentType: "image/png",
       });
     });
@@ -75,8 +82,9 @@ it.each(["polar", "startup", "zoom-in", "zoom-out", "pan", "turn"])(
   },
 );
 
-it("requests visible leaves and their necessary ancestors after motion", async () => {
-  const { requests: tileRequests } = await sceneView("startup");
+it("fills the oblique startup view with detailed imagery within the request budget", async () => {
+  const { requests: tileRequests, fullDetail } = await sceneView("startup");
+  expect(fullDetail).toBeGreaterThan(0.85);
   expect(tileRequests).toEqual(IDLE_REQUESTS);
   const tileSet = tileRequests.map((filePath) => {
     const [, kind, z, x, y] = filePath.split("/");
@@ -121,20 +129,32 @@ const IDLE_REQUESTS = [
   "/imagery/1/1/0",
   "/imagery/10/526/338",
   "/imagery/12/2104/1352",
-  "/imagery/12/2105/1352",
-  "/imagery/14/8418/5411",
-  "/imagery/14/8419/5410",
-  "/imagery/14/8420/5411",
+  "/imagery/13/4208/2704",
+  "/imagery/13/4208/2705",
+  "/imagery/13/4209/2704",
+  "/imagery/13/4209/2705",
+  "/imagery/13/4210/2704",
+  "/imagery/13/4210/2705",
+  "/imagery/15/16836/10822",
+  "/imagery/15/16836/10823",
+  "/imagery/15/16837/10822",
   "/imagery/15/16837/10823",
   "/imagery/15/16837/10824",
+  "/imagery/15/16838/10820",
+  "/imagery/15/16838/10821",
   "/imagery/15/16838/10822",
   "/imagery/15/16838/10823",
   "/imagery/15/16838/10824",
+  "/imagery/15/16839/10820",
+  "/imagery/15/16839/10821",
   "/imagery/15/16839/10822",
   "/imagery/15/16839/10823",
   "/imagery/15/16839/10824",
+  "/imagery/15/16840/10822",
   "/imagery/15/16840/10823",
   "/imagery/15/16840/10824",
+  "/imagery/15/16841/10822",
+  "/imagery/15/16841/10823",
   "/imagery/2/2/1",
   "/terrain/0/0/0",
   "/terrain/11/1052/676",

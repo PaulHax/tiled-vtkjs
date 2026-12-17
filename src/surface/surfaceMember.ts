@@ -18,7 +18,13 @@ import {
   projectedErrorCssPx,
   type SceneCamera,
 } from "../core/sceneCamera";
-import { sceneToEcef, sceneUp, type SceneFrame } from "../core/sceneFrame";
+import { WGS84_A } from "../core/ellipsoid";
+import {
+  sceneToGeodetic,
+  sceneToEcef,
+  sceneUp,
+  type SceneFrame,
+} from "../core/sceneFrame";
 import type { LoadStage } from "../core/stream/loadStages";
 import { selectionRequestRank } from "../core/stream/requestPriority";
 import type { ResourcePipeline } from "../core/stream/resourcePipeline";
@@ -39,6 +45,7 @@ import {
 import type { SceneStreamedMember } from "../core/streamedMember";
 import {
   createSurfaceCut,
+  targetTexelsPerCssPixel,
   nominalTileCssPixels,
   shownTileCssPixels,
   rasterCovers,
@@ -73,9 +80,11 @@ import {
 } from "./surfacePreparation";
 import { readTileBody } from "../core/tileResponse";
 import type { Vec3 } from "../core/geometry";
+import { dot } from "../core/vec3";
 import { imageryTileWithFalloff } from "./imageryFalloff";
 import {
   keyAtZoom,
+  tileContaining,
   latitudeToMercatorY,
   parseTileKey,
   tileKey,
@@ -125,8 +134,8 @@ export type SurfaceMemberOptions = {
   readonly releaseImagery?: (mapLayer: number, payload: unknown) => void;
   readonly maximumErrorCssPx?: number;
   /**
-   * Each halving of the nearest point's nadir cosine costs 1.65 imagery levels
-   * by default. Set zero for uniform density. Terrain stays unchanged.
+   * Falloff beyond the camera focus, in imagery levels per halving of the
+   * nadir cosine. Defaults to 1.65. Zero keeps uniform density.
    */
   readonly farImageryFalloff?: number;
   readonly maximumPatches?: number;
@@ -157,6 +166,53 @@ export const patchDraw = (surfacePatch: SurfacePatch): SurfaceDraw => ({
 
 /** Load fallback grids before leaves. */
 const chainPriority = (localZ: number) => 2 + 1 / (1 + localZ);
+
+// Rank by projected width and proximity to the camera axis. Use the
+// surface extent so a deep skirt cannot inflate a tile's importance.
+const imageryWeight = (
+  camera: SceneCamera,
+  bounds: OrientedBox,
+  offset: number,
+) => {
+  const [width, height] = camera.viewportCssPx;
+  const radius = Math.max(bounds.halfExtents[0], bounds.halfExtents[1]);
+  const distance = Math.hypot(
+    bounds.center[0] - camera.eye[0],
+    bounds.center[1] - camera.eye[1],
+    bounds.center[2] - camera.eye[2],
+  );
+  const pixels = projectedErrorCssPx(camera, radius, distance);
+  const fromCenter = projectedErrorCssPx(camera, offset, 1);
+  const weight = pixels / (Math.min(width, height) / 4 + fromCenter);
+  return weight / (1 + weight);
+};
+
+// During a pullback the ground below the eye moves into the foreground.
+// Estimate its next imagery level at the current focus distance.
+const pullbackTile = (
+  frame: SceneFrame,
+  view: SceneCamera,
+  previous: SceneCamera | undefined,
+  source: ImagerySource,
+) => {
+  if (
+    view.far !== undefined ||
+    source.kind === "generated" ||
+    !view.focusDistance ||
+    !previous?.focusDistance ||
+    view.focusDistance <= previous.focusDistance * 1.0001
+  )
+    return;
+  const { longitude, latitude } = sceneToGeodetic(frame, view.eye);
+  const width = 2 * Math.PI * WGS84_A * Math.cos(latitude);
+  const projected = projectedErrorCssPx(view, width, view.focusDistance);
+  const density = targetTexelsPerCssPixel(source, view.devicePixelRatio);
+  const z = Math.min(
+    source.maxZoom,
+    Math.floor(Math.log2((projected * density) / source.tileSize)),
+  );
+  if (z >= (source.minZoom ?? 0)) return tileContaining(longitude, latitude, z);
+};
 
 /** Drape from cache only. */
 const reuseImagery = (
@@ -525,6 +581,7 @@ export const createSurfaceMember = (
     return draw;
   };
   const overlayTiles = (inputSource: ImagerySource): OverlayTiles => ({
+    preview: inputSource.kind !== "generated",
     minZoom: inputSource.minZoom,
     maxZoom: inputSource.maxZoom,
     maximumTiles: inputSource.maximumTiles,
@@ -673,12 +730,9 @@ export const createSurfaceMember = (
     return { ...interval, margin: provisional ? 0 : surfacePatch.errors.data };
   };
   const finerCoverage = new Set<string>();
-  let awaitingWiderImagery = false;
+  let awaitingReplacement = false;
   let lastCompleteDemand: ReadonlyMap<string, TileDemand> = new Map();
   const lastCompleteRegions: OverlayRegion[][] = [];
-  const viewScale = (view: SceneCamera) =>
-    (view.far === undefined ? (view.focusDistance ?? view.near) : 1) /
-    view.projection.fy;
   const distanceFalloff = options.farImageryFalloff ?? 1.65;
   let downCamera: SceneCamera | undefined;
   let down: Vec3 = [0, 0, -1];
@@ -686,6 +740,7 @@ export const createSurfaceMember = (
     mapLayer: number,
     mapTile: TileId,
     node: () => SurfaceNode,
+    limited = false,
   ) => {
     if (!distanceFalloff || !camera) return mapTile;
     if (downCamera !== camera) {
@@ -700,6 +755,9 @@ export const createSurfaceMember = (
       rasterSources[mapLayer]!,
       mapTile,
       node().surfaceBounds,
+      // Limit the focus boost near the horizon. At capacity, restore
+      // full grazing-angle falloff to protect the foreground.
+      limited ? 1 : Math.max(0.25, dot(camera.forward, down)),
     );
   };
   const rasterReplacementReady = (mapTile: TileId, node: () => SurfaceNode) =>
@@ -915,7 +973,7 @@ export const createSurfaceMember = (
   };
 
   const resetCameraHistory = () => {
-    awaitingWiderImagery = false;
+    awaitingReplacement = false;
     previousView = undefined;
     invalidate();
   };
@@ -969,15 +1027,11 @@ export const createSurfaceMember = (
       const lastView = previousView;
       previousView = camera;
       finerCoverage.clear();
-      if (
-        overlays.length &&
-        lastView &&
-        lastView !== camera &&
-        viewScale(camera) > viewScale(lastView)
-      ) {
-        awaitingWiderImagery = true;
-      }
-      if (awaitingWiderImagery) {
+      // A pan or turn can coarsen part of the visible ground without
+      // changing the camera scale. Hold only overlapping descendants.
+      if (overlays.length && lastView && lastView !== camera)
+        awaitingReplacement = true;
+      if (awaitingReplacement) {
         const eye = sceneToEcef(options.frame, camera.eye);
         const planes = cullingPlanes(camera);
         for (const {
@@ -1023,12 +1077,20 @@ export const createSurfaceMember = (
         if (keepOnly) continue;
         // Only stable leaves request fresh imagery.
         if (state.leaf && state.inFrustum) {
+          const blocked = waitingOnImagery(state.key, tile, () =>
+            cut.bounds(state.node),
+          );
           areas.set(state.key, {
+            blocked,
+            weight: imageryWeight(
+              camera,
+              cut.bounds(state.node).surfaceBounds,
+              state.centerOffset,
+            ),
             tile,
             request: !state.expanding && !state.cached,
           });
-          if (waitingOnImagery(state.key, tile, () => cut.bounds(state.node)))
-            held.push(state);
+          if (blocked) held.push(state);
         }
         if (state.cached || state.history) continue;
         if (state.leaf) leafTiles.push(state);
@@ -1112,43 +1174,56 @@ export const createSurfaceMember = (
       drawList = newDraws;
       fills = nextFills;
       const mapLayers = overlays.map((overlayLayer, mapLayer) => {
-        const draped = [...areas].map(
-          ([key, { tile: mapTile, request: pendingRequest }]) => {
-            const node = distanceFalloff && engine.selected(key)?.node;
-            return {
-              patch: mapTile,
-              tile: node
-                ? rasterTile(mapLayer, mapTile, () => cut.bounds(node))
-                : mapTile,
-              request: pendingRequest && complete,
-            };
-          },
-        );
         const inputSource = rasterSources[mapLayer]!;
-        if (inputSource.kind === "generated" && camera)
-          drapedWidths[mapLayer] = measureTileWidths(
-            camera,
-            inputSource,
-            draped,
+        const drape = (limited: boolean) => {
+          const draped = [...areas].map(
+            ([
+              key,
+              { tile: mapTile, request: pendingRequest, weight, blocked },
+            ]) => {
+              const node = distanceFalloff && engine.selected(key)?.node;
+              return {
+                patch: mapTile,
+                weight,
+                blocked,
+                tile: node
+                  ? rasterTile(
+                      mapLayer,
+                      mapTile,
+                      () => cut.bounds(node),
+                      limited,
+                    )
+                  : mapTile,
+                request: pendingRequest && complete,
+              };
+            },
           );
-        if (complete)
-          lastCompleteRegions[mapLayer] = draped.filter(
-            ({ request }) => request,
-          );
-        return overlayLayer.update(
-          complete
+          if (inputSource.kind === "generated" && camera)
+            drapedWidths[mapLayer] = measureTileWidths(
+              camera,
+              inputSource,
+              draped,
+            );
+          if (complete)
+            lastCompleteRegions[mapLayer] = draped.filter(
+              ({ request }) => request,
+            );
+          return complete
             ? draped
-            : [...draped, ...(lastCompleteRegions[mapLayer] ?? [])],
-          awaitingWiderImagery,
+            : [...draped, ...(lastCompleteRegions[mapLayer] ?? [])];
+        };
+        return overlayLayer.update(
+          drape(false),
+          held.length > 0,
+          camera && !resources.saturated()
+            ? pullbackTile(options.frame, camera, lastView, inputSource)
+            : undefined,
+          distanceFalloff && complete ? () => drape(true) : undefined,
         );
       });
       // Falloff may request more bounds after selection.
       if (cut.descriptionPending()) resources.invalidate();
-      if (awaitingWiderImagery && !held.length) {
-        awaitingWiderImagery = false;
-        // Reapply the stationary raster budget to the completed transition.
-        invalidate();
-      }
+      if (!held.length && complete) awaitingReplacement = false;
       if (
         fitted !== visible &&
         (fitted.length !== selection.drawn.length ||

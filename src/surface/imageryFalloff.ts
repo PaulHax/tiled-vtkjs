@@ -10,8 +10,7 @@ import { targetTexelsPerCssPixel } from "./surfaceCut";
 const MIN_COSINE = Math.cos((85 * Math.PI) / 180);
 
 /**
- * Each halving of the nadir cosine costs falloff levelsToDrop. Consume excess
- * density before reducing zoom within the source range.
+ * Reduce density toward the horizon relative to the view direction.
  */
 export const imageryTileWithFalloff = (
   viewCamera: SceneCamera,
@@ -23,6 +22,7 @@ export const imageryTileWithFalloff = (
   >,
   mapTile: TileId,
   bounds: OrientedBox,
+  reference = 1,
 ): TileId => {
   if (distanceFalloff <= 0) return mapTile;
   const { center: midpoint, axes, halfExtents } = bounds;
@@ -43,7 +43,8 @@ export const imageryTileWithFalloff = (
   if (inside) return mapTile;
   const distance = Math.hypot(pickRay[0], pickRay[1], pickRay[2]);
   const cosine = distance > 0 ? dot(pickRay, down) / distance : 1;
-  const zoomDrop = -distanceFalloff * Math.log2(Math.max(MIN_COSINE, cosine));
+  const zoomDrop =
+    distanceFalloff * Math.log2(reference / Math.max(MIN_COSINE, cosine));
   const texelsPerPixel = targetTexelsPerCssPixel(
     inputSource,
     viewCamera.devicePixelRatio,
