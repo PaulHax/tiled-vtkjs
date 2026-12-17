@@ -14,6 +14,7 @@ import { createBenchServer, createSharedLink, listen } from "./server.mjs";
 import {
   ecefToGeodetic,
   makeTrack,
+  terrainExtremes,
   makeRecordedTrack,
   poseAt,
 } from "./track.mjs";
@@ -27,6 +28,10 @@ const EVIDENCE = resolve(
 const { values: params } = parseArgs({
   options: {
     scene: { type: "string" },
+    "terrain-parity": { type: "boolean" },
+    offline: { type: "boolean" },
+    "level-tiles": { type: "boolean" },
+    "terrain-extremes": { type: "boolean" },
     viewers: { type: "string" },
     mode: { type: "string", default: "route" },
     out: { type: "string" },
@@ -53,13 +58,27 @@ const gpuChannel = params["gpu-channel"];
 if (gpuChannel !== "warm" && gpuChannel !== "cold")
   throw new Error("Use --gpu-channel warm or cold");
 const recordedPath = join(EVIDENCE, "tracks", params.scene + ".json");
-const track = ["startup", "point-history"].includes(params.mode)
-  ? null
-  : params.scene === "city"
-    ? params.mode === "record"
-      ? null
-      : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
-    : makeTrack(params.scene);
+if (
+  params["terrain-extremes"] &&
+  (params.scene !== "terrain" || !["route", "refs"].includes(params.mode))
+)
+  throw new Error(
+    "--terrain-extremes requires --scene terrain and --mode route or refs",
+  );
+if (
+  params["terrain-parity"] &&
+  (params.scene !== "terrain" || params.mode !== "route")
+)
+  throw new Error("--terrain-parity requires --scene terrain --mode route");
+const track = params["terrain-extremes"]
+  ? terrainExtremes(params["terrain-parity"] ? 65_000 : undefined)
+  : ["startup", "point-history"].includes(params.mode)
+    ? null
+    : params.scene === "city"
+      ? params.mode === "record"
+        ? null
+        : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
+      : makeTrack(params.scene);
 const out = resolve(params.out);
 mkdirSync(out, { recursive: true });
 const capture = params.capture === "1";
@@ -80,6 +99,7 @@ const network = {
   latencyMs: NETWORK.latency,
   mbps: NETWORK.mbps,
   link: NETWORK.mbps > 0 ? params.link : "unshaped",
+  proxy: params.offline ? "offline" : "read-through",
   datasetOrigins: params["dataset-cache"]
     ? `${params["dataset-cache-mode"]} ${resolve(params["dataset-cache"])}`
     : "live",
@@ -95,7 +115,28 @@ const endOrbitDelay = () => {
   releaseOrbit?.();
   releaseOrbit = orbitDelivery = null;
 };
+if (params["level-tiles"] && !params["terrain-parity"])
+  throw new Error("--level-tiles requires --terrain-parity");
+const levelTiles = params["level-tiles"]
+  ? await Promise.all(
+      Array.from({ length: 17 }, (_, z) => {
+        const value = 32 + z * 13;
+        return sharp({
+          create: {
+            width: 256,
+            height: 256,
+            channels: 3,
+            background: { r: value, g: value, b: value },
+          },
+        })
+          .png({ palette: true })
+          .toBuffer();
+      }),
+    )
+  : undefined;
 const bench = createBenchServer({
+  levelTiles,
+  offline: params.offline,
   cacheDir: join(EVIDENCE, "cache"),
   roots: [],
   latencyMs: NETWORK.latency,
@@ -155,7 +196,7 @@ const trackSource = readFileSync(join(here, "track.mjs"), "utf8").replace(
 const COPC = "https://s3.amazonaws.com/hobu-lidar/autzen-classified.copc.laz";
 const nativeQuery = {
   amsterdam: { native: "?basemap=amsterdam" },
-  terrain: { native: `?url=${encodeURIComponent(COPC)}` },
+  terrain: { native: `?terrainOnly&url=${encodeURIComponent(COPC)}` },
   city: {
     native: "?basemap=jastrzebia-gora",
     "native-nobasemap": "?basemap=jastrzebia-gora",
@@ -393,7 +434,6 @@ const installNative = (options) => {
     },
     milestones: () => ({ ...milestones }),
     settings() {
-      const summary = b.scene.stats();
       return {
         renderer: "tiled-vtkjs WebGPU explorer",
         url: location.href,
@@ -402,7 +442,7 @@ const installNative = (options) => {
         pixelRatio: devicePixelRatio,
         basemap: mapVisible(),
         terrain: document.querySelector("#show-terrain")?.checked ?? null,
-        cacheLimitBytes: summary.cacheLimitBytes,
+        cacheLimitBytes: m.host.resources.cache.maxBytes,
         budgets: m.host.budgets()?.budgets ?? null,
         datasets: P.datasets().map((dataSet) => {
           const s = dataSet.stats();
@@ -538,6 +578,7 @@ const viewerUrl = (viewer, layout) => {
     return (
       (params["native-url"] ?? nativeOrigin + "/") +
       nativeQuery[viewer] +
+      (params["terrain-parity"] ? "&terrainParity=" + track.geoidN : "") +
       (params["native-query"] ? "&" + params["native-query"] : "")
     );
   const [name, backend] = viewer.split("-");
@@ -574,8 +615,6 @@ async function openViewer(gpu, viewer, layout, traceStartup = false) {
       consoleLog.push(m.type() + ": " + m.text().slice(0, 300));
   });
   page.on("pageerror", (e) => consoleLog.push("pageerror: " + e.message));
-  if (viewer.startsWith("native") && params.scene === "terrain")
-    await page.route("**/hobu-lidar/**", (r) => r.abort());
   if (viewer.startsWith("native")) await datasetCache?.install(page);
   await page.addInitScript(
     `globalThis.__track = (() => { ${trackSource}; return { SCENES, makeTrack, interpolate, poseAt, geodeticToEcef, ecefToGeodetic, enuBasis, poseToEcef }; })();`,
@@ -665,10 +704,16 @@ async function openViewer(gpu, viewer, layout, traceStartup = false) {
   };
 }
 
+// Match the reference encoder so compression alone cannot fail a hold.
+const jpegQuality = 85;
 const jpeg = async (cdp) =>
   Buffer.from(
-    (await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 85 }))
-      .data,
+    (
+      await cdp.send("Page.captureScreenshot", {
+        format: "jpeg",
+        quality: jpegQuality,
+      })
+    ).data,
     "base64",
   );
 
@@ -760,7 +805,7 @@ async function startScreencast(cdp, frames) {
   try {
     await cdp.send("Page.startScreencast", {
       format: "jpeg",
-      quality: 80,
+      quality: jpegQuality,
       maxWidth: W,
       maxHeight: H,
       everyNthFrame: 1,
@@ -824,6 +869,9 @@ for (const viewer of viewers)
     mkdirSync(dir, { recursive: true });
     const row = {
       viewer,
+      terrainParity: !!params["terrain-parity"],
+      offline: !!params.offline,
+      levelTiles: !!levelTiles,
       scene: params.scene,
       mode: params.mode,
       repeat: Number(params.repeat),
@@ -874,7 +922,8 @@ for (const viewer of viewers)
         });
         row.loadToSettledMs = Date.now() - v.loadStart;
         await bench.waitForRequests();
-        await serverLog(true);
+        const setupRequests = await serverLog(true);
+        if (params["terrain-parity"]) row.setupRequests = setupRequests;
         const frames = [];
         const stopScreencast = capture
           ? await startScreencast(v.cdp, frames)
@@ -900,7 +949,18 @@ for (const viewer of viewers)
           await stopScreencast?.();
         }
         Object.assign(row, marks);
+        if (params.offline) await bench.waitForRequests();
         row.requests = await serverLog(true);
+        if (
+          params.offline &&
+          [...setupRequests, ...row.requests].some(
+            (r) =>
+              !r.hit ||
+              r.error ||
+              (params["terrain-parity"] && r.sourceStatus !== 200),
+          )
+        )
+          throw new Error("Incomplete offline cache");
         Object.assign(
           row,
           await v.page.evaluate(
@@ -1259,6 +1319,22 @@ for (const viewer of viewers)
       row.splatMeasurement = await v.page.evaluate(() =>
         globalThis.__probe?.splatMeasurement?.(),
       );
+      // The native device may still be starting when the page hook appears.
+      row.gpu ??= await v.page.evaluate(() => window.bench.gpuInfo());
+      row.adapter.webgpu = row.gpu;
+      row.adapter.webglRenderer = await v.page.evaluate(() => {
+        const gl = document.createElement("canvas").getContext("webgl2");
+        const info = gl?.getExtension("WEBGL_debug_renderer_info");
+        return info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null;
+      });
+      if (
+        !row.adapter.webglRenderer ||
+        /swiftshader|llvmpipe|software/i.test(row.adapter.webglRenderer) ||
+        row.gpu?.isFallbackAdapter
+      )
+        throw new Error(
+          "Hardware rendering unavailable: " + JSON.stringify(row.adapter),
+        );
       row.console = v.consoleLog;
     } catch (error) {
       failed = true;
