@@ -303,3 +303,61 @@ it("draws the last loaded layer through successive replacements", async () => {
   pyramid.dispose();
   resources.dispose();
 });
+
+it("loads a visible replacement before a preview over existing coverage", async () => {
+  const resources = createResourcePipeline(1 << 20, () => {}, 2);
+  const started: string[] = [];
+  const changed = pendingResult();
+  const firstLocal = pendingResult();
+  const layer = createOverlayPyramid(
+    {
+      resources,
+      change: changed.resolve,
+      onError: (error) => {
+        throw error;
+      },
+    },
+    {
+      tiles: {
+        minZoom: 2,
+        maxZoom: 15,
+        maximumTiles: 128,
+        preview: true,
+        covers: () => true,
+      },
+      open: requestedTiles<{ tile: TileId }>(
+        (key, tile) => ({
+          lane: "decode",
+          run() {
+            started.push(key);
+            if (tile.z > 2) firstLocal.resolve();
+            return { value: { tile } };
+          },
+        }),
+        () => 4,
+      ),
+    },
+  );
+  try {
+    layer.update([{ tile: { z: 2, x: 0, y: 0 }, request: true }], false);
+    await changed.promise;
+    const block = Array.from({ length: 8 }, (_, i) => ({
+      tile: { z: 15, x: i % 4, y: Math.floor(i / 4) },
+      weight: 0.9,
+      request: true,
+    }));
+    const replacement = { z: 15, x: 32, y: 32 };
+    layer.update(
+      [
+        ...block,
+        { tile: replacement, blocked: true, weight: 0.1, request: true },
+      ],
+      false,
+    );
+    await firstLocal.promise;
+    expect(started[1]).toBe(tileKey(replacement));
+  } finally {
+    layer.dispose();
+    resources.dispose();
+  }
+});

@@ -12,10 +12,14 @@ const query = new URLSearchParams(location.search);
 const falloff = Number(query.get("falloff"));
 const history = query.get("history");
 
-const oblique = (eastward: number, cameraHeight: number) =>
+const oblique = (eastward: number, cameraHeight: number, north = 0) =>
   lookAt(
-    [eastward, -cameraHeight * Math.tan((72 * Math.PI) / 180), cameraHeight],
-    [eastward, 0, 0],
+    [
+      eastward,
+      north - cameraHeight * Math.tan((72 * Math.PI) / 180),
+      cameraHeight,
+    ],
+    [eastward, north, 0],
     [0, 0, 1],
     { viewportCssPx: viewRect, verticalFov: Math.PI / 3 },
   );
@@ -48,7 +52,30 @@ const runFixture = async () => {
       await new Promise(requestAnimationFrame);
     }
   };
+  const shots: number[][] = [];
+  const sample = async (y: number) => {
+    const { data } = await viewHost.readColorPixels();
+    const cursor = (y * viewRect[0] + 96) * 4;
+    shots.push([...data.subarray(cursor, cursor + 3)]);
+  };
   try {
+    if (history === "reverse") {
+      const initial = oblique(0, 1500, 2700);
+      viewHost.setCamera(initial);
+      await waitUntilStable();
+      // The same ground point moves from the foreground to just below
+      // the center when panning south by 2700 m.
+      await sample(114);
+      for (const [camera, y] of [
+        [oblique(0, 1500), 66],
+        [initial, 114],
+      ] as const) {
+        viewHost.setCamera(camera);
+        await viewHost.ready();
+        viewHost.render({ timestamp: performance.now(), intervalMs: null });
+        await sample(y);
+      }
+    }
     if (history === "zoom") {
       viewHost.setCamera(oblique(0, 400));
       await waitUntilStable();
@@ -74,7 +101,13 @@ const runFixture = async () => {
             : null,
         );
       }
-    return { width, height, rgba: btoa(binaryData), heights: elevations };
+    return {
+      shots,
+      width,
+      height,
+      rgba: btoa(binaryData),
+      heights: elevations,
+    };
   } finally {
     viewHost.dispose();
   }

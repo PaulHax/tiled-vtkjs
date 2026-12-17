@@ -9,6 +9,7 @@ type SurfaceOptions = {
   relief?: boolean;
   fallbackHeight?: number;
   capacity?: number;
+  imageryLimit?: number;
   minZoom?: number;
   maxZoom?: number;
   farImageryFalloff?: number;
@@ -20,6 +21,7 @@ export const createTestSurface = (
     relief = false,
     fallbackHeight,
     capacity = 256,
+    imageryLimit = capacity,
     minZoom,
     maxZoom = 15,
     farImageryFalloff,
@@ -67,7 +69,7 @@ export const createTestSurface = (
         tileSize: 64,
         minZoom,
         maxZoom,
-        maximumTiles: capacity,
+        maximumTiles: imageryLimit,
       },
     ],
   });
