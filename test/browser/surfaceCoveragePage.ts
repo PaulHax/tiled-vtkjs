@@ -49,6 +49,7 @@ const runFixture = async () => {
 
   let coverage = false;
   let holes = 0;
+  let fullDetail = 0;
   let renderedFrames = 0;
   const render = async () => {
     await viewHost.ready();
@@ -58,6 +59,13 @@ const runFixture = async () => {
     });
     renderedFrames += 1;
     const { data: testData } = await viewHost.readColorPixels();
+    if (testCase === "startup") {
+      // Count pixels that reached the source ceiling at level 15.
+      let sharpPixels = 0;
+      for (let offset = 0; offset < testData.length; offset += 4)
+        if (Math.abs(testData[offset]! - (16 + 14 * 15)) < 7) sharpPixels++;
+      fullDetail = sharpPixels / (testData.length / 4);
+    }
     const background = countBackground(testData);
     if (!background) coverage = true;
     if (coverage) holes += background;
@@ -93,6 +101,7 @@ const runFixture = async () => {
     return {
       covered: coverage,
       frames: renderedFrames,
+      fullDetail,
       holes,
     };
   } finally {

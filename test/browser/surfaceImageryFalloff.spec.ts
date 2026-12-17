@@ -62,7 +62,7 @@ const sceneView = async (falloff: number, history = "direct", params = "") => {
       const href = intercept.request().url();
       requested.push(new URL(href).pathname);
       await intercept.fulfill({
-        body: await levelTerrain(imageZoom(href)),
+        body: await levelTerrain(history === "reverse" ? 0 : imageZoom(href)),
         contentType: "image/png",
       });
     });
@@ -84,6 +84,7 @@ const sceneView = async (falloff: number, history = "direct", params = "") => {
     const cause = await responseBody.getAttribute("data-error");
     if (cause) throw new Error(cause);
     const {
+      shots,
       width,
       rgba: pixelColor,
       heights,
@@ -94,6 +95,7 @@ const sceneView = async (falloff: number, history = "direct", params = "") => {
       return [...pixelData.subarray(cursor, cursor + 3)];
     };
     return {
+      shots: shots as number[][],
       requested,
       pixels: pixelData,
       at: lookup,
@@ -116,6 +118,7 @@ it("coarsens far imagery without reducing terrain detail", async () => {
     imageryLayer(exact.requested),
   );
 
+  expect(falling.at(96, 64)).toEqual(exact.at(96, 64));
   expect(falling.at(96, 124)).toEqual(exact.at(96, 124));
   expect(farZoom(exact)).toBeGreaterThan(0);
   expect(farZoom(falling)).toBeGreaterThan(0);
@@ -135,4 +138,10 @@ it("keeps horizon imagery above the zoom floor", async () => {
   expect(farZoom(await sceneView(1.65))).toBeLessThan(exact);
   const clamped = await sceneView(1.65, "direct", `&minZoom=${exact}`);
   expect(farZoom(clamped)).toBe(exact);
+});
+
+it("retains foreground detail through a pan and immediate reversal", async () => {
+  const { shots } = await sceneView(1.65, "reverse");
+  const detail = shots.map((pixel) => levels.indexOf(pixel.join()));
+  expect(detail).toEqual([15, 15, 15]);
 });

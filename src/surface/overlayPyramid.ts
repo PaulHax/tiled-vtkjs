@@ -10,6 +10,7 @@ import {
 } from "../core/webMercator";
 
 export type OverlayTiles = {
+  readonly preview?: boolean;
   readonly minZoom?: number;
   readonly maxZoom: number;
   /** Ancestors count toward the limit. */
@@ -27,6 +28,8 @@ export type OverlayContext = Readonly<{
 export type OverlayRegion = {
   readonly tile: TileId;
   readonly request: boolean;
+  readonly weight?: number;
+  readonly blocked?: boolean;
 };
 
 export type OverlayStore<T> = {
@@ -72,7 +75,12 @@ type OverlayTree<T extends { readonly tile: TileId }> = {
    * Fill gaps from coarser levels. During zoom-out, suspend the cap and
    * include resident overviews.
    */
-  update(areas: readonly OverlayRegion[], widening: boolean): readonly T[];
+  update(
+    areas: readonly OverlayRegion[],
+    widening: boolean,
+    pullback?: TileId,
+    compact?: () => readonly OverlayRegion[],
+  ): readonly T[];
   /** Delay the switch until the new layer draws something. */
   replace(mapLayer: OverlayLayer<T>): void;
   clear(): void;
@@ -83,12 +91,7 @@ type OverlayTree<T extends { readonly tile: TileId }> = {
 /** Pin all tiles through this level. */
 export const OVERVIEW_ZOOM = 2;
 
-// Order ties spatially so network timing cannot change the cut.
-const budgetedCoverage = (
-  regions: readonly OverlayRegion[],
-  minimumZoom: number,
-  limit: number,
-) => {
+const coverageOf = (regions: readonly OverlayRegion[], minimumZoom: number) => {
   const coverage = new Map<string, TileId>();
   for (const { tile, request } of regions) {
     if (!request) continue;
@@ -102,10 +105,39 @@ const budgetedCoverage = (
       coverage.set(key, level);
     }
   }
-  if (coverage.size <= limit) return undefined;
+  return coverage;
+};
+
+// Preserve complete coarse levels. Spend a partial level near the camera
+// focus, breaking ties spatially so load order cannot change the cut.
+const budgetedCoverage = (
+  regions: readonly OverlayRegion[],
+  minimumZoom: number,
+  limit: number,
+  coverage: Map<string, TileId>,
+) => {
+  const weights = new Map<string, number>();
+  for (const { tile, request, weight = 0 } of regions) {
+    if (!request || weight === 0) continue;
+    for (
+      let level: TileId | undefined = tile;
+      level && level.z >= minimumZoom;
+      level = tileParent(level)
+    ) {
+      const key = tileKey(level);
+      if ((weights.get(key) ?? 0) >= weight) break;
+      weights.set(key, weight);
+    }
+  }
   return new Map(
     [...coverage]
-      .sort(([, a], [, b]) => a.z - b.z || a.y - b.y || a.x - b.x)
+      .sort(
+        ([left, a], [right, b]) =>
+          a.z - b.z ||
+          (weights.get(right) ?? 0) - (weights.get(left) ?? 0) ||
+          a.y - b.y ||
+          a.x - b.x,
+      )
       .slice(0, limit),
   );
 };
@@ -140,24 +172,47 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
           current.use(tileKey(inputValue.tile));
       for (const { tile: mapTile } of visible) current.use(tileKey(mapTile));
     },
-    update(patches, widening) {
+    update(patches, widening, pullback, compact) {
       const minimumZoom = tiles.minZoom ?? 0;
-      const areas = patches
-        .filter(({ tile: mapTile }) => tiles.covers(mapTile))
-        .map(({ tile: mapTile, request: pendingRequest }) => ({
-          tile: keyAtZoom(mapTile, tiles.maxZoom),
-          request: pendingRequest,
-        }));
-      const allowedTiles = widening
-        ? undefined
-        : budgetedCoverage(areas, minimumZoom, tiles.maximumTiles);
+      const coveredAreas = (regions: readonly OverlayRegion[]) =>
+        regions
+          .filter(({ tile: mapTile }) => tiles.covers(mapTile))
+          .map((region) => ({
+            ...region,
+            tile: keyAtZoom(region.tile, tiles.maxZoom),
+          }));
+      let areas = coveredAreas(patches);
+      let allowedTiles: Map<string, TileId> | undefined;
+      if (!widening) {
+        let coverage = coverageOf(areas, minimumZoom);
+        if (coverage.size > tiles.maximumTiles && compact) {
+          areas = coveredAreas(compact());
+          coverage = coverageOf(areas, minimumZoom);
+        }
+        if (coverage.size > tiles.maximumTiles)
+          allowedTiles = budgetedCoverage(
+            areas,
+            minimumZoom,
+            tiles.maximumTiles,
+            coverage,
+          );
+      }
       const demand = new Map<string, TileDemand>();
-      const requestTile = (tile: TileId) => {
+      const requestTile = (tile: TileId, priority = 1 / (2 + tile.z)) => {
         const cacheKey = tileKey(tile);
         const state = current.state(cacheKey);
-        if (state !== "ready" && state !== "failed")
-          demand.set(cacheKey, { depth: tile.z, priority: 1 / (2 + tile.z) });
+        if (
+          state !== "ready" &&
+          state !== "failed" &&
+          priority > (demand.get(cacheKey)?.priority ?? -1)
+        )
+          demand.set(cacheKey, { depth: tile.z, priority });
       };
+      const previews = new Map<
+        string,
+        { tile: TileId; leaves: Set<string>; priority: number }
+      >();
+      const overviewPriority = 1 / (2 + OVERVIEW_ZOOM);
       const visibleImages = new Map<string, T>();
       for (const region of areas) {
         let mapTile: TileId | undefined = region.tile;
@@ -170,11 +225,12 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
         )
           mapTile = tileParent(mapTile);
         if (!mapTile || mapTile.z < minimumZoom) continue;
-        if (region.request) requestTile(mapTile);
+
         // Don't discard loaded detail for a pending ancestor.
         const begin =
           current.state(tileKey(mapTile)) === "ready" ? mapTile : region.tile;
         let covered = false;
+        let bestZoom = minimumZoom - 1;
         let fallbackTile = mapTile;
         for (
           let level: TileId | undefined = begin;
@@ -188,13 +244,70 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
           if (value) {
             visibleImages.set(cacheKey, value);
             current.use(cacheKey);
+            if (!covered) bestZoom = level.z;
             covered = true;
           }
           if (region.request && level.z <= OVERVIEW_ZOOM) requestTile(level);
           if (current.state(cacheKey) !== "failed") fallbackTile = level;
         }
+        if (region.request) {
+          // Keep world overviews ahead of local detail. Within the local
+          // queue, fill holes, unblock replacements, then refine visible tiles.
+          const band = !covered ? 2 : region.blocked ? 1 : 0;
+          const priority =
+            (overviewPriority * (1 + band + (region.weight ?? 0))) / 4;
+          // A two-level preview covers up to sixteen local images. Skip
+          // it when cached imagery is already within one level of it.
+          if (
+            tiles.preview &&
+            mapTile.z - Math.max(bestZoom, OVERVIEW_ZOOM) >= 4
+          ) {
+            const tile = keyAtZoom(mapTile, mapTile.z - 2);
+            const key = tileKey(tile);
+            let group = previews.get(key);
+            if (!group) {
+              group = { tile, leaves: new Set(), priority: 0 };
+              previews.set(key, group);
+            }
+            group.leaves.add(tileKey(mapTile));
+            group.priority = Math.max(group.priority, priority);
+          }
+          requestTile(mapTile, priority);
+        }
         // Neighbors can fill gaps from one ancestor.
         if (!covered && region.request) requestTile(fallbackTile);
+      }
+      // Require at least half a block of distinct tiles before spending
+      // a request. A parent already queued for the view can do the same job.
+      for (const [key, { tile, leaves, priority }] of previews) {
+        const parent = tileParent(tile);
+        if (demand.has(key) || (parent && demand.has(tileKey(parent))))
+          continue;
+        if (leaves.size >= 8 || current.state(key) === "loading")
+          requestTile(tile, priority);
+      }
+      // Speculative requests never enter the draw list. Skip them under
+      // pressure and keep the parent ring below visible refinements.
+      if (pullback && !allowedTiles && tiles.preview && areas.length) {
+        for (
+          let z = pullback.z;
+          z >= Math.max(minimumZoom, OVERVIEW_ZOOM + 1, pullback.z - 1);
+          z--
+        ) {
+          const { x, y } = keyAtZoom(pullback, z);
+          const size = 2 ** z;
+          for (let dx = -1; dx <= 1; dx++)
+            for (let dy = -1; dy <= 1; dy++) {
+              const tile = { z, x: (x + dx + size) % size, y: y + dy };
+              if (tile.y >= 0 && tile.y < size && tiles.covers(tile))
+                requestTile(
+                  tile,
+                  z === pullback.z
+                    ? overviewPriority / 2
+                    : overviewPriority / 8,
+                );
+            }
+        }
       }
       current.update(demand);
       if (widening) {
