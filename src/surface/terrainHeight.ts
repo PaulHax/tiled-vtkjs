@@ -45,6 +45,11 @@ export type TerrainSource = Pick<
   readonly attribution?: Attribution;
   readonly encoding: "terrarium" | "terrain-rgb";
   readonly noDataAlpha?: number;
+  /** Pixel-center meters in source reference. Return undefined to use the URL. */
+  readonly loadHeights?: (
+    tile: TileId,
+    signal: AbortSignal,
+  ) => Promise<Float32Array | undefined>;
   /** Regional ellipsoidal elevation in meters with blend weight in [0, 1]. */
   readonly sampleOverlay?: (
     longitude: number,
@@ -221,6 +226,33 @@ const sampleHeight = (
   return local ? base + local.weight * (local.height - base) : base;
 };
 
+const readElevationTile = async (
+  source: TerrainSource,
+  tile: TileId,
+  signal: AbortSignal,
+) => {
+  const size = source.tileSize;
+  if (source.loadHeights) {
+    signal.throwIfAborted();
+    const heights = await source.loadHeights(tile, signal);
+    signal.throwIfAborted();
+    if (heights !== undefined) {
+      if (heights.length !== size * size)
+        throw new RangeError("Unexpected elevation grid size");
+      return { dem: { tile, size, heights }, delay: 0 };
+    }
+  }
+  return readTileBody(
+    rasterTileUrl(source, tile),
+    "Elevation " + tileKey(tile),
+    signal,
+    async (reply) => ({
+      body: await reply.blob(),
+      delay: Number(reply.headers.get("Retry-After")),
+    }),
+  );
+};
+
 /**
  * Read the finest exaggerated ellipsoidal height in meters. Outside coverage
  * returns zero. Missing samples return undefined.
@@ -233,20 +265,17 @@ export const sampleTerrainHeight = async (
 ): Promise<number | undefined> => {
   const mapTile = tileContaining(lon, lat, inputSource.maxZoom);
   if (!rasterCovers(inputSource, mapTile)) return 0;
-  const href = rasterTileUrl(inputSource, mapTile);
-  const body = await readTileBody(
-    href,
-    "Elevation " + tileKey(mapTile),
-    abortSignal,
-    (reply) => reply.blob(),
-  );
-  const elevationModel = await decodeElevationTile(
-    body,
-    mapTile,
-    inputSource.tileSize,
-    inputSource.encoding,
-    inputSource.noDataAlpha,
-  );
+  const data = await readElevationTile(inputSource, mapTile, abortSignal);
+  const elevationModel =
+    "dem" in data
+      ? data.dem
+      : await decodeElevationTile(
+          data.body,
+          mapTile,
+          inputSource.tileSize,
+          inputSource.encoding,
+          inputSource.noDataAlpha,
+        );
   const height = sampleHeight(inputSource, elevationModel, lon, lat);
   return height === undefined
     ? undefined
@@ -647,29 +676,25 @@ export const createTerrainSurfaceSource = (
         lane: "network",
         url,
         async run(signal) {
-          const { body, delay } = await readTileBody(
-            url,
-            "Elevation " + tileKey(tile),
-            signal,
-            async (reply) => ({
-              body: await reply.blob(),
-              delay: Number(reply.headers.get("Retry-After")),
-            }),
-          );
+          const data = await readElevationTile(source, tile, signal);
+          const { delay } = data;
           return {
             next: {
               lane: "decode",
               async run(signal) {
-                const elevation = await preparation.elevation(
-                  {
-                    blob: body,
-                    tile,
-                    size,
-                    encoding: source.encoding,
-                    noDataAlpha: source.noDataAlpha,
-                  },
-                  signal,
-                );
+                const elevation =
+                  "dem" in data
+                    ? data.dem
+                    : await preparation.elevation(
+                        {
+                          blob: data.body,
+                          tile,
+                          size,
+                          encoding: source.encoding,
+                          noDataAlpha: source.noDataAlpha,
+                        },
+                        signal,
+                      );
                 return {
                   value: await prepare(
                     tile,
