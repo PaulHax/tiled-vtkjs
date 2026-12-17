@@ -75,6 +75,54 @@ export function makeTrack(sceneName) {
     { name: "zoom-out", kind: "gesture", dur: 1000, from: orbited, to: fit },
     { name: "return-hold", kind: "hold", dur: 5000, from: fit, to: fit },
   ];
+  return timedTrack(sceneName, segments, close);
+}
+
+export function terrainExtremes(farRange = 16_000_000) {
+  const near = { ...SCENES.terrain.fit, range: 450, tilt: 0 };
+  const globe = { ...near, range: farRange };
+  const grazing = { ...near, tilt: 77, range: 900 };
+  const distant = { ...grazing, range: 65_000 };
+  const hold = (name, from, dur = 2500) => ({
+    name,
+    kind: "hold",
+    from,
+    to: from,
+    dur,
+  });
+  const move = (name, from, to, dur) => ({
+    name,
+    kind: "gesture",
+    from,
+    to,
+    dur,
+  });
+  return timedTrack(
+    "terrain",
+    [
+      hold("near", near, 1000),
+      move(
+        farRange === 65_000 ? "overhead-out" : "to-globe",
+        near,
+        globe,
+        3500,
+      ),
+      hold(farRange === 65_000 ? "wide" : "globe", globe),
+      move("dive", globe, near, 3000),
+      hold("overhead", near, 3500),
+      move("tilt", near, grazing, 1600),
+      hold("foreground", grazing),
+      move("pull-back", grazing, distant, 2100),
+      hold("horizon", distant, 3000),
+      move("approach", distant, grazing, 2000),
+      hold("return", grazing, 4000),
+    ],
+    near,
+  );
+}
+
+function timedTrack(sceneName, segments, close) {
+  const s = SCENES[sceneName];
   let t = 0;
   for (const seg of segments) {
     seg.t0 = t;
