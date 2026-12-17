@@ -1432,13 +1432,44 @@ describe("WebGPU decoded terrain", () => {
     { tile: "flat", blue: true, height: "Ground 0.00 m" },
     { tile: "ridge", blue: false, height: "Ground 50.00 m" },
     { tile: "rgb", blue: false, height: "Ground 50.00 m" },
-    { tile: "gap", blue: true, height: "No ground" },
+    { tile: "gap", blue: true, height: "Ground 0.00 m", overview: "measured" },
+    { tile: "gap", blue: true, height: "No ground", overview: "missing" },
   ])(
-    "renders and picks the $tile height fixture",
-    async ({ tile, blue, height }) => {
-      const page = await open(`scenario=terrain&dem=${tile}`);
+    "renders and picks the $tile height fixture with $height",
+    async ({ tile, blue, height, overview }) => {
+      const page = await browser.newPage({
+        viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+      });
       try {
+        // The center of a child projects off-center in its parent. Repeating
+        // the same central hole at every zoom leaves a measured overview.
+        if (overview) {
+          const parent = await sharp({
+            create: {
+              width: 64,
+              height: 64,
+              channels: 4,
+              background: {
+                r: 128,
+                g: 0,
+                b: 0,
+                alpha: overview === "missing" ? 0 : 1,
+              },
+            },
+          })
+            .png()
+            .toBuffer();
+          await page.route("**/terrain/gap.png?*", (route) =>
+            new URL(route.request().url()).searchParams.get("z") === "16"
+              ? route.continue()
+              : route.fulfill({ body: parent, contentType: "image/png" }),
+          );
+        }
+        await page.goto(
+          `${server.origin}/webgpu/fixtures.html?scenario=terrain&dem=${tile}`,
+        );
         await page.getByText("Terrain z16", { exact: true }).waitFor();
+        await waitForFixtureIdle(page);
         const image = await pixels(page);
         const center = rgb(image, 320, 240);
         expect(isBackground(center)).toBe(false);
