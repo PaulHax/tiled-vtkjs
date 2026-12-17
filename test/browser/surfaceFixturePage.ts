@@ -7,6 +7,7 @@ import { tileKey } from "../../src/core/webMercator";
 
 type SurfaceOptions = {
   relief?: boolean;
+  fallbackHeight?: number;
   capacity?: number;
   minZoom?: number;
   maxZoom?: number;
@@ -17,6 +18,7 @@ export const createTestSurface = (
   frame: SceneFrame,
   {
     relief = false,
+    fallbackHeight,
     capacity = 256,
     minZoom,
     maxZoom = 15,
@@ -51,6 +53,10 @@ export const createTestSurface = (
       minimumHeight: relief ? -500 : -50,
       maximumHeight: relief ? 1500 : 200,
       finestError: 4,
+      sampleOverlay:
+        fallbackHeight === undefined
+          ? undefined
+          : () => ({ height: fallbackHeight, weight: 0 }),
       segments,
     }),
     maximumPatches: capacity,

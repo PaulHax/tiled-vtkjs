@@ -124,6 +124,26 @@ export const windowCells = (
   };
 };
 
+/** Match the two pickable triangles on each cell's northwest-southeast diagonal. */
+export const hasWindowTriangle = (patch: SurfacePatch, tile: TileId) => {
+  const { segments, validHeights } = patch;
+  if (!validHeights) return true;
+  const cells = windowCells(patchWindow(patch.tile, tile, segments), segments);
+  for (let row = cells.firstRow; row < cells.endRow; row++) {
+    for (let col = cells.firstColumn; col < cells.endColumn; col++) {
+      const nw = row * (segments + 1) + col;
+      const sw = nw + segments + 1;
+      if (
+        validHeights[nw] &&
+        validHeights[sw + 1] &&
+        (validHeights[nw + 1] || validHeights[sw])
+      )
+        return true;
+    }
+  }
+  return false;
+};
+
 /** Follow the mesh diagonal from northwest to southeast. */
 const cellCoordinate = (
   coordinate: number,
@@ -157,10 +177,12 @@ export const windowHeightRange = (
   )
     for (let col = cells.firstColumn; col <= cells.endColumn; col += 1) {
       const itemIndex = currentRow * (edges + 1) + col;
-      const elevation =
-        validHeights?.[itemIndex] === 0
-          ? 0
-          : exaggerateHeight(heights[itemIndex]!, exaggeration);
+      // Unmeasured vertices can be draped over inferred relief or the ellipsoid.
+      if (validHeights?.[itemIndex] === 0) {
+        lowerBound = Math.min(lowerBound, 0);
+        upperBound = Math.max(upperBound, 0);
+      }
+      const elevation = exaggerateHeight(heights[itemIndex]!, exaggeration);
       lowerBound = Math.min(lowerBound, elevation);
       upperBound = Math.max(upperBound, elevation);
     }

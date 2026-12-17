@@ -1,3 +1,4 @@
+import { fillGrid } from "./terrainFill";
 import type { Attribution } from "../core/attribution";
 import { boxOccludee } from "../core/horizon";
 import { readRgbaTile } from "./imagePixels";
@@ -19,8 +20,10 @@ import {
   type SurfacePatch,
 } from "./surfacePatch";
 import { readTileBody } from "../core/tileResponse";
+import { chainLevelBelow } from "./surfaceGround";
 import { rasterCovers } from "./surfaceCut";
 import {
+  keyAtZoom,
   latitudeToMercatorY,
   tileContaining,
   tileKey,
@@ -125,6 +128,7 @@ const readElevation = (
   longitude: number,
   latitude: number,
   neighbor?: (tile: TileId) => ElevationTile | ElevationEdges | undefined,
+  partial = false,
 ): number | undefined => {
   const { size, tile: id } = tile;
   const world = 2 ** id.z;
@@ -160,6 +164,7 @@ const readElevation = (
     return tile.heights[clampedY * size + clampedX]!;
   };
   let height = 0;
+  let total = 0;
   for (const [column, row, weight] of [
     [x0, y0, (1 - wx) * (1 - wy)],
     [x0 + 1, y0, wx * (1 - wy)],
@@ -168,10 +173,14 @@ const readElevation = (
   ] as const) {
     if (weight <= 1e-12) continue;
     const sample = value(column, row);
-    if (!Number.isFinite(sample)) return undefined;
+    if (!Number.isFinite(sample)) {
+      if (!partial) return undefined;
+      continue;
+    }
+    total += weight;
     height += sample * weight;
   }
-  return height;
+  return partial ? (total ? height / total : undefined) : height;
 };
 
 const pad = (
@@ -194,10 +203,14 @@ const sampleHeight = (
   lon: number,
   lat: number,
   neighbor?: (mapTile: TileId) => ElevationTile | ElevationEdges | undefined,
+  coarserHeight?: (lon: number, lat: number) => number | undefined,
+  partial = false,
 ): number | undefined => {
   const local = inputSource.sampleOverlay?.(lon, lat);
   if (local?.weight === 1) return local.height;
-  const rawData = readElevation(elevationModel, lon, lat, neighbor);
+  const rawData =
+    readElevation(elevationModel, lon, lat, neighbor, partial) ??
+    coarserHeight?.(lon, lat);
   if (rawData === undefined) return local?.height;
   const cursor =
     inputSource.reference.kind === "orthometric"
@@ -274,33 +287,39 @@ export const createTerrainSurfaceSource = (
     string,
     ReturnType<typeof describeFlatPatch>
   >({ maxBytes: 512 * 1024 });
+  // A zero-weight plane is a last resort. It cannot seed a terrain gap
+  // or displace measured edges from an adjacent tile.
+  const overlay = source.sampleOverlay;
+  const measuredSource: TerrainSource = overlay
+    ? {
+        ...source,
+        sampleOverlay(lon, lat) {
+          const sample = overlay(lon, lat);
+          return sample?.weight === 0 ? undefined : sample;
+        },
+      }
+    : source;
   const covers = (tile: TileId) => rasterCovers(source, tile);
   const dataError = (tile: TileId) =>
     finestError *
     2 ** Math.max(0, maxZoom - tile.z) *
     Math.max(1, source.exaggeration?.scale ?? 1);
-  const optionsFor = (
-    tile: TileId,
-    dem: ElevationTile,
-    neighbor: (tile: TileId) => ElevationTile | ElevationEdges | undefined,
-  ) => ({
-    segments,
-    dataError: dataError(tile),
-    exaggeration: source.exaggeration,
-    horizonMinimumHeight: minimum,
-    height: (lon: number, lat: number) =>
-      sampleHeight(source, dem, lon, lat, neighbor),
-  });
+  type Lookup = Parameters<SurfaceGeometrySource["request"]>[2];
   type PatchElevation = {
+    readonly refreshAt?: number;
     readonly serial: number;
     readonly dem: ElevationTile;
     readonly adjacent: ReadonlyMap<string, ElevationEdges>;
   };
-  const samples = new WeakMap<SurfacePatch, PatchElevation>();
+  type PreparedElevation = PatchElevation & {
+    readonly revision: number;
+    readonly fallback?: readonly number[];
+  };
+  const samples = new WeakMap<SurfacePatch, PreparedElevation>();
   let nextSerial = 0;
   const neighbors = (
     tile: TileId,
-    lookup: ((tile: TileId) => SurfacePatch | undefined) | undefined,
+    lookup: Lookup,
     previous: ReadonlyMap<string, ElevationEdges>,
   ): ReadonlyMap<string, ElevationEdges> => {
     if (!lookup) return previous;
@@ -325,24 +344,117 @@ export const createTerrainSurfaceSource = (
     }
     return updated ?? previous;
   };
+
+  // Only the fallback chain is requested consistently across camera histories.
+  const ancestors = (tile: TileId, lookup: Lookup) => {
+    const result: PreparedElevation[] = [];
+    for (
+      let z = chainLevelBelow(tile.z, maxZoom);
+      z !== undefined;
+      z = chainLevelBelow(z, maxZoom)
+    ) {
+      const patch = lookup?.(keyAtZoom(tile, z));
+      const parent = patch && samples.get(patch);
+      if (parent) result.push(parent);
+    }
+    return result;
+  };
+
+  const current = (patch: SurfacePatch, lookup: Lookup) => {
+    const previous = samples.get(patch)?.fallback;
+    if (!previous) return true;
+    const parents = ancestors(patch.tile, lookup);
+    return (
+      previous.length === parents.length &&
+      parents.every((value, index) => value.revision === previous[index])
+    );
+  };
+  const adjacentSample = ({ dem, adjacent }: PatchElevation, tile: TileId) =>
+    tile.z === 0 ? dem : adjacent.get(tileKey(tile));
   const prepare = async (
     tile: TileId,
     elevation: PatchElevation,
     preparation: Parameters<SurfaceGeometrySource["request"]>[1],
     signal: AbortSignal,
+    lookup: Lookup,
   ) => {
-    const id = tileKey(tile);
-    const { dem, adjacent } = elevation;
-    const { height, ...geometry } = optionsFor(tile, dem, (neighbor) => {
-      const key = tileKey(neighbor);
-      return key === id ? dem : adjacent.get(key);
-    });
-    const heights = samplePatchHeights(tile, segments, height);
-    const patch = await preparation.patch(
-      { frame, tile, options: geometry, heights },
+    const { dem } = elevation;
+    let parents: ReturnType<typeof ancestors> | undefined;
+    const coarserHeight = (lon: number, lat: number) => {
+      parents ??= ancestors(tile, lookup);
+      for (const parent of parents) {
+        const sample = readElevation(parent.dem, lon, lat, (t) =>
+          adjacentSample(parent, t),
+        );
+        if (sample !== undefined) return sample;
+      }
+      return undefined;
+    };
+    const neighbour = (t: TileId) => adjacentSample(elevation, t);
+    const heights = samplePatchHeights(tile, segments, (lon, lat) =>
+      sampleHeight(measuredSource, dem, lon, lat, neighbour, coarserHeight),
+    );
+    // Keep inferred vertices out of picks and terrain measurements. A nearby
+    // valid pixel or a measured neighbor edge can seed a display-only fill.
+    let validity: Uint8Array | undefined;
+    if (heights.includes(NaN)) {
+      const measured = Uint8Array.from(heights, (h) =>
+        Number.isFinite(h) ? 1 : 0,
+      );
+      let index = 0;
+      const seeds = samplePatchHeights(tile, segments, (lon, lat) => {
+        const i = index++;
+        return measured[i]
+          ? heights[i]
+          : sampleHeight(
+              measuredSource,
+              dem,
+              lon,
+              lat,
+              neighbour,
+              undefined,
+              true,
+            );
+      });
+      if (seeds.some(Number.isFinite)) {
+        fillGrid(seeds, segments + 1);
+        heights.set(seeds);
+        validity = measured;
+      } else if (overlay) {
+        validity = measured;
+        heights.set(
+          samplePatchHeights(
+            tile,
+            segments,
+            (lon, lat) => overlay(lon, lat)?.height,
+          ),
+        );
+      }
+    }
+    const prepared = await preparation.patch(
+      {
+        frame,
+        tile,
+        options: {
+          segments,
+          dataError: dataError(tile),
+          exaggeration: source.exaggeration,
+          horizonMinimumHeight: minimum,
+        },
+        heights,
+      },
       signal,
     );
-    samples.set(patch, elevation);
+    const patch =
+      validity && !prepared.validHeights
+        ? { ...prepared, validHeights: validity }
+        : prepared;
+    // Remember versions without pinning any ancestor grids after eviction.
+    samples.set(patch, {
+      ...elevation,
+      revision: nextSerial++,
+      fallback: parents?.map((p) => p.revision),
+    });
     return patch;
   };
 
@@ -355,7 +467,7 @@ export const createTerrainSurfaceSource = (
   const verticalScale = Math.max(1, source.exaggeration?.scale ?? 1);
 
   return {
-    provisional(mapTile, from, prior) {
+    provisional(mapTile, from, prior, failed) {
       const { scale: scaleFactor = 1, relativeHeight = 0 } =
         source.exaggeration ?? {};
       // At scale zero all heights coincide at relativeHeight.
@@ -369,7 +481,12 @@ export const createTerrainSurfaceSource = (
       );
       // Constrain the estimate to the parent's uncertainty range so finer
       // samples carry more weight.
-      const heightTolerance = from ? from.errors.data / verticalScale : 0;
+      // A failed request must use the parent's samples without bias from
+      // the camera estimate. Unmeasured vertices remain display-only.
+      const measured = failed ? new Uint8Array((segments + 1) ** 2) : undefined;
+      let index = 0;
+      const heightTolerance =
+        from && !failed ? from.errors.data / verticalScale : 0;
       const height = (lon: number, lat: number) => {
         if (!from) return lastHeight;
         const count = 2 ** from.tile.z;
@@ -383,6 +500,7 @@ export const createTerrainSurfaceSource = (
           Math.min((from.tile.y + 1) / count, latitudeToMercatorY(lat)),
         );
         const sample = patchSampleHeight(from, localX, localY);
+        if (measured) measured[index++] = Number(sample !== undefined);
         return sample === undefined
           ? lastHeight
           : Math.max(
@@ -394,7 +512,7 @@ export const createTerrainSurfaceSource = (
         lastHeight,
         source.exaggeration,
       );
-      return tessellatePatch(frame, mapTile, {
+      const patch = tessellatePatch(frame, mapTile, {
         segments,
         // The full interval spans two error radii.
         dataError: from
@@ -404,6 +522,9 @@ export const createTerrainSurfaceSource = (
         horizonMinimumHeight: minimum,
         height,
       });
+      return measured?.includes(0)
+        ? { ...patch, validHeights: measured }
+        : patch;
     },
     referenceHeight(longitude, latitude, patchHeight) {
       const overlay = source.sampleOverlay?.(longitude, latitude);
@@ -490,11 +611,13 @@ export const createTerrainSurfaceSource = (
       for (const edge of elevation.adjacent.values()) bytes += edge.bytes;
       return bytes;
     },
+    current,
+    refreshAt: (patch) => samples.get(patch)?.refreshAt,
     refresh(patch, preparation, lookup) {
       const elevation = samples.get(patch);
       if (!elevation) return;
       const adjacent = neighbors(patch.tile, lookup, elevation.adjacent);
-      if (adjacent === elevation.adjacent) return;
+      if (adjacent === elevation.adjacent && current(patch, lookup)) return;
       return {
         lane: "decode",
         async run(signal) {
@@ -504,6 +627,7 @@ export const createTerrainSurfaceSource = (
               { ...elevation, adjacent },
               preparation,
               signal,
+              lookup,
             ),
           };
         },
@@ -523,11 +647,14 @@ export const createTerrainSurfaceSource = (
         lane: "network",
         url,
         async run(signal) {
-          const body = await readTileBody(
+          const { body, delay } = await readTileBody(
             url,
             "Elevation " + tileKey(tile),
             signal,
-            (reply) => reply.blob(),
+            async (reply) => ({
+              body: await reply.blob(),
+              delay: Number(reply.headers.get("Retry-After")),
+            }),
           );
           return {
             next: {
@@ -548,11 +675,18 @@ export const createTerrainSurfaceSource = (
                     tile,
                     {
                       serial: nextSerial++,
+                      // A provider can supply a usable partial DEM while its
+                      // upstream source is unavailable. Honour delta-seconds.
+                      refreshAt:
+                        Number.isSafeInteger(delay) && delay > 0
+                          ? performance.now() + delay * 1000
+                          : undefined,
                       dem: elevation,
                       adjacent: neighbors(tile, lookup, new Map()),
                     },
                     preparation,
                     signal,
+                    lookup,
                   ),
                 };
               },

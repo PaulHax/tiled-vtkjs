@@ -46,6 +46,7 @@ import {
   type SurfaceNode,
   type HeightEnvelope,
 } from "./surfaceCut";
+import { adjacentHeights } from "./terrainFill";
 import {
   DEFAULT_SEGMENTS,
   describeFlatPatch,
@@ -62,6 +63,7 @@ import {
   MAXIMUM_SHIFT,
   isChainLevel,
   priorHeight,
+  hasWindowTriangle,
   windowBounds,
   windowHeightRange,
 } from "./surfaceGround";
@@ -94,12 +96,17 @@ export type SurfaceGeometrySource = {
     tile: TileId,
     from: SurfacePatch | undefined,
     previousValue: number,
+    failed?: boolean,
   ): SurfacePatch;
   request(
     tile: TileId,
     preparation: SurfacePreparation,
     lookup?: SurfacePatchLookup,
   ): LoadStage<SurfacePatch>;
+  /** A decoded grid may still await a rebuild from newly resident heights. */
+  current?(patch: SurfacePatch, lookup: SurfacePatchLookup): boolean;
+  /** Earliest time to request an incomplete grid again, in performance.now() units. */
+  refreshAt?(patch: SurfacePatch): number | undefined;
   refresh?(
     patch: SurfacePatch,
     preparation: SurfacePreparation,
@@ -235,6 +242,12 @@ export const createSurfaceMember = (
   };
 
   const lookup: SurfacePatchLookup = (tile) => geometry.get(tileKey(tile));
+  const current = (tile: TileId) => {
+    const patch = lookup(tile);
+    return patch && source?.current?.(patch, lookup) !== false
+      ? patch
+      : undefined;
+  };
   const geometry = createTileData<SurfacePatch>({
     resources,
     member: options.member,
@@ -300,6 +313,7 @@ export const createSurfaceMember = (
       readonly patch: SurfacePatch;
       readonly from: SurfacePatch | undefined;
       readonly prior: number;
+      readonly failed: boolean;
     }
   >();
   const usedFallbackKeys = new Set<string>();
@@ -310,25 +324,26 @@ export const createSurfaceMember = (
     const key = tileKey(mapTile);
     usedFallbackKeys.add(key);
     const cachedFallback = provisionalPatches.get(key);
-    if (cachedFallback && geometry.state(key) === "failed")
-      return cachedFallback.patch;
+    const failed = geometry.state(key) === "failed";
     const parentTile = chainTileOf(mapTile);
     const from = parentTile && groundOf(parentTile).patch;
     if (
       cachedFallback &&
       (!source ||
-        (cachedFallback.from === from &&
+        (cachedFallback.failed === failed &&
+          cachedFallback.from === from &&
           Math.abs(cachedFallback.prior - previousValue) <=
             cachedFallback.patch.errors.data / 4))
     )
       return cachedFallback.patch;
     const surfacePatch = source
-      ? source.provisional(mapTile, from, previousValue)
+      ? source.provisional(mapTile, from, previousValue, failed)
       : tessellatePatch(options.frame, mapTile, options.geometry);
     provisionalPatches.set(key, {
       patch: surfacePatch,
       from,
       prior: previousValue,
+      failed,
     });
     return surfacePatch;
   };
@@ -343,16 +358,17 @@ export const createSurfaceMember = (
   const groundOf = (begin: TileId): Ground => {
     for (let it: TileId | undefined = begin; it; it = chainTileOf(it)) {
       const cacheKey = tileKey(it);
-      const settled = chainSettled(it);
-      if (settled) {
-        const own = geometry.get(cacheKey);
+      // After initial coverage, a broader overview need not delay an
+      // intermediate grid whose elevation samples are already current.
+      if (chainSettled(root)) {
+        const own = current(it);
         if (own) {
           geometry.use(cacheKey);
           return { patch: own, provisional: false };
         }
       }
       if (allowsFallback(it))
-        return { patch: provisionalPatch(it), provisional: !settled };
+        return { patch: provisionalPatch(it), provisional: !chainSettled(it) };
     }
     throw new Error("No terrain grid covers the root");
   };
@@ -402,11 +418,45 @@ export const createSurfaceMember = (
       ...(tileY < count - 1 ? [{ z: tileZ, x: tileX, y: tileY + 1 }] : []),
     ];
   };
-  /**
-   * Prefer the requested grid, then the tile's own grid, then ancestors. Use
-   * provisional ground as is. Cover the largest error on either side of every
-   * seam.
-   */
+  // Share inferred grids across imagery tiles, retaining only visible fills.
+  type Fill = { neighbors: SurfacePatch[]; patch?: SurfacePatch };
+  let fills = new Map<string, Fill>();
+  let nextFills = new Map<string, Fill>();
+  const adjacentGrid = (tile: TileId) => {
+    const key = tileKey(tile);
+    if (nextFills.has(key)) return nextFills.get(key)?.patch;
+    const neighbors = edgeNeighbours(tile)
+      .map(current)
+      .filter((p): p is SurfacePatch => !!p);
+    const cached = fills.get(key);
+    if (
+      cached &&
+      cached.neighbors.length === neighbors.length &&
+      neighbors.every((patch, i) => cached.neighbors[i] === patch)
+    ) {
+      nextFills.set(key, cached);
+      return cached.patch;
+    }
+    const fill: Fill = { neighbors };
+    nextFills.set(key, fill);
+    if (!neighbors.length) return;
+    const heights = adjacentHeights(tile, neighbors);
+    if (!heights) return;
+    const { segments, exaggeration, errors } = neighbors[0]!;
+    let i = 0;
+    fill.patch = {
+      ...tessellatePatch(options.frame, tile, {
+        segments,
+        exaggeration,
+        dataError: errors.data,
+        height: () => heights[i++]!,
+      }),
+      validHeights: new Uint8Array(heights.length),
+    };
+    return fill.patch;
+  };
+
+  // A measured child can be ready while a coarser request is still in flight.
   const selectGrid = (tile: TileId) => {
     const terrain = groundOfTile(tile);
     const skirtDepth = Math.max(
@@ -415,17 +465,28 @@ export const createSurfaceMember = (
         groundSkirt(chainTileOf(neighbour) ?? neighbour),
       ),
     );
-    if (terrain.provisional) return { patch: terrain.patch, skirt: skirtDepth };
+    // The root anchors the initial switch from estimated to measured ground.
+    if (terrain.provisional && !chainSettled(root))
+      return { patch: terrain.patch, skirt: skirtDepth };
     const baseValue = geometryTile(tile);
-    const preferred = lookup(baseValue) ?? lookup(tile);
+    const preferred = current(baseValue) ?? current(tile);
     if (preferred) return { patch: preferred, skirt: skirtDepth };
     for (
       let it = tileParent(baseValue);
       it && it.z > terrain.patch.tile.z;
       it = tileParent(it)
     ) {
-      const patch = lookup(it);
+      const patch = current(it);
       if (patch) return { patch, skirt: skirtDepth };
+    }
+    if (
+      source &&
+      baseValue.z > 1 &&
+      baseValue.z > terrain.patch.tile.z &&
+      (terrain.provisional || !hasWindowTriangle(terrain.patch, baseValue))
+    ) {
+      const fill = adjacentGrid(baseValue);
+      if (fill) return { patch: fill, skirt: skirtDepth };
     }
     return { patch: terrain.patch, skirt: skirtDepth };
   };
@@ -521,7 +582,7 @@ export const createSurfaceMember = (
     const tileY = Math.max(0, Math.min(1, latitudeToMercatorY(lat)));
     for (let zoomLevel = maximumZoom; zoomLevel >= 0; zoomLevel -= 1) {
       const count = 2 ** zoomLevel;
-      const surfacePatch = lookup({
+      const surfacePatch = current({
         z: zoomLevel,
         x: Math.min(count - 1, Math.floor(x * count)),
         y: Math.min(count - 1, Math.floor(tileY * count)),
@@ -846,7 +907,9 @@ export const createSurfaceMember = (
     heights: source ? envelopeOf : undefined,
   });
 
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   const clearDemand = () => {
+    clearTimeout(refreshTimer);
     geometry.update(new Map());
     for (const overlayLayer of overlays) overlayLayer.clear();
   };
@@ -932,8 +995,11 @@ export const createSurfaceMember = (
             let parent = tileParent(mapTile);
             parent;
             parent = tileParent(parent)
-          )
-            finerCoverage.add(tileKey(parent));
+          ) {
+            const key = tileKey(parent);
+            if (finerCoverage.has(key)) break;
+            finerCoverage.add(key);
+          }
         }
       }
       usedFallbackKeys.clear();
@@ -949,6 +1015,7 @@ export const createSurfaceMember = (
       // Keep unchanged grids resident.
       const keepOnly = !changed && !updated;
       newDraws = new Map();
+      nextFills = new Map();
       for (let i = 0; i < engine.used.size; i += 1) {
         const state = engine.used.get(i);
         const { tile } = surfaceDescription(state.node);
@@ -1015,6 +1082,27 @@ export const createSurfaceMember = (
           demand.set(entry.key, { depth: entry.depth, priority: 1 });
         }
       }
+      if (source?.refreshAt) {
+        // Keep the current patch drawn during a replacement. Only wake an
+        // idle scene for data that the current view still needs.
+        clearTimeout(refreshTimer);
+        const now = performance.now();
+        let next = Infinity;
+        for (const key of demand.keys()) {
+          const patch = geometry.get(key);
+          if (!patch) continue;
+          const due = source.refreshAt(patch);
+          if (due === undefined) continue;
+          if (due <= now)
+            refreshed.set(key, source.request(patch.tile, preparation, lookup));
+          else next = Math.min(next, due);
+        }
+        if (Number.isFinite(next))
+          refreshTimer = setTimeout(
+            invalidate,
+            Math.min(next - now, 2_147_483_647),
+          );
+      }
       if (complete && updated)
         for (const lookupKey of provisionalPatches.keys())
           if (!usedFallbackKeys.has(lookupKey))
@@ -1022,6 +1110,7 @@ export const createSurfaceMember = (
       geometry.update(demand, refreshed);
       const fitted = fitDrawCut(visible, held, areas, camera);
       drawList = newDraws;
+      fills = nextFills;
       const mapLayers = overlays.map((overlayLayer, mapLayer) => {
         const draped = [...areas].map(
           ([key, { tile: mapTile, request: pendingRequest }]) => {
@@ -1099,6 +1188,7 @@ export const createSurfaceMember = (
     endInteraction() {},
     dispose() {
       disposed = true;
+      clearTimeout(refreshTimer);
       stopPressure();
       geometry.dispose();
       preparation.dispose();

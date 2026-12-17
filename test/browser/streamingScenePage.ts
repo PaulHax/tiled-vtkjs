@@ -28,6 +28,7 @@ const control = (selector: string) =>
 try {
   const parameters = new URL(location.href).searchParams;
   const region = parameters.has("region");
+  const recover = parameters.has("recoverElevation");
   const closeBackdrop = parameters.has("closeBackdropGround");
   const backdropGround = closeBackdrop || parameters.has("backdropGround");
   const fade = parameters.has("fadedGround");
@@ -71,6 +72,7 @@ try {
             coverageOpacity ||
             textureBudget ||
             groundDepth ||
+            recover ||
             grazingGround
           ? 4 * 1024 * 1024
           : 128 * 1024,
@@ -102,13 +104,13 @@ try {
         : {}),
       ...(footprint
         ? { terrain: footprintTerrain(frame) }
-        : region
+        : region || recover
           ? {
               terrain: terrainRgb({
                 url: "/terrain/{z}/{x}/{y}.png",
                 tileSize: 1,
                 encoding: "terrarium",
-                maxZoom: 4,
+                maxZoom: recover ? 14 : 4,
                 coverage: {
                   west: 0,
                   south: -Math.PI / 2,
@@ -151,6 +153,17 @@ try {
       }),
     );
   };
+  if (recover) {
+    const { layer } = await surface.ready;
+    viewer.onFrame(() => {
+      const point = layer.pick(64, 64)?.drawnPoint;
+      if (point && Math.abs(point[2] - 100) < 1)
+        document.body.dataset.recovered = "true";
+    });
+    viewer.navigation.setCamera(
+      lookAt([0, 0, 500], [0, 0, 0], [0, 1, 0], { viewportCssPx: [128, 128] }),
+    );
+  }
   if (region) {
     const { layer } = await surface.ready;
     viewer.onFrame(() => {

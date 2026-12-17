@@ -206,7 +206,7 @@ const pickSurfaceRay = (
     }
     if (hitTile) chosen = draw;
   }
-  // The rendered ellipsoid fills a no-data hole, but that fallback is not a
+  // An inferred surface can cover a no-data hole without providing a
   // height sample. A removed footprint also cannot give a ground pick on
   // the other side of the globe.
   if (!chosen || !nearestHasData) return undefined;
