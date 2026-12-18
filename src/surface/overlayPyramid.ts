@@ -72,7 +72,7 @@ type OverlayTree<T extends { readonly tile: TileId }> = {
   /** Pin overviews and last frame's images. */
   retain(visible: readonly T[]): void;
   /**
-   * Fill gaps from coarser levels. During zoom-out, suspend the cap and
+   * Fill gaps from coarser levels. During zoom-out, request blocked replacements and
    * include resident overviews.
    */
   update(
@@ -185,21 +185,22 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
             tile: keyAtZoom(region.tile, tiles.maxZoom),
           }));
       let areas = coveredAreas(patches);
-      let allowedTiles: Map<string, TileId> | undefined;
-      if (!widening) {
-        let coverage = coverageOf(areas, minimumZoom);
-        if (coverage.size > tiles.maximumTiles && compact) {
-          areas = coveredAreas(compact());
-          coverage = coverageOf(areas, minimumZoom);
-        }
-        if (coverage.size > tiles.maximumTiles)
-          allowedTiles = budgetedCoverage(
-            areas,
-            minimumZoom,
-            tiles.maximumTiles,
-            coverage,
-          );
+      let coverage = coverageOf(areas, minimumZoom);
+      const overBudget = coverage.size > tiles.maximumTiles;
+      // A held patch needs its exact replacement to retire. Request it
+      // separately so a single hold cannot raise detail across the view.
+      const replacements =
+        widening && overBudget
+          ? areas.filter(({ request, blocked }) => request && blocked)
+          : [];
+      if (overBudget && compact) {
+        areas = coveredAreas(compact());
+        coverage = coverageOf(areas, minimumZoom);
       }
+      const allowedTiles =
+        coverage.size > tiles.maximumTiles
+          ? budgetedCoverage(areas, minimumZoom, tiles.maximumTiles, coverage)
+          : undefined;
       const demand = new Map<string, TileDemand>();
       const requestTile = (tile: TileId, priority = 1 / (2 + tile.z)) => {
         const cacheKey = tileKey(tile);
@@ -216,6 +217,8 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
         { tile: TileId; leaves: Set<string>; priority: number }
       >();
       const overviewPriority = 1 / (2 + OVERVIEW_ZOOM);
+      for (const { tile, weight } of replacements)
+        requestTile(tile, (overviewPriority * (2 + (weight ?? 0))) / 4);
       const visibleImages = new Map<string, T>();
       for (const region of areas) {
         let mapTile: TileId | undefined = region.tile;
