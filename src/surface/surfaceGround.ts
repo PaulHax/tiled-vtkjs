@@ -177,8 +177,9 @@ export const windowHeightRange = (
   )
     for (let col = cells.firstColumn; col <= cells.endColumn; col += 1) {
       const itemIndex = currentRow * (edges + 1) + col;
-      // Unmeasured vertices can be draped over inferred relief or the ellipsoid.
-      if (validHeights?.[itemIndex] === 0) {
+      // A missing vertex is drawn at zero even with exaggeration. A
+      // nonzero inferred height is drawn but excluded from measurement.
+      if (validHeights?.[itemIndex] === 0 && heights[itemIndex] === 0) {
         lowerBound = Math.min(lowerBound, 0);
         upperBound = Math.max(upperBound, 0);
       }
