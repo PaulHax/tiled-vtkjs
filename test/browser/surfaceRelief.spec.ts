@@ -45,6 +45,8 @@ type PickResult = {
   height?: number;
 };
 type Result = {
+  visible: number;
+  walls: number;
   centre: number;
   covered: boolean;
   holes: number;
@@ -54,6 +56,23 @@ type Result = {
 
 const elevation = async (testCase: string, z: number, x: number, y: number) => {
   if (testCase.startsWith("plateau")) {
+    if (testCase === "plateau-held-border") {
+      return sharp({
+        create: {
+          width: 32,
+          height: 32,
+          channels: 4,
+          background: {
+            r: z === 10 ? 131 : 128,
+            g: z === 10 ? 32 : 0,
+            b: 0,
+            alpha: 1,
+          },
+        },
+      })
+        .png()
+        .toBuffer();
+    }
     // A coastal overview has valid water in the west but no data under the camera.
     if (testCase.startsWith("plateau-held-coast") && z === 6) {
       // With 29 columns, only the western edge of the delayed tile has samples.
@@ -136,9 +155,11 @@ const sceneView = async (testCase: string, blocked?: string) => {
       await intercept.fulfill({
         body: await (kind === "terrain"
           ? elevation(testCase, Number(z), Number(x), Number(y))
-          : testCase.startsWith("plateau")
-            ? marker(Number(z), Number(y))
-            : imageryLayer),
+          : testCase === "plateau-held-border"
+            ? stripes
+            : testCase.startsWith("plateau")
+              ? marker(Number(z), Number(y))
+              : imageryLayer),
         contentType: "image/png",
       });
     });
@@ -251,4 +272,25 @@ it("retains the measured intermediate plateau when a broader overview is pending
   const frame = await sceneView("plateau-held-overview", "/terrain/2/2/1.png");
   expect(frame.centre).toBe(224);
   expect(frame.picks.some((p) => Math.abs(p.height! - 800) < 20)).toBe(true);
+});
+
+// Rows change color continuously on the ground. Projecting a single row
+// onto a vertical face instead produces long constant-color columns.
+const stripes = sharp(
+  Buffer.from(
+    Array.from({ length: 64 * 64 * 3 }, (_, i) =>
+      i % 3 === 0 ? 12 + Math.floor(i / 192) * 3 : 140,
+    ),
+  ),
+  { raw: { width: 64, height: 64, channels: 3 } },
+)
+  .png()
+  .toBuffer();
+it("keeps oblique imagery continuous across a delayed elevation boundary", async () => {
+  const frame = await sceneView(
+    "plateau-held-border",
+    "/terrain/10/526/338.png",
+  );
+  expect(frame.visible).toBe(128);
+  expect(frame.walls).toBe(0);
 });
