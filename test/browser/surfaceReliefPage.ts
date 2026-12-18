@@ -65,6 +65,13 @@ const blockedNeighbor = () =>
     ],
     { viewportCssPx: viewRect, verticalFov: Math.PI / 3 },
   );
+const borderView = (scale: number) =>
+  lookAt(
+    [-5200, 5850 - 2950 * scale, 200 + 3000 * scale],
+    [-5200, 5850, 200],
+    [0, 0, 1],
+    { viewportCssPx: viewRect, verticalFov: Math.PI / 3 },
+  );
 const blocked =
   testCase === "held-neighbour" || testCase?.startsWith("plateau-held") ? 1 : 0;
 
@@ -85,6 +92,8 @@ const runFixture = async () => {
   let centre = 0;
   let coverage = false;
   let interiors = 0;
+  let walls = 0;
+  let visible = 0;
   let terrainBackground = 0;
   const render = async () => {
     await viewHost.ready();
@@ -93,6 +102,26 @@ const runFixture = async () => {
       intervalMs: null,
     });
     const { data: testData } = await viewHost.readColorPixels();
+    if (testCase === "plateau-held-border") {
+      walls = 0;
+      visible = 0;
+      for (let x = 32; x < 160; x++) {
+        if (testData[(64 * 192 + x) * 4 + 2] === 140) visible++;
+        let run = 0;
+        for (let y = 1; y < 128; y++) {
+          const i = (y * 192 + x) * 4;
+          run =
+            testData[i + 2] === 140 &&
+            Math.abs(testData[i]! - testData[i - 192 * 4]!) <= 1
+              ? run + 1
+              : 0;
+          if (run >= 8) {
+            walls++;
+            break;
+          }
+        }
+      }
+    }
     centre = testData[4 * (64 * 192 + 96)]!;
     const background = countBackground(testData);
     terrainBackground = countBackground(
@@ -144,15 +173,29 @@ const runFixture = async () => {
   try {
     const move = testCase ? moves[testCase] : undefined;
     viewHost.setCamera(
-      testCase?.startsWith("plateau")
-        ? sceneView(-5200, 3800)
-        : blocked
-          ? blockedNeighbor()
-          : move
-            ? move(0)
-            : sceneView(0, 1000),
+      testCase === "plateau-held-border"
+        ? borderView(1)
+        : testCase?.startsWith("plateau")
+          ? sceneView(-5200, 3800)
+          : blocked
+            ? blockedNeighbor()
+            : move
+              ? move(0)
+              : sceneView(0, 1000),
     );
     await waitUntilStable();
+    if (testCase === "plateau-held-border") {
+      let peak = walls;
+      let minimum = visible;
+      for (const scale of [1.4, 0.9]) {
+        viewHost.setCamera(borderView(scale));
+        await waitUntilStable();
+        peak = Math.max(peak, walls);
+        minimum = Math.min(minimum, visible);
+      }
+      walls = peak;
+      visible = minimum;
+    }
     if (move) {
       const stepCount = 24;
       for (let step = 1; step <= stepCount; step += 1) {
@@ -163,6 +206,8 @@ const runFixture = async () => {
       await waitUntilStable();
     }
     return {
+      visible,
+      walls,
       covered: coverage,
       holes: interiors,
       groundBackground: terrainBackground,
