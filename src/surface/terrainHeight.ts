@@ -493,10 +493,8 @@ export const createTerrainSurfaceSource = (
     signal: AbortSignal,
   ) => preparation.patch({ frame, tile, options: { segments } }, signal);
 
-  const verticalScale = Math.max(1, source.exaggeration?.scale ?? 1);
-
   return {
-    provisional(mapTile, from, prior, failed) {
+    provisional(mapTile, from, prior) {
       const { scale: scaleFactor = 1, relativeHeight = 0 } =
         source.exaggeration ?? {};
       // At scale zero all heights coincide at relativeHeight.
@@ -508,14 +506,10 @@ export const createTerrainSurfaceSource = (
         source.minimumHeight,
         Math.min(source.maximumHeight, rawData),
       );
-      // Constrain the estimate to the parent's uncertainty range so finer
-      // samples carry more weight.
-      // A failed request must use the parent's samples without bias from
-      // the camera estimate. Unmeasured vertices remain display-only.
-      const measured = failed ? new Uint8Array((segments + 1) ** 2) : undefined;
+      // The camera estimate keeps the surface visible but cannot supply
+      // measured picks or bias samples inherited from the parent.
+      const measured = new Uint8Array((segments + 1) ** 2);
       let index = 0;
-      const heightTolerance =
-        from && !failed ? from.errors.data / verticalScale : 0;
       const height = (lon: number, lat: number) => {
         if (!from) return lastHeight;
         const count = 2 ** from.tile.z;
@@ -529,13 +523,8 @@ export const createTerrainSurfaceSource = (
           Math.min((from.tile.y + 1) / count, latitudeToMercatorY(lat)),
         );
         const sample = patchSampleHeight(from, localX, localY);
-        if (measured) measured[index++] = Number(sample !== undefined);
-        return sample === undefined
-          ? lastHeight
-          : Math.max(
-              sample - heightTolerance,
-              Math.min(sample + heightTolerance, lastHeight),
-            );
+        measured[index++] = Number(sample !== undefined);
+        return sample ?? lastHeight;
       };
       const exaggeratedPrior = exaggerateHeight(
         lastHeight,
@@ -551,7 +540,7 @@ export const createTerrainSurfaceSource = (
         horizonMinimumHeight: minimum,
         height,
       });
-      return measured?.includes(0)
+      return measured.includes(0)
         ? { ...patch, validHeights: measured }
         : patch;
     },
