@@ -70,6 +70,10 @@ export const registerSplatSource = (
       draw: coverage.draw,
       top: coverage.top,
     },
+    refreshOrigins() {
+      mapLayer.refreshOrigins(belongs);
+      coverage.invalidateBounds();
+    },
     ready: mapLayer.ready,
     retain: mapLayer.retain,
     coverageCutoff: mapLayer.coverageCutoff,

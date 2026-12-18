@@ -130,6 +130,7 @@ export const createPointPageLayer = (options: Options) => {
       );
       requestedDraws = draw;
     },
+    refreshOrigins: pageList.refreshOrigins,
     ready: pageList.ready,
     retain: pageList.retain,
     presented: () => visibleDraws,
@@ -216,6 +217,7 @@ export const createPointPageLayer = (options: Options) => {
       load: readonly PointPageTile[],
       draw: readonly PointPageDraw[],
     ): void;
+    refreshOrigins(includes: (tile: PointPageTile) => boolean): void;
     ready(tile: PointPageTile): boolean;
     retain(tile: PointPageTile): void;
     presented(): readonly PointPageDraw[];
