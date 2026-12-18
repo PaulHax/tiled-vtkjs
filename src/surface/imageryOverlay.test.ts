@@ -361,3 +361,51 @@ it("loads a visible replacement before a preview over existing coverage", async 
     resources.dispose();
   }
 });
+
+it("keeps the same imagery detail while a neighboring patch waits for replacement", async () => {
+  const resources = createResourcePipeline(1 << 20, () => {}, 2);
+  const parent = { z: 8, x: 40, y: 98 };
+  const fine = { z: 9, x: 80, y: 196 };
+  const neighbor = { z: 9, x: 81, y: 196 };
+  let published = pendingResult();
+  const layer = createOverlayPyramid(
+    {
+      resources,
+      change: () => published.resolve(),
+      onError: (error) => {
+        throw error;
+      },
+    },
+    {
+      tiles: { minZoom: 8, maxZoom: 9, maximumTiles: 2, covers: () => true },
+      open: requestedTiles<{ tile: TileId }>(
+        (_, tile) => ({ lane: "decode", run: () => ({ value: { tile } }) }),
+        () => 4,
+      ),
+    },
+  );
+  const compact = () => [{ tile: parent, request: true }];
+  const patches = [
+    { tile: fine, request: true },
+    { tile: neighbor, request: true, blocked: true },
+  ];
+  try {
+    for (const tile of [parent, fine]) {
+      published = pendingResult();
+      layer.update([{ tile, request: true }], false);
+      await published.promise;
+    }
+    published = pendingResult();
+    for (const widening of [false, true, false]) {
+      const images = layer.update(patches, widening, undefined, compact);
+      expect(images.map(({ tile }) => tile)).toEqual([parent]);
+      if (widening) await published.promise;
+    }
+    expect(
+      layer.update([{ tile: neighbor, request: true }], false),
+    ).toContainEqual({ tile: neighbor });
+  } finally {
+    layer.dispose();
+    resources.dispose();
+  }
+});

@@ -751,7 +751,10 @@ export const createSurfaceMember = (
   const finerCoverage = new Set<string>();
   let awaitingReplacement = false;
   let lastCompleteDemand: ReadonlyMap<string, TileDemand> = new Map();
-  const lastCompleteRegions: OverlayRegion[][] = [];
+  const lastCompleteRegions: {
+    limited: boolean;
+    targets: Map<string, OverlayRegion>;
+  }[] = [];
   const distanceFalloff = options.farImageryFalloff ?? 1.65;
   let downCamera: SceneCamera | undefined;
   let down: Vec3 = [0, 0, -1];
@@ -1017,7 +1020,7 @@ export const createSurfaceMember = (
           "Raster sources in a layer must have the same tile size",
         );
       layer.replace(rasterLayer(next));
-      lastCompleteRegions[index] = [];
+      delete lastCompleteRegions[index];
       rasterSources[index] = next;
       resetCameraHistory();
     },
@@ -1197,25 +1200,31 @@ export const createSurfaceMember = (
       fills = nextFills;
       const mapLayers = overlays.map((overlayLayer, mapLayer) => {
         const inputSource = rasterSources[mapLayer]!;
+        const prior = lastCompleteRegions[mapLayer];
         const drape = (limited: boolean) => {
           const draped = [...areas].map(
             ([
               key,
               { tile: mapTile, request: pendingRequest, weight, blocked },
             ]) => {
+              // An unfinished terrain traversal cannot choose a new imagery
+              // budget. Reuse the last target even if finer images are cached.
+              const target = !complete && prior?.targets.get(key);
               const node = distanceFalloff && engine.selected(key)?.node;
               return {
                 patch: mapTile,
                 weight,
                 blocked,
-                tile: node
-                  ? rasterTile(
-                      mapLayer,
-                      mapTile,
-                      () => cut.bounds(node),
-                      limited,
-                    )
-                  : mapTile,
+                tile: target
+                  ? target.tile
+                  : node
+                    ? rasterTile(
+                        mapLayer,
+                        mapTile,
+                        () => cut.bounds(node),
+                        limited,
+                      )
+                    : mapTile,
                 request: pendingRequest && complete,
               };
             },
@@ -1226,16 +1235,15 @@ export const createSurfaceMember = (
               inputSource,
               draped,
             );
-          if (complete)
-            lastCompleteRegions[mapLayer] = draped.filter(
-              ({ request }) => request,
-            );
-          return complete
-            ? draped
-            : [...draped, ...(lastCompleteRegions[mapLayer] ?? [])];
+          if (!complete) return [...draped, ...(prior?.targets.values() ?? [])];
+          const targets = new Map<string, OverlayRegion>();
+          for (const region of draped)
+            if (region.request) targets.set(tileKey(region.patch), region);
+          lastCompleteRegions[mapLayer] = { limited, targets };
+          return draped;
         };
         return overlayLayer.update(
-          drape(false),
+          drape(!complete && !!prior?.limited),
           held.length > 0,
           camera && !resources.saturated()
             ? pullbackTile(options.frame, camera, pullbackFrom, inputSource)
