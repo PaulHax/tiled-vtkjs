@@ -288,6 +288,7 @@ export const createSurfaceMember = (
   let progress = 0;
   let preparedFrame = 0;
   let previousView: SceneCamera | undefined;
+  let pullbackFrom: SceneCamera | undefined;
   let selection = empty;
 
   const invalidate = () => {
@@ -1044,6 +1045,9 @@ export const createSurfaceMember = (
       groundByAncestor.clear();
       skirtByTile.clear();
       const lastView = previousView;
+      // Keep forecast requests active while the camera rests between
+      // wheel events. Intermediate uploads also trigger selection passes.
+      if (camera !== lastView) pullbackFrom = lastView;
       previousView = camera;
       finerCoverage.clear();
       // A pan or turn can coarsen part of the visible ground without
@@ -1234,7 +1238,7 @@ export const createSurfaceMember = (
           drape(false),
           held.length > 0,
           camera && !resources.saturated()
-            ? pullbackTile(options.frame, camera, lastView, inputSource)
+            ? pullbackTile(options.frame, camera, pullbackFrom, inputSource)
             : undefined,
           distanceFalloff && complete ? () => drape(true) : undefined,
         );
