@@ -25,6 +25,7 @@ type TreeConfig = Readonly<{
   root: TilesetTile;
   /** Caller-owned anchor x tileset-to-scene transform. */
   modelMatrix?: readonly number[];
+  usePackedPlacement?: boolean;
   geometricErrorScale?: GeometricErrorScale;
   bytes?: (tile: TilesetTile) => number;
   count?: (tile: TilesetTile) => number;
@@ -184,7 +185,7 @@ export const createTilesetTreeBuilder = () => {
       let placed = cached.get(tile);
       if (!placed) {
         placed =
-          reference && packed
+          reference && packed && options.usePackedPlacement !== false
             ? placedTileAt(packed, reference.index)
             : placeTile(tile, model, transform(), scaleMode);
         cached.set(tile, placed);

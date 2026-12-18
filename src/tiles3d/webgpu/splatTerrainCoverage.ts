@@ -481,7 +481,7 @@ export function createSplatTerrainCoverage(options: {
   readonly slots: (tile: SplatTilePages) => readonly number[] | undefined;
   readonly alphaCutoff: number;
 }) {
-  const boundsByTile = new WeakMap<SplatTilePages, CoverageTile | undefined>();
+  let boundsByTile = new WeakMap<SplatTilePages, CoverageTile | undefined>();
   let visible: readonly SplatTilePages[] = [];
   let snapshot: readonly CoverageTile[] = [];
   let resources: ReturnType<typeof allocateCoverage> | undefined;
@@ -613,6 +613,11 @@ export function createSplatTerrainCoverage(options: {
   };
 
   return {
+    invalidateBounds() {
+      boundsByTile = new WeakMap();
+      visible = [];
+      snapshot = [];
+    },
     getTiles,
     top,
     draw,

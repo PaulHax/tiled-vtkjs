@@ -342,6 +342,13 @@ export const addPagedTileset = (
         ? drawn.map((tile) => tile.copyright ?? [])
         : undefined;
     },
+    /** Translate in scene-local metres without replacing the streamed content. */
+    setVerticalOffset(meters: number) {
+      if (!member.setVerticalOffset(meters)) return;
+      mesh.refreshOrigins();
+      splat.refreshOrigins();
+      points.refreshOrigins();
+    },
     sceneBounds: member.sceneBounds,
     setRequestRules: member.setRequestRules,
     setMeshAppearance: mesh.setAppearance,
