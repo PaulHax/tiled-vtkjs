@@ -9,6 +9,7 @@ import { resolve } from "node:path";
 import type { Browser, Page } from "playwright";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { rasterTileBytes } from "../../src/webgpu/rasterMipmaps";
 import { HOSTED_POINT_CLOUDS } from "../../examples/vtk/scene/sceneCatalog";
 import { GAUSSIAN_CITY } from "../../examples/vtk/scene/gaussian";
 import { AMSTERDAM } from "../../examples/vtk/scene/places";
@@ -803,10 +804,37 @@ describe("the WebGPU demo with a basemap", () => {
         (total) => total > 5_000,
       );
     };
+    // The camera can cross a page boundary while the initial cloud loads.
+    // Track live imagery storage independently of the layer's byte report.
+    await tab.addInitScript(() => {
+      const live = new Set<GPUTexture>();
+      const allocate = GPUDevice.prototype.createTexture;
+      const destroy = GPUTexture.prototype.destroy;
+      GPUDevice.prototype.createTexture = function (descriptor) {
+        const texture = allocate.call(this, descriptor);
+        if (descriptor.label === "surface raster page") live.add(texture);
+        return texture;
+      };
+      GPUTexture.prototype.destroy = function () {
+        live.delete(this);
+        destroy.call(this);
+      };
+      Object.assign(window, { liveRasterPages: live });
+    });
     const readStableBytes = async () => {
       const stableFrame = tab.locator('#viewer[data-scene-pending="false"]');
-      await stableFrame.waitFor({ state: "attached" });
-      return Number(await stableFrame.getAttribute("data-basemap-bytes"));
+      const { bytes, slots } = await stableFrame.evaluate((element) => ({
+        bytes: Number(element.getAttribute("data-basemap-bytes")),
+        slots: Array.from(
+          (window as typeof window & { liveRasterPages: Set<GPUTexture> })
+            .liveRasterPages,
+        ).reduce((count, texture) => count + texture.depthOrArrayLayers, 0),
+      }));
+      expect(slots).toBeGreaterThan(0);
+      expect(slots).toBeLessThanOrEqual(128 + 256);
+      const fixedBytes = bytes - slots * rasterTileBytes(256);
+      expect(fixedBytes).toBeGreaterThan(0);
+      return fixedBytes;
     };
     const orthophoto = [41, 155, 53] as const;
     const lightMapLand = [240, 241, 238] as const;
