@@ -45,6 +45,7 @@ type Scenario =
   | "budget"
   | "globe"
   | "oblique"
+  | "regional"
   | "pullback"
   | "limited"
   | "motion"
@@ -248,4 +249,9 @@ it("keeps the newly exposed foreground sharp on the first frame of a continued p
   const foreground = last.levels.slice(-96);
   expect(last.holes).toBe(0);
   expect(Math.min(...foreground)).toBeGreaterThanOrEqual(14);
+});
+
+it("keeps regional imagery on the first frame of a four-level pullback", async () => {
+  const last = (await run("regional")).at(-1)!;
+  expect(Math.min(...last.levels)).toBeGreaterThanOrEqual(8);
 });
