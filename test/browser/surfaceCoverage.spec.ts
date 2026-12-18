@@ -96,9 +96,9 @@ it("fills the oblique startup view with detailed imagery within the request budg
     first.x >> (first.z - second.z) === second.x &&
     first.y >> (first.z - second.z) === second.y;
   const elevation = tileSet.filter((mapTile) => mapTile.kind === "terrain");
-  // The overview covers levels 0 to 2.
+  // Exclude the world and regional previews from local detail checks.
   const imageryLayer = tileSet.filter(
-    (mapTile) => mapTile.kind === "imagery" && mapTile.z > 2,
+    (mapTile) => mapTile.kind === "imagery" && mapTile.z > 8,
   );
   // The chain includes the root and every fourth level from the bottom.
   const chain = (mapTile: Tile) =>
@@ -156,6 +156,7 @@ const IDLE_REQUESTS = [
   "/imagery/15/16841/10822",
   "/imagery/15/16841/10823",
   "/imagery/2/2/1",
+  "/imagery/8/131/84",
   "/terrain/0/0/0",
   "/terrain/11/1052/676",
   "/terrain/12/2105/1352",
