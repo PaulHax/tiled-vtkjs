@@ -160,7 +160,10 @@ const run = async () => {
     }
   };
   try {
-    if (query.has("pullback")) {
+    if (query.has("regional")) {
+      await visit("start", pose(0, 350, 0));
+      await visit("wide", pose(0, 5600, 0), false);
+    } else if (query.has("pullback")) {
       await visit("start", pose(0, 350, 0));
       await visit("out", pose(0, 450, 0));
       await visit("wide", pose(0, 1450, 0), false);
