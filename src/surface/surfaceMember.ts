@@ -69,8 +69,8 @@ import {
   geometryLevel,
   MAXIMUM_SHIFT,
   isChainLevel,
-  priorHeight,
   hasWindowTriangle,
+  priorHeight,
   windowBounds,
   windowHeightRange,
 } from "./surfaceGround";
@@ -475,29 +475,35 @@ export const createSurfaceMember = (
     ];
   };
   // Share inferred grids across imagery tiles, retaining only visible fills.
-  type Fill = { neighbors: SurfacePatch[]; patch?: SurfacePatch };
+  type Fill = {
+    parent: SurfacePatch;
+    neighbors: SurfacePatch[];
+    patch?: SurfacePatch;
+  };
   let fills = new Map<string, Fill>();
   let nextFills = new Map<string, Fill>();
-  const adjacentGrid = (tile: TileId) => {
+  const adjacentGrid = (tile: TileId, parent: SurfacePatch) => {
     const key = tileKey(tile);
-    if (nextFills.has(key)) return nextFills.get(key)?.patch;
+    const active = nextFills.get(key);
+    if (active?.parent === parent) return active.patch;
     const neighbors = edgeNeighbours(tile)
       .map(current)
       .filter((p): p is SurfacePatch => !!p);
     const cached = fills.get(key);
     if (
-      cached &&
+      cached?.parent === parent &&
       cached.neighbors.length === neighbors.length &&
       neighbors.every((patch, i) => cached.neighbors[i] === patch)
     ) {
       nextFills.set(key, cached);
       return cached.patch;
     }
-    const fill: Fill = { neighbors };
+    const fill: Fill = { parent, neighbors };
     nextFills.set(key, fill);
     if (!neighbors.length) return;
-    const heights = adjacentHeights(tile, neighbors);
-    if (!heights) return;
+    const grid = adjacentHeights(tile, neighbors, parent);
+    if (!grid) return;
+    const { heights, validHeights } = grid;
     const { segments, exaggeration, errors } = neighbors[0]!;
     let i = 0;
     fill.patch = {
@@ -507,12 +513,43 @@ export const createSurfaceMember = (
         dataError: errors.data,
         height: () => heights[i++]!,
       }),
-      validHeights: new Uint8Array(heights.length),
+      validHeights,
     };
     return fill.patch;
   };
 
   // A measured child can be ready while a coarser request is still in flight.
+  const displayedPatch = (tile: TileId, terrain: Ground) => {
+    // The root anchors the initial switch from estimated to measured ground.
+    if (terrain.provisional && !chainSettled(root)) return terrain.patch;
+    const baseValue = geometryTile(tile);
+    const preferred = current(baseValue) ?? current(tile);
+    if (preferred && hasWindowTriangle(preferred, tile)) return preferred;
+    let fallback = preferred ?? terrain.patch;
+    for (
+      let it = tileParent(baseValue);
+      !preferred && it && it.z > terrain.patch.tile.z;
+      it = tileParent(it)
+    ) {
+      const patch = current(it);
+      if (patch) {
+        fallback = patch;
+        break;
+      }
+    }
+    if (source) {
+      for (
+        let it: TileId | undefined = baseValue;
+        it && it.z > 1 && it.z >= fallback.tile.z;
+        it = tileParent(it)
+      ) {
+        if (it.z === fallback.tile.z && hasWindowTriangle(fallback, it)) break;
+        const fill = adjacentGrid(it, fallback);
+        if (fill) return fill;
+      }
+    }
+    return fallback;
+  };
   const selectGrid = (tile: TileId) => {
     const terrain = groundOfTile(tile);
     const skirtDepth = Math.max(
@@ -521,30 +558,7 @@ export const createSurfaceMember = (
         groundSkirt(chainTileOf(neighbour) ?? neighbour),
       ),
     );
-    // The root anchors the initial switch from estimated to measured ground.
-    if (terrain.provisional && !chainSettled(root))
-      return { patch: terrain.patch, skirt: skirtDepth };
-    const baseValue = geometryTile(tile);
-    const preferred = current(baseValue) ?? current(tile);
-    if (preferred) return { patch: preferred, skirt: skirtDepth };
-    for (
-      let it = tileParent(baseValue);
-      it && it.z > terrain.patch.tile.z;
-      it = tileParent(it)
-    ) {
-      const patch = current(it);
-      if (patch) return { patch, skirt: skirtDepth };
-    }
-    if (
-      source &&
-      baseValue.z > 1 &&
-      baseValue.z > terrain.patch.tile.z &&
-      (terrain.provisional || !hasWindowTriangle(terrain.patch, baseValue))
-    ) {
-      const fill = adjacentGrid(baseValue);
-      if (fill) return { patch: fill, skirt: skirtDepth };
-    }
-    return { patch: terrain.patch, skirt: skirtDepth };
+    return { patch: displayedPatch(tile, terrain), skirt: skirtDepth };
   };
   const patchWindows = new WeakMap<SurfacePatch, Map<string, OrientedBox>>();
   const boundsOf = (
@@ -718,7 +732,8 @@ export const createSurfaceMember = (
   >();
   /** Only measured grids need a margin for unresolved elevation. */
   const envelopeOf = (mapTile: TileId): HeightEnvelope => {
-    const { patch: surfacePatch, provisional } = groundOfTile(mapTile);
+    const terrain = groundOfTile(mapTile);
+    const surfacePatch = displayedPatch(mapTile, terrain);
     let byTile = elevationRanges.get(surfacePatch);
     if (!byTile) elevationRanges.set(surfacePatch, (byTile = new Map()));
     const key = tileKey(mapTile);
@@ -727,7 +742,10 @@ export const createSurfaceMember = (
       interval = windowHeightRange(surfacePatch, mapTile);
       byTile.set(key, interval);
     }
-    return { ...interval, margin: provisional ? 0 : surfacePatch.errors.data };
+    return {
+      ...interval,
+      margin: terrain.provisional ? 0 : terrain.patch.errors.data,
+    };
   };
   const finerCoverage = new Set<string>();
   let awaitingReplacement = false;
@@ -1022,6 +1040,7 @@ export const createSurfaceMember = (
         patchLimit = limit;
         cut.engine.invalidate();
       }
+      nextFills = new Map();
       groundByAncestor.clear();
       skirtByTile.clear();
       const lastView = previousView;
@@ -1069,7 +1088,6 @@ export const createSurfaceMember = (
       // Keep unchanged grids resident.
       const keepOnly = !changed && !updated;
       newDraws = new Map();
-      nextFills = new Map();
       for (let i = 0; i < engine.used.size; i += 1) {
         const state = engine.used.get(i);
         const { tile } = surfaceDescription(state.node);
