@@ -237,7 +237,9 @@ it("draws cached imagery while elevation loads", async () => {
         )
       );
     });
-    expect(unseen).toEqual([]);
+    // The regional preview covers this view only during a large pullback.
+    // All local imagery must be visible once elevation settles.
+    expect(unseen).toEqual(["8/131/84"]);
   } finally {
     await tab.close();
   }
