@@ -1428,6 +1428,24 @@ describe("WebGPU mixed site", () => {
 });
 
 describe("WebGPU decoded terrain", () => {
+  it("does not report a camera estimate while elevation is pending", async () => {
+    const page = await browser.newPage({
+      viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
+    });
+    try {
+      await page.route("**/terrain/ridge.png?*", () => {});
+      const request = page.waitForRequest("**/terrain/ridge.png?*");
+      await page.goto(
+        server.origin + "/webgpu/fixtures.html?scenario=terrain&dem=ridge",
+      );
+      await request;
+      await page.getByText("Loading terrain", { exact: true }).waitFor();
+      await page.mouse.click(320, 240);
+      expect(await page.locator("#hit").textContent()).toBe("No ground");
+    } finally {
+      await page.close();
+    }
+  });
   it.each([
     { tile: "flat", blue: true, height: "Ground 0.00 m" },
     { tile: "ridge", blue: false, height: "Ground 50.00 m" },
