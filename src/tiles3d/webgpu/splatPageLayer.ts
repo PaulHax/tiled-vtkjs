@@ -447,6 +447,10 @@ export const createSplatPageLayer = (options: Options) => {
       pageList.setTiles(load, show);
       requested = show;
     },
+    refreshOrigins(includes: (tile: SplatTilePages) => boolean) {
+      pageList.refreshOrigins(includes);
+      retiredPages?.pages.refreshOrigins(includes);
+    },
     ready: (mapTile: SplatTilePages) => pageList.ready(mapTile),
     retain: (mapTile: SplatTilePages) => pageList.retain(mapTile),
     coverageCutoff,
@@ -461,6 +465,7 @@ export const createSplatPageLayer = (options: Options) => {
       });
       coverageSources.add(coverage);
       return {
+        invalidateBounds: coverage.invalidateBounds,
         getTiles: coverage.getTiles,
         draw: coverage.draw,
         top: coverage.top,
@@ -699,6 +704,7 @@ export const createSplatPageLayer = (options: Options) => {
       load: readonly SplatTilePages[],
       show: readonly SplatTilePages[],
     ): void;
+    refreshOrigins(includes: (tile: SplatTilePages) => boolean): void;
     ready(tile: SplatTilePages): boolean;
     retain(tile: SplatTilePages): void;
     /** Incoming pages must use this terrain cutoff. */
@@ -706,6 +712,7 @@ export const createSplatPageLayer = (options: Options) => {
     drawnTiles(): readonly SplatTilePages[];
     visibleTiles(): readonly SplatTilePages[];
     addTerrainCoverageSource(includes: (tile: SplatTilePages) => boolean): {
+      invalidateBounds(): void;
       getTiles: ReturnType<typeof createSplatTerrainCoverage>["getTiles"];
       draw: ReturnType<typeof createSplatTerrainCoverage>["draw"];
       top: ReturnType<typeof createSplatTerrainCoverage>["top"];
