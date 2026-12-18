@@ -1,4 +1,4 @@
-import type { SurfacePatch } from "./surfacePatch";
+import { patchSampleHeight, type SurfacePatch } from "./surfacePatch";
 import type { TileId } from "../core/webMercator";
 
 // Both axes read the same samples. Prefer a bracketed interpolation over
@@ -42,6 +42,7 @@ export const fillGrid = (heights: Float64Array, side: number) => {
 export const adjacentHeights = (
   tile: TileId,
   neighbors: readonly SurfacePatch[],
+  parent: SurfacePatch,
 ) => {
   if (!neighbors.length) return;
   const n = neighbors[0]!.segments;
@@ -60,7 +61,42 @@ export const adjacentHeights = (
         heights[start + i * stride] = patch.heights[index]!;
     }
   }
-  if (!heights.some(Number.isFinite)) return;
+  const size = 2 ** tile.z;
+  const sampleAt = (patch: SurfacePatch, x: number, y: number) =>
+    patchSampleHeight(patch, (tile.x + x / n) / size, (tile.y + y / n) / size);
+  // Avoid building a replacement mesh for sub-metre edge noise.
+  if (
+    !heights.some((h, i) => {
+      if (!Number.isFinite(h)) return false;
+      const sample = sampleAt(parent, i % side, Math.floor(i / side));
+      return sample === undefined || Math.abs(sample - h) > 0.5;
+    })
+  )
+    return;
+  const validHeights = new Uint8Array(heights.length);
+  const display = { ...parent, validHeights: undefined };
+  const seeded = Uint8Array.from(heights, (h) => Number(Number.isFinite(h)));
   fillGrid(heights, side);
-  return heights;
+  // Preserve measured interiors with a quarter-tile transition. Where
+  // measurements are missing, taper across the full width to meet the
+  // display surface at the far edge without moving the discontinuity there.
+  for (let y = 0; y <= n; y++)
+    for (let x = 0; x <= n; x++) {
+      const i = y * side + x;
+      const measured = sampleAt(parent, x, y);
+      const fallback = measured ?? sampleAt(display, x, y)!;
+      const distance = Math.min(
+        seeded[y * side] ? x : n,
+        seeded[y * side + n] ? n - x : n,
+        seeded[x] ? y : n,
+        seeded[n * side + x] ? n - y : n,
+      );
+      const weight = Math.max(
+        0,
+        1 - ((measured === undefined ? 1 : 4) * distance) / n,
+      );
+      heights[i] = fallback + weight * (heights[i]! - fallback);
+      validHeights[i] = Number(heights[i] === measured);
+    }
+  return { heights, validHeights };
 };
