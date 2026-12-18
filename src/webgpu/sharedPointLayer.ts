@@ -106,6 +106,7 @@ export const registerPointSource = (host: SceneHost, source: Source) => {
   const { shared, belongs, leave } = attachPointLayer(host, source);
   const { pages: pageList } = shared;
   return {
+    refreshOrigins: () => pageList.refreshOrigins(belongs),
     ready: pageList.ready,
     retain: pageList.retain,
     presented: () =>

@@ -439,6 +439,16 @@ const verifyInBrowser = async (
         .locator("canvas")
         .screenshot({ path: join(evidenceDirectory, "packed-parent.png") });
 
+    const { moved, restored, requests } = await invocation("translateRoot");
+    assert.deepEqual(requests, []);
+    assert.deepEqual(moved.pixels.mesh, rootState.pixels.mesh);
+    assert.deepEqual(restored.pixels.mesh, rootState.pixels.mesh);
+    assert.equal(moved.picks.mesh?.status, "hit");
+    assert.equal(restored.picks.mesh?.status, "hit");
+    const z = rootState.picks.mesh.scenePoint[2];
+    assert(Math.abs(moved.picks.mesh.scenePoint[2] - z + 0.1) < 1e-5);
+    assert(Math.abs(restored.picks.mesh.scenePoint[2] - z) < 1e-5);
+
     const waiting = await invocation("requestRefinement");
     assert.deepEqual(
       waiting.requestedChildren,

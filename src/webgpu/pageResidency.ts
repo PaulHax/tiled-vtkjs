@@ -223,6 +223,7 @@ export type PageResidency<Tile, Storage> = Pick<
 > & {
   prepare(gpuDevice: vtkWebGPUDevice): void;
   release(): void;
+  refreshOrigins(includes: (tile: Tile) => boolean): void;
   storage(): Storage | undefined;
   maxPages(): number;
 };
@@ -317,6 +318,14 @@ export const createPageResidency = <
     retain: residentPages.retain,
     record: residentPages.record,
     records: residentPages.records,
+    refreshOrigins(includes) {
+      if (!store) return;
+      for (const [tile, { slots }] of residentPages.records()) {
+        if (!includes(tile)) continue;
+        for (const [i, page] of slots.entries())
+          store.setPageOrigin(page, definition.pageOrigin(tile, i));
+      }
+    },
     prepare(gpuDevice) {
       const active = store?.getDevice();
       if (active && active !== gpuDevice) definition.onDeviceChange();

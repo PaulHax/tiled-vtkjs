@@ -1,3 +1,4 @@
+import { placePages } from "./pagePlacement";
 import type { RequestTransportInit } from "../../core/stream/requestPolicy";
 import { featureBuffers } from "../featureMetadata";
 import type { Attribution } from "../../core/attribution";
@@ -98,6 +99,7 @@ export type TilesetSubtreeRecord = {
 };
 
 type StageOptions = {
+  readonly verticalOffset?: () => number;
   readonly member?: string;
   readonly revision: string;
   readonly pickMetadata?: boolean;
@@ -459,15 +461,18 @@ export const createTilesetStages = (options: StageOptions) => {
                     points,
                     bytes,
                     unsupportedMetadata: result.unsupportedMetadata,
-                    page: {
-                      mesh,
-                      splat,
-                      bytes,
-                      ignoredExtensions,
-                      copyright,
-                      attributions,
-                      ...(pointTiles.length ? { points: pointTiles } : {}),
-                    },
+                    page: placePages(
+                      {
+                        mesh,
+                        splat,
+                        bytes,
+                        ignoredExtensions,
+                        copyright,
+                        attributions,
+                        ...(pointTiles.length ? { points: pointTiles } : {}),
+                      },
+                      options.verticalOffset ?? (() => 0),
+                    ),
                   },
                 };
               },

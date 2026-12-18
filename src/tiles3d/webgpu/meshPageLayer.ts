@@ -303,6 +303,13 @@ export const createMeshPageLayer = (options: Options) => {
       tileSet.setTiles(load, show);
       displayed = show;
     },
+    refreshOrigins() {
+      for (const [tile] of tileSet.records()) {
+        opaqueGeometry.delete(tile);
+        projectedSplats.delete(tile);
+        applyFade(tile, 1);
+      }
+    },
     ready: tileSet.ready,
     retain: tileSet.retain,
     setAppearance,
@@ -399,6 +406,7 @@ export const createMeshPageLayer = (options: Options) => {
       mapper.delete();
     },
   } satisfies RenderLayer & {
+    refreshOrigins(): void;
     setTiles(
       load: readonly MeshTilePages[],
       show: readonly MeshTilePages[],
