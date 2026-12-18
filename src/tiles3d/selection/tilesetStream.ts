@@ -140,11 +140,16 @@ export const createTilesetStream = (
   readonly engine: SelectionEngine;
   changed(): void;
   setErrorTarget(value: number): void;
+  setVerticalOffset(meters: number): boolean;
   setRequestRules(requestRules: RequestRules): void;
   memoryLimited(): boolean;
   sceneBounds(): Bounds | undefined;
 } => {
-  const { resources, tilesetToScene } = options;
+  const { resources } = options;
+  let tilesetToScene = options.tilesetToScene;
+  let verticalOffset = 0;
+  const localEye = (eye: Vec3): Vec3 =>
+    verticalOffset ? [eye[0], eye[1], eye[2] - verticalOffset] : eye;
   const manifest = tilesetDocumentUrl(options.endpoint);
   let policy = createTilesetRequestPolicy(
     manifest,
@@ -153,8 +158,8 @@ export const createTilesetStream = (
   );
   const documents = createTilesetDocuments();
   const buildTree = createTilesetTreeBuilder();
-  const slotsByTile = new WeakMap<TilesetTile, readonly Slot[]>();
-  const graftVolumes = new WeakMap<TilesetTile, TileVolume>();
+  let slotsByTile = new WeakMap<TilesetTile, readonly Slot[]>();
+  let graftVolumes = new WeakMap<TilesetTile, TileVolume>();
   const pendingSlots = new Map<string, Slot>();
   const costs = new Map<
     string,
@@ -164,7 +169,8 @@ export const createTilesetStream = (
   const stages = createTilesetStages({
     member: options.member,
     ...options,
-    eye: () => camera?.eye,
+    eye: () => camera && localEye(camera.eye),
+    verticalOffset: () => verticalOffset,
     policy: () => policy,
     onUnauthorized: (key) => unauthorized.add(key),
   });
@@ -310,6 +316,7 @@ export const createTilesetStream = (
           keyPrefix: selection.prefix,
           root,
           modelMatrix: tilesetToScene,
+          usePackedPlacement: verticalOffset === 0,
           geometricErrorScale: options.geometricErrorScale,
           count: (tile) => tileCost(tile, "splats"),
           triangles: (tile) => tileCost(tile, "triangles"),
@@ -532,6 +539,21 @@ export const createTilesetStream = (
         changed();
       }
     },
+    setVerticalOffset(meters) {
+      if (!Number.isFinite(meters))
+        throw new RangeError("Vertical offset must be finite");
+      if (meters === verticalOffset) return false;
+      verticalOffset = meters;
+      // Packed volumes and decoded geometry use the original placement.
+      // Reposition selection without invalidating resident content or requests.
+      const matrix = [...options.tilesetToScene];
+      matrix[14] = matrix[14]! + meters;
+      tilesetToScene = matrix;
+      slotsByTile = new WeakMap();
+      graftVolumes = new WeakMap();
+      rebuild();
+      return true;
+    },
     setErrorTarget(value) {
       if (!Number.isFinite(value) || value <= 0)
         throw new RangeError("Tile screen-space error must be positive");
@@ -666,7 +688,7 @@ export const createTilesetStream = (
       retainedSelection.subtrees();
       for (const page of retainedSelection.pages) options.retainContent?.(page);
       if (!updated) {
-        updateColors(camera.eye);
+        updateColors(localEye(camera.eye));
         return;
       }
       selectionPass = engine.stats.passes;
@@ -744,7 +766,7 @@ export const createTilesetStream = (
         }
       }
       current = { wanted, displayed };
-      updateColors(camera.eye);
+      updateColors(localEye(camera.eye));
     },
     drawSet: () => current,
     workInputs() {

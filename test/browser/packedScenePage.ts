@@ -526,6 +526,19 @@ const packedView = {
     );
     return captureState();
   },
+  async translateRoot() {
+    const count = tileRequests.length;
+    meshData.setVerticalOffset(-0.1);
+    await repaint();
+    const moved = await captureState();
+    meshData.setVerticalOffset(0);
+    await repaint();
+    return {
+      moved,
+      restored: await captureState(),
+      requests: tileRequests.slice(count),
+    };
+  },
   async requestRefinement() {
     meshData.setScreenSpaceErrorPx(1);
     await repaint();
