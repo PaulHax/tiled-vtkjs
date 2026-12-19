@@ -4,7 +4,7 @@ import {
   SURFACE_TEXTURE_SLOTS,
 } from "../../webgpu/surfaceTextureSlots";
 import type { ImageryPainter, ImagerySource, ImageryTile } from "../imagery";
-import { OVERVIEW_ZOOM } from "../overlayPyramid";
+import { OVERVIEW_ZOOM, REGIONAL_ZOOM } from "../overlayPyramid";
 import type { ResourcePipeline } from "../../core/stream/resourcePipeline";
 import { tileKey, tileParent, type TileId } from "../../core/webMercator";
 import {
@@ -289,24 +289,44 @@ export const createRasterPages = (
         }
       };
 
-      // Protect current draws first so retired slots can be reassigned this
-      // frame.
+      let exposureFrame = -1;
+      let exposureBudget = 0;
+      // Protect current draws before reassigning retired slots.
       const buildDraw = (
         entriesByTile: ReadonlyMap<string, ImageryTile>,
         drawing: readonly TileId[],
         replacing: readonly TileId[],
+        exposed: ReadonlySet<TileId>,
         frameState: number,
       ) => {
         const resident = (bitmap: ImageryTile) => bitmaps.has(bitmap);
+        const gaps: TileId[] = [];
         for (const mapTile of drawing) {
           const image = findFinestImage(entriesByTile, mapTile, resident);
           if (image) bitmaps.get(image)!.used = frameState;
+          if (
+            !painter &&
+            exposed.has(mapTile) &&
+            (!image || image.tile.z <= REGIONAL_ZOOM)
+          )
+            gaps.push(mapTile);
         }
         const fits = (bitmap: ImageryTile) => bitmap.size === tileSize;
-        for (const mapTile of replacing) {
+        const promote = (mapTile: TileId) => {
           const image = findFinestImage(entriesByTile, mapTile, fits);
-          if (image && !bitmaps.has(image))
-            addEntry(image, frameState, (binding) => binding.used < frameState);
+          if (!image || bitmaps.has(image)) return false;
+          addEntry(image, frameState, (binding) => binding.used < frameState);
+          return true;
+        };
+        for (const tile of replacing) promote(tile);
+        // Limit extra work to one 3x3 forecast ring, even on a large pan.
+        if (exposureFrame !== frameState) {
+          exposureFrame = frameState;
+          exposureBudget = 9;
+        }
+        for (const tile of gaps) {
+          if (!exposureBudget) break;
+          if (promote(tile)) exposureBudget--;
         }
       };
 
@@ -320,6 +340,7 @@ export const createRasterPages = (
           tileSet: readonly TileId[],
           drawing: readonly TileId[],
           replacing: readonly TileId[],
+          exposed: ReadonlySet<TileId>,
         ) {
           if (
             requiredTiles.length !== nextValue.length ||
@@ -336,7 +357,13 @@ export const createRasterPages = (
           const entriesByTile = new Map(
             nextValue.map((bitmap) => [tileKey(bitmap.tile), bitmap]),
           );
-          buildDraw(entriesByTile, drawing, replacing, resources.frame);
+          buildDraw(
+            entriesByTile,
+            drawing,
+            replacing,
+            exposed,
+            resources.frame,
+          );
           pendingWork = nextValue.some((image) => !bitmaps.has(image))
             ? neededUploads(entriesByTile, tileSet)
             : [];
