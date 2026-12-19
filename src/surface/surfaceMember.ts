@@ -1236,7 +1236,8 @@ export const createSurfaceMember = (
               inputSource,
               draped,
             );
-          if (!complete) return partialRegions(draped, prior?.targets);
+          if (!complete)
+            return partialRegions(draped, prior?.targets, inputSource.maxZoom);
           const targets = new Map<string, OverlayRegion>();
           for (const region of draped)
             if (region.request) targets.set(tileKey(region.patch), region);

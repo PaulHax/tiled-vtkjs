@@ -36,12 +36,26 @@ export type OverlayRegion = {
 // imagery budget. Only newly exposed patches need a separate cache lookup.
 export const partialRegions = (
   draped: readonly (OverlayRegion & { readonly patch: TileId })[],
-  targets?: ReadonlyMap<string, OverlayRegion>,
+  targets: ReadonlyMap<string, OverlayRegion> | undefined,
+  maxZoom: number,
 ): readonly OverlayRegion[] => {
   if (!targets?.size) return draped;
   const regions = [...targets.values()];
-  for (const region of draped)
-    if (!targets.has(tileKey(region.patch))) regions.push(region);
+  const coverage = new Set<string>();
+  let minimum = maxZoom;
+  for (const { tile } of regions) {
+    const image = keyAtZoom(tile, maxZoom);
+    coverage.add(tileKey(image));
+    minimum = Math.min(minimum, image.z);
+  }
+  // A split or a different falloff can give a patch a new geometry key
+  // without exposing any new imagery.
+  for (const region of draped) {
+    let patch = keyAtZoom(region.patch, maxZoom);
+    while (patch.z > minimum && !coverage.has(tileKey(patch)))
+      patch = tileParent(patch)!;
+    if (!coverage.has(tileKey(patch))) regions.push(region);
+  }
   return regions;
 };
 
