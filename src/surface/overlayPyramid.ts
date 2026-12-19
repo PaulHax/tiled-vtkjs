@@ -354,19 +354,29 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
       // Speculative requests never enter the draw list. Skip them under
       // pressure and keep the parent ring below visible refinements.
       if (pullback && !allowedTiles && tiles.preview && areas.length) {
-        const { x, y, z } = pullback;
-        const first = Math.max(minimumZoom, OVERVIEW_ZOOM + 1);
-        const size = 2 ** z;
-        if (z >= first) {
-          for (let dx = -1; dx <= 1; dx++)
-            for (let dy = -1; dy <= 1; dy++) {
+        for (
+          let z = pullback.z;
+          z >= Math.max(minimumZoom, OVERVIEW_ZOOM + 1, pullback.z - 1);
+          z--
+        ) {
+          const { x, y } = keyAtZoom(pullback, z);
+          const size = 2 ** z;
+          // At the source ceiling the next pullback can expose the entire
+          // parent ring. Below it only forecast parents of the child block.
+          const narrow = z < pullback.z && pullback.z < tiles.maxZoom;
+          const dx0 = narrow ? (pullback.x % 2) - 1 : -1;
+          const dy0 = narrow ? (pullback.y % 2) - 1 : -1;
+          const span = narrow ? 2 : 3;
+          for (let dx = dx0; dx < dx0 + span; dx++)
+            for (let dy = dy0; dy < dy0 + span; dy++) {
               const tile = { z, x: (x + dx + size) % size, y: y + dy };
-              if (tile.y < 0 || tile.y >= size || !tiles.covers(tile)) continue;
-              requestTile(tile, overviewPriority / 2);
-              // Only four distinct parents cover the nine forecast tiles.
-              const parent = tileParent(tile);
-              if (parent && parent.z >= first && tiles.covers(parent))
-                requestTile(parent, overviewPriority / 8);
+              if (tile.y >= 0 && tile.y < size && tiles.covers(tile))
+                requestTile(
+                  tile,
+                  z === pullback.z
+                    ? overviewPriority / 2
+                    : overviewPriority / 8,
+                );
             }
         }
       }
