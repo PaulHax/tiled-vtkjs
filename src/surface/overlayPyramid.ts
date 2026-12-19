@@ -32,6 +32,19 @@ export type OverlayRegion = {
   readonly blocked?: boolean;
 };
 
+// Replaying a requested patch as a cache-only patch too would bypass the
+// imagery budget. Only newly exposed patches need a separate cache lookup.
+export const partialRegions = (
+  draped: readonly (OverlayRegion & { readonly patch: TileId })[],
+  targets?: ReadonlyMap<string, OverlayRegion>,
+): readonly OverlayRegion[] => {
+  if (!targets?.size) return draped;
+  const regions = [...targets.values()];
+  for (const region of draped)
+    if (!targets.has(tileKey(region.patch))) regions.push(region);
+  return regions;
+};
+
 export type OverlayStore<T> = {
   get(lookupKey: string): T | undefined;
   /** Read without painting. */

@@ -5,7 +5,11 @@ import type { TileDemand } from "../core/stream/tileData";
 import { keyAtZoom, tileKey, type TileId } from "../core/webMercator";
 import type { GeneratedImagerySource } from "./imagery";
 import { createDerivedOverlay } from "./imageryOverlay";
-import { createOverlayPyramid, requestedTiles } from "./overlayPyramid";
+import {
+  createOverlayPyramid,
+  partialRegions,
+  requestedTiles,
+} from "./overlayPyramid";
 
 type Data = { readonly key: string };
 
@@ -408,4 +412,48 @@ it("keeps the same imagery detail while a neighboring patch waits for replacemen
     layer.dispose();
     resources.dispose();
   }
+});
+
+it("keeps the imagery budget during partial terrain traversal without losing newly exposed imagery", () => {
+  const parent = { z: 8, x: 40, y: 98 };
+  const fine = { z: 9, x: 80, y: 196 };
+  const neighbor = { z: 9, x: 81, y: 196 };
+  const exposed = { z: 8, x: 41, y: 98 };
+  const cached = new Map(
+    [parent, neighbor, exposed].map((tile) => [tileKey(tile), { tile }]),
+  );
+  const layer = createOverlayPyramid(
+    {
+      resources: createResourcePipeline(1 << 20, () => {}, 2),
+      change: () => {},
+      onError: (error) => {
+        throw error;
+      },
+    },
+    {
+      tiles: { minZoom: 8, maxZoom: 9, maximumTiles: 2, covers: () => true },
+      open: () => ({
+        get: (key) => cached.get(key),
+        state: (key) => (cached.has(key) ? "ready" : "loading"),
+        use() {},
+        update() {},
+        values: () => cached.values(),
+        pending: 1,
+        dispose() {},
+      }),
+    },
+  );
+  const full = [fine, neighbor].map((tile) => ({ tile, request: true }));
+  const targets = new Map(full.map((region) => [tileKey(region.tile), region]));
+  const draped = [fine, neighbor, exposed].map((tile) => ({
+    patch: tile,
+    tile,
+    request: false,
+  }));
+  expect(layer.update(full, false)).toEqual([{ tile: parent }]);
+  expect(layer.update(partialRegions(draped, targets), false)).toEqual([
+    { tile: parent },
+    { tile: exposed },
+  ]);
+  expect(layer.update(full, false)).toEqual([{ tile: parent }]);
 });

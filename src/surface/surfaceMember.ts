@@ -37,6 +37,7 @@ import {
 import { createTileData, type TileDemand } from "../core/stream/tileData";
 import {
   createOverlayPyramid,
+  partialRegions,
   requestedTiles,
   type OverlayLayer,
   type OverlayRegion,
@@ -1235,7 +1236,7 @@ export const createSurfaceMember = (
               inputSource,
               draped,
             );
-          if (!complete) return [...draped, ...(prior?.targets.values() ?? [])];
+          if (!complete) return partialRegions(draped, prior?.targets);
           const targets = new Map<string, OverlayRegion>();
           for (const region of draped)
             if (region.request) targets.set(tileKey(region.patch), region);
