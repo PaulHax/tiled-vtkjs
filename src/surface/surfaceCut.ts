@@ -168,6 +168,7 @@ export const createSurfaceCut = (options: {
   /** Select the tile grid, the parent grid or the grid backing the parent. */
   readonly geometryLevel: (localZ: number) => number;
   readonly maximumErrorCssPx: number;
+  readonly imageryScale?: (bounds: SurfaceNode["surfaceBounds"]) => number;
   readonly describe: (tile: TileId, envelope?: HeightEnvelope) => SurfaceNode;
   /** Omit for fixed bounds. */
   readonly heights?: (mapTile: TileId) => HeightEnvelope;
@@ -322,14 +323,20 @@ export const createSurfaceCut = (options: {
       const width =
         2 *
         Math.max(surfaceBounds.halfExtents[0], surfaceBounds.halfExtents[1]);
+      let scale: number | undefined;
       for (const source of options.imagery()) {
         if (mapTile.z >= source.maxZoom || !rasterCovers(source, mapTile))
           continue;
-        error = Math.max(
-          error,
+        const projected =
           view.screenSpaceError(width / source.tileSize, distance) *
-            targetTexelsPerCssPixel(source, camera.devicePixelRatio),
-        );
+          targetTexelsPerCssPixel(source, camera.devicePixelRatio);
+        if (projected <= error) continue;
+        // Only raster layers can trade grazing-angle resolution for coverage.
+        if (source.kind === "generated") error = projected;
+        else {
+          scale ??= options.imageryScale?.(surfaceBounds) ?? 1;
+          error = Math.max(error, projected * scale);
+        }
       }
       return error;
     },

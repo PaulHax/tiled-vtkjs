@@ -9,6 +9,32 @@ import { targetTexelsPerCssPixel } from "./surfaceCut";
 /** Limit the grazing angle to 85 degrees. */
 const MIN_COSINE = Math.cos((85 * Math.PI) / 180);
 
+export const groundRay = (
+  viewCamera: SceneCamera,
+  down: Vec3,
+  bounds: OrientedBox,
+) => {
+  const { center: midpoint, axes, halfExtents } = bounds;
+  const toEye = subtract(viewCamera.eye, midpoint);
+  const pickRay: [number, number, number] = [-toEye[0], -toEye[1], -toEye[2]];
+  let inside = true;
+  for (let first = 0; first < 3; first += 1) {
+    const dimension = axes[first]!;
+    const tileExtent = halfExtents[first]!;
+    const along = dot(toEye, dimension);
+    inside &&= Math.abs(along) <= tileExtent;
+    const cursor = Math.max(-tileExtent, Math.min(tileExtent, along));
+    pickRay[0] += dimension[0] * cursor;
+    pickRay[1] += dimension[1] * cursor;
+    pickRay[2] += dimension[2] * cursor;
+  }
+  // A ray from inside has no reliable direction.
+  if (inside) return { distance: 0, cosine: 1 };
+  const distance = Math.hypot(pickRay[0], pickRay[1], pickRay[2]);
+  const cosine = distance > 0 ? dot(pickRay, down) / distance : 1;
+  return { distance, cosine: Math.max(MIN_COSINE, cosine) };
+};
+
 /**
  * Reduce density toward the horizon relative to the view direction.
  */
@@ -25,26 +51,10 @@ export const imageryTileWithFalloff = (
   reference = 1,
 ): TileId => {
   if (distanceFalloff <= 0) return mapTile;
-  const { center: midpoint, axes, halfExtents } = bounds;
-  const toEye = subtract(viewCamera.eye, midpoint);
-  const pickRay: [number, number, number] = [-toEye[0], -toEye[1], -toEye[2]];
-  let inside = true;
-  for (let first = 0; first < 3; first += 1) {
-    const dimension = axes[first]!;
-    const tileExtent = halfExtents[first]!;
-    const along = dot(toEye, dimension);
-    inside &&= Math.abs(along) <= tileExtent;
-    const cursor = Math.max(-tileExtent, Math.min(tileExtent, along));
-    pickRay[0] += dimension[0] * cursor;
-    pickRay[1] += dimension[1] * cursor;
-    pickRay[2] += dimension[2] * cursor;
-  }
-  // A ray from inside has no reliable direction.
-  if (inside) return mapTile;
-  const distance = Math.hypot(pickRay[0], pickRay[1], pickRay[2]);
-  const cosine = distance > 0 ? dot(pickRay, down) / distance : 1;
-  const zoomDrop =
-    distanceFalloff * Math.log2(reference / Math.max(MIN_COSINE, cosine));
+  const { distance, cosine } = groundRay(viewCamera, down, bounds);
+  if (!distance) return mapTile;
+  const { halfExtents } = bounds;
+  const zoomDrop = distanceFalloff * Math.log2(reference / cosine);
   const texelsPerPixel = targetTexelsPerCssPixel(
     inputSource,
     viewCamera.devicePixelRatio,
