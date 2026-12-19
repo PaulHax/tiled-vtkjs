@@ -308,6 +308,41 @@ it("draws the last loaded layer through successive replacements", async () => {
   resources.dispose();
 });
 
+it("keeps only the displayed tiles during a layer switch", () => {
+  const resources = createResourcePipeline(1024, () => {}, 2);
+  const shown = { tile: { x: 0, y: 0, z: 1 } };
+  const hidden = { tile: { x: 1, y: 0, z: 1 } };
+  const layer = (images: (typeof shown)[]) => ({
+    tiles: { minZoom: 1, maxZoom: 1, maximumTiles: 2, covers: () => true },
+    open: () => ({
+      get: (key: string) => images.find((image) => tileKey(image.tile) === key),
+      state: () => (images.length ? ("ready" as const) : ("loading" as const)),
+      values: () => images,
+      use() {},
+      update() {},
+      dispose() {},
+      pending: 0,
+    }),
+  });
+  const pyramid = createOverlayPyramid(
+    {
+      resources,
+      change() {},
+      onError(error) {
+        throw error;
+      },
+    },
+    layer([shown, hidden]),
+  );
+  const draw = () =>
+    pyramid.update([{ tile: shown.tile, request: true }], false);
+  expect(draw()).toEqual([shown]);
+  pyramid.replace(layer([]));
+  expect(draw()).toEqual([shown]);
+  pyramid.dispose();
+  resources.dispose();
+});
+
 it("loads a visible replacement before a preview over existing coverage", async () => {
   const resources = createResourcePipeline(1 << 20, () => {}, 2);
   const started: string[] = [];
