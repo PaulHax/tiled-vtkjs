@@ -771,6 +771,14 @@ export const createSurfaceMember = (
       down = [-up[0], -up[1], -up[2]];
     }
   };
+  // Shift the density adjustment from the raster to the cut gradually as
+  // a ground pixel stretches from two to four times its nadir footprint.
+  const grazingWeight = (view: SceneCamera) => {
+    if (view.far !== undefined) return 0;
+    updateDown(view);
+    const cosine = dot(view.forward, down);
+    return Math.max(0, Math.min(1, 2 - 4 * cosine));
+  };
   const rasterTile = (
     mapLayer: number,
     mapTile: TileId,
@@ -778,21 +786,22 @@ export const createSurfaceMember = (
     limited = false,
   ) => {
     if (!distanceFalloff || !camera) return mapTile;
-    // Local raster density is already reflected in the cut. Keep the coarse
-    // overview policy and the tighter limit for a full texture budget.
-    if (
-      mapTile.z > REGIONAL_ZOOM &&
+    const input = rasterSources[mapLayer]!;
+    // Preserve overview coverage and the tighter limit at capacity.
+    const weight =
       !limited &&
-      camera.far === undefined &&
-      rasterSources[mapLayer]!.kind !== "generated"
-    )
-      return mapTile;
+      mapTile.z > REGIONAL_ZOOM &&
+      input.kind !== "generated" &&
+      input.maxZoom > dataLimit
+        ? grazingWeight(camera)
+        : 0;
+    if (weight === 1) return mapTile;
     updateDown(camera);
     return imageryTileWithFalloff(
       camera,
       down,
-      distanceFalloff,
-      rasterSources[mapLayer]!,
+      distanceFalloff * (1 - weight),
+      input,
       mapTile,
       node().surfaceBounds,
       // Limit the focus boost near the horizon. At capacity, restore
@@ -960,15 +969,16 @@ export const createSurfaceMember = (
     geometryLevel: geometryLevelOf,
     maximumErrorCssPx: options.maximumErrorCssPx ?? 1,
     imageryScale(bounds) {
-      if (!camera || camera.far !== undefined || !distanceFalloff) return 1;
-      updateDown(camera);
+      if (!camera || !distanceFalloff) return 1;
+      const weight = grazingWeight(camera);
+      if (!weight) return 1;
       const { cosine } = groundRay(camera, down, bounds);
       // Preserve full density through the view axis and cap the reduction
       // at two levels for distant raster detail.
-      const focus = dot(camera.forward, down);
+      const focus = 0.25;
       return cosine >= focus
         ? 1
-        : Math.max(0.25, (cosine / focus) ** distanceFalloff);
+        : Math.max(0.25, (cosine / focus) ** (weight * distanceFalloff));
     },
     imagery: () => rasterSources,
     describe: source
