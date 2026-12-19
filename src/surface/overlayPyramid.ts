@@ -30,6 +30,8 @@ export type OverlayRegion = {
   readonly request: boolean;
   readonly weight?: number;
   readonly blocked?: boolean;
+  /** Newly visible during an incomplete traversal. */
+  readonly exposed?: boolean;
 };
 
 // Replaying a requested patch as a cache-only patch too would bypass the
@@ -54,7 +56,8 @@ export const partialRegions = (
     let patch = keyAtZoom(region.patch, maxZoom);
     while (patch.z > minimum && !coverage.has(tileKey(patch)))
       patch = tileParent(patch)!;
-    if (!coverage.has(tileKey(patch))) regions.push(region);
+    if (!coverage.has(tileKey(patch)))
+      regions.push({ ...region, exposed: true });
   }
   return regions;
 };
@@ -276,7 +279,7 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
           // the requested branch, including its pending-ancestor fallback.
           if (
             allowedTiles &&
-            !region.request &&
+            region.exposed &&
             coverage.has(cacheKey) &&
             !allowedTiles.has(cacheKey)
           )

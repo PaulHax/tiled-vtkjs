@@ -469,6 +469,22 @@ it("keeps the imagery budget during partial terrain traversal without losing new
   check(children, [neighbor]);
   check(children.slice(0, 2), [neighbor]);
   check(children.slice(0, 2), children);
+  // A held cache-only image can be the sole detail over a pending replacement.
+  const held = [
+    { tile: fine, request: true },
+    { tile: children[0]!, request: true },
+    { tile: neighbor, request: false },
+  ];
+  const retained = partialRegions(
+    [],
+    new Map(held.map((region) => [tileKey(region.tile), region])),
+    10,
+  );
+  for (const areas of [held, retained, held])
+    expect(layer.update(areas, false)).toEqual([
+      { tile: parent },
+      { tile: neighbor },
+    ]);
   const sibling = children[2]!;
   cached.set(tileKey(sibling), { tile: sibling });
   const previous = [fine, children[0]!].map((tile) => ({
