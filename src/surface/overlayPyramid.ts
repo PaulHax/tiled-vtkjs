@@ -354,23 +354,19 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
       // Speculative requests never enter the draw list. Skip them under
       // pressure and keep the parent ring below visible refinements.
       if (pullback && !allowedTiles && tiles.preview && areas.length) {
-        for (
-          let z = pullback.z;
-          z >= Math.max(minimumZoom, OVERVIEW_ZOOM + 1, pullback.z - 1);
-          z--
-        ) {
-          const { x, y } = keyAtZoom(pullback, z);
-          const size = 2 ** z;
+        const { x, y, z } = pullback;
+        const first = Math.max(minimumZoom, OVERVIEW_ZOOM + 1);
+        const size = 2 ** z;
+        if (z >= first) {
           for (let dx = -1; dx <= 1; dx++)
             for (let dy = -1; dy <= 1; dy++) {
               const tile = { z, x: (x + dx + size) % size, y: y + dy };
-              if (tile.y >= 0 && tile.y < size && tiles.covers(tile))
-                requestTile(
-                  tile,
-                  z === pullback.z
-                    ? overviewPriority / 2
-                    : overviewPriority / 8,
-                );
+              if (tile.y < 0 || tile.y >= size || !tiles.covers(tile)) continue;
+              requestTile(tile, overviewPriority / 2);
+              // Only four distinct parents cover the nine forecast tiles.
+              const parent = tileParent(tile);
+              if (parent && parent.z >= first && tiles.covers(parent))
+                requestTile(parent, overviewPriority / 8);
             }
         }
       }
