@@ -124,7 +124,7 @@ type OverlayTree<T extends { readonly tile: TileId }> = {
 export const OVERVIEW_ZOOM = 2;
 // A regional ancestor covers a large zoom reversal without enlarging the
 // globally pinned overview set. Give it lower priority than visible detail.
-const REGIONAL_ZOOM = 8;
+export const REGIONAL_ZOOM = 8;
 
 const coverageOf = (regions: readonly OverlayRegion[], minimumZoom: number) => {
   const coverage = new Map<string, TileId>();

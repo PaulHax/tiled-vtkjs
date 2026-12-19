@@ -746,10 +746,21 @@ export const createSurfaceLayer = (
             visibleAncestors.add(key);
           }
         }
-        // A delayed replacement can expose a blurry overview.
-        const replacing = requested.flatMap(({ tile: mapTile }) =>
-          visibleAncestors.has(tileKey(mapTile)) ? [mapTile] : [],
-        );
+        // Pullbacks expose siblings as well as merged patches. Both need
+        // cached imagery before the first wider frame reaches the screen.
+        const priorDistance = presented?.camera.focusDistance;
+        const pullingBack =
+          priorDistance !== undefined &&
+          (context.camera.focusDistance ?? 0) > priorDistance * 1.0001;
+        const previousIds = pullingBack
+          ? new Set(visibleEntries.map(({ id }) => id))
+          : undefined;
+        const replacing: TileId[] = [];
+        const exposed = new Set<TileId>();
+        for (const { id, tile } of requested) {
+          if (visibleAncestors.has(tileKey(tile))) replacing.push(tile);
+          else if (previousIds && !previousIds.has(id)) exposed.add(tile);
+        }
         raster.layers.forEach((layer, index) =>
           layer.prepare(
             (imageryLayer[index] ?? []).filter(({ tile }) =>
@@ -758,6 +769,7 @@ export const createSurfaceLayer = (
             [...tileSet.values()],
             requested.map(({ tile: mapTile }) => mapTile),
             replacing,
+            exposed,
           ),
         );
       }

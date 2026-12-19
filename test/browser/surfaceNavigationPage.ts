@@ -166,7 +166,12 @@ const run = async () => {
     } else if (query.has("pullback")) {
       await visit("start", pose(0, 350, 0));
       await visit("out", pose(0, 450, 0));
+      // Simulate a frame with no time left for queued uploads.
+      const uploads = host.resources.uploads;
+      const flush = uploads.flush;
+      uploads.flush = () => flush(0);
       await visit("wide", pose(0, 1450, 0), false);
+      uploads.flush = flush;
     } else if (globe) {
       const overhead = (t: number) => pose(0, 450 * (16_000_000 / 450) ** t, 0);
       await visit("start", overhead(0));
