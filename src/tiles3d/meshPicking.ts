@@ -28,6 +28,7 @@ export type SubmittedMeshPrimitive = Pick<
   "positions" | "indices" | "uvs" | "features"
 > & {
   readonly origin?: Vec3;
+  readonly doubleSided: boolean;
   readonly alphaMask?: {
     readonly factorAlpha: number;
     readonly cutoff: number;
@@ -183,6 +184,7 @@ export const pickSubmittedTriangles = (
   cssY: number,
   tiles: readonly SubmittedMeshTile[],
   placement: PlacedMesh | null = null,
+  faces: "material" | "both" = "material",
 ): MemberPickResult | undefined => {
   if (!usableSceneCamera(view) || !containsScenePixel(view, cssX, cssY))
     return undefined;
@@ -214,6 +216,7 @@ export const pickSubmittedTriangles = (
       const origin = primitive.origin ?? tile.origin;
       const availableVertices = Math.floor(primitive.positions.length / 3);
       const triangles = numTriangles(primitive);
+      const cullBackfaces = faces === "material" && !primitive.doubleSided;
       for (let triangle = 0; triangle < triangles; triangle += 1) {
         const ia = readVertex(primitive, triangle, 0);
         const ib = readVertex(primitive, triangle, 1);
@@ -237,6 +240,7 @@ export const pickSubmittedTriangles = (
           transformPoint(drawnMatrix, a),
           transformPoint(drawnMatrix, b),
           transformPoint(drawnMatrix, c),
+          cullBackfaces,
         );
         if (!hit || hit.depth < minimumDepth || hit.depth > maximumDepth)
           continue;

@@ -207,6 +207,7 @@ const pickData = ({
   features,
 }: DecodedMeshPrimitive): SubmittedMeshPrimitive => {
   const geometry = {
+    doubleSided: material.raw.doubleSided,
     positions,
     indices,
     ...(origin ? { origin } : {}),
