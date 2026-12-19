@@ -445,13 +445,14 @@ it("keeps the imagery budget during partial terrain traversal without losing new
   );
   const full = [fine, neighbor].map((tile) => ({ tile, request: true }));
   const targets = new Map(full.map((region) => [tileKey(region.tile), region]));
-  const draped = [fine, neighbor, exposed].map((tile) => ({
+  const split = { z: 10, x: 162, y: 392 };
+  const draped = [fine, split, exposed].map((tile) => ({
     patch: tile,
     tile,
     request: false,
   }));
   expect(layer.update(full, false)).toEqual([{ tile: parent }]);
-  expect(layer.update(partialRegions(draped, targets), false)).toEqual([
+  expect(layer.update(partialRegions(draped, targets, 9), false)).toEqual([
     { tile: parent },
     { tile: exposed },
   ]);
