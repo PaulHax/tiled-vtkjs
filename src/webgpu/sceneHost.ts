@@ -584,11 +584,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const applyCamera = (c: SceneCamera) => {
     const vtkCamera = renderer.getActiveCamera();
     const [x, y, z] = c.eye;
-    vtkCamera.setPosition(x, y, z);
-    vtkCamera.setFocalPoint(
-      x + c.forward[0],
-      y + c.forward[1],
-      z + c.forward[2],
+    vtkCamera.setPositionAndFocalPoint(
+      [x, y, z],
+      [x + c.forward[0], y + c.forward[1], z + c.forward[2]],
     );
     vtkCamera.setViewUp(c.up[0], c.up[1], c.up[2]);
     const [width, height] = c.viewportCssPx;
@@ -605,7 +603,11 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     vtkCamera.setParallelProjection(c.far !== undefined);
     for (let col = 0; col < projection.length; col += 4)
       projection[col + 2] = projection[col + 3]! - 2 * projection[col + 2]!;
-    vtkCamera.setExplicitProjectionMatrix(projection);
+    // vtk.js compares matrix references. Keep a stationary camera unchanged
+    // while new pages stream in, including frames with a projection warp.
+    const previous = vtkCamera.getExplicitProjectionMatrix();
+    if (!previous || projection.some((value, i) => value !== previous[i]))
+      vtkCamera.setExplicitProjectionMatrix(projection);
     // Infinite perspective uses far only to stabilize the origin. Keep it
     // close to the eye for camera-relative precision in standard mappers.
     vtkCamera.setClippingRange(c.near, c.far ?? 2 * c.near);
