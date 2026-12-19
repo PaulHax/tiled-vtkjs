@@ -286,12 +286,18 @@ const differing = (a: RawPixels, b: RawPixels) =>
 
 it("loads visible glyphs first and signals a full atlas", async () => {
   const reference = await openViewer("?glyphAtlas=4096");
-  const tab = await openViewer("?glyphAtlas=64");
+  let latin: RawPixels;
+  let cyrillic: RawPixels;
   try {
     await waitForStatus(reference, "shown");
-    const latin = await showLabels(reference, "ABO");
-    const cyrillic = await showLabels(reference, "\u0411\u0416\u041e");
+    latin = await showLabels(reference, "ABO");
+    cyrillic = await showLabels(reference, "\u0411\u0416\u041e");
+  } finally {
+    await reference.close();
+  }
 
+  const tab = await openViewer("?glyphAtlas=64");
+  try {
     // The initial text leaves little room in a 64-texel atlas.
     await waitForStatus(tab, "shown");
     expect(differing(await showLabels(tab, "ABO"), latin)).toBe(0);
@@ -314,6 +320,5 @@ it("loads visible glyphs first and signals a full atlas", async () => {
     );
   } finally {
     await tab.close();
-    await reference.close();
   }
 });
