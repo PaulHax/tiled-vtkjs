@@ -1238,9 +1238,11 @@ export const createSurfaceMember = (
             );
           if (!complete)
             return partialRegions(draped, prior?.targets, inputSource.maxZoom);
+          // Cache-only patches keep drawn detail visible while their
+          // replacement is loading. Replay them alongside the requests.
           const targets = new Map<string, OverlayRegion>();
           for (const region of draped)
-            if (region.request) targets.set(tileKey(region.patch), region);
+            targets.set(tileKey(region.patch), region);
           lastCompleteRegions[mapLayer] = { limited, targets };
           return draped;
         };
