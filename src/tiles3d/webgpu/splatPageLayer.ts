@@ -502,9 +502,18 @@ export const createSplatPageLayer = (options: Options) => {
       y: number,
       includes?: (tile: SplatTilePages) => boolean,
     ) {
-      const pages = visibleTiles().flatMap((tile) =>
-        includes && !includes(tile) ? [] : tile.pages,
-      );
+      const opacities = preparedPages?.rangeOpacities;
+      let first = 0;
+      const pages = presented.flatMap((tile) => {
+        const opacity = opacities?.[first] ?? 1;
+        first += tile.pages.length;
+        if (opacity <= 0 || (includes && !includes(tile))) return [];
+        return tile.pages.map(({ origin, tuples }) => ({
+          origin,
+          tuples,
+          opacity,
+        }));
+      });
       if (!pages.length) return null;
       const hit = pickGaussian(
         camera,
@@ -512,7 +521,7 @@ export const createSplatPageLayer = (options: Options) => {
         y,
         pages,
         mapper.getLowpassMatrix(),
-        mapper.getBoundScale(),
+        mapper.getAlphaCutoff(),
       );
       return hit?.status === "hit" ? hit : null;
     },
