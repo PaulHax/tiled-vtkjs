@@ -19,7 +19,11 @@ import {
   type HeightExaggeration,
   type SurfacePatch,
 } from "./surfacePatch";
-import { readTileBody } from "../core/tileResponse";
+import {
+  readTileBody,
+  retryTileResponse,
+  TileResponseError,
+} from "../core/tileResponse";
 import { chainLevelBelow } from "./surfaceGround";
 import { rasterCovers } from "./surfaceCut";
 import {
@@ -45,11 +49,18 @@ export type TerrainSource = Pick<
   readonly attribution?: Attribution;
   readonly encoding: "terrarium" | "terrain-rgb";
   readonly noDataAlpha?: number;
-  /** Pixel-center meters in source reference. Return undefined to use the URL. */
+  /**
+   * Pixel-center meters in source reference. Return undefined to use the URL,
+   * or fillMissing to use the URL only for nonfinite samples.
+   */
   readonly loadHeights?: (
     tile: TileId,
     signal: AbortSignal,
-  ) => Promise<Float32Array | undefined>;
+  ) => Promise<
+    | Float32Array
+    | { readonly heights: Float32Array; readonly fillMissing: true }
+    | undefined
+  >;
   /** Regional ellipsoidal elevation in meters with blend weight in [0, 1]. */
   readonly sampleOverlay?: (
     longitude: number,
@@ -232,25 +243,70 @@ const readElevationTile = async (
   signal: AbortSignal,
 ) => {
   const size = source.tileSize;
+  let partial: ElevationTile | undefined;
   if (source.loadHeights) {
     signal.throwIfAborted();
-    const heights = await source.loadHeights(tile, signal);
+    const loaded = await source.loadHeights(tile, signal);
     signal.throwIfAborted();
-    if (heights !== undefined) {
+    if (loaded !== undefined) {
+      const heights = "heights" in loaded ? loaded.heights : loaded;
       if (heights.length !== size * size)
         throw new RangeError("Unexpected elevation grid size");
-      return { dem: { tile, size, heights }, delay: 0 };
+      const dem = { tile, size, heights };
+      if (!("fillMissing" in loaded) || heights.every(Number.isFinite))
+        return { dem, delay: 0 };
+      if (heights.some(Number.isFinite)) partial = dem;
     }
   }
-  return readTileBody(
-    rasterTileUrl(source, tile),
-    "Elevation " + tileKey(tile),
-    signal,
-    async (reply) => ({
-      body: await reply.blob(),
-      delay: Number(reply.headers.get("Retry-After")),
-    }),
-  );
+  try {
+    return await readTileBody(
+      rasterTileUrl(source, tile),
+      "Elevation " + tileKey(tile),
+      signal,
+      async (reply) => ({
+        body: await reply.blob(),
+        delay: Number(reply.headers.get("Retry-After")),
+        partial,
+      }),
+    );
+  } catch (error) {
+    signal.throwIfAborted();
+    const retryable = retryTileResponse(error);
+    if (!partial || (!retryable && !(error instanceof TileResponseError)))
+      throw error;
+    const seconds = error instanceof TileResponseError ? error.retryAfter : 0;
+    const interval =
+      Number.isSafeInteger(seconds) && seconds > 0 ? seconds : 15;
+    return { dem: partial, delay: retryable ? interval : 0 };
+  }
+};
+
+const resolveElevation = async (
+  data: Awaited<ReturnType<typeof readElevationTile>>,
+  signal: AbortSignal,
+  decode: (body: Blob) => Promise<ElevationTile>,
+) => {
+  signal.throwIfAborted();
+  if ("dem" in data) return data;
+  const { partial, delay } = data;
+  let dem: ElevationTile;
+  try {
+    dem = await decode(data.body);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!partial || (error instanceof Error && error.name === "AbortError"))
+      throw error;
+    return { dem: partial, delay };
+  }
+  signal.throwIfAborted();
+  // The decoded grid is private. The provider may reuse its own buffer.
+  if (partial) {
+    for (let i = 0; i < dem.heights.length; i++) {
+      const value = partial.heights[i]!;
+      if (Number.isFinite(value)) dem.heights[i] = value;
+    }
+  }
+  return { dem, delay };
 };
 
 /**
@@ -266,16 +322,18 @@ export const sampleTerrainHeight = async (
   const mapTile = tileContaining(lon, lat, inputSource.maxZoom);
   if (!rasterCovers(inputSource, mapTile)) return 0;
   const data = await readElevationTile(inputSource, mapTile, abortSignal);
-  const elevationModel =
-    "dem" in data
-      ? data.dem
-      : await decodeElevationTile(
-          data.body,
-          mapTile,
-          inputSource.tileSize,
-          inputSource.encoding,
-          inputSource.noDataAlpha,
-        );
+  const { dem: elevationModel } = await resolveElevation(
+    data,
+    abortSignal,
+    (body) =>
+      decodeElevationTile(
+        body,
+        mapTile,
+        inputSource.tileSize,
+        inputSource.encoding,
+        inputSource.noDataAlpha,
+      ),
+  );
   const height = sampleHeight(inputSource, elevationModel, lon, lat);
   return height === undefined
     ? undefined
@@ -666,24 +724,26 @@ export const createTerrainSurfaceSource = (
         url,
         async run(signal) {
           const data = await readElevationTile(source, tile, signal);
-          const { delay } = data;
+
           return {
             next: {
               lane: "decode",
               async run(signal) {
-                const elevation =
-                  "dem" in data
-                    ? data.dem
-                    : await preparation.elevation(
-                        {
-                          blob: data.body,
-                          tile,
-                          size,
-                          encoding: source.encoding,
-                          noDataAlpha: source.noDataAlpha,
-                        },
-                        signal,
-                      );
+                const { dem: elevation, delay } = await resolveElevation(
+                  data,
+                  signal,
+                  (blob) =>
+                    preparation.elevation(
+                      {
+                        blob,
+                        tile,
+                        size,
+                        encoding: source.encoding,
+                        noDataAlpha: source.noDataAlpha,
+                      },
+                      signal,
+                    ),
+                );
                 return {
                   value: await prepare(
                     tile,
