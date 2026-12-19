@@ -677,6 +677,7 @@ export const createSplatPageLayer = (options: Options) => {
       releaseOldPages();
       fade = fadeStep;
       presented = visible;
+      pageList.presentationChanged();
       actor.setVisibility(targetCount > 0);
       drawn = destination;
       if (fade) resources.invalidate();

@@ -12,7 +12,7 @@ export type ResidentTile<Slot> = {
   cancel?: () => void;
 };
 
-/** Retry a blocked tile only after storage frees up. */
+/** Retry a blocked tile only when storage is freed or becomes evictable. */
 export type UploadStep = "more" | "done" | { readonly blocked: Error };
 
 type ResidencyEvents<Tile> = Readonly<{
@@ -43,6 +43,7 @@ export type TileResidency<Tile, Slot, Device> = {
   retain(mapTile: Tile): void;
   /** Pin visible and requested tiles, then queue missing uploads. */
   prepare(device: Device, onScreen?: Iterable<Tile>): void;
+  retryBlockedIf(canEvict: () => boolean): void;
   release(): void;
   /** Count this tile against the cache budget. */
   charge(mapTile: Tile, row: ResidentTile<Slot>, byteView: number): void;
@@ -63,14 +64,14 @@ export const createTileResidency = <
   const rows = new Map<Tile, ResidentTile<Slot>>();
   const blockedTiles = new Map<Tile, number>();
   const failed = new WeakSet<Tile>();
-  let releaseVersion = 0;
+  let capacityVersion = 0;
   let nextKey = 0;
   let requested: ReadonlySet<Tile> = new Set();
 
   const remove = (mapTile: Tile, row: ResidentTile<Slot>) => {
     row.cancel?.();
     if (definition.free(mapTile, row)) {
-      releaseVersion += 1;
+      capacityVersion += 1;
       assets.invalidate();
     }
     rows.delete(mapTile);
@@ -79,7 +80,7 @@ export const createTileResidency = <
 
   const stageTile = (tile: Tile, device: Device) => {
     const blockedAt = blockedTiles.get(tile);
-    if (blockedAt === releaseVersion || failed.has(tile)) return;
+    if (blockedAt === capacityVersion || failed.has(tile)) return;
     blockedTiles.delete(tile);
     const row: ResidentTile<Slot> = {
       key: definition.prefix + definition.id(tile) + ":" + nextKey++,
@@ -101,7 +102,7 @@ export const createTileResidency = <
           const step = definition.upload(tile, row, device);
           if (typeof step !== "string") {
             rows.delete(tile);
-            blockedTiles.set(tile, releaseVersion);
+            blockedTiles.set(tile, capacityVersion);
             if (blockedAt === undefined) definition.onError(step.blocked, tile);
             return;
           }
@@ -147,6 +148,11 @@ export const createTileResidency = <
       for (const mapTile of onScreen) markUsed(mapTile);
       for (const tile of requested)
         if (!markUsed(tile)) stageTile(tile, device);
+    },
+    retryBlockedIf(canEvict) {
+      if (!blockedTiles.size || !canEvict()) return;
+      capacityVersion += 1;
+      assets.invalidate();
     },
     release() {
       for (const [mapTile, row] of rows) remove(mapTile, row);
@@ -222,6 +228,8 @@ export type PageResidency<Tile, Storage> = Pick<
   "setTiles" | "ready" | "retain" | "record" | "records"
 > & {
   prepare(gpuDevice: vtkWebGPUDevice): void;
+  /** Wake uploads if a committed frame unpins cached pages. */
+  presentationChanged(): void;
   release(): void;
   refreshOrigins(includes: (tile: Tile) => boolean): void;
   storage(): Storage | undefined;
@@ -242,6 +250,18 @@ export const createPageResidency = <
   let store: Storage | undefined;
   let pageLimit = 0;
 
+  function* evictable() {
+    const onScreen = new Set(definition.presented());
+    for (const entry of residentPages.records()) {
+      const [tile, row] = entry;
+      if (row.slots.length && !residentPages.wants(tile) && !onScreen.has(tile))
+        yield entry;
+    }
+  }
+
+  const retryBlocked = () =>
+    residentPages.retryBlockedIf(() => !evictable().next().done);
+
   const reservePages = (
     mapTile: Tile,
     row: ResidentTile<number>,
@@ -255,9 +275,7 @@ export const createPageResidency = <
       );
     let totalPages = pool.getAllocatedPageCount() + tilePages;
     if (totalPages > pageLimit) {
-      const onScreen = new Set(definition.presented());
-      for (const [candidate, resident] of residentPages.records()) {
-        if (residentPages.wants(candidate) || onScreen.has(candidate)) continue;
+      for (const [candidate, resident] of evictable()) {
         residentPages.remove(candidate, resident);
         totalPages -= resident.slots.length;
         if (totalPages <= pageLimit) break;
@@ -329,8 +347,10 @@ export const createPageResidency = <
     prepare(gpuDevice) {
       const active = store?.getDevice();
       if (active && active !== gpuDevice) definition.onDeviceChange();
+      retryBlocked();
       residentPages.prepare(gpuDevice, definition.presented());
     },
+    presentationChanged: retryBlocked,
     release() {
       residentPages.release();
       store?.delete();

@@ -75,12 +75,15 @@ it("delivers implicit subtree parsing to the decoder worker", async () => {
   expect(workerRequests).toEqual(["0/0/0.subtree", "4/1/0.subtree"]);
 });
 
-it("reports physical Gaussian page saturation and retains the painted member", async () => {
-  const { before, saturated, errors, drawn } = await observe("gaussian");
+it("retains visible Gaussian pages at capacity and reuses them when hidden", async () => {
+  const { before, saturated, errors, drawn, recovered } =
+    await observe("gaussian");
   expect(before[0]).toBeGreaterThan(120);
   expect(before[1]).toBeLessThan(30);
   expect(saturated).toEqual(before);
   expect(drawn).toBe(0);
+  expect(recovered[1]).toBeGreaterThan(120);
+  expect(recovered[0]).toBeLessThan(30);
   expect(errors.join("\n")).toMatch(
     /Cannot fit 2 splat pages within the 1-page limit/i,
   );

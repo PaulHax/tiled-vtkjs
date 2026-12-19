@@ -195,6 +195,7 @@ export const createPointPageLayer = (options: Options) => {
           : null,
       );
       visibleDraws = requestedDraws;
+      pageList.presentationChanged();
       if (fadeStarts.size) resources.invalidate();
     },
     residentBytes: () => pageList.storage()?.getByteLength() ?? 0,
