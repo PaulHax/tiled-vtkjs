@@ -331,8 +331,12 @@ export const createSurfaceCut = (options: {
           view.screenSpaceError(width / source.tileSize, distance) *
           targetTexelsPerCssPixel(source, camera.devicePixelRatio);
         if (projected <= error) continue;
-        // Only raster layers can trade grazing-angle resolution for coverage.
-        if (source.kind === "generated") error = projected;
+        // Keep the full terrain cut for layers that end at or before the last elevation level.
+        if (
+          source.kind === "generated" ||
+          source.maxZoom <= options.maximumDataZoom
+        )
+          error = projected;
         else {
           scale ??= options.imageryScale?.(surfaceBounds) ?? 1;
           error = Math.max(error, projected * scale);
