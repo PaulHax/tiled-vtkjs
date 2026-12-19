@@ -183,7 +183,8 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
 ): OverlayTree<T> => {
   let tiles = initial.tiles;
   let current = initial.open(ctx);
-  let previousLayer: readonly T[] = [];
+  let selection: readonly T[] = [];
+  let switching = false;
   let lastDrawn = new Set<T>();
   // Ancestor lookup must never trigger a repaint.
   const residentAncestor = (key: string) => {
@@ -373,24 +374,31 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
           visibleImages.set(key, inputValue);
         }
       }
-      if (!visibleImages.size) return previousLayer;
-      previousLayer = [];
-      return [...visibleImages.values()];
+      if (switching && !visibleImages.size) return selection;
+      switching = false;
+      selection = [...visibleImages.values()];
+      return selection;
     },
     replace(nextValue) {
-      const loaded = [...current.values()];
-      if (loaded.length) previousLayer = loaded;
+      // Keep only the displayed images while the replacement loads. Other
+      // cached tiles lose their memory accounting when the old store closes.
+      switching = true;
+      lastDrawn.clear();
       current.dispose();
       tiles = nextValue.tiles;
       current = nextValue.open(ctx);
     },
     clear() {
+      selection = [];
+      lastDrawn.clear();
       current.update(new Map());
     },
     get pending() {
       return current.pending;
     },
     dispose() {
+      selection = [];
+      lastDrawn.clear();
       current.dispose();
     },
   };
