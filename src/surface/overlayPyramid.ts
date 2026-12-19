@@ -112,6 +112,7 @@ type OverlayTree<T extends { readonly tile: TileId }> = {
     widening: boolean,
     pullback?: TileId,
     compact?: () => readonly OverlayRegion[],
+    zooming?: boolean,
   ): readonly T[];
   /** Delay the switch until the new layer draws something. */
   replace(mapLayer: OverlayLayer<T>): void;
@@ -208,7 +209,7 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
           current.use(tileKey(inputValue.tile));
       for (const { tile: mapTile } of visible) current.use(tileKey(mapTile));
     },
-    update(patches, widening, pullback, compact) {
+    update(patches, widening, pullback, compact, zooming) {
       const minimumZoom = tiles.minZoom ?? 0;
       const coveredAreas = (regions: readonly OverlayRegion[]) =>
         regions
@@ -328,7 +329,15 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
             group.leaves.add(tileKey(mapTile));
             group.priority = Math.max(group.priority, priority);
           }
-          requestTile(mapTile, priority);
+          const parent =
+            zooming &&
+            tiles.preview &&
+            mapTile.z > minimumZoom &&
+            !region.blocked &&
+            current.state(tileKey(mapTile)) === "unloaded"
+              ? tileParent(mapTile)
+              : undefined;
+          requestTile(parent ?? mapTile, priority);
         }
         // Neighbors can fill gaps from one ancestor.
         if (!covered && region.request) requestTile(fallbackTile);

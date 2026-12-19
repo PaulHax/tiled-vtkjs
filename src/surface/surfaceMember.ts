@@ -288,6 +288,9 @@ export const createSurfaceMember = (
   let changed = true;
   let progress = 0;
   let preparedFrame = 0;
+  let lastScaleTime = 0;
+  let refineAt = 0;
+  let zooming = false;
   let previousView: SceneCamera | undefined;
   let pullbackFrom: SceneCamera | undefined;
   let selection = empty;
@@ -616,6 +619,7 @@ export const createSurfaceMember = (
           const href = rasterTileUrl(inputSource, mapTile);
           return {
             lane: "network",
+            cancelWhenUnused: true,
             url: href,
             async run(abortSignal) {
               const blob = await readTileBody(
@@ -998,6 +1002,8 @@ export const createSurfaceMember = (
   const resetCameraHistory = () => {
     awaitingReplacement = false;
     previousView = undefined;
+    refineAt = 0;
+    zooming = false;
     invalidate();
   };
 
@@ -1049,6 +1055,26 @@ export const createSurfaceMember = (
       groundByAncestor.clear();
       skirtByTile.clear();
       const lastView = previousView;
+      // Above one zoom level per second, favor coverage over detail that
+      // may already be out of view when its transfer completes.
+      const elapsed = resources.timestamp - lastScaleTime;
+      if (camera !== lastView) {
+        if (
+          camera.far === undefined &&
+          camera.focusDistance &&
+          lastView?.focusDistance &&
+          elapsed > 0 &&
+          Math.abs(Math.log2(camera.focusDistance / lastView.focusDistance)) >
+            elapsed / 1000
+        )
+          refineAt = resources.timestamp + 100;
+        lastScaleTime = resources.timestamp;
+      }
+      // Revisit the same cut after the last wheel event even if no tile arrives.
+      const fastZoom = resources.timestamp < refineAt;
+      if (fastZoom) resources.invalidate();
+      if (fastZoom !== zooming) changed = true;
+      zooming = fastZoom;
       // Keep forecast requests active while the camera rests between
       // wheel events. Intermediate uploads also trigger selection passes.
       if (camera !== lastView) pullbackFrom = lastView;
@@ -1152,6 +1178,12 @@ export const createSurfaceMember = (
             priority: selectionRequestRank(itemIndex),
           });
       }
+      // Keep the fallback chain, resident grids and in-flight refinement.
+      if (zooming && source && fallbackZoom > 0) {
+        for (const [key, { depth }] of desired)
+          if (depth > fallbackZoom && geometry.state(key) === "unloaded")
+            desired.delete(key);
+      }
       // While bounds are stale, keep outstanding requests from the last
       // complete selection.
       const complete = !cut.descriptionPending();
@@ -1253,6 +1285,7 @@ export const createSurfaceMember = (
             ? pullbackTile(options.frame, camera, pullbackFrom, inputSource)
             : undefined,
           distanceFalloff && complete ? () => drape(true) : undefined,
+          zooming,
         );
       });
       // Falloff may request more bounds after selection.
@@ -1286,7 +1319,7 @@ export const createSurfaceMember = (
         );
       return {
         work: {
-          operations: operations + Number(cut.descriptionPending()),
+          operations: operations + Number(cut.descriptionPending() || zooming),
           progressSerial: progress,
         },
         physicalTileOperations: operations,
