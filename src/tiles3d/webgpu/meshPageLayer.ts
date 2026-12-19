@@ -221,13 +221,10 @@ export const createMeshPageLayer = (options: Options) => {
           return projectedFootprint ? [projectedFootprint] : [];
         })
       : [];
+  const opaqueTiles = () =>
+    opacity === 1 ? Array.from(visible, opaqueTile) : [];
   const pickOpaque = (camera: SceneCamera, x: number, y: number) =>
-    pickSubmittedTriangles(
-      camera,
-      x,
-      y,
-      opacity === 1 ? Array.from(visible, opaqueTile) : [],
-    );
+    pickSubmittedTriangles(camera, x, y, opaqueTiles());
   const detachCoverage =
     coverage &&
     options.terrainCoverage?.add({
@@ -245,7 +242,15 @@ export const createMeshPageLayer = (options: Options) => {
           viewportCssPx: [1, 1],
           orthographic: { parallelScale: 0.5, far: 2 * distance },
         });
-        const result = pickOpaque(view, 0.5, 0.5);
+        // The terrain footprint shader projects both faces, regardless of material.
+        const result = pickSubmittedTriangles(
+          view,
+          0.5,
+          0.5,
+          opaqueTiles(),
+          null,
+          "both",
+        );
         return result?.status === "hit" ? result.scenePoint : undefined;
       },
     });

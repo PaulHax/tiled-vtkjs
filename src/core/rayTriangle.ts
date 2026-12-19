@@ -17,6 +17,7 @@ export const triangleHit = (
   a: Vec3,
   b: Vec3,
   c: Vec3,
+  cullBackfaces = false,
 ): { depth: number; u: number; v: number } | null => {
   const edge1 = subtract(b, a);
   const edge2 = subtract(c, a);
@@ -24,7 +25,7 @@ export const triangleHit = (
   const determinant = dot(edge1, p);
   if (
     !Number.isFinite(determinant) ||
-    Math.abs(determinant) <= TRIANGLE_EPSILON
+    (cullBackfaces ? determinant : Math.abs(determinant)) <= TRIANGLE_EPSILON
   )
     return null;
   const inverse = 1 / determinant;

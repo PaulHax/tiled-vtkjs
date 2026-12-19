@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { lookAt } from "../core/sceneCamera";
+import { packMeshPages } from "./meshPageData";
 import { pickSubmittedTriangles, type SubmittedMeshTile } from "./meshPicking";
 
 const view = lookAt([0, 0, -5], [0, 0, 0], [0, 1, 0], {
@@ -13,6 +14,7 @@ const tile = (id: string, z: number): SubmittedMeshTile => ({
   origin: [0, 0, z],
   primitives: [
     {
+      doubleSided: true,
       positions: new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0, 0.5, 0]),
       indices: new Uint16Array([0, 1, 2]),
     },
@@ -20,6 +22,49 @@ const tile = (id: string, z: number): SubmittedMeshTile => ({
 });
 
 describe("submitted mesh picking", () => {
+  it("picks through a culled back face but keeps it for two-sided terrain coverage", () => {
+    const packed = (doubleSided: boolean, indices: number[]) =>
+      packMeshPages(
+        [
+          {
+            kind: "mesh",
+            positions: tile("near", 0).primitives[0]!.positions,
+            indices: new Uint16Array(indices),
+            material: {
+              baseColorFactor: [1, 1, 1, 1],
+              raw: {
+                version: 1,
+                kind: "gltf-material",
+                alphaMode: "OPAQUE",
+                alphaCutoff: 0.5,
+                doubleSided,
+                unlit: true,
+                metallicFactor: 0,
+                roughnessFactor: 1,
+                emissiveFactor: [0, 0, 0],
+              },
+            },
+          },
+        ],
+        [0, 0, 0],
+        { id: "near", depth: 0 },
+      ).pick;
+    const back = packed(false, [0, 1, 2]);
+    const behind = tile("behind", 1);
+    const pick = (near: SubmittedMeshTile) =>
+      pickSubmittedTriangles(view, 50, 50, [near, behind]);
+    expect(pick(back)).toMatchObject({ scenePoint: [0, 0, 1] });
+    expect(pick(packed(false, [0, 2, 1]))).toMatchObject({
+      scenePoint: [0, 0, 0],
+    });
+    expect(pick(packed(true, [0, 1, 2]))).toMatchObject({
+      scenePoint: [0, 0, 0],
+    });
+    expect(
+      pickSubmittedTriangles(view, 50, 50, [back], null, "both"),
+    ).toMatchObject({ scenePoint: [0, 0, 0] });
+  });
+
   it("returns the frontmost submitted triangle and common positive ray depth", () => {
     const result = pickSubmittedTriangles(view, 50, 50, [
       tile("far", 3),
@@ -110,6 +155,7 @@ describe("submitted mesh picking", () => {
       ...tile("translated", 0),
       primitives: [
         {
+          doubleSided: true,
           positions: new Float32Array([
             -1.5, -0.5, 0, -0.5, -0.5, 0, -1, 0.5, 0,
           ]),
