@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import sharp from "sharp";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 
 import {
   terrainCoverageFixture,
@@ -8,9 +8,31 @@ import {
   terrainOpacityFixture,
   terrainSplatFieldFixture,
 } from "../fixtures/tilesetJson";
-import { openFixturePage } from "./fixturePage";
+import { openFixturePage, type FixturePage } from "./fixturePage";
 import { captureWebGpuFramePixels } from "./webgpuFramePixels";
 import { captureSampledTextureLimits } from "./webgpuTextureBudget";
+
+let servedFixture: FixturePage | undefined;
+
+beforeAll(async () => {
+  servedFixture = await openFixturePage({
+    name: "streaming-scene",
+    entry: "test/browser/streamingScenePage.ts",
+    html: {
+      "index.html": `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+<style>html,body{margin:0}main,canvas{width:128px;height:128px}</style>
+<main><canvas></canvas></main><output></output><button>Hide imagery</button><button data-west>Look west</button>
+<button data-project>Project</button><button data-update>Update</button><button data-release>Release</button>
+<button data-graze>Cover grazing view</button><button data-wheel>Wheel to splats</button>
+<button data-half-opacity>Half opacity</button><button data-full-opacity>Full opacity</button>
+<button data-measure-wheel>Measure wheel result</button><output data-ground-result></output>
+<script type="module" src="fixture.js"></script>`,
+    },
+    mounts: { "/library": resolve("dist") },
+  });
+});
+
+afterAll(() => servedFixture?.close());
 
 const fixtures = [
   "plain",
@@ -66,36 +88,20 @@ it.each(fixtures)(
             { x: 79, y: 49 },
           ]
         : undefined;
-    const servedFixture = await openFixturePage({
-      name: "streaming-scene",
-      entry: "test/browser/streamingScenePage.ts",
-      html: {
-        "index.html": `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
-<style>html,body{margin:0}main,canvas{width:128px;height:128px}</style>
-<main><canvas></canvas></main><output></output><button>Hide imagery</button><button data-west>Look west</button>
-<button data-project>Project</button><button data-update>Update</button><button data-release>Release</button>
-<button data-graze>Cover grazing view</button><button data-wheel>Wheel to splats</button>
-<button data-half-opacity>Half opacity</button><button data-full-opacity>Full opacity</button>
-<button data-measure-wheel>Measure wheel result</button><output data-ground-result></output>
-<script type="module" src="fixture.js"></script>`,
+    const useHardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
+    const tab = await servedFixture!.browser.newPage({
+      viewport: {
+        width: 128,
+        height:
+          projectedFootprint ||
+          coverageOpacity ||
+          textureBudget ||
+          projectionSource
+            ? 420
+            : 156,
       },
-      mounts: { "/library": resolve("dist") },
     });
     try {
-      const { browser: chromiumInstance, server: httpServer } = servedFixture;
-      const useHardware = process.env.TILED_VTKJS_WEBGPU_HARDWARE === "1";
-      const tab = await chromiumInstance.newPage({
-        viewport: {
-          width: 128,
-          height:
-            projectedFootprint ||
-            coverageOpacity ||
-            textureBudget ||
-            projectionSource
-              ? 420
-              : 156,
-        },
-      });
       const footprintFrames = probes
         ? await captureWebGpuFramePixels(tab, probes)
         : undefined;
@@ -205,7 +211,9 @@ it.each(fixtures)(
         });
       }
       await tab.goto(
-        `${httpServer.origin}/fixture/index.html${sample === "plain" ? "" : "?" + sample + "=1"}`,
+        servedFixture!.url(
+          `index.html${sample === "plain" ? "" : "?" + sample + "=1"}`,
+        ),
       );
       await tab
         .locator("body:is([data-ready],[data-error])")
@@ -588,7 +596,7 @@ it.each(fixtures)(
       await tab.getByRole("button", { name: "Hide imagery" }).click();
       await attributions.waitFor({ state: "hidden" });
     } finally {
-      await servedFixture.close();
+      await tab.close();
     }
   },
 );
