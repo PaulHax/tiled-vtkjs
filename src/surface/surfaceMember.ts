@@ -38,6 +38,7 @@ import { createTileData, type TileDemand } from "../core/stream/tileData";
 import {
   createOverlayPyramid,
   partialRegions,
+  REGIONAL_ZOOM,
   requestedTiles,
   type OverlayLayer,
   type OverlayRegion,
@@ -82,7 +83,7 @@ import {
 import { readTileBody } from "../core/tileResponse";
 import type { Vec3 } from "../core/geometry";
 import { dot } from "../core/vec3";
-import { imageryTileWithFalloff } from "./imageryFalloff";
+import { groundRay, imageryTileWithFalloff } from "./imageryFalloff";
 import {
   keyAtZoom,
   tileContaining,
@@ -763,6 +764,13 @@ export const createSurfaceMember = (
   const distanceFalloff = options.farImageryFalloff ?? 1.65;
   let downCamera: SceneCamera | undefined;
   let down: Vec3 = [0, 0, -1];
+  const updateDown = (camera: SceneCamera) => {
+    if (downCamera !== camera) {
+      downCamera = camera;
+      const up = sceneUp(options.frame, camera.eye);
+      down = [-up[0], -up[1], -up[2]];
+    }
+  };
   const rasterTile = (
     mapLayer: number,
     mapTile: TileId,
@@ -770,11 +778,16 @@ export const createSurfaceMember = (
     limited = false,
   ) => {
     if (!distanceFalloff || !camera) return mapTile;
-    if (downCamera !== camera) {
-      downCamera = camera;
-      const up = sceneUp(options.frame, camera.eye);
-      down = [-up[0], -up[1], -up[2]];
-    }
+    // Local raster density is already reflected in the cut. Keep the coarse
+    // overview policy and the tighter limit for a full texture budget.
+    if (
+      mapTile.z > REGIONAL_ZOOM &&
+      !limited &&
+      camera.far === undefined &&
+      rasterSources[mapLayer]!.kind !== "generated"
+    )
+      return mapTile;
+    updateDown(camera);
     return imageryTileWithFalloff(
       camera,
       down,
@@ -946,6 +959,17 @@ export const createSurfaceMember = (
     maximumDataZoom: dataLimit,
     geometryLevel: geometryLevelOf,
     maximumErrorCssPx: options.maximumErrorCssPx ?? 1,
+    imageryScale(bounds) {
+      if (!camera || camera.far !== undefined || !distanceFalloff) return 1;
+      updateDown(camera);
+      const { cosine } = groundRay(camera, down, bounds);
+      // Preserve full density through the view axis and cap the reduction
+      // at two levels for distant raster detail.
+      const focus = dot(camera.forward, down);
+      return cosine >= focus
+        ? 1
+        : Math.max(0.25, (cosine / focus) ** distanceFalloff);
+    },
     imagery: () => rasterSources,
     describe: source
       ? (mapTile, envelope) =>
