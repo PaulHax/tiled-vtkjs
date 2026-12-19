@@ -240,3 +240,40 @@ it("reads each priority once before dispatch", async () => {
   pending.dispose();
   await Promise.allSettled(handles.map((ticket) => ticket.result));
 });
+
+it("releases a stale surface transfer before admitting its replacement", async () => {
+  const queue = createRequestQueue({ networkSlots: 1, decodeSlots: 1 });
+  const started = admission();
+  const order: string[] = [];
+  let priority = 1;
+  const first = queue.enqueue({
+    lane: "network",
+    cancelWhenUnused: true,
+    priority: () => priority,
+    run: (signal) =>
+      new Promise<void>((_, reject) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            order.push("abort");
+            reject(signal.reason);
+          },
+          { once: true },
+        );
+        started.resolve();
+      }),
+  });
+  const canceled = expect(first.result).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  await started.promise;
+  priority = -1;
+  const replacement = queue.enqueue({
+    lane: "network",
+    priority: () => 1,
+    run: async () => order.push("replacement"),
+  });
+  await Promise.all([canceled, replacement.result]);
+  expect(order).toEqual(["abort", "replacement"]);
+  queue.dispose();
+});

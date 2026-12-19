@@ -721,6 +721,7 @@ export const createTerrainSurfaceSource = (
       const url = rasterTileUrl(source, tile);
       return {
         lane: "network",
+        cancelWhenUnused: true,
         url,
         async run(signal) {
           const data = await readElevationTile(source, tile, signal);
