@@ -431,7 +431,7 @@ it("keeps the imagery budget during partial terrain traversal without losing new
       },
     },
     {
-      tiles: { minZoom: 8, maxZoom: 9, maximumTiles: 2, covers: () => true },
+      tiles: { minZoom: 8, maxZoom: 10, maximumTiles: 2, covers: () => true },
       open: () => ({
         get: (key) => cached.get(key),
         state: (key) => (cached.has(key) ? "ready" : "loading"),
@@ -443,18 +443,45 @@ it("keeps the imagery budget during partial terrain traversal without losing new
       }),
     },
   );
-  const full = [fine, neighbor].map((tile) => ({ tile, request: true }));
-  const targets = new Map(full.map((region) => [tileKey(region.tile), region]));
-  const split = { z: 10, x: 162, y: 392 };
-  const draped = [fine, split, exposed].map((tile) => ({
-    patch: tile,
-    tile,
-    request: false,
+  const children = Array.from({ length: 4 }, (_, i) => ({
+    z: 10,
+    x: 162 + (i % 2),
+    y: 392 + (i >> 1),
   }));
-  expect(layer.update(full, false)).toEqual([{ tile: parent }]);
-  expect(layer.update(partialRegions(draped, targets, 9), false)).toEqual([
+  const check = (previous: TileId[], next: TileId[]) => {
+    const full = [fine, ...previous].map((tile) => ({ tile, request: true }));
+    const targets = new Map(
+      full.map((region) => [tileKey(region.tile), region]),
+    );
+    const draped = [fine, ...next, exposed].map((tile) => ({
+      patch: tile,
+      tile,
+      request: false,
+    }));
+    expect(layer.update(full, false)).toEqual([{ tile: parent }]);
+    expect(layer.update(partialRegions(draped, targets, 10), false)).toEqual([
+      { tile: parent },
+      { tile: exposed },
+    ]);
+    expect(layer.update(full, false)).toEqual([{ tile: parent }]);
+  };
+  check([neighbor], children);
+  check(children, [neighbor]);
+  check(children.slice(0, 2), [neighbor]);
+  check(children.slice(0, 2), children);
+  const sibling = children[2]!;
+  cached.set(tileKey(sibling), { tile: sibling });
+  const previous = [fine, children[0]!].map((tile) => ({
+    tile,
+    request: true,
+  }));
+  const partial = partialRegions(
+    [{ patch: sibling, tile: sibling, request: false }],
+    new Map(previous.map((region) => [tileKey(region.tile), region])),
+    10,
+  );
+  expect(layer.update(partial, false)).toEqual([
     { tile: parent },
-    { tile: exposed },
+    { tile: sibling },
   ]);
-  expect(layer.update(full, false)).toEqual([{ tile: parent }]);
 });

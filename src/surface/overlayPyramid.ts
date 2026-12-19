@@ -271,6 +271,16 @@ export const createOverlayPyramid = <T extends { readonly tile: TileId }>(
           level = tileParent(level)
         ) {
           const cacheKey = tileKey(level);
+          // A merged patch or newly exposed sibling may walk up to an
+          // image excluded by the current cut. Leave shared levels to
+          // the requested branch, including its pending-ancestor fallback.
+          if (
+            allowedTiles &&
+            !region.request &&
+            coverage.has(cacheKey) &&
+            !allowedTiles.has(cacheKey)
+          )
+            continue;
           const value = covered
             ? residentAncestor(cacheKey)
             : current.get(cacheKey);
