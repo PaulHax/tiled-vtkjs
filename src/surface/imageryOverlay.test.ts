@@ -500,4 +500,17 @@ it("keeps the imagery budget during partial terrain traversal without losing new
     { tile: parent },
     { tile: sibling },
   ]);
+
+  // A cache lookup for a parent does not guarantee coverage of its children.
+  cached.delete(tileKey(parent));
+  const missingParent = [
+    { tile: fine, request: true },
+    { tile: parent, request: false },
+  ];
+  const uncovered = partialRegions(
+    [{ patch: neighbor, tile: neighbor, request: false }],
+    new Map(missingParent.map((region) => [tileKey(region.tile), region])),
+    10,
+  );
+  expect(layer.update(uncovered, false)).toEqual([{ tile: neighbor }]);
 });
