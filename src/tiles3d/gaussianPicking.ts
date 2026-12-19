@@ -11,16 +11,19 @@ import {
 import type { MemberPickResult } from "../core/streamedMember";
 import { dot } from "../core/vec3";
 import { SPLAT_TUPLE_FLOATS } from "./splatPageData";
-
-const VISIBLE_ALPHA = 1 / 255;
+import { maximumSupport, supportedRadius } from "./splatSupport";
 
 export const pickGaussian = (
   camera: SceneCamera,
   cssX: number,
   cssY: number,
-  pages: readonly { readonly origin: Vec3; readonly tuples: Float32Array }[],
+  pages: readonly {
+    readonly origin: Vec3;
+    readonly tuples: Float32Array;
+    readonly opacity: number;
+  }[],
   lowpass: readonly number[],
-  boundScale: number,
+  alphaCutoff: number,
 ): MemberPickResult | null => {
   if (!containsScenePixel(camera, cssX, cssY)) return null;
   const [left, top, width, height] = camera.projection.viewport;
@@ -51,7 +54,11 @@ export const pickGaussian = (
   let depth = Infinity;
   let distancePx = Infinity;
   // One projection and depth limit cover every visible page.
-  for (const { origin, tuples } of pages) {
+  for (const { origin, tuples, opacity } of pages) {
+    if (!(opacity > 0)) continue;
+    const cutoff = alphaCutoff / opacity;
+    // A cutoff at the peak collapses the projected quad to zero area.
+    if (cutoff >= 1) continue;
     const ox = origin[0] - eye[0];
     const oy = origin[1] - eye[1];
     const oz = origin[2] - eye[2];
@@ -63,7 +70,7 @@ export const pickGaussian = (
       const scaleOffset = position + 4;
       const rotationOffset = position + 8;
       const alpha = tuples[position + 3]!;
-      if (alpha < VISIBLE_ALPHA) continue;
+      if (alpha <= cutoff) continue;
       const px = tuples[position]! + ox;
       const py = tuples[position + 1]! + oy;
       const pz = tuples[position + 2]! + oz;
@@ -93,7 +100,7 @@ export const pickGaussian = (
           pixelX * (normX + Math.abs(clampedX) * normW),
           pixelY * (normY + Math.abs(clampedY) * normW),
         );
-      const support = Math.SQRT2 * boundScale * (radius + blur);
+      const support = Math.SQRT2 * maximumSupport * (radius + blur);
       if (Math.abs(dx) > support || Math.abs(dy) > support) continue;
 
       const qw = tuples[rotationOffset]!;
@@ -127,8 +134,8 @@ export const pickGaussian = (
       if (!(determinant > 0)) continue;
       const distanceSquared =
         (yy * dx * dx - 2 * xy * dx * dy + xx * dy * dy) / determinant;
-      if (!(alpha * Math.exp(-0.5 * distanceSquared) >= VISIBLE_ALPHA))
-        continue;
+      const sigma = supportedRadius(alpha, cutoff);
+      if (!(distanceSquared <= sigma * sigma)) continue;
       depth = z;
       distancePx = Math.hypot(dx, dy);
     }
