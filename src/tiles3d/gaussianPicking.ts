@@ -56,7 +56,7 @@ export const pickGaussian = (
   // One projection and depth limit cover every visible page.
   for (const { origin, tuples, opacity } of pages) {
     if (!(opacity > 0)) continue;
-    const cutoff = alphaCutoff / opacity;
+    const cutoff = Math.fround(Math.fround(alphaCutoff) / opacity);
     // A cutoff at the peak collapses the projected quad to zero area.
     if (cutoff >= 1) continue;
     const ox = origin[0] - eye[0];

@@ -35,6 +35,7 @@ it("limits ordinary splats to three standard deviations", () => {
 });
 
 it("rejects a zero-area quad when the cutoff equals its peak", () => {
+  expect(pick(0, 1 / 255, 1 / 255)?.status).toBe("miss");
   expect(pick(0, 0.5, 1, 0.5)?.status).toBe("miss");
   expect(pick(0, 0.49, 1, 0.5)?.status).toBe("hit");
 });
