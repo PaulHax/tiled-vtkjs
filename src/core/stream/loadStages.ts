@@ -6,6 +6,7 @@ import {
 
 export type LoadStage<T> = {
   readonly lane: RequestLane;
+  readonly cancelWhenUnused?: boolean;
   readonly canStart?: () => boolean;
   /** Use this origin for concurrency limits. */
   readonly url?: string;
@@ -36,6 +37,7 @@ export const loadStages = <T>(
       {
         lane: stage.lane,
         canStart: stage.canStart,
+        cancelWhenUnused: stage.cancelWhenUnused,
         origin,
         priority,
         run: async (signal) => {

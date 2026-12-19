@@ -12,6 +12,7 @@ export type RequestLane = "network" | "decode" | "sort";
 export type RequestJob<T> = {
   readonly lane: RequestLane;
   readonly priority: () => number;
+  readonly cancelWhenUnused?: boolean;
   readonly canStart?: () => boolean;
   readonly run: (signal: AbortSignal) => Promise<T>;
   readonly origin?: string;
@@ -190,7 +191,9 @@ export const createRequestQueue = (options: QueueConfig) => {
       }
       if (wanted) entry.unwantedAt = null;
       else entry.unwantedAt ??= time;
-      const unwantedDeadline = (entry.unwantedAt ?? Infinity) + grace;
+      const unwantedDeadline =
+        (entry.unwantedAt ?? Infinity) +
+        (entry.job.cancelWhenUnused ? 0 : grace);
       if (unwantedDeadline <= time) {
         reject(entry, canceled());
         continue;
