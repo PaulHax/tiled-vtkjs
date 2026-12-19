@@ -1,9 +1,10 @@
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { sampleTerrainHeight, type TerrainSource } from "./terrainHeight";
 
 const sample = (
   loadHeights: TerrainSource["loadHeights"],
   signal = new AbortController().signal,
+  longitude = 0,
 ) =>
   sampleTerrainHeight(
     {
@@ -17,7 +18,7 @@ const sample = (
       encoding: "terrarium",
       loadHeights,
     },
-    0,
+    longitude,
     0,
     signal,
   );
@@ -41,4 +42,34 @@ it("discards heights returned after cancellation", async () => {
       return new Float32Array(4);
     }, controller.signal),
   ).rejects.toMatchObject({ name: "AbortError" });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it("preserves finite heights when the supplement fails without inventing measurements", async () => {
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
+  const direct = async () => ({
+    heights: new Float32Array([0, NaN, 20, NaN]),
+    fillMissing: true as const,
+  });
+  expect(await sample(direct, undefined, -Math.PI / 2)).toBeCloseTo(10);
+  expect(await sample(direct, undefined, Math.PI / 2)).toBeUndefined();
+  await expect(sample(async () => undefined)).rejects.toThrow(/503/);
+});
+
+it("skips the supplement on a complete grid and respects cancellation during gap filling", async () => {
+  const controller = new AbortController();
+  vi.stubGlobal("fetch", async () => {
+    controller.abort();
+    throw new TypeError("canceled");
+  });
+  const heights = new Float32Array([0, 10, 20, 30]);
+  const direct = async () => ({ heights, fillMissing: true as const });
+  expect(await sample(direct, controller.signal)).toBeCloseTo(15);
+  heights[0] = NaN;
+  await expect(sample(direct, controller.signal)).rejects.toMatchObject({
+    name: "AbortError",
+  });
 });

@@ -1,3 +1,4 @@
+import { sampleTerrainHeight } from "tiled-vtkjs/surface";
 import { decodeAssets } from "tiled-vtkjs/assets";
 import {
   geodeticFromDegrees,
@@ -28,7 +29,18 @@ const control = (selector: string) =>
 try {
   const parameters = new URL(location.href).searchParams;
   const region = parameters.has("region");
-  const recover = parameters.has("recoverElevation");
+  const partial = parameters.has("partialElevation");
+  const recover = parameters.has("recoverElevation") || partial;
+  const mixedTerrain = terrainRgb({
+    url: "/terrain/{z}/{x}/{y}.png",
+    tileSize: 2,
+    maxZoom: 14,
+    encoding: "terrarium",
+    loadHeights: async () => ({
+      heights: new Float32Array([200, NaN, 200, NaN]),
+      fillMissing: true,
+    }),
+  });
   const closeBackdrop = parameters.has("closeBackdropGround");
   const backdropGround = closeBackdrop || parameters.has("backdropGround");
   const fade = parameters.has("fadedGround");
@@ -42,7 +54,9 @@ try {
     : parameters.has("footprintSplat") || parameters.has("footprintSplatField")
       ? "splat"
       : undefined;
-  const frame = sceneFrameAt({ lon: 5, lat: 45, height: 0 });
+  // Center a tile so the pick interpolates the direct and PNG samples equally.
+  const lon = partial ? (8419.5 / 2 ** 14) * 360 - 180 : 5;
+  const frame = sceneFrameAt({ lon, lat: 45, height: 0 });
   const closeFrame = parameters.has("closedProjectionFrame");
   const emptyCanvas = parameters.has("zeroSizeProjection");
   const budgetNotice = document.createElement("output");
@@ -106,18 +120,20 @@ try {
         ? { terrain: footprintTerrain(frame) }
         : region || recover
           ? {
-              terrain: terrainRgb({
-                url: "/terrain/{z}/{x}/{y}.png",
-                tileSize: 1,
-                encoding: "terrarium",
-                maxZoom: recover ? 14 : 4,
-                coverage: {
-                  west: 0,
-                  south: -Math.PI / 2,
-                  east: Math.PI,
-                  north: Math.PI / 2,
-                },
-              }),
+              terrain: partial
+                ? mixedTerrain
+                : terrainRgb({
+                    url: "/terrain/{z}/{x}/{y}.png",
+                    tileSize: 1,
+                    encoding: "terrarium",
+                    maxZoom: recover ? 14 : 4,
+                    coverage: {
+                      west: 0,
+                      south: -Math.PI / 2,
+                      east: Math.PI,
+                      north: Math.PI / 2,
+                    },
+                  }),
             }
           : {}),
       imagery: [
@@ -155,9 +171,19 @@ try {
   };
   if (recover) {
     const { layer } = await surface.ready;
+    if (partial) {
+      const location = geodeticFromDegrees(lon, 45, 0);
+      const height = await sampleTerrainHeight(
+        mixedTerrain,
+        location.longitude,
+        location.latitude,
+        new AbortController().signal,
+      );
+      document.body.dataset.sampleHeight = String(height);
+    }
     viewer.onFrame(() => {
       const point = layer.pick(64, 64)?.drawnPoint;
-      if (point && Math.abs(point[2] - 100) < 1)
+      if (point && Math.abs(point[2] - (partial ? 150 : 100)) < 1)
         document.body.dataset.recovered = "true";
     });
     viewer.navigation.setCamera(

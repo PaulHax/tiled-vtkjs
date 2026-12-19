@@ -2,6 +2,7 @@ export class TileResponseError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly retryAfter = 0,
   ) {
     super(message + " returned HTTP " + status);
     this.name = "TileResponseError";
@@ -50,6 +51,11 @@ export const readTileBody = async <T>(
   const reply = await readTileTransport(href, () =>
     fetch(href, { signal: abortSignal }),
   );
-  if (!reply.ok) throw new TileResponseError(caption, reply.status);
+  if (!reply.ok)
+    throw new TileResponseError(
+      caption,
+      reply.status,
+      Number(reply.headers.get("Retry-After")),
+    );
   return readTileTransport(href, () => readBody(reply));
 };

@@ -21,6 +21,7 @@ const fixtures = [
   "grazingGround",
   "region",
   "recoverElevation",
+  "partialElevation",
   "projection",
   "closedProjectionFrame",
   "zeroSizeProjection",
@@ -124,10 +125,11 @@ it.each(fixtures)(
           contentType: "image/png",
         }),
       );
+      const terrainSize = sample === "partialElevation" ? 2 : 1;
       const groundHeight = await sharp({
         create: {
-          width: 1,
-          height: 1,
+          width: terrainSize,
+          height: terrainSize,
           channels: 4,
           background: {
             r: 128,
@@ -564,10 +566,16 @@ it.each(fixtures)(
             .toBeTruthy();
         }
       }
-      if (sample === "recoverElevation") {
+      if (sample === "recoverElevation" || sample === "partialElevation") {
         await tab
           .locator("body[data-recovered]")
           .waitFor({ state: "attached" });
+        if (sample === "partialElevation")
+          expect(
+            Number(
+              await tab.locator("body").getAttribute("data-sample-height"),
+            ),
+          ).toBeCloseTo(150);
         return;
       }
       if (region) {
