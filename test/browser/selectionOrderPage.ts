@@ -388,12 +388,15 @@ const physicalGaussianCapacity = async () => {
         onError: (error) => reportedErrors.push(String(error)),
       }),
     );
-  const red = await addGaussian("red", true).ready;
+  const redLayer = addGaussian("red", true);
+  const red = await redLayer.ready;
   await painted(
     () => {},
     () => red.stats().renderer.drawnSplats > 0,
   );
   const sample = async () => {
+    while (viewer.stats().loop?.running)
+      await new Promise(requestAnimationFrame);
     const { data, width, height } = await viewer.host.readColorPixels();
     const i = 4 * (Math.floor(height / 2) * width + Math.floor(width / 2));
     return Array.from(data.subarray(i, i + 3));
@@ -402,16 +405,17 @@ const physicalGaussianCapacity = async () => {
   const green = await addGaussian("green", false).ready;
   await painted(
     () => {},
-    (report) =>
-      report.uploadJobs === 0 &&
-      green.stats().sourceState === "ready" &&
-      green.stats().pending === 0,
+    () => reportedErrors.length > 0,
   );
+  const saturated = await sample();
+  const drawn = green.stats().renderer.drawnSplats;
+  redLayer.setVisible(false);
   return {
     before,
-    saturated: await sample(),
+    saturated,
     errors: reportedErrors,
-    drawn: green.stats().renderer.drawnSplats,
+    drawn,
+    recovered: await sample(),
   };
 };
 
