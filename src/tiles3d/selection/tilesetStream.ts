@@ -285,8 +285,10 @@ export const createTilesetStream = (
               const volume = tile && graftVolumes.get(tile);
               return !volume || volumeInFrustum(volume, view.planes);
             },
-            prefetchSibling: (child, siblingCount) =>
-              siblingCount <= MAX_SIBLING_PREFETCH_COUNT && child.hasContent,
+            prefetchSibling: (child, siblingCount, parent) =>
+              siblingCount <= MAX_SIBLING_PREFETCH_COUNT &&
+              child.hasContent &&
+              parent.count === 0,
             errorTargetPx: errorTarget,
             budgetGroup: options.budget,
           }
@@ -302,6 +304,51 @@ export const createTilesetStream = (
       (sum, { key }) => sum + (costs.get(key)?.[field] ?? 0),
       0,
     );
+
+  // Splat siblings outside the view must not block a replacement or spend
+  // its draw budget. Warm only nearby neighbors of the displayed cut, once
+  // visible work has drained. A cached cost survives eviction, so pressure
+  // cannot cause a cycle of speculative downloads.
+  const prefetchSplats = (
+    currentTree: TilesetTree,
+    eye: Vec3,
+    demand: Map<string, TileDemand>,
+  ) => {
+    const visited = new Set<string>();
+    for (let i = 0; i < engine.displayed.size; i++) {
+      const entry = engine.displayed.get(i);
+      const parent = entry.parent?.node;
+      if (
+        !parent ||
+        !entry.inFrustum ||
+        !entry.leaf ||
+        !owns(entry.key) ||
+        visited.has(parent.key) ||
+        parent.refine === "add" ||
+        !entry.node.count
+      )
+        continue;
+      visited.add(parent.key);
+      const siblings = parent.children;
+      if (!siblings || siblings.length > MAX_SIBLING_PREFETCH_COUNT) continue;
+      for (const child of siblings) {
+        if (
+          engine.isUsed(child.key) ||
+          !child.hasContent ||
+          !currentTree.eligible(child, eye) ||
+          !volumeInFrustum(child.volume, planes, 2)
+        )
+          continue;
+        const tile = currentTree.tileOf(child.key);
+        if (!tile || graftVolumes.has(tile)) continue;
+        for (const slot of geometrySlots(tile)) {
+          if (costs.has(slot.key)) continue;
+          pendingSlots.set(slot.key, slot);
+          demand.set(slot.key, { depth: entry.depth, priority: 0 });
+        }
+      }
+    }
+  };
 
   const rebuild = () => {
     documents.rebuild(
@@ -593,9 +640,11 @@ export const createTilesetStream = (
     },
     beginInteraction() {
       moving = true;
+      selectionPass = -1;
     },
     endInteraction() {
       moving = false;
+      selectionPass = -1;
       resources.invalidate();
     },
     prepareFrame() {
@@ -731,6 +780,13 @@ export const createTilesetStream = (
           }
         }
       }
+      if (
+        !moving &&
+        !tileDemand.size &&
+        !subtreeDemand.size &&
+        !resources.saturated()
+      )
+        prefetchSplats(tree, camera.eye, tileDemand);
       contents.update(tileDemand);
       pendingSlots.clear();
 

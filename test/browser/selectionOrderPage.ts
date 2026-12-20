@@ -60,6 +60,56 @@ const painted = (
     viewer.invalidate();
   });
 
+const splatSiblings = async () => {
+  const requests: string[] = [];
+  const warmed = Promise.withResolvers<void>();
+  const child = (x: number, uri: string) => ({
+    boundingVolume: { sphere: [x, 0, 0, 1] },
+    geometricError: 0,
+    content: { uri },
+  });
+  const root = {
+    boundingVolume: { sphere: [0, 0, 0, 12] },
+    refine: "REPLACE",
+    geometricError: 24,
+    content: { uri: "root.glb" },
+    children: [
+      child(10, "east.glb"),
+      child(3.25, "edge.glb"),
+      child(0, "center.glb"),
+    ],
+  };
+  const member = await viewer.add(
+    tileset3d({
+      url: new URL("splats.json", location.href).href,
+      tilesetToScene: identity,
+      fetchTileset: async () =>
+        Response.json({ asset: { version: "1.1" }, geometricError: 24, root }),
+      fetchContent: async (url: string) => {
+        const name = new URL(url).pathname.split("/").at(-1)!;
+        requests.push(name);
+        if (name === "edge.glb") warmed.resolve();
+        return new Response(
+          gaussianGlb({ count: name === "root.glb" ? 3 : 6 }),
+        );
+      },
+    }),
+  ).ready;
+  viewer.host.beginInteraction();
+  await painted(
+    () => {},
+    () => member.stats().renderer.drawnSplats === 6,
+  );
+  const initial = requests.slice();
+  viewer.host.endInteraction();
+  await warmed.promise;
+  await painted(
+    () => viewer.navigation.setCamera(sceneView([0, -40, 0], [0, 0, 1])),
+    () => member.stats().renderer.drawnSplats === 18,
+  );
+  return { initial, requests, failures: issues };
+};
+
 const siblingOrder = async () => {
   const observedValues: (string | undefined)[] = [];
   const finished = Promise.withResolvers<void>();
@@ -421,20 +471,22 @@ const physicalGaussianCapacity = async () => {
 
 try {
   const result =
-    mode === "implicit"
-      ? await implicitResult()
-      : mode === "memory"
-        ? await visibleMemory()
-        : mode === "gaussian"
-          ? await physicalGaussianCapacity()
-          : {
-              requests: await (mode === "sibling"
-                ? siblingOrder()
-                : mode === "replacement"
-                  ? coveredGroupOrder()
-                  : firstPassOrder()),
-              failures: issues,
-            };
+    mode === "splats"
+      ? await splatSiblings()
+      : mode === "implicit"
+        ? await implicitResult()
+        : mode === "memory"
+          ? await visibleMemory()
+          : mode === "gaussian"
+            ? await physicalGaussianCapacity()
+            : {
+                requests: await (mode === "sibling"
+                  ? siblingOrder()
+                  : mode === "replacement"
+                    ? coveredGroupOrder()
+                    : firstPassOrder()),
+                failures: issues,
+              };
   resultElement.value = JSON.stringify(result);
 } catch (error) {
   resultElement.value = JSON.stringify({ error: String(error) });

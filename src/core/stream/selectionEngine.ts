@@ -73,6 +73,7 @@ export type StreamTree = {
   readonly prefetchSibling?: (
     child: StreamNode,
     siblingCount: number,
+    parent: StreamNode,
   ) => boolean;
   /** Additional provider culling, such as the globe horizon. */
   readonly visible?: (
@@ -427,7 +428,12 @@ export const createSelectionEngine = (
   const prefetchSibling = (parent: State, child: State) =>
     loadSiblings &&
     !additive(parent) &&
-    (parent.tree.prefetchSibling?.(child.node, parent.children.length) ?? true);
+    (parent.tree.prefetchSibling?.(
+      child.node,
+      parent.children.length,
+      parent.node,
+    ) ??
+      true);
   const drawable = (state: State) =>
     state.node.hasContent && contentState(state) === "ready";
   /** Error-target refinement with merge hysteresis. */
