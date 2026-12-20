@@ -365,8 +365,13 @@ export const createSplatPageLayer = (options: Options) => {
       for (const tile of drawn) previous.set(tile, 1);
     }
     const retained = new Set(next);
+    // The shader clamps peak alpha to one before multiplying by the page
+    // opacity. A discarded page cannot cover an incoming sibling's fade.
+    const cutoff = Math.fround(alphaCutoff);
     const outgoing = [...previous].flatMap(([mapTile, opacity]) =>
-      opacity > 0 && !retained.has(mapTile) ? [{ tile: mapTile, opacity }] : [],
+      opacity > 0 && Math.fround(opacity) >= cutoff && !retained.has(mapTile)
+        ? [{ tile: mapTile, opacity }]
+        : [],
     );
     const ranges = next.map((tile) => ({
       tile,
