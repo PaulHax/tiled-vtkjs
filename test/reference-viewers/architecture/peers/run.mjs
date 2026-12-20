@@ -736,8 +736,9 @@ async function settleShot(
     shot = await jpeg(view.cdp);
     const greyPixels = await grey(shot);
     const now = Date.now();
-    const idle =
-      view.observePixels || (await view.page.evaluate(isPublishedIdle));
+    const idle = view.observePixels
+      ? greyPixels.some((value) => value > 0)
+      : await view.page.evaluate(isPublishedIdle);
     let same = false;
     if (idle && previous?.pixels.length === greyPixels.length) {
       let difference = 0;
