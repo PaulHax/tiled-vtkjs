@@ -244,7 +244,11 @@ const sampleMotion = async () => {
   await paint(0.1);
   const moving = await paint(0, true);
   const still = await paint(null);
-  output.value = [isolated, moving, still]
+  timestamp += 8000;
+  await paint(0.1);
+  const resumed = await paint(0);
+  const stopped = await paint(null);
+  output.value = [isolated, moving, still, resumed, stopped]
     .map((pixels) => (matches(pixels) ? "native" : "changed"))
     .join("/");
 };

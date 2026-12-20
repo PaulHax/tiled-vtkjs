@@ -246,6 +246,9 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let reductionFactor = 1;
   let previousSkip = -Infinity;
   let overloaded = false;
+  let lastPaint = 0;
+  let lastOverload = -Infinity;
+  let resumeUntil = 0;
   let forwardPass: ForwardPass | undefined;
 
   const scheduleRender = options.scheduleRender ?? (() => {});
@@ -845,18 +848,25 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         overloaded ||= timestamp - previousSkip < 200;
         previousSkip = timestamp;
       }
+      // After a long idle the first submissions may queue at low GPU clocks.
+      // Only anticipate this cost for a recently GPU-limited view.
+      if (timestamp - lastPaint > 3000 && timestamp - lastOverload < 60000)
+        resumeUntil = timestamp + 250;
+      lastPaint = timestamp;
+      const resuming = cameraChanged && timestamp < resumeUntil;
       let scale = 1;
-      if (overloaded && reductionFactor === 1) {
+      if ((overloaded || resuming) && reductionFactor === 1) {
+        const pixels = appliedWidth * appliedHeight;
         for (const layer of layers) {
           const target = layer.motionPixelBudget;
-          if (target)
-            scale = Math.max(
-              scale,
-              Math.min(
-                1.25,
-                Math.sqrt((appliedWidth * appliedHeight) / target),
-              ),
-            );
+          if (!target || pixels <= target) continue;
+          if (overloaded) lastOverload = timestamp;
+          const limit = resuming ? 2 : 1.25;
+          const ratio = Math.sqrt(pixels / target);
+          scale = Math.max(
+            scale,
+            Math.min(limit, resuming ? (ratio * 4) / 3 : ratio),
+          );
         }
       }
       forwardPass?.setImageReductionFactor(scale > 1 ? scale : reductionFactor);
