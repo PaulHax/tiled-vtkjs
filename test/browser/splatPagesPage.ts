@@ -239,7 +239,22 @@ const sampleCrossing = async () => {
   output.value = [leftView, rightView].join(" / ");
 };
 
+const sampleIndependentFades = async () => {
+  const parent = splat("a", 0, [210, 0, 0]);
+  const child = splat("a/0", 0, [0, 205, 0]);
+  const other = splat("b", 1, [0, 0, 210]);
+  const otherChild = splat("b/0", 1, [0, 0, 210]);
+  await render([parent, other], 1000);
+  await render([child, other], 2000);
+  await render([child, otherChild], 2060);
+  host.render({ timestamp: 2120, intervalMs: null });
+  const atDeadline = await samples();
+  host.render({ timestamp: 2300, intervalMs: null });
+  output.value = [atDeadline, await samples()].join(" / ");
+};
+
 if (member) void runTileset();
+else if (sort === "compact-independent") void sampleIndependentFades();
 else if (sort === "compact-crossing") void sampleCrossing();
 else if (sort === "compact-sibling") void sampleNewSibling();
 else if (sort === "scratch") void sampleScratchReuse();
