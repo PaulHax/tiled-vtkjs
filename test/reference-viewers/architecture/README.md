@@ -36,6 +36,13 @@ the peer driver.
 
     node "$bench/run.mjs" --scene city --viewers native,three,cesium --mode route --out <output-dir> --native-dist <native-dist>
 
+For sustained close-up movement use `--scene city --city-street` for both
+routes and references, with a separate output directory. The camera orbits
+a street block, pans across it, moves closer, then turns again after an
+eight-second pause. Use `--capture=0` to measure pacing. Each gesture reports
+browser animation intervals and viewer paint intervals. Neither measures
+physical display refresh.
+
 The driver locks each viewer run independently. Use `--native-dist` to select
 a separate probe build for startup, point history or other recorded variants. Run the scorer on the folder
 containing the refs/ and route/ outputs.
