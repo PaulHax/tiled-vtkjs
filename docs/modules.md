@@ -98,9 +98,9 @@ radians, then the abort signal. Heights are meters above the ellipsoid.
 - `host.setInteractionLimits({ maxSplats, maxPatches })`
   limits refinement without changing canvas size, cache capacity or splat
   opacity thresholds. Call it without arguments to restore detail.
-- The default splat renderer uses the same 8/255 alpha cutoff at rest and
-  during navigation. Set `splatQuality: { keyBits: 16, alphaCutoff: 1 / 255 }`
-  to retain fainter contributions. Exact sorting defaults to a zero cutoff.
+- The default splat renderer uses the same 1/255 alpha cutoff at rest and
+  during navigation. Set `splatQuality: { keyBits: 16, alphaCutoff: 8 / 255 }`
+  to trim more faint edges and reduce overdraw. Exact sorting defaults to a zero cutoff.
 
 ## Add a vector map
 
