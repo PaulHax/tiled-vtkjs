@@ -276,6 +276,13 @@ it("keeps visible splats through page growth, removal and device recreation", as
       expect(leftView![0]!).toBeGreaterThan(leftView![2]!);
       expect(rightView![2]!).toBeGreaterThan(rightView![0]!);
 
+      await tab.goto(
+        httpServer.origin + "/fixture/index.html?sort=compact-independent",
+      );
+      await sibling.waitFor();
+      const [atDeadline, settled] = (await sibling.textContent())!.split(" / ");
+      expect(atDeadline).toBe(settled);
+
       const overlap = (first: boolean) =>
         Buffer.from(
           gaussianGlb({

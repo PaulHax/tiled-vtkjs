@@ -67,6 +67,7 @@ type Options = {
 
 type RangeFade = {
   readonly tile: SplatTilePages;
+  readonly start: number;
   readonly from: number;
   readonly to: number;
 };
@@ -87,10 +88,10 @@ const countSplats = (tiles: readonly SplatTilePages[]) =>
 const progress = (fade: CutFade, timestamp: number) =>
   cutFadeProgress(fade.start, timestamp);
 
-const opacityAt = ({ from, to }: RangeFade, amount: number) =>
-  from + (to - from) * amount;
+const opacityAt = ({ start, from, to }: RangeFade, timestamp: number) =>
+  from + (to - from) * cutFadeProgress(start, timestamp);
 
-const rangeOpacities = (fade: CutFade, amount: number) => {
+const rangeOpacities = (fade: CutFade, timestamp: number) => {
   const count = fade.ranges.reduce(
     (total, { tile }) => total + tile.pages.length,
     0,
@@ -99,7 +100,7 @@ const rangeOpacities = (fade: CutFade, amount: number) => {
   let offset = 0;
   for (const range of fade.ranges) {
     const next = offset + range.tile.pages.length;
-    alpha.fill(opacityAt(range, amount), offset, next);
+    alpha.fill(opacityAt(range, timestamp), offset, next);
     offset = next;
   }
   return alpha;
@@ -346,42 +347,66 @@ export const createSplatPageLayer = (options: Options) => {
     (options.sameSource?.(a, b) ?? true) &&
     (a.id.startsWith(b.id + "/") || b.id.startsWith(a.id + "/"));
 
-  // All ranges share one easing curve. Region weights therefore still sum to
-  // one if a fade restarts midway, preserving transmittance.
+  // A tile arriving elsewhere must not restart a replacement in progress.
   const replacementFade = (
     next: readonly SplatTilePages[],
     timestamp: number,
   ): CutFade | undefined => {
-    const previous = new Map<SplatTilePages, number>();
+    const previous = new Map<SplatTilePages, RangeFade>();
     if (fade) {
-      const amount = progress(fade, timestamp);
-      for (const range of fade.ranges)
-        previous.set(range.tile, opacityAt(range, amount));
+      for (const range of fade.ranges) previous.set(range.tile, range);
     } else {
-      for (const tile of drawn) previous.set(tile, 1);
+      for (const tile of drawn)
+        previous.set(tile, { tile, from: 1, to: 1, start: timestamp });
     }
     const retained = new Set(next);
-    // The shader clamps peak alpha to one before multiplying by the page
-    // opacity. A discarded page cannot cover an incoming sibling's fade.
-    const cutoff = Math.fround(alphaCutoff);
-    const outgoing = [...previous].flatMap(([mapTile, opacity]) =>
-      opacity > 0 && Math.fround(opacity) >= cutoff && !retained.has(mapTile)
-        ? [{ tile: mapTile, opacity }]
-        : [],
+    // On reversal, restart the affected ancestors and descendants together
+    // from their current weights to avoid discontinuities.
+    const reversed = fade?.ranges.filter(
+      (range) =>
+        range.from !== range.to &&
+        retained.has(range.tile) !== (range.to === 1) &&
+        cutFadeProgress(range.start, timestamp) < 1,
     );
-    const ranges = next.map((tile) => ({
-      tile,
-      from:
-        previous.get(tile) ??
-        (outgoing.some(({ tile: prior }) => related(tile, prior)) ? 0 : 1),
-      to: 1,
-    }));
-    for (const { tile, opacity } of outgoing) {
-      if (next.some((nextTile) => related(tile, nextTile)))
-        ranges.push({ tile, from: opacity, to: 0 });
+    const reversing = (tile: SplatTilePages) =>
+      reversed?.some((range) => related(tile, range.tile));
+    const cutoff = Math.fround(alphaCutoff);
+    const outgoing: RangeFade[] = [];
+    for (const prior of previous.values()) {
+      if (retained.has(prior.tile)) continue;
+      const opacity = opacityAt(prior, timestamp);
+      if (opacity <= 0 || Math.fround(opacity) < cutoff) continue;
+      if (!next.some((tile) => related(tile, prior.tile))) continue;
+      outgoing.push(
+        prior.to === 0 && !reversing(prior.tile)
+          ? prior
+          : {
+              tile: prior.tile,
+              from: opacity,
+              to: 0,
+              start: timestamp,
+            },
+      );
     }
-    if (ranges.some(({ from, to }) => from !== to))
-      return { ranges, start: timestamp };
+    const ranges = next.map((tile): RangeFade => {
+      const prior = previous.get(tile);
+      if (prior?.to === 1 && !reversing(tile)) return prior;
+      // A late sibling joins the parent fade at its current opacity.
+      const parent = outgoing.find((range) => related(tile, range.tile));
+      const from = prior ? opacityAt(prior, timestamp) : parent ? 0 : 1;
+      return {
+        tile,
+        from,
+        to: 1,
+        start: prior ? timestamp : (parent?.start ?? timestamp),
+      };
+    });
+    ranges.push(...outgoing);
+    let start = -Infinity;
+    for (const range of ranges) {
+      if (range.from !== range.to) start = Math.max(start, range.start);
+    }
+    if (cutFadeProgress(start, timestamp) < 1) return { ranges, start };
   };
 
   const visibleTiles = () => {
@@ -420,7 +445,7 @@ export const createSplatPageLayer = (options: Options) => {
                 distanceRange: sortRange,
               }
             : deviceSort,
-          rangeOpacities: fade ? rangeOpacities(fade, amount) : undefined,
+          rangeOpacities: fade ? rangeOpacities(fade, timeMs) : undefined,
         };
         mapper.setPreparedPointPages(preparedPages);
       }
@@ -660,7 +685,7 @@ export const createSplatPageLayer = (options: Options) => {
           ranges: Uint32Array.from(ranges),
           gpuSort,
           rangeOpacities: fadeStep
-            ? rangeOpacities(fadeStep, progress(fadeStep, timeMs))
+            ? rangeOpacities(fadeStep, timeMs)
             : undefined,
         };
         mapper.setPreparedPointPages(preparedPages);
