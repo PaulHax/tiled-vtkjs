@@ -9,9 +9,12 @@ import {
 import { lookAt } from "../../../../../../src/core/sceneCamera";
 import { createStreamingScene } from "../../../../../../src/scene/createStreamingScene";
 import { DecodeWorkerPool } from "../../../../../../src/tiles3d/decode/pool";
+import { splatTileHarmonicDegree } from "../../../../../../src/tiles3d/splatPageData";
 import { createTilesetStream } from "../../../../../../src/tiles3d/selection/tilesetStream";
 import {
   createSplatPageLayer,
+  SPLAT_RENDERER_PAGE_BYTES,
+  splatHarmonicsPageBytes,
   type SplatQuality,
 } from "../../../../../../src/tiles3d/webgpu/splatPageLayer";
 
@@ -184,6 +187,12 @@ const member = createTilesetStream({
   budget: { maxCount: maximumSplats },
   maximumErrorCssPx: maximumSse,
   isReady: ({ splat }) => !!splat && layer.ready(splat),
+  rendererBytes: ({ splat }) =>
+    splat
+      ? splat.pages.length *
+        (SPLAT_RENDERER_PAGE_BYTES +
+          splatHarmonicsPageBytes(splatTileHarmonicDegree(splat)))
+      : 0,
   retainContent: ({ splat }) => {
     if (splat) layer.retain(splat);
   },

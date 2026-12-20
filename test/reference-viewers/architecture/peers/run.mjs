@@ -923,7 +923,9 @@ for (const viewer of viewers)
         row.loadToSettledMs = Date.now() - v.loadStart;
         await bench.waitForRequests();
         const setupRequests = await serverLog(true);
-        if (params["terrain-parity"]) row.setupRequests = setupRequests;
+        row.setupRequests = setupRequests;
+        if (row.initialSettleMs === null)
+          throw new Error("The route did not settle before playback");
         const frames = [];
         const stopScreencast = capture
           ? await startScreencast(v.cdp, frames)
@@ -1336,6 +1338,14 @@ for (const viewer of viewers)
           "Hardware rendering unavailable: " + JSON.stringify(row.adapter),
         );
       row.console = v.consoleLog;
+      if (params.mode === "route") {
+        const failure =
+          row.sceneError ||
+          row.errors?.[0] ||
+          row.splatMeasurement?.errors?.[0] ||
+          row.console.find((line) => line.startsWith("pageerror:"));
+        if (failure) throw new Error("Route failed: " + String(failure));
+      }
     } catch (error) {
       failed = true;
       row.error = String(error?.stack ?? error);
