@@ -225,7 +225,22 @@ const sampleScratchReuse = async () => {
   output.value = [settled, await samples()].join(" / ");
 };
 
+const sampleCrossing = async () => {
+  const a = splat("a", -0.1, [210, 0, 0]);
+  const b = splat("b", 0.1, [0, 0, 210]);
+  host.beginInteraction();
+  host.setCamera(cameraAt(-0.004));
+  await render([a, b], 1000);
+  const leftView = await samples();
+  host.setCamera(cameraAt(0.004));
+  host.render({ timestamp: 1016, intervalMs: 16 });
+  const rightView = await samples();
+  host.endInteraction();
+  output.value = [leftView, rightView].join(" / ");
+};
+
 if (member) void runTileset();
+else if (sort === "compact-crossing") void sampleCrossing();
 else if (sort === "compact-sibling") void sampleNewSibling();
 else if (sort === "scratch") void sampleScratchReuse();
 else if (sort === "fade") void sampleReplacement();

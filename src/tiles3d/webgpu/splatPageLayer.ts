@@ -139,9 +139,6 @@ const quantizedRange = (
   return [low / 2, high * 2];
 };
 
-// Resort after the eye travels this fraction of the closest splat's distance.
-const MOTION_SORT_DISTANCE = 0.005;
-
 export const SPLAT_RENDERER_PAGE_BYTES = SPLAT_PAGE_TUPLES * TUPLE_BYTES;
 
 /** Coefficient bytes in one GPU page. */
@@ -406,20 +403,14 @@ export const createSplatPageLayer = (options: Options) => {
       : 0;
   };
 
-  const updateVisiblePages = (
-    viewCamera: SceneCamera,
-    timeMs: number,
-    sortThreshold: number,
-  ) => {
+  const updateVisiblePages = (viewCamera: SceneCamera, timeMs: number) => {
     const amount = fade ? progress(fade, timeMs) : 1;
     const deviceSort = preparedPages?.gpuSort;
     if (preparedPages && deviceSort) {
       const sortRange = deviceSort.keyBits
         ? quantizedRange(presented, viewCamera.eye, deviceSort.distanceRange)
         : undefined;
-      const sortChanged =
-        sortRange !== deviceSort.distanceRange ||
-        sortThreshold !== deviceSort.resortDistance;
+      const sortChanged = sortRange !== deviceSort.distanceRange;
       if (fade || sortChanged) {
         preparedPages = {
           ...preparedPages,
@@ -427,7 +418,6 @@ export const createSplatPageLayer = (options: Options) => {
             ? {
                 ...deviceSort,
                 distanceRange: sortRange,
-                resortDistance: sortThreshold,
               }
             : deviceSort,
           rangeOpacities: fade ? rangeOpacities(fade, amount) : undefined,
@@ -539,16 +529,13 @@ export const createSplatPageLayer = (options: Options) => {
       for (const mapTile of presented) retiredPages?.pages.retain(mapTile);
       pageList.prepare(device);
     },
-    commit({ camera: viewCamera, timestamp: timeMs, moving }: FrameContext) {
+    commit({ camera: viewCamera, timestamp: timeMs }: FrameContext) {
       const store = pageList.storage();
       const maxPages = pageList.maxPages();
-      // The first still frame can use the last moving order.
-      const sortThreshold = moving ? MOTION_SORT_DISTANCE : 0;
       const readyToDraw = requested.every(layer.ready);
       const swap = retiredPages !== undefined && readyToDraw;
-      if (sortThreshold && preparedPages) resources.invalidate();
       if (retiredPages && (!readyToDraw || !store || !sorter)) {
-        updateVisiblePages(viewCamera, timeMs, sortThreshold);
+        updateVisiblePages(viewCamera, timeMs);
         return;
       }
       if (!store || !sorter) return;
@@ -561,7 +548,7 @@ export const createSplatPageLayer = (options: Options) => {
         !sorter.getFailure() &&
         (!fade || amount < 1)
       ) {
-        updateVisiblePages(viewCamera, timeMs, sortThreshold);
+        updateVisiblePages(viewCamera, timeMs);
         return;
       }
       const budget = Math.min(
@@ -666,7 +653,6 @@ export const createSplatPageLayer = (options: Options) => {
                 preparedPages?.gpuSort?.distanceRange,
               )
             : undefined,
-          resortDistance: sortThreshold,
           onFallback: (reason) => fail(new Error(reason)),
         };
         preparedPages = {

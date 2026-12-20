@@ -266,6 +266,16 @@ it("keeps visible splats through page growth, removal and device recreation", as
       expect(settledSibling![2]!).toBeGreaterThan(180);
       expect(firstSibling).toEqual(settledSibling);
 
+      await tab.goto(
+        httpServer.origin + "/fixture/index.html?sort=compact-crossing",
+      );
+      await sibling.waitFor();
+      const [leftView, rightView] = (await sibling.textContent())!
+        .split(" / ")
+        .map((sample) => sample.split(",").map(Number));
+      expect(leftView![0]!).toBeGreaterThan(leftView![2]!);
+      expect(rightView![2]!).toBeGreaterThan(rightView![0]!);
+
       const overlap = (first: boolean) =>
         Buffer.from(
           gaussianGlb({
