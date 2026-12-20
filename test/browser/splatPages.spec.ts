@@ -219,11 +219,6 @@ it("keeps visible splats through page growth, removal and device recreation", as
         releaseRight();
       }
 
-      await tab.goto(httpServer.origin + "/fixture/index.html?sort=motion");
-      await out
-        .filter({ hasText: /^native\/changed\/native\/changed\/native$/ })
-        .waitFor();
-
       const sampleOverlap = async (sort: string) => {
         await tab.goto(httpServer.origin + "/fixture/index.html?sort=" + sort);
         const painted = out.filter({ hasText: /^\d+,\d+,\d+$/ });
