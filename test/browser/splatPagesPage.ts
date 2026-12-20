@@ -198,8 +198,8 @@ const sampleNewSibling = async () => {
   const centerChild = splat("root/1", 0, [0, 0, 210]);
   await render([parent], 1000);
   await render([leftChild], 2000);
-  // At 115 ms the parent still exists but its peak opacity is below 1/255.
-  await render([leftChild, centerChild], 2115);
+  // At 100 ms the parent still exists but its peak opacity is below 8/255.
+  await render([leftChild, centerChild], 2100);
   const first = await samples();
   host.render({ timestamp: 2300, intervalMs: null });
   output.value = [first, await samples()].join(" / ");

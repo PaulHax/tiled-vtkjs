@@ -95,9 +95,12 @@ radians, then the abort signal. Heights are meters above the ellipsoid.
   meshes. Defaults are `strength: 1`, `radius: 1` canvas pixel and
   `neighbourCount: 8`. Use `setEyeDomeLighting` on the scene or host.
   Pass `undefined` to turn it off.
-- `host.setInteractionLimits({ maxSplats, maxPatches, alphaCutoff })`
-  limits refinement and trims faint splat edges without changing canvas
-  size or cache capacity. Call it without arguments to restore detail.
+- `host.setInteractionLimits({ maxSplats, maxPatches })`
+  limits refinement without changing canvas size, cache capacity or splat
+  opacity thresholds. Call it without arguments to restore detail.
+- The default splat renderer uses the same 8/255 alpha cutoff at rest and
+  during navigation. Set `splatQuality: { keyBits: 16, alphaCutoff: 1 / 255 }`
+  to retain fainter contributions. Exact sorting defaults to a zero cutoff.
 
 ## Add a vector map
 

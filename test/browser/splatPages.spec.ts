@@ -283,7 +283,7 @@ it("keeps visible splats through page growth, removal and device recreation", as
               components.get("KHR_gaussian_splatting:SCALE")!.fill(0.12);
               components
                 .get("KHR_gaussian_splatting:OPACITY")!
-                .set([0.55, 0.55, 0.0038]);
+                .set([0.55, 0.55, 7 / 255]);
               components
                 .get("KHR_gaussian_splatting:SH_DEGREE_0_COEF_0")!
                 .set(

@@ -100,7 +100,6 @@ export type FrameReport = {
 export type InteractionLimits = {
   readonly maxSplats: number;
   readonly maxPatches: number;
-  readonly alphaCutoff: number;
 };
 
 export type SceneHost = {
@@ -647,16 +646,12 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
     interactionLimits: () => interactionLimits,
     setInteractionLimits(limits) {
       if (limits) {
-        const { maxPatches, maxSplats, alphaCutoff } = limits;
+        const { maxPatches, maxSplats } = limits;
         const validCount = (count: number) =>
           Number.isSafeInteger(count) && count > 0;
-        if (
-          !validCount(maxPatches) ||
-          !validCount(maxSplats) ||
-          !(alphaCutoff >= 0 && alphaCutoff <= 1)
-        )
+        if (!validCount(maxPatches) || !validCount(maxSplats))
           throw new RangeError(
-            "Use positive integer counts for patches and splats and an alpha cutoff from 0 to 1",
+            "Use positive integer counts for patches and splats",
           );
       }
       interactionLimits = limits;

@@ -44,7 +44,7 @@ export type { SplatTilePages } from "../splatPageData";
 export type SplatQuality = {
   /** 16 by default. Use 24 for deep scenes or "exact" for full precision. */
   readonly keyBits: 16 | 24 | "exact";
-  /** Defaults to 1/255 for quantized keys and 0 for exact keys. */
+  /** Defaults to 8/255 for quantized keys and 0 for exact keys. */
   readonly alphaCutoff?: number;
 };
 
@@ -62,7 +62,6 @@ type Options = {
   readonly onReady?: (tile: SplatTilePages) => void;
   readonly onError?: (error: unknown) => void;
   readonly quality?: SplatQuality;
-  readonly motionCutoff?: () => number;
   readonly sameSource?: (a: SplatTilePages, b: SplatTilePages) => boolean;
 };
 
@@ -185,7 +184,7 @@ export const createSplatPageLayer = (options: Options) => {
   const { resources } = options;
   const precision = options.quality?.keyBits ?? 16;
   const keyBits = precision === "exact" ? undefined : precision;
-  const alphaCutoff = options.quality?.alphaCutoff ?? (keyBits ? 1 / 255 : 0);
+  const alphaCutoff = options.quality?.alphaCutoff ?? (keyBits ? 8 / 255 : 0);
   // Faint splats should leave terrain visible.
   const coverageCutoff = Math.max(alphaCutoff, 0.5);
   const mapper = vtkPointGaussianMapper.newInstance({
@@ -541,9 +540,6 @@ export const createSplatPageLayer = (options: Options) => {
       pageList.prepare(device);
     },
     commit({ camera: viewCamera, timestamp: timeMs, moving }: FrameContext) {
-      mapper.setAlphaCutoff(
-        Math.max(alphaCutoff, options.motionCutoff?.() ?? 0),
-      );
       const store = pageList.storage();
       const maxPages = pageList.maxPages();
       // The first still frame can use the last moving order.
