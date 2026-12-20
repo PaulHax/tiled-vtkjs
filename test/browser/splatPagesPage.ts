@@ -119,6 +119,8 @@ if (member)
       displayed.flatMap(({ splat }) => (splat ? [splat] : [])),
     ),
   );
+else if (sort === "motion")
+  host.addLayer({ ...layer, motionPixelBudget: 64 * 64 });
 else host.addLayer(layer);
 
 const render = async (tiles: readonly SplatTilePages[], timestamp?: number) => {
@@ -225,7 +227,30 @@ const sampleScratchReuse = async () => {
   output.value = [settled, await samples()].join(" / ");
 };
 
+const sampleMotion = async () => {
+  await render([left, right], 1000);
+  let timestamp = 1500;
+  const paint = async (x: number | null, gpuBackpressure = false) => {
+    if (x !== null) host.setCamera(cameraAt(x));
+    timestamp += 33;
+    host.render({ timestamp, intervalMs: 33, gpuBackpressure });
+    return (await host.readColorPixels()).data;
+  };
+  const full = await paint(null);
+  const matches = (pixels: Uint8ClampedArray) =>
+    full.every((v, i) => v === pixels[i]);
+  await paint(0.1);
+  const isolated = await paint(0, true);
+  await paint(0.1);
+  const moving = await paint(0, true);
+  const still = await paint(null);
+  output.value = [isolated, moving, still]
+    .map((pixels) => (matches(pixels) ? "native" : "changed"))
+    .join("/");
+};
+
 if (member) void runTileset();
+else if (sort === "motion") void sampleMotion();
 else if (sort === "compact-sibling") void sampleNewSibling();
 else if (sort === "scratch") void sampleScratchReuse();
 else if (sort === "fade") void sampleReplacement();

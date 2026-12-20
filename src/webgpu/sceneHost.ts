@@ -244,6 +244,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   let resetRequested: "loss" | "explicit" | undefined;
   let interactionLimits: InteractionLimits | undefined;
   let reductionFactor = 1;
+  let previousSkip = -Infinity;
+  let overloaded = false;
   let forwardPass: ForwardPass | undefined;
 
   const scheduleRender = options.scheduleRender ?? (() => {});
@@ -779,7 +781,7 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       budgetStepApplied = false;
       setBudgets(next);
     },
-    render({ timestamp, intervalMs }) {
+    render({ timestamp, intervalMs, gpuBackpressure }) {
       if (disposed) return null;
       const current = resetRequested ? undefined : device();
       if (!current) {
@@ -799,7 +801,8 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
         deviceSeen = current;
       }
       // Selection-only ticks do not advance the camera baseline.
-      if (lastCamera && lastCamera !== camera) coordinator.cameraChanged();
+      const cameraChanged = !!lastCamera && lastCamera !== camera;
+      if (cameraChanged) coordinator.cameraChanged();
       lastCamera = camera;
       const ctx = {
         ...beginSelection(timestamp, camera),
@@ -832,6 +835,33 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       runLayers("commit");
       resources.endFrame();
       applyCamera(ctx.camera);
+
+      // Require separate missed frames. A single queue stall after idle or
+      // a slow browser callback alone should not change the image.
+      if (!cameraChanged || intervalMs === null) {
+        previousSkip = -Infinity;
+        overloaded = false;
+      } else if (gpuBackpressure) {
+        overloaded ||= timestamp - previousSkip < 200;
+        previousSkip = timestamp;
+      }
+      let scale = 1;
+      if (overloaded && reductionFactor === 1) {
+        for (const layer of layers) {
+          const target = layer.motionPixelBudget;
+          if (target)
+            scale = Math.max(
+              scale,
+              Math.min(
+                1.25,
+                Math.sqrt((appliedWidth * appliedHeight) / target),
+              ),
+            );
+        }
+      }
+      forwardPass?.setImageReductionFactor(scale > 1 ? scale : reductionFactor);
+      // Guarantee one native-resolution paint when the camera stops.
+      if (scale > 1) scheduleRender();
       const ready = performance.now();
       renderWindow.render();
       const sent = performance.now();

@@ -48,6 +48,8 @@ export type OverlayContext = Readonly<{
  */
 export type RenderLayer = {
   readonly pass: RenderPassKind;
+  /** Forward pass pixel target during sustained GPU pressure while navigating. */
+  readonly motionPixelBudget?: number;
   /** Queue uploads for what this frame needs; never writes to the device. */
   prepare(context: FrameContext): void;
   /** Write per-frame state, such as camera-relative offsets, for resident content. */

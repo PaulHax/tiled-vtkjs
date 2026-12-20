@@ -441,6 +441,9 @@ export const createSplatPageLayer = (options: Options) => {
 
   const layer = {
     pass: "splat",
+    get motionPixelBudget() {
+      return drawn.length ? 2560 * 1440 : undefined;
+    },
     setTiles(load: readonly SplatTilePages[], show: readonly SplatTilePages[]) {
       let degree = shOrder;
       for (const tile of load) {
