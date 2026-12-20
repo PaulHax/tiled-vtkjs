@@ -78,6 +78,35 @@ export function makeTrack(sceneName) {
   return timedTrack(sceneName, segments, close);
 }
 
+// Continuous street navigation, followed by a turn from idle.
+export function cityStreet() {
+  const close = {
+    lon: 18.3151761368,
+    lat: 54.8291027683,
+    h: 67,
+    range: 48,
+    heading: 0,
+    tilt: 45,
+  };
+  const segments = [];
+  let from = close;
+  const add = (name, dur, change) => {
+    const to = { ...from, ...change };
+    segments.push({ name, kind: change ? "gesture" : "hold", dur, from, to });
+    from = to;
+  };
+  add("start", 1500);
+  for (let i = 1; i <= 4; i++) add("orbit" + i, 3000, { heading: 90 * i });
+  add("panEast", 3500, { lon: close.lon + 0.00053 });
+  add("panWest", 5500, { lon: close.lon - 0.00053 });
+  add("inspect", 2500, { lon: close.lon, range: 38, tilt: 39 });
+  add("inspectTurn", 5000, { heading: 510 });
+  add("pause", 8000);
+  add("resume", 4000, { heading: 630, range: close.range, tilt: close.tilt });
+  add("finish", 1000);
+  return timedTrack("city", segments, close);
+}
+
 export function terrainExtremes(farRange = 16_000_000) {
   const near = { ...SCENES.terrain.fit, range: 450, tilt: 0 };
   const globe = { ...near, range: farRange };

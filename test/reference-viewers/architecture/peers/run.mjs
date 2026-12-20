@@ -14,6 +14,7 @@ import { createBenchServer, createSharedLink, listen } from "./server.mjs";
 import {
   ecefToGeodetic,
   makeTrack,
+  cityStreet,
   terrainExtremes,
   makeRecordedTrack,
   poseAt,
@@ -28,6 +29,7 @@ const EVIDENCE = resolve(
 const { values: params } = parseArgs({
   options: {
     scene: { type: "string" },
+    "city-street": { type: "boolean" },
     "terrain-parity": { type: "boolean" },
     offline: { type: "boolean" },
     "level-tiles": { type: "boolean" },
@@ -70,15 +72,23 @@ if (
   (params.scene !== "terrain" || params.mode !== "route")
 )
   throw new Error("--terrain-parity requires --scene terrain --mode route");
-const track = params["terrain-extremes"]
-  ? terrainExtremes(params["terrain-parity"] ? 65_000 : undefined)
-  : ["startup", "point-history"].includes(params.mode)
-    ? null
-    : params.scene === "city"
-      ? params.mode === "record"
-        ? null
-        : makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")))
-      : makeTrack(params.scene);
+if (
+  params["city-street"] &&
+  (params.scene !== "city" || !["route", "refs"].includes(params.mode))
+)
+  throw new Error(
+    "--city-street requires --scene city and --mode route or refs",
+  );
+function selectTrack() {
+  if (params["city-street"]) return cityStreet();
+  if (params["terrain-extremes"])
+    return terrainExtremes(params["terrain-parity"] ? 65_000 : undefined);
+  if (["startup", "point-history"].includes(params.mode)) return null;
+  if (params.scene !== "city") return makeTrack(params.scene);
+  if (params.mode === "record") return null;
+  return makeRecordedTrack(JSON.parse(readFileSync(recordedPath, "utf8")));
+}
+const track = selectTrack();
 const out = resolve(params.out);
 mkdirSync(out, { recursive: true });
 const capture = params.capture === "1";

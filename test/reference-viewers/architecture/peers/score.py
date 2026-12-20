@@ -56,10 +56,10 @@ def ref_for(track, seg_name):
     order = [s["name"] for s in track["segments"]]
     holds = {r.get("hold") for r in track["refs"] if r.get("hold")}
     i = order.index(seg_name)
-    for name in order[i:]:
+    for name in order[i:i + 2]:
         if name in holds:
             return name
-    return order[-1]
+    return None
 
 
 def intervals(ts, lo, hi):
@@ -160,14 +160,19 @@ def score_run(run_dir, refs):
     # Pacing by segment kind.
     paints = [p - t0 for p in run.get("paints", [])]
     raf = [p - t0 for p in run.get("raf", [])]
+    # Preserve intervals crossing two consecutive movements, but exclude idle time.
+    spans = []
+    for s in tr["segments"]:
+        if spans and spans[-1][0] == s["kind"] and spans[-1][2] == s["t0"]:
+            spans[-1] = (s["kind"], spans[-1][1], s["t1"])
+        else:
+            spans.append((s["kind"], s["t0"], s["t1"]))
     for kind in ("gesture", "hold"):
-        pi, ri = [], []
-        for s in tr["segments"]:
-            if s["kind"] == kind:
-                pi += intervals(paints, s["t0"], s["t1"])
-                ri += intervals(raf, s["t0"], s["t1"])
-        out[kind + "Paint"] = pacing(pi)
-        out[kind + "Raf"] = pacing(ri)
+        for label, ticks in (("Paint", paints), ("Raf", raf)):
+            out[kind + label] = pacing([
+                dt for k, lo, hi in spans if k == kind
+                for dt in intervals(ticks, lo, hi)
+            ])
     out["longTasksMs"] = float(sum(d for _, d in run.get("longtasks", [])))
     # Gesture metrics: minimum relative sharpness while moving, time to sharp after.
     for s in tr["segments"]:
@@ -176,10 +181,16 @@ def score_run(run_dir, refs):
         name = s["name"]
         i = [x["name"] for x in tr["segments"]].index(name)
         hold = tr["segments"][i + 1] if i + 1 < len(tr["segments"]) else None
+        if hold and hold["kind"] != "hold":
+            hold = None
         span = [r for r in rows if s["t0"] <= r["t"] < (hold["t1"] if hold else s["t1"]) and r.get("sharpRel") is not None]
         moving = [r for r in span if r["t"] < s["t1"]]
         after = [r for r in span if r["t"] >= s["t1"]]
-        g = {"durMs": s["dur"]}
+        g = {
+            "durMs": s["dur"],
+            "paint": pacing(intervals(paints, s["t0"], s["t1"])),
+            "raf": pacing(intervals(raf, s["t0"], s["t1"])),
+        }
         if span:
             sharp_t = None
             for k in range(len(span)):
@@ -199,7 +210,7 @@ def score_run(run_dir, refs):
                 "minSharpRelMoving": min((r["sharpRel"] for r in moving), default=None),
                 "sharpRelMean0to5s": float(np.mean(first5)) if first5 else None,
                 "timeToSharp80FromStartMs": None if sharp_t is None else sharp_t - s["t0"],
-                "timeToSharp80AfterStopMs": None if sharp_t is None else max(0.0, sharp_t - s["t1"]),
+                "timeToSharp80AfterStopMs": None if not hold or sharp_t is None else max(0.0, sharp_t - s["t1"]),
                 "timeToMatchAfterStopMs": None if match_t is None else max(0.0, match_t - s["t1"]),
                 "maxHolesAfterStop": max((r["holes"] for r in after), default=None),
                 "curve": [[round(r["t"] - s["t1"]), round(r["sharpRel"], 4), round(r["mad"], 2)] for r in span],
@@ -330,7 +341,7 @@ def main():
               {g: {k: (round(v, 3) if isinstance(v, float) else v) for k, v in x.items() if k != "curve"} for g, x in s["gestures"].items()})
     clean = [{k: v for k, v in s.items() if k != "_rows"} for s in scored]
     json.dump({"runs": clean, "aggregate": summarize([s for s in scored if "viewer" in s])}, open(os.path.join(scene_dir, "summary.json"), "w"), indent=1)
-    ok = [s for s in scored if "_rows" in s]
+    ok = [s for s in scored if s.get("_rows")]
     if ok:
         tr = json.load(open(os.path.join(ok[0]["dir"], "run.json")))["track"]
         times = []
@@ -338,9 +349,13 @@ def main():
             if seg["kind"] == "gesture":
                 times += [(seg["t0"] + seg["dur"] * 0.5, seg["name"] + " mid"), (seg["t1"] - 30, seg["name"] + " end")]
             else:
-                times += [(seg["t0"] + 300, seg["name"] + " +0.3s"), (seg["t0"] + 2000, "+2s")] + ([(seg["t0"] + 6000, "+6s"), (seg["t1"] - 100, "end")] if seg["dur"] > 7000 else [(seg["t1"] - 100, "end")])
-        filmstrip(scored, os.path.join(scene_dir, "filmstrip.png"), times)
-        curves(ok, os.path.join(scene_dir, "curves.png"), tr)
+                for offset, label in [(300, seg["name"] + " +0.3s"), (2000, "+2s"), (6000, "+6s")]:
+                    if offset < seg["dur"] - 100:
+                        times.append((seg["t0"] + offset, label))
+                times.append((seg["t1"] - 100, "end"))
+        filmstrip(ok, os.path.join(scene_dir, "filmstrip.png"), times)
+        if any(g.get("curve") for s in ok for g in s["gestures"].values()):
+            curves(ok, os.path.join(scene_dir, "curves.png"), tr)
 
 
 def curves(scored, path, tr):
