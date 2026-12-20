@@ -1,3 +1,4 @@
+import type { SplatQuality } from "../../src/tiles3d/webgpu/splatPageLayer";
 import { decodeAssets } from "../../src/assets/index";
 import {
   createStreamingScene,
@@ -11,13 +12,12 @@ const run = async () => {
   const camera = lookAt([0, 0, 2], [0, 0, 0], [0, 1, 0], {
     viewportCssPx: [128, 128],
   });
-  const quality = (window as Window & { readonly quality?: "exact" | 16 | 24 })
-    .quality;
+  const { quality } = window as Window & { readonly quality?: SplatQuality };
   const viewer = createStreamingScene({
     container: document.querySelector<HTMLElement>("#view")!,
     frame: sceneFrameAt({ lon: 0, lat: 0, height: 0 }),
     initialCamera: camera,
-    splatQuality: quality === undefined ? undefined : { keyBits: quality },
+    splatQuality: quality,
     background: [0, 0, 0],
     assets: {
       ...decodeAssets(),

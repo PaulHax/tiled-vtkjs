@@ -319,7 +319,9 @@ it("keeps visible splats through page growth, removal and device recreation", as
         }),
       );
       const readMemberPixel = async (
-        quality: "exact" | 16 | 24 | undefined,
+        quality:
+          | { keyBits: "exact" | 16 | 24; alphaCutoff?: number }
+          | undefined,
         reversed: boolean,
       ) => {
         await tab.route(
@@ -351,7 +353,10 @@ it("keeps visible splats through page growth, removal and device recreation", as
           faint: number[];
         };
       };
-      const expectedMembers = await readMemberPixel("exact", false);
+      const expectedMembers = await readMemberPixel(
+        { keyBits: "exact" },
+        false,
+      );
       expect(expectedMembers.center[0]!).toBeGreaterThan(
         expectedMembers.center[1]!,
       );
@@ -359,13 +364,24 @@ it("keeps visible splats through page growth, removal and device recreation", as
         expectedMembers.center[2]!,
       );
       expect(expectedMembers.faint[0]!).toBeGreaterThan(0);
-      expect(await readMemberPixel("exact", true)).toEqual(expectedMembers);
-      for (const quality of [undefined, 16, 24] as const) {
+      expect(
+        await readMemberPixel({ keyBits: 16, alphaCutoff: 8 / 255 }, false),
+      ).toEqual({
+        center: expectedMembers.center,
+        faint: [0, 0, 0],
+      });
+      expect(await readMemberPixel({ keyBits: "exact" }, true)).toEqual(
+        expectedMembers,
+      );
+      for (const quality of [
+        undefined,
+        { keyBits: 16 },
+        { keyBits: 24 },
+      ] as const) {
         for (const reversed of [false, true]) {
-          expect(await readMemberPixel(quality, reversed)).toEqual({
-            center: expectedMembers.center,
-            faint: [0, 0, 0],
-          });
+          expect(await readMemberPixel(quality, reversed)).toEqual(
+            expectedMembers,
+          );
         }
       }
     } finally {
