@@ -389,6 +389,8 @@ async function three() {
   renderer.setClearColor(0x000000, 1);
   container.append(renderer.domElement);
   const s3 = new T.Scene();
+  // Ambient-only Lambert preserves terrain displacement without directional shading.
+  if (sceneName === "terrain") s3.add(new T.AmbientLight(0xffffff, Math.PI));
   const camera = new T.PerspectiveCamera((FOVY * 180) / Math.PI, W / H, 1, 1e6);
   // Local east-north-up frame at the scene's fit target keeps float precision.
   const o = scene.fit;
@@ -423,7 +425,7 @@ async function three() {
         tileDimension: 256,
         maxZoom: 12,
         projection: "ellipsoid",
-        unlit: true,
+        unlit: false,
       }),
     );
     drape = new plugins.ImageOverlayPlugin({
