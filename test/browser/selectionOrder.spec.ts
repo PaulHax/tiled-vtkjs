@@ -25,6 +25,7 @@ afterAll(() => servedPage?.close());
 
 const observe = async (
   mode:
+    | "splats"
     | "sibling"
     | "first"
     | "implicit"
@@ -49,6 +50,13 @@ const observe = async (
     await page.close();
   }
 };
+
+it("loads visible splats first, warms the edge at rest, and fills a pullback", async () => {
+  const { initial, requests, failures } = await observe("splats");
+  expect(failures).toEqual([]);
+  expect(initial).toEqual(["root.glb", "center.glb"]);
+  expect(requests).toEqual([...initial, "edge.glb", "east.glb"]);
+});
 
 it("requests the offscreen replacement sibling before deeper visible detail", async () => {
   const { requests, failures } = await observe("sibling");

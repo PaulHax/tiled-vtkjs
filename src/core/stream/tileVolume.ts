@@ -111,6 +111,7 @@ const projectionRadius = (
 export const volumeInFrustum = (
   volume: TileVolume,
   planes: readonly Plane[],
+  radiusScale = 1,
 ): boolean => {
   const d = volume.data;
   for (let i = 0; i < planes.length; i += 1) {
@@ -119,7 +120,10 @@ export const volumeInFrustum = (
       ny = normal[1],
       nz = normal[2];
     const radius = projectionRadius(volume, nx, ny, nz);
-    if (nx * d[0]! + ny * d[1]! + nz * d[2]! + offset + radius < 0)
+    if (
+      nx * d[0]! + ny * d[1]! + nz * d[2]! + offset + radius * radiusScale <
+      0
+    )
       return false;
   }
   return true;
