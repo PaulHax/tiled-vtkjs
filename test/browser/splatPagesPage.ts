@@ -192,6 +192,19 @@ const sampleInterruptedReplacement = async () => {
   output.value = [during, stableFrame, await samples()].join(" / ");
 };
 
+const sampleNewSibling = async () => {
+  const parent = splat("root", 0, [210, 0, 0]);
+  const leftChild = splat("root/0", -0.9, [0, 205, 0]);
+  const centerChild = splat("root/1", 0, [0, 0, 210]);
+  await render([parent], 1000);
+  await render([leftChild], 2000);
+  // At 115 ms the parent still exists but its peak opacity is below 1/255.
+  await render([leftChild, centerChild], 2115);
+  const first = await samples();
+  host.render({ timestamp: 2300, intervalMs: null });
+  output.value = [first, await samples()].join(" / ");
+};
+
 const sampleScratchReuse = async () => {
   const full = (id: string, color: readonly number[]): SplatTilePages => {
     const tile = splat(id, 0, color);
@@ -213,6 +226,7 @@ const sampleScratchReuse = async () => {
 };
 
 if (member) void runTileset();
+else if (sort === "compact-sibling") void sampleNewSibling();
 else if (sort === "scratch") void sampleScratchReuse();
 else if (sort === "fade") void sampleReplacement();
 else if (sort === "interrupt") void sampleInterruptedReplacement();

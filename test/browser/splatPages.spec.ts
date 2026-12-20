@@ -255,6 +255,17 @@ it("keeps visible splats through page growth, removal and device recreation", as
       expect(during![2]!).toBeGreaterThan(30);
       expect(stableFrame).toEqual(direct);
 
+      await tab.goto(
+        httpServer.origin + "/fixture/index.html?sort=compact-sibling",
+      );
+      const sibling = out.filter({ hasText: /^\d+,\d+,\d+ \/ \d+,\d+,\d+$/ });
+      await sibling.waitFor();
+      const [firstSibling, settledSibling] = (await sibling.textContent())!
+        .split(" / ")
+        .map((sample) => sample.split(",").map(Number));
+      expect(settledSibling![2]!).toBeGreaterThan(180);
+      expect(firstSibling).toEqual(settledSibling);
+
       const overlap = (first: boolean) =>
         Buffer.from(
           gaussianGlb({
