@@ -500,11 +500,14 @@ const installCommon = () => {
             window.bench.interaction?.(at.kind === "gesture");
             kind = at.kind;
           }
-          if (at.segment !== segment) {
+          const changedSegment = at.segment !== segment;
+          if (changedSegment) {
             segment = at.segment;
             void globalThis.__routeSegment?.(segment);
           }
-          window.bench.setPose(at.pose, now);
+          // Reapplying a stationary pose can keep interaction-based LOD active.
+          if (changedSegment || at.kind === "gesture")
+            window.bench.setPose(at.pose, now);
           log.push([now, t]);
           if (t >= tr.duration) {
             if (useInteraction && kind === "gesture")
