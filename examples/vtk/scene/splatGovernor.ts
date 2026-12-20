@@ -6,10 +6,10 @@ const SLOW_FRAME_MS = TARGET_FRAME_MS * 1.35;
 const RESTORE_DELAY_MS = 150;
 const motionLimits: (InteractionLimits | undefined)[] = [
   undefined,
-  { maxSplats: 1_000_000, maxPatches: 192, alphaCutoff: 0.04 },
-  { maxSplats: 600_000, maxPatches: 128, alphaCutoff: 0.075 },
-  { maxSplats: 350_000, maxPatches: 80, alphaCutoff: 0.1 },
-  { maxSplats: 200_000, maxPatches: 64, alphaCutoff: 0.12 },
+  { maxSplats: 1_000_000, maxPatches: 192 },
+  { maxSplats: 600_000, maxPatches: 128 },
+  { maxSplats: 350_000, maxPatches: 80 },
+  { maxSplats: 200_000, maxPatches: 64 },
 ];
 
 export const createSplatGovernor = (

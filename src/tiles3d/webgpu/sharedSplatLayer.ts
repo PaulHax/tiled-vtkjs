@@ -29,7 +29,6 @@ const makeSplatLayer = (
     device: viewHost.webGpuDevice,
     resources: viewHost.resources,
     quality,
-    motionCutoff: () => viewHost.interactionLimits()?.alphaCutoff ?? 0,
     maximumSplats: () =>
       viewHost.budgets()?.budgets.splats ?? fallbackBudgets.splats,
     member: (tile) => resourceOwners.get(tile)?.id,
