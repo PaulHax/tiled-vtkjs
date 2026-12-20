@@ -3,8 +3,6 @@ import type { FrameReport } from "./sceneHost";
 export type RenderTick = {
   readonly timestamp: number;
   readonly intervalMs: number | null;
-  /** A pending GPU submission prevented a render since the last paint. */
-  readonly gpuBackpressure?: boolean;
 };
 
 export type FrameLoopOptions = {
@@ -62,7 +60,6 @@ export const createFrameLoop = (options: FrameLoopOptions): FrameLoop => {
   let ticks = 0;
   let renderedFrames = 0;
   let inFlightSkips = 0;
-  let gpuBackpressure = false;
 
   const runSelectionTask = () => {
     if (pendingTick === "task") tick(performance.now());
@@ -107,12 +104,10 @@ export const createFrameLoop = (options: FrameLoopOptions): FrameLoop => {
     ticks += 1;
     if (!invalidated && !options.keepAlive?.()) {
       lastRenderTime = null;
-      gpuBackpressure = false;
       return;
     }
     if (options.host.gpuTelemetry().framesInFlight > maxFramesInFlight) {
       inFlightSkips += 1;
-      gpuBackpressure = true;
       schedule();
       return;
     }
@@ -121,10 +116,8 @@ export const createFrameLoop = (options: FrameLoopOptions): FrameLoop => {
       options.beforeRender?.(timestamp);
       const report = options.host.render({
         timestamp,
-        ...(gpuBackpressure ? { gpuBackpressure } : {}),
         intervalMs: lastRenderTime === null ? null : timestamp - lastRenderTime,
       });
-      gpuBackpressure = false;
       if (report) {
         deviceReady = true;
         lastRenderTime = timestamp;
@@ -137,7 +130,6 @@ export const createFrameLoop = (options: FrameLoopOptions): FrameLoop => {
       }
     } catch (error) {
       lastRenderTime = null;
-      gpuBackpressure = false;
       options.onError?.(error);
     }
     schedule();
