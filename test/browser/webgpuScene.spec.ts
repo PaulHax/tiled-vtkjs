@@ -3616,6 +3616,29 @@ describe("WebGPU startup", () => {
     },
   );
 
+  it("shows a visible error when the canvas cannot use WebGPU", async () => {
+    const page = await browser.newPage();
+    try {
+      await page.addInitScript(() => {
+        HTMLCanvasElement.prototype.getContext = new Proxy(
+          HTMLCanvasElement.prototype.getContext,
+          {
+            apply(target, canvas, args) {
+              if (args[0] === "webgpu") return null;
+              return Reflect.apply(target, canvas, args);
+            },
+          },
+        );
+      });
+      await page.goto(server.origin + "/webgpu/fixtures.html?scenario=globe");
+      const alert = page.getByRole("alert");
+      await alert.waitFor({ state: "visible" });
+      expect(await alert.textContent()).toMatch(/WebGPU is unavailable/);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(["missing API", "missing adapter"] as const)(
     "shows a visible error for a %s",
     async (failure) => {
