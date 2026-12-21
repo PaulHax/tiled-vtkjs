@@ -378,23 +378,15 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
   const device = () => webGpuDevice()?.getHandle() ?? undefined;
 
   const initialize = async () => {
-    const initialized = await configuration.initialize();
-    if (disposed) throw disposedError();
-    if (!initialized) {
-      throw new Error("WebGPU is unavailable. A WebGPU device is required.");
-    }
-    if (view.getInitialized()) return;
     resize();
-    await new Promise<void>((resolve) => {
-      const subscription = view.onInitialized(() => {
-        subscription.unsubscribe();
-        resolve();
-      });
-      view.initialize();
-    });
+    const initialized = await view.initialize();
     if (disposed) throw disposedError();
     const current = device();
-    if (!current) return;
+    if (!initialized || !current) {
+      throw new Error(
+        "WebGPU is unavailable. A WebGPU device and canvas context are required.",
+      );
+    }
     if (!profile) {
       const environment = navigator as Navigator & { deviceMemory?: number };
       const selected = deviceBudgets(
