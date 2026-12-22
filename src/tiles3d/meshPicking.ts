@@ -11,6 +11,8 @@ import {
 import { IDENTITY, transformPoint, type Mat16 } from "../core/mat4";
 import type { MemberPickResult } from "../core/streamedMember";
 import type { Bounds, Vec3 } from "../core/geometry";
+import { boxIntersectsRay, type OrientedBox } from "../core/orientedBox";
+import { subtract } from "../core/vec3";
 import { triangleHit } from "../core/rayTriangle";
 import { scenePoint as makeScenePoint } from "../core/frames";
 import type { DecodedMeshPrimitive, SerializableSampler } from "./decode";
@@ -53,6 +55,52 @@ const readVertex = (
   corner: number,
 ): number =>
   primitive.indices?.[triangle * 3 + corner] ?? triangle * 3 + corner;
+
+// Raster meshes submit neighboring facets together. Keep the boxes local to
+// the primitive so moving a tile does not invalidate them or change pick order.
+const blockSize = 64;
+const axes: OrientedBox["axes"] = [
+  [1, 0, 0],
+  [0, 1, 0],
+  [0, 0, 1],
+];
+const pickBlocks = new WeakMap<SubmittedMeshPrimitive, OrientedBox[]>();
+
+const triangleBounds = (primitive: SubmittedMeshPrimitive): OrientedBox[] => {
+  const cached = pickBlocks.get(primitive);
+  if (cached) return cached;
+  const blocks: OrientedBox[] = [];
+  const count = numTriangles(primitive);
+  const { positions } = primitive;
+  for (let start = 0; start < count; start += blockSize) {
+    const end = Math.min(start + blockSize, count);
+    let x0 = Infinity,
+      y0 = Infinity,
+      z0 = Infinity;
+    let x1 = -Infinity,
+      y1 = -Infinity,
+      z1 = -Infinity;
+    for (let i = start * 3; i < end * 3; i++) {
+      const offset = (primitive.indices?.[i] ?? i) * 3;
+      const x = positions[offset]!,
+        y = positions[offset + 1]!,
+        z = positions[offset + 2]!;
+      x0 = Math.min(x0, x);
+      x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y);
+      y1 = Math.max(y1, y);
+      z0 = Math.min(z0, z);
+      z1 = Math.max(z1, z);
+    }
+    blocks.push({
+      axes,
+      center: [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2],
+      halfExtents: [(x1 - x0) / 2, (y1 - y0) / 2, (z1 - z0) / 2],
+    });
+  }
+  pickBlocks.set(primitive, blocks);
+  return blocks;
+};
 
 export type SubmittedMeshTile = {
   readonly id: string;
@@ -217,7 +265,27 @@ export const pickSubmittedTriangles = (
       const availableVertices = Math.floor(primitive.positions.length / 3);
       const triangles = numTriangles(primitive);
       const cullBackfaces = faces === "material" && !primitive.doubleSided;
+      const blocks =
+        drawnMatrix === IDENTITY && triangles > blockSize
+          ? triangleBounds(primitive)
+          : undefined;
+      const localRay = {
+        origin: subtract(ray.origin, origin),
+        direction: ray.direction,
+      };
       for (let triangle = 0; triangle < triangles; triangle += 1) {
+        if (
+          blocks &&
+          triangle % blockSize === 0 &&
+          !boxIntersectsRay(
+            blocks[triangle / blockSize]!,
+            localRay,
+            maximumDepth,
+          )
+        ) {
+          triangle += blockSize - 1;
+          continue;
+        }
         const ia = readVertex(primitive, triangle, 0);
         const ib = readVertex(primitive, triangle, 1);
         const ic = readVertex(primitive, triangle, 2);

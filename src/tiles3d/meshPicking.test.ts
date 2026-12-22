@@ -194,6 +194,36 @@ describe("submitted mesh picking", () => {
     ).toBeCloseTo(1);
   });
 
+  it.each([true, false])(
+    "keeps boundary hits in a partial mesh block (indexed: %s)",
+    (indexed) => {
+      const positions = new Float32Array(129 * 9);
+      for (let i = 0; i < 129; i++) {
+        const x = i === (indexed ? 0 : 128) ? 3 : 20;
+        positions.set([x, 0, 0, x + 1, 0, 0, x, 1, 0], i * 9);
+      }
+      const primitive = {
+        doubleSided: false,
+        positions,
+        indices: indexed
+          ? Uint16Array.from({ length: 129 * 3 }, (_, i) => (i + 3) % (129 * 3))
+          : undefined,
+      };
+      const mesh: SubmittedMeshTile = {
+        id: "survey",
+        origin: [-3, 0, 2],
+        primitives: [primitive],
+      };
+      const pick = (t: SubmittedMeshTile) =>
+        pickSubmittedTriangles(view, 50, 50, [t], null, "both");
+      expect(pick(mesh)).toMatchObject({ scenePoint: [0, 0, 2] });
+      expect(pick({ ...mesh, origin: [0, 0, 2] })).toEqual({ status: "miss" });
+      expect(pick({ ...mesh, origin: [-3, 0, -1] })).toMatchObject({
+        scenePoint: [0, 0, -1],
+      });
+    },
+  );
+
   it("uses a conservative projected tile-bounds prefilter", () => {
     const outside: SubmittedMeshTile = {
       ...tile("outside", 0),
