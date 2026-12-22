@@ -7,12 +7,11 @@ import {
   rayThroughCssPixel,
   usableSceneCamera,
   type SceneCamera,
+  type Ray,
 } from "../core/sceneCamera";
 import { IDENTITY, transformPoint, type Mat16 } from "../core/mat4";
 import type { MemberPickResult } from "../core/streamedMember";
 import type { Bounds, Vec3 } from "../core/geometry";
-import { boxIntersectsRay, type OrientedBox } from "../core/orientedBox";
-import { subtract } from "../core/vec3";
 import { triangleHit } from "../core/rayTriangle";
 import { scenePoint as makeScenePoint } from "../core/frames";
 import type { DecodedMeshPrimitive, SerializableSampler } from "./decode";
@@ -56,50 +55,70 @@ const readVertex = (
 ): number =>
   primitive.indices?.[triangle * 3 + corner] ?? triangle * 3 + corner;
 
-// Raster meshes submit neighboring facets together. Keep the boxes local to
-// the primitive so moving a tile does not invalidate them or change pick order.
+// Contiguous ranges preserve draw order. Spatial locality improves rejection
+// but is not required. Each block stores six extrema from the Float32 vertices.
 const blockSize = 64;
-const axes: OrientedBox["axes"] = [
-  [1, 0, 0],
-  [0, 1, 0],
-  [0, 0, 1],
-];
-const pickBlocks = new WeakMap<SubmittedMeshPrimitive, OrientedBox[]>();
+const pickBlocks = new WeakMap<SubmittedMeshPrimitive, Float32Array>();
 
-const triangleBounds = (primitive: SubmittedMeshPrimitive): OrientedBox[] => {
+const triangleBounds = (primitive: SubmittedMeshPrimitive): Float32Array => {
   const cached = pickBlocks.get(primitive);
   if (cached) return cached;
-  const blocks: OrientedBox[] = [];
   const count = numTriangles(primitive);
-  const { positions } = primitive;
+  const blocks = new Float32Array(6 * Math.ceil(count / blockSize));
+  const { positions, indices } = primitive;
   for (let start = 0; start < count; start += blockSize) {
     const end = Math.min(start + blockSize, count);
-    let x0 = Infinity,
-      y0 = Infinity,
-      z0 = Infinity;
-    let x1 = -Infinity,
-      y1 = -Infinity,
-      z1 = -Infinity;
+    const base = 6 * (start / blockSize);
+    blocks.fill(Infinity, base, base + 3);
+    blocks.fill(-Infinity, base + 3, base + 6);
     for (let i = start * 3; i < end * 3; i++) {
-      const offset = (primitive.indices?.[i] ?? i) * 3;
-      const x = positions[offset]!,
-        y = positions[offset + 1]!,
-        z = positions[offset + 2]!;
-      x0 = Math.min(x0, x);
-      x1 = Math.max(x1, x);
-      y0 = Math.min(y0, y);
-      y1 = Math.max(y1, y);
-      z0 = Math.min(z0, z);
-      z1 = Math.max(z1, z);
+      const offset = (indices?.[i] ?? i) * 3;
+      for (let axis = 0; axis < 3; axis++) {
+        const value = positions[offset + axis]!;
+        const j = base + axis;
+        blocks[j] = Math.min(blocks[j]!, value);
+        blocks[j + 3] = Math.max(blocks[j + 3]!, value);
+      }
     }
-    blocks.push({
-      axes,
-      center: [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2],
-      halfExtents: [(x1 - x0) / 2, (y1 - y0) / 2, (z1 - z0) / 2],
-    });
   }
   pickBlocks.set(primitive, blocks);
   return blocks;
+};
+
+const intersectsBlock = (
+  blocks: Float32Array,
+  base: number,
+  origin: Vec3,
+  ray: Ray,
+  maximumDepth: number,
+): boolean => {
+  let near = 0;
+  let far = maximumDepth;
+  for (let axis = 0; axis < 3; axis++) {
+    // Add the live origin exactly as localPoint does before subtracting the
+    // ray origin. Reordering these operations can exclude a shared edge.
+    const low = origin[axis]! + blocks[base + axis]!;
+    const high = origin[axis]! + blocks[base + axis + 3]!;
+    const from = ray.origin[axis]!;
+    const direction = ray.direction[axis]!;
+    const pad =
+      1e-8 +
+      8 *
+        Number.EPSILON *
+        Math.max(Math.abs(low), Math.abs(high), Math.abs(from));
+    const min = low - from - pad;
+    const max = high - from + pad;
+    if (direction === 0) {
+      if (min > 0 || max < 0) return false;
+      continue;
+    }
+    const a = min / direction;
+    const b = max / direction;
+    near = Math.max(near, Math.min(a, b));
+    far = Math.min(far, Math.max(a, b));
+    if (near > far) return false;
+  }
+  return true;
 };
 
 export type SubmittedMeshTile = {
@@ -269,17 +288,15 @@ export const pickSubmittedTriangles = (
         drawnMatrix === IDENTITY && triangles > blockSize
           ? triangleBounds(primitive)
           : undefined;
-      const localRay = {
-        origin: subtract(ray.origin, origin),
-        direction: ray.direction,
-      };
       for (let triangle = 0; triangle < triangles; triangle += 1) {
         if (
           blocks &&
           triangle % blockSize === 0 &&
-          !boxIntersectsRay(
-            blocks[triangle / blockSize]!,
-            localRay,
+          !intersectsBlock(
+            blocks,
+            6 * (triangle / blockSize),
+            origin,
+            ray,
             maximumDepth,
           )
         ) {

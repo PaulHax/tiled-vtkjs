@@ -224,6 +224,79 @@ describe("submitted mesh picking", () => {
     },
   );
 
+  it("keeps a ray on a translated edge at large scene coordinates", () => {
+    const x = 1e9 + 0.1;
+    const camera = lookAt([x, 0, -5], [x, 0, 0], [0, 1, 0], {
+      viewportCssPx: [100, 100],
+      orthographic: { parallelScale: 1, far: 15 },
+    });
+    const mesh: SubmittedMeshTile = {
+      id: "translated",
+      origin: [0, 0, 0],
+      primitives: [
+        {
+          origin: [1e9, 0, 0],
+          positions: new Float32Array([-1, 0, 0, 0.1, -1, 0, 0.1, 1, 0]),
+          indices: Uint32Array.from({ length: 65 * 3 }, (_, i) => i % 3),
+          doubleSided: true,
+        },
+      ],
+    };
+    expect(pickSubmittedTriangles(camera, 50, 50, [mesh])).toMatchObject({
+      status: "hit",
+      rayDepth: 5,
+    });
+  });
+
+  it("matches separate triangles for oblique rays through overlapping masked surfaces", () => {
+    const camera = lookAt([2, 1, -5], [0, 0, 0], [0, 1, 0], {
+      viewportCssPx: [100, 100],
+    });
+    const positions = new Float32Array(131 * 9);
+    const colors = new Float32Array(131 * 12).fill(1);
+    const separate: SubmittedMeshTile["primitives"][number][] = [];
+    for (let i = 0; i < 131; i++) {
+      const x = ((i * 7) % 11) - 5,
+        y = ((i * 5) % 9) - 4,
+        z = i % 4;
+      positions.set([x - 1, y - 1, z, x + 1, y - 1, z, x, y + 1, z], i * 9);
+      if (i % 3 === 0) colors.fill(0, i * 12, i * 12 + 12);
+      separate.push({
+        doubleSided: true,
+        positions: positions.subarray(i * 9, i * 9 + 9),
+        alphaMask: {
+          kind: "known",
+          factorAlpha: 1,
+          cutoff: 0.5,
+          vertexColors: colors.subarray(i * 12, i * 12 + 12),
+        },
+      });
+    }
+    const mesh: SubmittedMeshTile = {
+      id: "mesh",
+      origin: [0, 0, 0],
+      primitives: [
+        {
+          doubleSided: true,
+          positions,
+          alphaMask: {
+            kind: "known",
+            factorAlpha: 1,
+            cutoff: 0.5,
+            vertexColors: colors,
+          },
+        },
+      ],
+    };
+    const reference = { ...mesh, primitives: separate };
+    for (let x = 5; x < 100; x += 10)
+      for (let y = 5; y < 100; y += 10) {
+        expect(pickSubmittedTriangles(camera, x, y, [mesh])).toEqual(
+          pickSubmittedTriangles(camera, x, y, [reference]),
+        );
+      }
+  });
+
   it("uses a conservative projected tile-bounds prefilter", () => {
     const outside: SubmittedMeshTile = {
       ...tile("outside", 0),
