@@ -171,13 +171,16 @@ it("retains checkerboard contrast at a shallow angle", async () => {
   );
 });
 
-it("returns to exact depth sorting when orbit ends", async () => {
-  const start = await captureFrames("scene=splats&compile=sync");
-  const end = await captureFrames("scene=splats&end&compile=sync");
-  const firstItem = channels(start.settled!, SIDE_LENGTH / 2, SIDE_LENGTH / 2);
-  expect(firstItem[0]!).toBeGreaterThan(firstItem[2]! + 40);
-  expect(start.moving).not.toEqual(end.settled);
-  expect(start.moved).toEqual(end.settled);
+it("keeps splats in depth order during and after an orbit", async () => {
+  const orbit = await captureFrames("scene=splats&compile=sync");
+  const reference = await captureFrames("scene=splats&end&compile=sync");
+  const center = SIDE_LENGTH / 2;
+  const initial = channels(orbit.settled!, center, center);
+  const final = channels(reference.settled!, center, center);
+  expect(initial[0]!).toBeGreaterThan(initial[2]! + 40);
+  expect(final[2]!).toBeGreaterThan(final[0]! + 20);
+  expect(orbit.moving).toEqual(reference.settled);
+  expect(orbit.moved).toEqual(reference.settled);
 });
 
 it("draws identical pixels after settling", async () => {
