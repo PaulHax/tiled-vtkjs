@@ -116,6 +116,9 @@ export const createRasterPages = (
       let pendingWork: readonly ImageryTile[] = [];
       let cursor = 0;
       let room = 0;
+      let replacement:
+        | { binding: ImageBinding; image: ImageryTile }
+        | undefined;
       let requiredTiles: readonly ImageryTile[] = [];
       const available = new Map<string, ImageBinding>();
       let dirty = false;
@@ -130,6 +133,28 @@ export const createRasterPages = (
           if (binding.used < frame - 1 && !retained.has(binding.image))
             count += 1;
         return count;
+      };
+
+      // A retired binding can still be on screen. A new tile at the same
+      // coordinates or an ancestor can replace it without opening a gap.
+      const coveredSlot = (frame: number) => {
+        const candidates = new Map<string, ImageBinding>();
+        for (const binding of bitmaps.values()) {
+          if (binding.used >= frame || retained.has(binding.image)) continue;
+          for (
+            let tile: TileId | undefined = binding.image.tile;
+            tile;
+            tile = tileParent(tile)
+          ) {
+            const key = tileKey(tile);
+            if (candidates.has(key)) break;
+            candidates.set(key, binding);
+          }
+        }
+        for (const image of pendingWork) {
+          const binding = candidates.get(tileKey(image.tile));
+          if (binding) return { binding, image };
+        }
       };
 
       const allocate = (frame: number) => {
@@ -179,7 +204,9 @@ export const createRasterPages = (
       const addEntry = (
         bitmap: ImageryTile,
         frameState: number,
-        evictable = (binding: ImageBinding) => binding.used < frameState - 1,
+        evictable = (binding: ImageBinding) =>
+          binding.used < frameState - 1 ||
+          (replacement?.binding === binding && replacement.image === bitmap),
       ) => {
         let page = pages.findIndex((item) => Boolean(item?.free.length));
         if (page < 0) page = allocate(frameState);
@@ -370,6 +397,12 @@ export const createRasterPages = (
           cursor = 0;
           room = reusableSlots(resources.frame);
           blocked = pendingWork.length > room;
+          replacement =
+            !room && blocked ? coveredSlot(resources.frame) : undefined;
+          if (replacement) {
+            pendingWork = [replacement.image];
+            room = 1;
+          }
           if (!pendingWork.length || room <= 0) {
             upload?.();
             upload = undefined;

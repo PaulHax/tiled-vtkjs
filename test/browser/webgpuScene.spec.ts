@@ -2684,7 +2684,7 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
-  it("keeps imagery visible while switching and cancels a superseded source", async () => {
+  it.each([1, 16])("switches imagery at capacity %i", async (capacity) => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
@@ -2722,7 +2722,7 @@ describe("WebGPU XYZ imagery", () => {
         },
       );
       await page.goto(
-        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&sources=1`,
+        `${server.origin}/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=20000000&rasterZoom=0&sources=1&rasterCapacity=${capacity}`,
       );
       await page.getByText("Imagery z0", { exact: true }).waitFor();
       const original = rgb(await pixels(page), 350, 270);
@@ -2809,19 +2809,35 @@ describe("WebGPU XYZ imagery", () => {
     }
   });
 
-  it("becomes idle with ancestor imagery when the raster page is full", async () => {
+  it("covers the view when detail fills the only slot before the overview arrives", async () => {
     const page = await browser.newPage({
       viewport: { width: VIEWPORT[0], height: VIEWPORT[1] },
     });
+    const overview = Promise.withResolvers<void>();
     try {
+      await page.route("**/imagery/0.png?*", async (route) => {
+        await overview.promise;
+        await route.continue();
+      });
       await page.goto(
         server.origin +
           "/webgpu/fixtures.html?scenario=raster&lon=0&lat=0&alt=1000000&rasterZoom=1&geometryZoom=1&rasterCapacity=1",
       );
-      await page.getByText("Imagery z0", { exact: true }).waitFor();
-      await waitForFixtureIdle(page);
-      expect(isBackground(rgb(await pixels(page), 420, 340))).toBe(false);
+      await page.getByText("Imagery z1 loading", { exact: true }).waitFor();
+      const partial = await fixtureFrame(page);
+      overview.resolve();
+      await waitForFixtureIdle(page, partial);
+      expect(await page.locator("#surface-status").textContent()).toBe(
+        "Imagery z0",
+      );
+      const image = await pixels(page);
+      expect(rgb(image, 120, 100)).toEqual([224, 44, 24]);
+      expect(rgb(image, 520, 100)).toEqual([36, 184, 94]);
+      expect(rgb(image, 120, 380)).toEqual([140, 37, 213]);
+      expect(rgb(image, 520, 380)).toEqual([233, 168, 20]);
     } finally {
+      overview.resolve();
+      await page.unrouteAll({ behavior: "wait" });
       await page.close();
     }
   });
