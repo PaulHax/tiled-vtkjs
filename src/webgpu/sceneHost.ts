@@ -155,7 +155,7 @@ export type SceneHost = {
   onBudgets(listener: (budgets: DeviceBudgets) => void): () => void;
   /** Scale the forward pass by 1/factor (1 to 4). Overlays keep canvas resolution. */
   setImageReductionFactor(factor: number): void;
-  /** Finish deferred draws before copying color pixels. */
+  /** Wait for deferred draws, then return RGBA pixels with straight alpha. */
   readColorPixels(): Promise<ImageData>;
   adapterInfo(): Record<string, unknown> | null;
   dispose(): void;
@@ -861,6 +861,15 @@ export const createSceneHost = (options: SceneHostOptions): SceneHost => {
       }
       finishStartup(current);
       const { colorValues, width, height } = await view.getPixelsAsync();
+      // vtk.js supplies premultiplied RGB. ImageData stores each channel independently of alpha.
+      for (let i = 0; i < colorValues.length; i += 4) {
+        const alpha = colorValues[i + 3];
+        if (alpha === 0 || alpha === 255) continue;
+        const scale = 255 / alpha;
+        colorValues[i] *= scale;
+        colorValues[i + 1] *= scale;
+        colorValues[i + 2] *= scale;
+      }
       return new ImageData(colorValues, width, height);
     },
     adapterInfo() {
